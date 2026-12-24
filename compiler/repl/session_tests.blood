@@ -1,4 +1,4 @@
-namespace blood.repl;
+namespace blood.repl
 
 test "repl: declarations and heap values persist across cells" {
     let s = Session.new()?
@@ -64,11 +64,11 @@ test "repl: host calls are explicit, occur in the VM, and are never replayed" {
     assert host.calls == 0
     let _ = s.eval("fn load(x: str) -> str { fetch(x) }")?
     assert s.eval_with("let data = load(\"x\")", mut host)? == "fetch:x"
-    assert s.eval_with("data.len", mut host)? == "7"
-    assert s.eval("data.len")? == "7"
+    assert s.eval_with("data.len()", mut host)? == "7"
+    assert s.eval("data.len()")? == "7"
     assert host.calls == 1
     assert (try s.eval_with("data = fetch(\"fail\")", mut host)).is_err()
-    assert s.eval("data.len")? == "7"
+    assert s.eval("data.len()")? == "7"
     assert host.calls == 2
 }
 
@@ -102,7 +102,7 @@ test "repl: generated identifiers never hide user names or break a later link" {
     let _ = s.eval("let repl_result = \"abc\"")?
     let _ = s.eval("let repl_probe = 3")?
     assert s.eval("repl_entry() == 42u64")? == "true"
-    assert s.eval("repl_result.len + repl_probe")? == "6"
+    assert s.eval("repl_result.len() + repl_probe")? == "6"
 }
 
 test "repl: syntax, type and ownership errors do not bind names" {
@@ -210,7 +210,7 @@ test "repl: closure identities relocate, capture by value and reject stack loans
     assert s.eval("g(4)")? == "12"
     assert s.eval("h(3)")? == "4"
     let _ = s.eval("let text = \"hello\"")?
-    let _ = s.eval("let length: fn(u64) -> u64 = |x| x + text.len")?
+    let _ = s.eval("let length: fn(u64) -> u64 = |x| x + text.len()")?
     let _ = s.eval("text = \"changed\"")?
     assert s.eval("length(37)")? == "42"
     let _ = s.eval("let items = [21u64, 22u64]")?
@@ -229,7 +229,7 @@ test "repl: two environments share code, never effects or capture storage" {
     s.bind_host("effect")?
     let host = Counter {}
     let _ = s.eval("fn factory(n: u64) -> fn(u64) -> u64 { |x| x + n }")?
-    let _ = s.eval_with("let a = factory(effect(\"a\").len)", mut host)?
+    let _ = s.eval_with("let a = factory(effect(\"a\").len())", mut host)?
     let _ = s.eval_with("let b = factory(21)", mut host)?
     assert s.eval_with("b(21)", mut host)? == "42"
     assert s.eval_with("a(1)", mut host)? == "9"
@@ -278,4 +278,53 @@ test "repl: retained callbacks execute only when called, including on cache hits
     assert s.eval_with("f(\"1\")", mut host)? == "effect:abc1"
     assert s.eval_with("f(\"2\")", mut host)? == "effect:abc2"
     assert host.calls == 2
+}
+
+test "repl: comment-only cells, doc/attribute declarations, and trailing comment on str escape" {
+    let s = Session.new()?
+    assert s.eval("// just a comment")? == ""
+    assert s.eval("/// docs\n@inline\nfn tagged(x: u64) -> u64 { x + 1 }")? == "tagged"
+    assert s.eval("tagged(41)")? == "42"
+    let _ = s.eval("let msg = \"hi\"")?
+    assert s.eval("msg // trailing comment")? == "hi"
+}
+
+test "repl: untyped literal keeps UntypedLiteral when u64 does not check" {
+    let s = Session.new()?
+    assert s.eval("1 + 2")? == "3"
+    for bad in ["-1", "1.5", "[1, 2]", "{ let x = 1; \"ok\" }"] {
+        let code = try { let _ = s.eval(bad)?; Option<blood.Code>.None } catch { Error { code, .. } => code }
+        assert code is .Some(.UntypedLiteral)
+    }
+}
+
+test "repl: declarations, bindings, and host grants share one namespace" {
+    let s = Session.new()?
+    let _ = s.eval("fn helper(x: u64) -> u64 { x }")?
+    assert (try s.eval("let helper = 1")).is_err()
+    let _ = s.eval("let value = 2")?
+    assert (try s.eval("fn value() -> u64 { 3 }")).is_err()
+    assert (try s.bind_host("value")).is_err()
+    assert s.eval("helper(value)")? == "2"
+}
+
+test "repl: 1-element tuples round-trip and unannotated closures report a clear error" {
+    let s = Session.new()?
+    assert s.eval("let one = (42u64,)")? == "(42,)"
+    assert s.eval("one.0")? == "42"
+    assert (try s.eval("let f = |x: u64| -> u64 { x }")).is_err()
+}
+
+test "repl: stdio handles multiline triple-quoted strings and malformed meta-commands" {
+    assert incomplete("let s = \"\"\"\nhello")
+    assert !incomplete("let s = \"\"\"\nhello\n\"\"\"")
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(":import\n:bogus\nlet s = \"\"\"\nhi\n\"\"\"\ns.len()\n")
+        let host = Permissions {}
+        stdio(mut host)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("error: expected :import namespace.name\n")
+        assert out.contains("error: unknown command: :bogus")
+        assert out.ends_with("2\n")
+    }
 }

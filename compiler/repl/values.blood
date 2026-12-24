@@ -1,4 +1,4 @@
-namespace blood.repl;
+namespace blood.repl
 
 /// Values in a binding own only their reachable cells. Each evaluation gets a
 /// private copy so in-place writes and traps cannot corrupt the last commit.
@@ -36,39 +36,43 @@ priv fn transfer(src: blood.eval.Heap, v: blood.eval.Val, mut dst: blood.eval.He
 }
 
 /// Spell the inferred local type back in the session's namespace, never keeping
-/// module-local type indices. Reject ephemeral views and raw pointers.
-priv fn spelling(item: Item, id: blood.TyId) -> str fails { Error } {
+/// module-local type indices. Reject ephemeral views, closures, ambiguous names and raw pointers.
+priv fn spelling(scope: Scope, item: Item, id: blood.TyId) -> str fails { Error } {
     match item.cfg.types.nodes[blood.Ordinal.index(id)] {
         .Unit => "()"
         .Bool => "bool"
         .Str => "str"
         .Int { signed, bits } => if signed { "i$bits" } else { "u$bits" }
         .Float { bits } => "f$bits"
-        .Buf { elem } => "buf<${spelling(item, elem)?}>"
-        .Array { elem, len } => "[${spelling(item, elem)?}; $len]"
+        .Buf { elem } => "buf<${spelling(scope, item, elem)?}>"
+        .Array { elem, len } => "[${spelling(scope, item, elem)?}; $len]"
         .Tuple { items } => {
-            let names: Vec<str> = [spelling(item, ty)? for ty in items]
-            "(${std.text.join(names, ", ")})"
+            let names: Vec<str> = [spelling(scope, item, ty)? for ty in items]
+            if names.len() == 1 { "(${names[0]},)" } else { "(${std.text.join(names, ", ")})" }
         }
         .Named { slot, args } => {
             let .Some(row) = blood.row_at(item.env, slot) else { fail Error { message: "unknown type" } }
-            if row.to_u64() >= item.env.names.len() { fail Error { message: "unsupported nominal type" } }
-            let name = item.env.names[row.to_u64()]
+            let ri = row.to_u64()
+            if ri >= item.env.names.len() || ri >= item.env.defs.len() { fail Error { message: "unsupported nominal type" } }
+            let name = item.env.names[ri]
             if name == "" { fail Error { message: "unnamed nominal type" } }
+            if scope.names.bindings.get_cloned(name) != .Some(item.env.defs[ri]) {
+                fail Error { message: "ambiguous or unimported nominal type: $name" }
+            }
             if args.len() == 0 { return name.clone() }
-            let types: Vec<str> = [spelling(item, t)? for t in args]
+            let types: Vec<str> = [spelling(scope, item, t)? for t in args]
             "$name<${std.text.join(types, ", ")}>"
         }
-        .Fn { params, ret } | .Closure { params, ret, forwards_fails: false } => {
+        .Fn { params, ret } => {
             let parts: Vec<str> = []
             for p in params {
                 let prefix = match p.binder { .View => "", .Move => "move ", .Mut => "mut " }
-                parts.push("${prefix}${spelling(item, p.ty)?}")
+                parts.push("${prefix}${spelling(scope, item, p.ty)?}")
             }
             let args = std.text.join(parts, ", ")
-            let head = if item.cfg.types.nodes[blood.Ordinal.index(id)] is .Fn { "fn($args)" } else { "|$args|" }
-            "$head -> ${spelling(item, ret)?}"
+            "fn($args) -> ${spelling(scope, item, ret)?}"
         }
+        .Closure { .. } => fail Error { message: "annotate stored closures with a concrete fn(...) -> ... type" }
         _ => fail Error { message: "unsupported result type" }
     }
 }
@@ -77,6 +81,7 @@ priv fn spelling(item: Item, id: blood.TyId) -> str fails { Error } {
 /// printed as its unsigned bit pattern. Bound the display, not the binding.
 priv fn preview(v: blood.eval.Val, heap: blood.eval.Heap, m: compiler.BirModule, ty: u32, depth: u32 = 0) -> str fails { blood.eval.Gap } {
     if depth >= 12 { return "..." }
+    if ty.to_u64() >= m.types.len() { fail blood.eval.Gap { what: "type outside module" } }
     let node = m.types[ty.to_u64()]
     match v {
         .Unit => "()"
@@ -97,24 +102,37 @@ priv fn preview(v: blood.eval.Val, heap: blood.eval.Heap, m: compiler.BirModule,
                     for i in 0..fields.len() {
                         if i >= 32 { parts.push("..."); break }
                         let t = match node {
-                            .Tuple { items } => items[i]
+                            .Tuple { items } => {
+                                if i >= items.len() { fail blood.eval.Gap { what: "tuple field outside layout" } }
+                                items[i]
+                            }
                             .Array { elem, .. } | .Buf { elem } => elem
                             .Struct { def } => for row in m.structs {
-                                if row.def == def { break row.fields[i].ty }
+                                if row.def == def {
+                                    if i >= row.fields.len() { fail blood.eval.Gap { what: "struct field outside layout" } }
+                                    break row.fields[i].ty
+                                }
                             } else { fail blood.eval.Gap { what: "missing struct layout" } }
                             _ => fail blood.eval.Gap { what: "unsupported record layout" }
                         }
                         parts.push(preview(fields[i], heap, m, t, depth + 1)?)
                     }
                     let text = std.text.join(parts, ", ")
-                    if node is .Tuple { "($text)" } else if node is .Struct { "{ $text }" } else { "[$text]" }
+                    if node is .Tuple {
+                        if fields.len() == 1 { "($text,)" } else { "($text)" }
+                    } else if node is .Struct { "{ $text }" } else { "[$text]" }
                 }
                 .Enum { variant, fields } => {
                     let .Enum { def } = node else { return "<enum>" }
                     for row in m.enums {
                         if row.def != def { continue }
+                        if variant.to_u64() >= row.variants.len() { fail blood.eval.Gap { what: "enum variant outside layout" } }
                         let tag = row.variants[variant.to_u64()]
-                        for i in 0..fields.len() { parts.push(preview(fields[i], heap, m, tag.fields[i].ty, depth + 1)?) }
+                        for i in 0..fields.len() {
+                            if i >= 32 { parts.push("..."); break }
+                            if i >= tag.fields.len() { fail blood.eval.Gap { what: "enum field outside layout" } }
+                            parts.push(preview(fields[i], heap, m, tag.fields[i].ty, depth + 1)?)
+                        }
                         if parts.len() == 0 { return tag.name.clone() }
                         return "${tag.name} { ${std.text.join(parts, ", ")} }"
                     }

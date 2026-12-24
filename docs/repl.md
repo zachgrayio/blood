@@ -22,9 +22,11 @@ result: u64
 ~~~
 
 Use `:bindings` to list variables and types, `:reset` to clear the session, and
-`:quit` or EOF to exit. Names are unique; assign a new value of the same type
-instead of repeating a binding. An isolated integer defaults to `u64`. Annotate
-ambiguous expressions, for example `let items: [u64; 2] = [1, 2]`.
+`:quit` or EOF to exit. Names are unique across declarations and bindings;
+assign a new value of the same type instead of repeating a binding
+(function-valued `fn(...)` bindings are read-only and cannot be reassigned in
+place). An isolated integer defaults to `u64`. Annotate ambiguous expressions,
+for example `let items: [u64; 2] = [1, 2]`.
 
 Generic functions specialize on use. Give a stored function a concrete type:
 

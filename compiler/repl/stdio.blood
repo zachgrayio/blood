@@ -1,4 +1,4 @@
-namespace blood.repl;
+namespace blood.repl
 
 /// No filesystem or process access unless explicitly granted by the caller.
 @derive(Copy)
@@ -15,8 +15,8 @@ impl blood.eval.TextHost for Permissions {
         }
         if name == "run" && host.allow_run {
             provide { std.sys.SystemProcess } {
-                let words = std.text.split(input, " ")
-                if words.len() == 0 || words[0] == "" { fail blood.eval.Gap { what: "expected program" } }
+                let words: Vec<str> = [w.clone() for w in std.text.split(input.trim(), " ") if w != ""]
+                if words.len() == 0 { fail blood.eval.Gap { what: "expected program" } }
                 let cmd = std.sys.command(words[0])
                 for i in 1..words.len() { cmd.args.push(words[i].clone()) }
                 return try { std.sys.Process.run(cmd)?.stdout } catch {
@@ -43,12 +43,24 @@ priv fn submit(mut session: Session, text: str, mut host: Permissions, mut proje
         for (name, ty) in session.variables() { std.sys.Stdio.write_out("$name: $ty\n")? }
         return true
     }
+    if line == ":import" {
+        std.sys.Stdio.write_out("error: expected :import namespace.name\n")?
+        return true
+    }
     if line.starts_with(":import ") {
-        let name = line[8..line.len].trim()
+        let name = line[8..line.len()].trim()
+        if name == "" {
+            std.sys.Stdio.write_out("error: expected :import namespace.name\n")?
+            return true
+        }
         let output = provide { std.sys.SystemFs, std.sys.SystemProcess } {
             try { session.import_name(mut project, name)?; name.clone() } catch { Error { message, .. } => "error: $message" }
         }
         std.sys.Stdio.write_out("$output\n")?
+        return true
+    }
+    if line.starts_with(":") {
+        std.sys.Stdio.write_out("error: unknown command: $line (use :bindings, :import, :reset, :quit)\n")?
         return true
     }
     if line == "" { return true }
@@ -60,10 +72,18 @@ priv fn submit(mut session: Session, text: str, mut host: Permissions, mut proje
     true
 }
 
-/// Count delimiter tokens, not characters inside strings or comments. A bad
-/// closer belongs to the parser; don't keep waiting for more lines on error.
+/// Count delimiter tokens, not characters inside strings or comments. Continue
+/// open triple-quoted block strings, and let bad closers reach the parser.
 priv fn incomplete(text: str) -> bool {
-    let tokens = (try blood.parse_lex(text)).ok() ?? return false
+    let tokens = try { blood.parse_lex("$text\n")? } catch {
+        blood.Rejected { diags } => {
+            if diags.len() > 0 && diags[0].code is .UnterminatedString && diags[0].site is .Text { lo, .. } {
+                let at = lo.to_u64()
+                if at + 3 <= text.len() && text[at..at + 3] == "\"\"\"" { return true }
+            }
+            return false
+        }
+    }
     let closes: Vec<str> = []
     for token in tokens {
         match token.text {

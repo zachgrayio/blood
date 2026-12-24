@@ -1,6 +1,6 @@
 /// Incremental, in-memory Blood evaluations. Declarations live in the compiler
 /// scope; bindings are VM values, never source text or deferred computations.
-namespace blood.repl;
+namespace blood.repl
 
 pub struct Session { priv scope: Scope, priv bindings: Vec<Binding> = [], priv ids: Vec<blood.Hash> = [], priv code: blood.eval.HostedCode = blood.eval.HostedCode.new() }
 pub struct Error { pub message: str, pub code: Option<blood.Code> = .None }
@@ -22,10 +22,11 @@ priv fn parse_cell(s: Session, text: str, tokens: Vec<blood.LexToken>) -> Cell f
         let cursor = blood.ParseCursor { tokens: tokens.clone(), pos: 1 }
         if (try blood.parse_ident(mut cursor)).ok() is .None || name == "_" { fail Error { message: "expected a name" } }
         for b in s.bindings { if b.name == name { fail Error { message: "already bound: $name" } } }
+        if s.scope.names.bindings.contains(name) { fail Error { message: "already declared: $name" } }
         let ty = if eq == 2 { "" } else if tokens[2].text == ":" && eq > 3 {
             text[tokens[2].span.hi.to_u64()..tokens[eq].span.lo.to_u64()].trim()
         } else { fail Error { message: "expected = or : type =" } }
-        let rest = text[tokens[eq].span.hi.to_u64()..text.len].trim()
+        let rest = text[tokens[eq].span.hi.to_u64()..text.len()].trim()
         let body = std.text.strip_suffix(rest, ";") ?? rest
         if body == "" { fail Error { message: "expected expression" } }
         return Cell { name, body, ty }
@@ -53,14 +54,20 @@ priv fn inferred(scope: Scope, params: str, body: str) -> str fails { Error } {
     let probe_name = fresh_name(scope, params, body, "repl_probe")
     let result = fresh_name(scope, params, body, "repl_result")
     let probe = try { parse_item(scope, "fn $probe_name($params) { let $result = { $body\n} }")? } catch {
-        // A standalone integer has no contextual type. Supply Blood's index
-        // word as the expected result, then let the checker verify it.
-        Error { code: .Some(.UntypedLiteral), .. } => return "u64"
+        // A standalone integer has no contextual type. Default to Blood's index
+        // word only when `u64` typechecks the cell; otherwise keep the original
+        // UntypedLiteral diagnostic instead of a misleading `expected u64` error.
+        Error { code: .Some(.UntypedLiteral), message } => {
+            if (try parse_item(scope, "fn $probe_name($params) -> u64 { $body\n}")).is_ok() {
+                return "u64"
+            }
+            fail Error { code: .Some(.UntypedLiteral), message }
+        }
         _ => ?
     }
     for local in probe.cfg.locals.rows {
         if local.pres_local is .Some(k) && k.to_u64() < probe.locals.len() && probe.locals[k.to_u64()] == result {
-            return spelling(probe, local.ty)?
+            return spelling(scope, probe, local.ty)?
         }
     }
     fail Error { message: "could not infer result type" }
@@ -69,9 +76,32 @@ priv fn inferred(scope: Scope, params: str, body: str) -> str fails { Error } {
 priv fn prepare(scope: Scope, params: str, ty: str, body: str) -> (Program, str) fails { Error } {
     let entry = fresh_name(scope, params, body, "repl_entry")
     let item = parse_item(scope, "fn $entry($params) -> $ty { $body\n}")?
-    let result_ty = spelling(item, item.cfg.header.ret)?
+    let result_ty = spelling(scope, item, item.cfg.header.ret)?
     if item.cfg.closures.rows.len() > 0 { item.id = blood.digest("blood.repl.entry", "$params -> $ty { $body }") }
     (link_cell(scope, item)?, result_ty)
+}
+
+priv fn first_item_token(tokens: Vec<blood.LexToken>) -> u64 {
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].kind is .Doc { i += 1; continue }
+        if tokens[i].text == "@" {
+            i += 1
+            while i < tokens.len() && (tokens[i].kind is .Word || tokens[i].text == ".") { i += 1 }
+            if i < tokens.len() && tokens[i].text == "(" {
+                let depth: u64 = 1
+                i += 1
+                while i < tokens.len() && depth > 0 {
+                    if tokens[i].text == "(" { depth += 1 }
+                    else if tokens[i].text == ")" { depth -= 1 }
+                    i += 1
+                }
+            }
+            continue
+        }
+        break
+    }
+    i
 }
 
 priv fn evaluate<H: blood.eval.TextHost>(
@@ -88,11 +118,11 @@ priv fn evaluate<H: blood.eval.TextHost>(
             if ty != "str" {
                 fail Error { code: .Some(.ViewEscapes), message }
             }
-            prepare(s.scope, params, ty, "std.text.concat(\"\", { ${cell.body} })")?
+            prepare(s.scope, params, ty, "std.text.concat(\"\", { ${cell.body}\n})")?
         }
         _ => ?
     }
-    let Program { m, callbacks, ids, extra } = move program
+    let Program { m, callbacks, ids, extra, keep } = move program
     let heap = blood.eval.heap_new()
     let live: Vec<blood.Hash> = []
     let args: Vec<blood.eval.Val> = [transfer(b.heap, b.value, mut heap, s.ids, ids, mut live)? for b in s.bindings]
@@ -125,14 +155,24 @@ priv fn evaluate<H: blood.eval.TextHost>(
         next.push(binding)
     }
     s.scope.live = live.clone()
-    // build_units emits parents before their lifted children. Keep generic
-    // specializations and the lifted bodies reachable from saved values,
-    // not a new callback for every transient inline lambda. Skip the entry.
+    // Retain every template/impl specialization and every lifted body reachable
+    // from saved values or kept specializations, regardless of DFS visit order.
+    // Transient inline lambdas lifted only for this entry cell are discarded.
+    let by_id = Map.new<blood.Hash, u64>()
+    for i in 1..extra.len() { by_id.insert(extra[i].id, i) }
+    let retain = Set.new<blood.Hash>()
+    let work: Vec<blood.Hash> = live.clone()
+    for id in keep { work.push(id) }
+    while work.len() > 0 {
+        let id = work.pop() ?? break
+        let .Some(idx) = by_id.get_cloned(id) else { continue }
+        if !retain.insert(id) { continue }
+        for target in extra[idx].refs { if target is .Some(dep) { work.push(dep) } }
+    }
     for i in 1..extra.len() {
         let unit = extra[i]
-        if unit.unit.type_args.len() == 0 && !live.contains(unit.id) { continue }
-        for target in unit.refs { if target is .Some(id) { live.push(id) } }
-        s.scope.units.push(unit.clone())
+        if !retain.contains(unit.id) { continue }
+        if !s.scope.units.any({ u => u.id == unit.id }) { s.scope.units.push(unit.clone()) }
     }
     s.ids = move ids
     s.bindings = move next
@@ -154,6 +194,7 @@ pub fn Session.bind_host(mut s: Session, name: str) fails { Error } {
     try {
         let cursor = blood.ParseCursor { tokens: blood.parse_lex(name)?, pos: 0 }
         if blood.parse_ident(mut cursor)? != name { fail Error { message: "invalid host name" } }
+        if s.bindings.any({ b => b.name == name }) { fail Error { message: "already bound: $name" } }
         let tree = blood.parse("fn $name(input: str) -> str { \"\" }")?
         let _ = declare(mut s.scope, tree)?
         s.scope.hosts.insert(blood.digest("blood.repl.decl", name), name.clone())
@@ -172,9 +213,14 @@ pub fn Session.eval_with<H: blood.eval.TextHost>(
     if text == "" { return "" }
     try {
         let tokens = blood.parse_lex(text)?
-        if tokens.len() == 0 { return "" }
-        if tokens[0].text is "fn" | "struct" | "enum" | "pub" | "priv" {
-            return declare(mut s.scope, blood.parse(text)?)?
+        let first = first_item_token(tokens)
+        if first >= tokens.len() || tokens[first].kind is .End { return "" }
+        if tokens[first].text is "fn" | "struct" | "enum" | "pub" | "priv" {
+            let tree = blood.parse(text)?
+            if tree.items.len() == 1 && s.bindings.any({ b => b.name == tree.items[0].name }) {
+                fail Error { message: "already bound: ${tree.items[0].name}" }
+            }
+            return declare(mut s.scope, tree)?
         }
         let cell = parse_cell(s, text, tokens)?
         evaluate(mut s, cell, budget, mut host)?

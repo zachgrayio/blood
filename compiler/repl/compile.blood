@@ -1,6 +1,6 @@
 /// A declaration is checked and lowered once. Its signature edges and ownership
 /// summary are in the same row order as the session's definition table.
-namespace blood.repl;
+namespace blood.repl
 
 priv struct Scope {
     names: blood.Names
@@ -96,29 +96,30 @@ priv fn solve(scope: Scope, move cfg: blood.cfg.Cfg, env: blood.Sigs) -> blood.o
 /// Resolve the same canonical specialization keys and lifted callback targets
 /// as the project compiler. Keep additions private until the whole link succeeds.
 priv fn build_units(scope: Scope, id: blood.Hash, body: blood.own.CheckedBody, env: blood.Sigs,
-    args: Vec<blood.TyTree>, mut units: Vec<blood.link.LinkUnit>, depth: u32 = 0) fails { Error } {
+    args: Vec<blood.TyTree>, mut units: Vec<blood.link.LinkUnit>, mut keep: Vec<blood.Hash>, depth: u32 = 0) fails { Error } {
     if depth > 64 { fail Error { message: "instance nesting too deep" } }
     try {
         let plan = blood.link.plan_unit(body, args, env)?
         let scan = blood.link.instance_scan(plan.unit, id, env)?
         units.push(blood.link.LinkUnit { id, unit: plan.unit, refs: scan.refs, nominals: scan.nominals })
         for call in scan.calls {
-            if units.any(|u| u.id == call.id) || scope.units.any(|u| u.id == call.id) { continue }
+            if units.any({ u => u.id == call.id }) || scope.units.any({ u => u.id == call.id }) { continue }
             if call.key.def is .Lifted { ordinal, .. } {
                 let lit = blood.link.lift_cfg(id, body.cfg, env, ordinal)?
                 let checked = solve(scope, move lit.cfg, lit.env)?
-                build_units(scope, lit.target, checked, lit.env, [], mut units, depth + 1)?
+                build_units(scope, lit.target, checked, lit.env, [], mut units, mut keep, depth + 1)?
             } else {
                 let def = blood.DefSubject.id(call.key.def)
                 let .Some(template) = scope.templates.get_cloned((def, call.key.op)) else {
                     let label = if scope.rows.get_cloned(def) is .Some(r) { scope.sigs.names[r.to_u64()].clone() } else { "" }
                     fail Error { message: "missing instance template: $label" }
                 }
+                keep.push(call.id)
                 let own = scope.sigs.clone()
                 own.slot = move template.slots
                 let input = blood.link.instance_concrete(call.key, move template.cfg, move own)?
                 let checked = solve(scope, move input.cfg, input.env)?
-                build_units(scope, call.id, checked, input.env, input.args, mut units, depth + 1)?
+                build_units(scope, call.id, checked, input.env, input.args, mut units, mut keep, depth + 1)?
             }
         }
     } catch {
@@ -139,7 +140,8 @@ priv fn declare(mut scope: Scope, tree: blood.Surface) -> str fails { Error } {
                 scope.templates.insert((item.id, .None), Template { cfg: move checked.cfg, slots: item.env.slot.clone() })
             } else {
                 let units: Vec<blood.link.LinkUnit> = []
-                build_units(scope, item.id, checked, item.env, [], mut units)?
+                let keep: Vec<blood.Hash> = []
+                build_units(scope, item.id, checked, item.env, [], mut units, mut keep)?
                 for u in move units { scope.units.push(move u) }
             }
             Option.Some(checked.facts.sig.clone())
@@ -167,12 +169,14 @@ priv struct Program {
     callbacks: Vec<Option<str>>
     ids: Vec<blood.Hash>
     extra: Vec<blood.link.LinkUnit>
+    keep: Vec<blood.Hash>
 }
 
 priv fn link_cell(scope: Scope, item: Item) -> Program fails { Error } {
     let checked = solve(scope, item.cfg.clone(), item.env)?
     let extra: Vec<blood.link.LinkUnit> = []
-    build_units(scope, item.id, checked, item.env, [], mut extra)?
+    let keep: Vec<blood.Hash> = []
+    build_units(scope, item.id, checked, item.env, [], mut extra, mut keep)?
     // Reuse all lowered declarations, but only relink those needed by this
     // cell. Take the transitive closure including function-valued arguments.
     let units = extra.clone()
@@ -190,7 +194,7 @@ priv fn link_cell(scope: Scope, item: Item) -> Program fails { Error } {
             break
         }
     }
-    units.sort_by(|a: blood.link.LinkUnit, b: blood.link.LinkUnit| -> Ordering {
+    units.sort_by({ (a: blood.link.LinkUnit, b: blood.link.LinkUnit) -> Ordering =>
         if blood.hash_before(a.id, b.id) { .Less } else if a.id == b.id { .Equal } else { .Greater }
     })
     try {
@@ -204,7 +208,7 @@ priv fn link_cell(scope: Scope, item: Item) -> Program fails { Error } {
             [scope.hosts.get_cloned(linked.row_hashes[f.def.to_u64()]) for f in linked.wire.module.functions]
         }
         let ids = [linked.row_hashes[f.def.to_u64()] for f in linked.wire.module.functions]
-        Program { m: linked.wire.module, callbacks, ids, extra }
+        Program { m: linked.wire.module, callbacks, ids, extra, keep }
     } catch {
         compiler.BodyGap { reason } => fail Error { message: reason }
         blood.Unsupported { feature, .. } => fail Error { message: "link: ${blood.feature_name(feature)}" }

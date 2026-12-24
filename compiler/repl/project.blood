@@ -1,6 +1,6 @@
 /// Project declarations enter the session through K2. Importing a function
 /// demands its transitive closure once; evaluating cells is store-free.
-namespace blood.repl;
+namespace blood.repl
 
 pub struct Project {
     priv state: blood.query.ResidentState = blood.query.ResidentState.new()
@@ -15,15 +15,20 @@ pub struct Project {
 /// share one resident query state. Close it when no more imports are needed.
 pub fn Project.open(move pin: blood.query.PinnedCheckout, move request: blood.query.QueryRequest) -> Project needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let project = Project {}
-    let ambiguous: Vec<str> = []
+    let ambiguous = Set.new<str>()
+    let dup_names: Vec<str> = []
+    let named: Vec<(blood.Hash, str)> = []
     for e in pin.entries()? {
         let name = blood.declared_join(e.name.ns, e.name.label)
         if blood.ingest.vis_is_private(name) || blood.ingest.vis_is_private(e.name.label) { continue }
-        if project.entries.contains(name) { ambiguous.push(name.clone()) }
+        if project.entries.contains(name) && ambiguous.insert(name.clone()) { dup_names.push(name.clone()) }
         project.entries.insert(name.clone(), e.id)
-        project.names.insert(blood.DefSubject.id(.Definition { hi: e.id.hi, lo: e.id.lo }), name)
+        named.push((blood.DefSubject.id(.Definition { hi: e.id.hi, lo: e.id.lo }), name))
     }
-    for name in ambiguous { let _ = project.entries.remove(name) }
+    for name in dup_names { let _ = project.entries.remove(name) }
+    for (h, name) in move named {
+        if !ambiguous.contains(name) { project.names.insert(h, move name) }
+    }
     let owner = pin.into_session()?
     project.dir = owner.dir().clone()
     project.first = .Some(move owner)
@@ -86,9 +91,9 @@ priv fn merge_rows(mut scope: Scope, p: Project, sigs: blood.Sigs, contracts: bo
     }
     for i in 0..rows.len() {
         let at = rows[i].to_u64()
-        if at < start && !contracts { continue }
         for j in 0..sigs.edges[i].len() {
             if scope.sigs.edges[at].len() <= j { scope.sigs.edges[at].push(.None) }
+            if !contracts && at < start && scope.sigs.edges[at][j] is .Some { continue }
             if sigs.edges[i][j] is .Some(k) {
                 if k.to_u64() >= rows.len() { fail Error { message: "missing signature edge" } }
                 scope.sigs.edges[at][j] = .Some(rows[k.to_u64()])
@@ -111,14 +116,14 @@ priv fn install(mut scope: Scope, p: Project, move prog: blood.query.ClosedBundl
         if seen.contains(i) { continue }
         let _ = seen.insert(i)
         let u = prog.units[i].unit
-        if scope.units.any(|other| other.id == u.id) { continue }
+        if scope.units.any({ other => other.id == u.id }) { continue }
         for edge in u.refs {
             if edge is .Some(h) && prog.unit_by_hash.get_cloned(h) is .Some(j) { work.push(j) }
         }
         scope.units.push(u.clone())
     }
     for c in move prog.consts {
-        if !scope.consts.any(|other| other.def == c.baked.def) { scope.consts.push(move c.baked) }
+        if !scope.consts.any({ other => other.def == c.baked.def }) { scope.consts.push(move c.baked) }
     }
 }
 
@@ -161,12 +166,6 @@ priv fn import_contract(mut scope: Scope, p: Project, name: str, id: blood_core.
         } else { concrete = true }
         let sigs = cs.rows_env(blood.query.as_lineage(id), def, slots, [])?
         let rows = merge_rows(mut scope, p, sigs, true)?
-        let handle = blood.slot_lineage_handle(id.hi, id.lo)
-        if scope.rows.contains(handle) {
-            if expose { scope.names.bind(name, handle) }
-            return false
-        }
-        let row = scope.rows.get_cloned(def) ?? fail Error { message: "missing signature: $name" }
         // A public nominal used by the signature needs its source spelling
         // when a later cell takes a value of that type as a parameter.
         for r in rows {
@@ -177,6 +176,12 @@ priv fn import_contract(mut scope: Scope, p: Project, name: str, id: blood_core.
                 scope.names.bind(label, scope.sigs.defs[i])
             }
         }
+        let handle = blood.slot_lineage_handle(id.hi, id.lo)
+        if scope.rows.contains(handle) {
+            if expose { scope.names.bind(name, handle) }
+            return false
+        }
+        let row = scope.rows.get_cloned(def) ?? fail Error { message: "missing signature: $name" }
         if expose && !scope.names.bindings.contains(name) { scope.names.bind(name, def) }
         if cs.output(root, .ControlFlowLoan)? is .Some(bytes) {
             scope.facts[row.to_u64()] = blood.query.decode_answer<blood.query.BodyFactsSig>(bytes.view_of())?.sig
@@ -190,7 +195,7 @@ priv fn import_contract(mut scope: Scope, p: Project, name: str, id: blood_core.
             // loan summaries, keeping helper names out of the public scope.
             for r in rebased {
                 let i = r.to_u64()
-                if i >= scope.sigs.sig_count() || !(scope.sigs.sig_view(i).node is .Fn { intrinsic: .None, .. } | .Impl | .Const) { continue }
+                if i >= scope.sigs.sig_count() || !(scope.sigs.sig_view(i).node is .Fn { intrinsic: .None, .. } | .Impl | .Trait | .Const) { continue }
                 if scope.sigs.lineages[i] is .Definition { hi, lo } {
                     let target = blood_core.DefId { hi, lo }
                     if !pending.contains(target) { pending.push(target) }
@@ -227,6 +232,7 @@ priv fn import_contract(mut scope: Scope, p: Project, name: str, id: blood_core.
 pub fn Session.import_name(mut s: Session, mut project: Project, name: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
     if project.request is .None { fail Error { message: "use repl --project to enable imports" } }
     if s.scope.names.bindings.contains(name) { fail Error { message: "already declared: $name" } }
+    if s.bindings.any({ b => b.name == name }) { fail Error { message: "already bound: $name" } }
     let id = project.entries.get_cloned(name) ?? fail Error { message: "no unique public definition: $name" }
     let scope = s.scope.clone()
     let pending: Vec<blood_core.DefId> = [id]
@@ -235,14 +241,14 @@ pub fn Session.import_name(mut s: Session, mut project: Project, name: str) need
         let next = pending[at]
         let def = blood.DefSubject.id(.Definition { hi: next.hi, lo: next.lo })
         at += 1
-        if next != id && (scope.templates.contains((def, .None)) || scope.units.any(|u| u.id == def)) && scope.rows.get_cloned(def) is .Some(r) && scope.facts[r.to_u64()] is .Some { continue }
+        if next != id && (scope.templates.contains((def, .None)) || scope.units.any({ u => u.id == def })) && scope.rows.get_cloned(def) is .Some(r) && scope.facts[r.to_u64()] is .Some { continue }
         let concrete = {
             let cs = checked(mut project, blood.query.member_product(next, .Access))?
             defer cs.into_resident(mut project.state)
             import_contract(mut scope, project, name, next, mut cs, next == id, mut pending)?
         }
         let handle = blood.slot_lineage_handle(next.hi, next.lo)
-        if scope.rows.contains(handle) && !scope.consts.any(|c| c.def == handle) {
+        if scope.rows.contains(handle) && !scope.consts.any({ c => c.def == handle }) {
             let root = blood.query.member_product(next, .Bake)
             let cs = checked(mut project, root)?
             defer cs.into_resident(mut project.state)
