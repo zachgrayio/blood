@@ -1,0 +1,114 @@
+namespace blood.repl;
+
+/// Use a real K2 selection store with simulated disk and process services.
+/// No native compiler, installed toolchain, or checkout is needed by the test.
+priv fn fixture_project() -> Project needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, blood.store_v2.DiskFault, blood.query.QueryFault, blood.drive.ImportFault } {
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("/store", blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH, mut cuts)?
+    let owner = blood.store_v2.recover_tip("/store")?
+    let defs = """
+namespace demo;
+priv fn twice(x: u64) -> u64 { x * 2 }
+pub fn answer(x: u64) -> u64 { twice(x) + 2 }
+pub fn more(x: u64) -> u64 { answer(twice(x)) }
+pub fn with_private<T>(move x: T, n: u64) -> u64 { twice(n) }
+priv fn inner<T>(move x: T) -> T { x }
+pub fn nested<T>(move x: T) -> T { inner(move x) }
+pub const LIMIT: u64 = 40 + 2
+pub fn limit<T>(x: T) -> u64 { LIMIT }
+pub trait Score {
+    fn score(x: Self) -> u64;
+    fn bonus(x: Self) -> u64;
+}
+impl Score for u64 {
+    fn score(x: Self) -> u64 { x }
+    fn bonus(x: Self) -> u64 { twice(x) }
+}
+pub fn reward<T: Score>(x: T) -> u64 { Score.bonus(x) }
+"""
+    let lib = "namespace std; pub fn std.example(n: u64) -> u64 { n + 2 }"
+    let pkgs: Vec<blood.PkgMeta> = []
+    let names = Map.new<blood.PackageId, str>()
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    let req = blood.drive.evidence_request()
+    req.cache_dir = "/cache"
+    req.mode = .Incremental
+    req.workers = 1
+    for (root, text) in [("src", defs), ("std", lib)] {
+        let meta = blood.PkgMeta {
+            id: blood.PackageId.of_root(root), trust: if root == "std" { .Std } else { .User }, allow_ffi: false,
+            is_root: true, is_external: false, caps: 0u32, test_caps: 0u32, root: root.clone(), entry: "",
+        }
+        names.insert(meta.id, root.clone())
+        req.parameters.insert(blood.query.pkg_meta_key(root), blood_core.packed(meta))
+        pkgs.push(meta)
+        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "$root/lib.blood", batch: root.clone(), text: text.clone() } })
+    }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let delta = blood.ingest.IngestDelta { ops, pkgs }
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let _ = blood.query.ingest_k2(mut owner, move edits)?
+    let target = blood.query.CloseTarget { triple: blood.drive_core.host_target_triple() }
+    req.parameters.insert(blood.query.close_target_key(), blood_core.packed(target))
+    Project.open(blood.query.PinnedCheckout.open(move owner)?, move req)?
+}
+
+test "repl: import a selected project cone, not private helpers or unrelated names" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let p = fixture_project()?
+            defer p.close()
+            let s = Session.new()?
+            s.import_name(mut p, "demo.answer")?
+            assert s.scope.units.len() == 2
+            let _ = s.eval("let a = demo.answer(20)")?
+            assert (try s.import_name(mut p, "demo.twice")).is_err()
+            assert (try s.eval("demo.twice(a)")).is_err()
+            assert (try s.eval("demo.more(a)")).is_err()
+            assert (try s.import_name(mut p, "demo.missing")).is_err()
+            assert (try s.import_name(mut p, "demo.answer")).is_err()
+            s.import_name(mut p, "demo.more")?
+            assert s.eval("demo.more(10) == a")? == "true"
+            assert p.state.stats().session_hits > 0
+        }
+    }
+}
+
+test "repl: project generic transitives and library functions remain callable after closing the store" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let p = fixture_project()?
+            let s = Session.new()?
+            s.import_name(mut p, "demo.nested")?
+            s.import_name(mut p, "std.example")?
+            s.import_name(mut p, "demo.with_private")?
+            p.close()
+            assert s.eval("std.example(demo.nested(40u64))")? == "42"
+            assert s.eval("demo.nested(false)")? == "false"
+            assert s.eval("demo.with_private(false, 21u64)")? == "42"
+            assert (try s.eval("demo.twice(1)")).is_err()
+            assert (try s.eval("demo.inner(true)")).is_err()
+        }
+    }
+}
+
+test "repl: baked constant and trait evidence outlive the project and specialize by method" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let p = fixture_project()?
+            let s = Session.new()?
+            s.import_name(mut p, "demo.limit")?
+            assert (try s.eval("demo.LIMIT")).is_err()
+            s.import_name(mut p, "demo.LIMIT")?
+            s.import_name(mut p, "demo.reward")?
+            assert (try s.eval("demo.reward(21u64)")).is_err()
+            s.import_name(mut p, "demo.Score_for_u64")?
+            s.import_name(mut p, "demo.Score")?
+            p.close()
+            assert s.eval("demo.reward(21u64)")? == "42"
+            assert s.eval("demo.Score.score(21u64)")? == "21"
+            assert s.eval("demo.limit(true) == demo.LIMIT")? == "true"
+        }
+    }
+}

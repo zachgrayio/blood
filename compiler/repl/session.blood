@@ -1,0 +1,187 @@
+/// Incremental, in-memory Blood evaluations. Declarations live in the compiler
+/// scope; bindings are VM values, never source text or deferred computations.
+namespace blood.repl;
+
+pub struct Session { priv scope: Scope, priv bindings: Vec<Binding> = [], priv ids: Vec<blood.Hash> = [], priv code: blood.eval.HostedCode = blood.eval.HostedCode.new() }
+pub struct Error { pub message: str, pub code: Option<blood.Code> = .None }
+
+/// Return names and their source-level types without evaluating any code or
+/// exporting heap references that could outlive the session.
+pub fn Session.variables(s: Session) -> Vec<(str, str)> {
+    [(b.name.clone(), b.ty.clone()) for b in s.bindings]
+}
+
+priv struct Cell { name: str = "", body: str, ty: str = "" }
+
+priv fn parse_cell(s: Session, text: str, tokens: Vec<blood.LexToken>) -> Cell fails { Error } {
+    if tokens.len() > 0 && tokens[0].text == "let" {
+        let eq = for i in 2..tokens.len() {
+            if tokens[i].text == "=" { break i }
+        } else { fail Error { message: "expected let name = expression" } }
+        let name = tokens[1].text.clone()
+        let cursor = blood.ParseCursor { tokens: tokens.clone(), pos: 1 }
+        if (try blood.parse_ident(mut cursor)).ok() is .None || name == "_" { fail Error { message: "expected a name" } }
+        for b in s.bindings { if b.name == name { fail Error { message: "already bound: $name" } } }
+        let ty = if eq == 2 { "" } else if tokens[2].text == ":" && eq > 3 {
+            text[tokens[2].span.hi.to_u64()..tokens[eq].span.lo.to_u64()].trim()
+        } else { fail Error { message: "expected = or : type =" } }
+        let rest = text[tokens[eq].span.hi.to_u64()..text.len].trim()
+        let body = std.text.strip_suffix(rest, ";") ?? rest
+        if body == "" { fail Error { message: "expected expression" } }
+        return Cell { name, body, ty }
+    }
+    Cell { body: text.clone() }
+}
+
+priv fn parse_item(scope: Scope, source: str) -> Item fails { Error } {
+    try { check_item(scope, blood.parse(source)?)? } catch {
+        blood.Rejected { diags } => fail diagnose(move diags)
+        _ => ?
+    }
+}
+
+/// Avoid shadowing any identifier in the source, the session or the parameter list.
+priv fn fresh_name(scope: Scope, params: str, body: str, stem: str) -> str {
+    let name = stem.clone()
+    while scope.names.bindings.contains(name) || params.contains(name) || body.contains(name) { name.push("_") }
+    name
+}
+
+/// Check a local to ask the ordinary checker for its inferred type. This probe
+/// produces no code and never executes the expression.
+priv fn inferred(scope: Scope, params: str, body: str) -> str fails { Error } {
+    let probe_name = fresh_name(scope, params, body, "repl_probe")
+    let result = fresh_name(scope, params, body, "repl_result")
+    let probe = try { parse_item(scope, "fn $probe_name($params) { let $result = { $body\n} }")? } catch {
+        // A standalone integer has no contextual type. Supply Blood's index
+        // word as the expected result, then let the checker verify it.
+        Error { code: .Some(.UntypedLiteral), .. } => return "u64"
+        _ => ?
+    }
+    for local in probe.cfg.locals.rows {
+        if local.pres_local is .Some(k) && k.to_u64() < probe.locals.len() && probe.locals[k.to_u64()] == result {
+            return spelling(probe, local.ty)?
+        }
+    }
+    fail Error { message: "could not infer result type" }
+}
+
+priv fn prepare(scope: Scope, params: str, ty: str, body: str) -> (Program, str) fails { Error } {
+    let entry = fresh_name(scope, params, body, "repl_entry")
+    let item = parse_item(scope, "fn $entry($params) -> $ty { $body\n}")?
+    let result_ty = spelling(item, item.cfg.header.ret)?
+    if item.cfg.closures.rows.len() > 0 { item.id = blood.digest("blood.repl.entry", "$params -> $ty { $body }") }
+    (link_cell(scope, item)?, result_ty)
+}
+
+priv fn evaluate<H: blood.eval.TextHost>(
+    mut s: Session, cell: Cell, budget: blood.eval.Budget, mut host: H,
+) -> str fails { Error, blood.eval.Trap, blood.eval.Gap } {
+    let parameters: Vec<str> = [if b.ty.starts_with("fn(") { "${b.name}: ${b.ty}" } else { "mut ${b.name}: ${b.ty}" } for b in s.bindings]
+    let params = std.text.join(parameters, ", ")
+    let ty = if cell.ty == "" { inferred(s.scope, params, cell.body)? } else { cell.ty.clone() }
+    let (program, result_ty) = try { prepare(s.scope, params, ty, cell.body)? } catch {
+        // Materialize a borrowed string at the session boundary. The ownership
+        // solver can reject the escape after type checking. Do not execute the
+        // first unit, retry only the compile step with an owned result.
+        Error { code: .Some(.ViewEscapes), message } => {
+            if ty != "str" {
+                fail Error { code: .Some(.ViewEscapes), message }
+            }
+            prepare(s.scope, params, ty, "std.text.concat(\"\", { ${cell.body} })")?
+        }
+        _ => ?
+    }
+    let Program { m, callbacks, ids, extra } = move program
+    let heap = blood.eval.heap_new()
+    let live: Vec<blood.Hash> = []
+    let args: Vec<blood.eval.Val> = [transfer(b.heap, b.value, mut heap, s.ids, ids, mut live)? for b in s.bindings]
+    let writes: Vec<blood.eval.Val> = []
+    let how = blood.eval.EvalRun { budget }
+    // A standalone expression has neither linked callbacks nor argument
+    // writes or reusable code. Use the ordinary interpreter directly.
+    let ans = if args.len() == 0 && m.functions.len() == 1 {
+        blood.eval.eval_run(m, 0, args, mut heap, move how)?
+    } else {
+        blood.eval.eval_hosted(m, 0, args, mut heap, move how, callbacks, mut host, mut writes, mut s.code)?
+    }
+    let output = preview(ans.value, heap, m, m.functions[0].function.return_type)?
+    live.clear()
+    let next: Vec<Binding> = []
+    let wi: u64 = 0
+    for i in 0..s.bindings.len() {
+        let owned = blood.eval.heap_new()
+        let value = if m.functions[0].function.params[i].convention is .Inout {
+            if wi >= writes.len() { fail Error { message: "missing binding result" } }
+            wi += 1
+            transfer(heap, writes[wi - 1], mut owned, ids, ids, mut live)?
+        } else { transfer(heap, args[i], mut owned, ids, ids, mut live)? }
+        next.push(Binding { name: s.bindings[i].name.clone(), ty: s.bindings[i].ty.clone(), value, heap: owned })
+    }
+    if cell.name != "" {
+        let owned = blood.eval.heap_new()
+        let value = transfer(heap, ans.value, mut owned, ids, ids, mut live)?
+        let binding = Binding { name: cell.name.clone(), ty: result_ty, value, heap: owned }
+        next.push(binding)
+    }
+    s.scope.live = live.clone()
+    // build_units emits parents before their lifted children. Keep generic
+    // specializations and the lifted bodies reachable from saved values,
+    // not a new callback for every transient inline lambda. Skip the entry.
+    for i in 1..extra.len() {
+        let unit = extra[i]
+        if unit.unit.type_args.len() == 0 && !live.contains(unit.id) { continue }
+        for target in unit.refs { if target is .Some(id) { live.push(id) } }
+        s.scope.units.push(unit.clone())
+    }
+    s.ids = move ids
+    s.bindings = move next
+    output
+}
+
+/// Submit one declaration, binding or expression. Errors do not commit any
+/// binding writes. The budget limits interpreter work, not compilation.
+pub fn Session.eval(
+    mut s: Session, source: str, budget: blood.eval.Budget = blood.eval.Budget { max_steps: 1000000 },
+) -> str fails { Error } {
+    let host = blood.eval.NoTextHost {}
+    s.eval_with(source, mut host, budget)?
+}
+
+/// Grant one (str) -> str signature. Only eval_with can supply a live host;
+/// the default eval refuses a reached call, even on a configured session.
+pub fn Session.bind_host(mut s: Session, name: str) fails { Error } {
+    try {
+        let cursor = blood.ParseCursor { tokens: blood.parse_lex(name)?, pos: 0 }
+        if blood.parse_ident(mut cursor)? != name { fail Error { message: "invalid host name" } }
+        let tree = blood.parse("fn $name(input: str) -> str { \"\" }")?
+        let _ = declare(mut s.scope, tree)?
+        s.scope.hosts.insert(blood.digest("blood.repl.decl", name), name.clone())
+    } catch {
+        blood.Rejected { diags } => fail diagnose(move diags)
+        _ => ?
+    }
+}
+
+/// Like eval, serving registered callbacks. Host effects are not reversible:
+/// a failed cell never repeats or rolls back a callback it already reached.
+pub fn Session.eval_with<H: blood.eval.TextHost>(
+    mut s: Session, source: str, mut host: H, budget: blood.eval.Budget = blood.eval.Budget { max_steps: 1000000 },
+) -> str fails { Error } {
+    let text = source.trim()
+    if text == "" { return "" }
+    try {
+        let tokens = blood.parse_lex(text)?
+        if tokens.len() == 0 { return "" }
+        if tokens[0].text is "fn" | "struct" | "enum" | "pub" | "priv" {
+            return declare(mut s.scope, blood.parse(text)?)?
+        }
+        let cell = parse_cell(s, text, tokens)?
+        evaluate(mut s, cell, budget, mut host)?
+    } catch {
+        blood.Rejected { diags } => fail diagnose(move diags)
+        blood.eval.Gap { what } => fail Error { message: what }
+        blood.eval.Trap { kind, steps, .. } => fail Error { message: "${compiler.trap_name(kind)} after $steps steps" }
+        _ => ?
+    }
+}

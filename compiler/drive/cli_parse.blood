@@ -11,7 +11,7 @@ pub const DRIVE_DEFAULT_BRANCH: str = "main"
 
 /// Every subcommand verb recognized by the new driver.
 @derive(Copy)
-pub enum CommandVerb { New, Load, Check, Lint, Test, Bench, Show, Build, Run, Profile, Pkg, Cache, Toolchain, Update, Daemon, Lsp, Map, Guide }
+pub enum CommandVerb { New, Load, Check, Lint, Test, Bench, Show, Build, Run, Profile, Pkg, Cache, Toolchain, Update, Daemon, Lsp, Repl, Map, Guide }
 
 /// How a verb interacts with the project store:
 /// - `NoStore`: opens no default `--db` store (manages its own store or none at all).
@@ -64,13 +64,14 @@ pub struct VerbSpec {
     accepts_frozen: bool = true
 }
 
-pub const VERB_SPECS: [VerbSpec; 18] = [
+pub const VERB_SPECS: [VerbSpec; 19] = [
     VerbSpec { kind: CommandVerb.New, verb: "new", args_help: "[PATH] [--name PKG] [--lib | --workspace]", flags: "--name= --lib --workspace", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Pkg, verb: "pkg", args_help: "add|remove|update|lock|fetch|why|info", flags: "--name= --test --path= --tag= --branch= --rev= --hash= --caps=+ --allow-ffi --allow-callback=+ --dry-run --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Cache, verb: "cache", args_help: "prune [--max-gb N] [--dry-run]", flags: "--max-gb= --dry-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Toolchain, verb: "toolchain", args_help: "install <ver> | list | default <ver> | use <ver>", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Update, verb: "update", args_help: "[--check] [--offline]", flags: "--check --offline", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Daemon, verb: "daemon", args_help: "start|stop|status|serve [--stdio]", flags: "--stdio", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false, accepts_frozen: false },
+    VerbSpec { kind: CommandVerb.Repl, verb: "repl", args_help: "[--project] [--allow-read] [--allow-run]", flags: "--project --allow-read --allow-run", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Check, identity: false, supports_json: false, accepts_db: false, accepts_store_branch: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Lsp, verb: "lsp", args_help: "", flags: "", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Check, identity: false, supports_json: false, accepts_frozen: false },
     VerbSpec { kind: CommandVerb.Load, verb: "load", args_help: "[--stage-only] DIR", flags: "--stage-only", store_policy: StorePolicy.ReadOnly, stage: blood.drive_core.ProfileStage.Stage, identity: true },
     VerbSpec { kind: CommandVerb.Check, verb: "check", args_help: "[PATH|SYM...]", flags: "", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
@@ -131,6 +132,7 @@ pub enum Command {
     Update { check: bool = false, offline: bool = false }
     /// `blood daemon start|stop|status|serve [--stdio]`: control the resident incremental daemon.
     Daemon { req: DaemonCommand }
+    Repl { project: bool, allow_read: bool, allow_run: bool }
     /// `blood lsp`: run the read-only language server over stdio.
     Lsp
     Query { cmd: QueryCmd }
@@ -915,6 +917,10 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                 _ => fail CliError.BadOperand { verb: "daemon", arg: sub, want: "start|stop|status|serve" }
             }
         }
+        CommandVerb.Repl => {
+            expect_done(mut pos, "repl")?
+            Command.Repl { project: split.switches.contains("--project"), allow_read: split.switches.contains("--allow-read"), allow_run: split.switches.contains("--allow-run") }
+        }
         CommandVerb.Lsp => {
             expect_done(mut pos, "lsp")?
             Command.Lsp
@@ -1051,7 +1057,7 @@ pub struct HelpGroup {
 }
 
 pub const HELP_GROUPS: [HelpGroup; 3] = [
-    HelpGroup { title: "Everyday", verbs: "check test build run lint map show profile bench" },
+    HelpGroup { title: "Everyday", verbs: "check test build run repl lint map show profile bench" },
     HelpGroup { title: "Project & Packages", verbs: "new load pkg cache toolchain update daemon lsp" },
     HelpGroup { title: "Reference", verbs: "guide" },
 ]
@@ -1102,7 +1108,7 @@ pub const HELP_USAGE: str = "usage: blood [options] <verb> [args]\n"
 /// The power verbs `--help` points at without printing a line each; `--help-all` has every
 /// synopsis. Every word must be a real verb (`verb_spec`), so the footer never advertises a
 /// command the parser refuses.
-pub const HELP_MORE_VERBS: str = "load cache update daemon lsp guide"
+pub const HELP_MORE_VERBS: str = "load cache update daemon lsp repl guide"
 
 /// `blood --help`: the everyday verbs, the common global flags, and where the rest live.
 pub fn cli_usage() -> str {
@@ -1181,7 +1187,11 @@ pub fn verb_help(word: str) -> str {
     let out = "usage: blood ${sp.verb}"
     if sp.args_help != "" { out.push(" ${sp.args_help}") }
     out.push("\n")
-    if word == "test" {
+    if word == "repl" {
+        out.push("Continue open delimiters on the next line. :bindings lists variables, :reset clears the session, :quit exits.\n")
+        out.push("--project opens the current project. Use :import namespace.name to load a public definition.\n")
+        out.push("--allow-read grants read(path) access to local files. --allow-run grants run(command) process execution. Use only with trusted input.\n")
+    } else if word == "test" {
         out.push("Fuzz (--fuzz) uses candidates (50) or seconds (30s) per target. --dev is the default; --release (-O3) combines freely with --guard[=underflow] or one of --asan/--tsan/--ubsan (not both). Trace one test, one seed or one replay on the VM.\n")
         out.push("env: BLOOD_TEST_TIMEOUT_MS=MS (default timeout), BLOOD_TEST_VM=1 (VM lane for pure tests), BLOOD_TEST_CC=clang|libllvm, BLOOD_TEST_COHORT=0|1 (disable/force cohorting), BLOOD_TEST_ALL_REACHING=1 (same as --all-reaching), BLOOD_TEST_PROFILE=1 (phase timings), BLOOD_NO_VERDICT_CACHE=1 (bypass cached verdicts)\n")
     } else if word == "load" {
@@ -1640,6 +1650,7 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
         | CommandVerb.Toolchain
         | CommandVerb.Update
         | CommandVerb.Daemon
+        | CommandVerb.Repl
         | CommandVerb.Lsp
         | CommandVerb.Map
         | CommandVerb.Guide => check_once_value_flags(verb_word, specs, split)?

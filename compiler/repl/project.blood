@@ -1,0 +1,264 @@
+/// Project declarations enter the session through K2. Importing a function
+/// demands its transitive closure once; evaluating cells is store-free.
+namespace blood.repl;
+
+pub struct Project {
+    priv state: blood.query.ResidentState = blood.query.ResidentState.new()
+    priv dir: str = ""
+    priv first: Option<blood.store_v2.Session> = .None
+    priv request: Option<blood.query.QueryRequest> = .None
+    priv entries: Map<str, blood_core.DefId> = Map.new()
+    priv names: Map<blood.Hash, str> = Map.new()
+}
+
+/// Consume a checkout prepared for this compiler image. Import requests
+/// share one resident query state. Close it when no more imports are needed.
+pub fn Project.open(move pin: blood.query.PinnedCheckout, move request: blood.query.QueryRequest) -> Project needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let project = Project {}
+    let ambiguous: Vec<str> = []
+    for e in pin.entries()? {
+        let name = blood.declared_join(e.name.ns, e.name.label)
+        if blood.ingest.vis_is_private(name) || blood.ingest.vis_is_private(e.name.label) { continue }
+        if project.entries.contains(name) { ambiguous.push(name.clone()) }
+        project.entries.insert(name.clone(), e.id)
+        project.names.insert(blood.DefSubject.id(.Definition { hi: e.id.hi, lo: e.id.lo }), name)
+    }
+    for name in ambiguous { let _ = project.entries.remove(name) }
+    let owner = pin.into_session()?
+    project.dir = owner.dir().clone()
+    project.first = .Some(move owner)
+    request.index = .Selection
+    request.checkout = .None
+    // Close arbitrary functions (including private dependencies), never
+    // treat an imported declaration as the program's public main.
+    request.parameters.insert(blood.query.close_root_mode_key(), blood_core.packed<blood.query.LinkRootMode>(.FunctionCone))
+    request.copy_answers = false
+    project.request = .Some(move request)
+    project
+}
+
+pub fn Project.close(mut p: Project) {
+    p.state.close()
+    p.first = .None
+    p.request = .None
+}
+
+priv fn project_query(mut p: Project, product: blood_core.Product) -> blood.query.QuerySession needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let .Some(req) = p.request else { fail Error { message: "use repl --project to enable imports" } }
+    let request = blood.query.QueryRequest { scope: .Roots([product]), ..req.clone() }
+    try {
+        let first = std.mem.replace<Option<blood.store_v2.Session>>(mut p.first, .None)
+        let owner = match move first {
+            .Some(owner) => move owner
+            .None => p.state.take_session(p.dir) ?? blood.store_v2.recover_tip(p.dir)?
+        }
+        std.sys.Fs.make_dir_all(request.cache_dir)?
+        try { blood.query.QuerySession.check_resident(mut p.state, move owner, request)? } catch {
+            fault => fail Error { message: blood.drive.qv2_query_fault_text(fault) }
+        }
+    } catch {
+        Error { message, .. } => fail Error { message }
+        _ => fail Error { message: "could not open project store" }
+    }
+}
+
+/// Rebase a dependency table onto session rows. A link cone can omit the
+/// edges needed by source-level checking; authoritative contract edges win.
+priv fn merge_rows(mut scope: Scope, p: Project, sigs: blood.Sigs, contracts: bool) -> Vec<u32> fails { Error } {
+    let rows: Vec<u32> = []
+    let start = scope.sigs.defs.len()
+    for i in 0..sigs.sig_count() {
+        let subject = sigs.lineages[i]
+        let id = if sigs.sig_view(i).node is .Const && subject is .Definition { hi, lo } {
+            blood.slot_lineage_handle(hi, lo)
+        } else if contracts { blood.DefSubject.id(subject) } else { sigs.defs[i] }
+        let row = match scope.rows.get_cloned(id) {
+            .Some(row) => row
+            .None => {
+                let row = scope.sigs.push_row(id, subject, sigs.sig_view(i), [])
+                scope.sigs.names.push(p.names.get_cloned(blood.DefSubject.id(subject)) ?? "")
+                scope.rows.insert(id, row)
+                scope.facts.push(.None)
+                row
+            }
+        }
+        rows.push(row)
+    }
+    for i in 0..rows.len() {
+        let at = rows[i].to_u64()
+        if at < start && !contracts { continue }
+        for j in 0..sigs.edges[i].len() {
+            if scope.sigs.edges[at].len() <= j { scope.sigs.edges[at].push(.None) }
+            if sigs.edges[i][j] is .Some(k) {
+                if k.to_u64() >= rows.len() { fail Error { message: "missing signature edge" } }
+                scope.sigs.edges[at][j] = .Some(rows[k.to_u64()])
+            }
+        }
+    }
+    rows
+}
+
+priv fn install(mut scope: Scope, p: Project, move prog: blood.query.ClosedBundle) fails { Error } {
+    let _ = merge_rows(mut scope, p, prog.sigs, false)?
+    // Keep the checkout target intact: sealed units depend on that identity.
+    // Native runtime roots are independent of the requested entry. The VM
+    // only needs code reachable through this entry's resolved references.
+    let .Main { entry_unit, .. } = prog.entry else { fail Error { message: "expected a function cone" } }
+    let work: Vec<u64> = [entry_unit]
+    let seen = Set.new<u64>()
+    while work.len() > 0 {
+        let i = work.pop() ?? break
+        if seen.contains(i) { continue }
+        let _ = seen.insert(i)
+        let u = prog.units[i].unit
+        if scope.units.any(|other| other.id == u.id) { continue }
+        for edge in u.refs {
+            if edge is .Some(h) && prog.unit_by_hash.get_cloned(h) is .Some(j) { work.push(j) }
+        }
+        scope.units.push(u.clone())
+    }
+    for c in move prog.consts {
+        if !scope.consts.any(|other| other.def == c.baked.def) { scope.consts.push(move c.baked) }
+    }
+}
+
+priv fn checked(mut p: Project, root: blood_core.Product) -> blood.query.QuerySession needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let cs = project_query(mut p, root)?
+    if cs.is_clean() { return cs }
+    defer cs.into_resident(mut p.state)
+    for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
+        if (try blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of())).ok() is .Some(f) {
+            fail Error { message: blood.drive_core.render_why_human(f.why) }
+        }
+    }
+    fail Error { message: "project check failed" }
+}
+
+priv fn is_public(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> bool needs { std.sys.Fs } {
+    let binding = cs.binding(id) ?? return false
+    let form = cs.form(id) ?? return false
+    let member = blood.query.decode_form(move binding, form) ?? return false
+    member.visibility is .Public
+}
+
+/// Return true for a concrete function: K2 closes that root. An open
+/// function instead supplies its checked template for later instantiation.
+priv fn import_contract(mut scope: Scope, p: Project, name: str, id: blood_core.DefId, mut cs: blood.query.QuerySession, expose: bool, mut pending: Vec<blood_core.DefId>) -> bool needs { std.sys.Fs } fails { Error } {
+    if expose && !is_public(mut cs, id) { fail Error { message: "private definition: $name" } }
+    let def = blood.DefSubject.id(.Definition { hi: id.hi, lo: id.lo })
+    try {
+        let root = blood.query.member_product(id, .Access)
+        let raw = cs.output(root, .CheckedUnit)? ?? fail Error { message: "no checked body: $name" }
+        let access = blood.query.decode_answer<blood.query.AccessUnit>(raw.view_of())?
+        let slots: Vec<Option<blood.ingest.Lineage>> = []
+        let concrete = false
+        if access is .Solved(member) {
+            match member.kind {
+                .Template { slot_lineages, .. } | .Deferred { slot_lineages, .. } | .ImplOps { slot_lineages, .. } => slots = slot_lineages.clone()
+                .Concrete => concrete = true
+                _ => ()
+            }
+        } else { concrete = true }
+        let sigs = cs.rows_env(blood.query.as_lineage(id), def, slots, [])?
+        let rows = merge_rows(mut scope, p, sigs, true)?
+        let handle = blood.slot_lineage_handle(id.hi, id.lo)
+        if scope.rows.contains(handle) {
+            if expose { scope.names.bind(name, handle) }
+            return false
+        }
+        let row = scope.rows.get_cloned(def) ?? fail Error { message: "missing signature: $name" }
+        // A public nominal used by the signature needs its source spelling
+        // when a later cell takes a value of that type as a parameter.
+        for r in rows {
+            let i = r.to_u64()
+            let label = scope.sigs.names[i]
+            if label == "" || scope.names.bindings.contains(label) { continue }
+            if scope.sigs.sig_view(i).node is .Struct | .Enum && scope.sigs.lineages[i] is .Definition { hi, lo } && is_public(mut cs, blood_core.DefId { hi, lo }) {
+                scope.names.bind(label, scope.sigs.defs[i])
+            }
+        }
+        if expose && !scope.names.bindings.contains(name) { scope.names.bind(name, def) }
+        if cs.output(root, .ControlFlowLoan)? is .Some(bytes) {
+            scope.facts[row.to_u64()] = blood.query.decode_answer<blood.query.BodyFactsSig>(bytes.view_of())?.sig
+        }
+        if access is .Solved(member) && member.kind is .Template | .Deferred | .ImplOps {
+            let rebased: Vec<u32> = []
+            for slot in sigs.slot {
+                rebased.push(if slot.to_u64() < rows.len() { rows[slot.to_u64()] } else { std.u32.MAX })
+            }
+            // An open body has no concrete close yet. Fetch its callees and
+            // loan summaries, keeping helper names out of the public scope.
+            for r in rebased {
+                let i = r.to_u64()
+                if i >= scope.sigs.sig_count() || !(scope.sigs.sig_view(i).node is .Fn { intrinsic: .None, .. } | .Impl | .Const) { continue }
+                if scope.sigs.lineages[i] is .Definition { hi, lo } {
+                    let target = blood_core.DefId { hi, lo }
+                    if !pending.contains(target) { pending.push(target) }
+                }
+            }
+            match member.kind {
+                .Template { cfg, .. } | .Deferred { cfg, .. } => {
+                    scope.templates.insert((def, .None), Template { cfg: cfg.clone(), slots: rebased })
+                }
+                .ImplOps { ops, written_ops, .. } => {
+                    // Written methods use the trait ordinal, not necessarily
+                    // their dense position in a partial implementation.
+                    for i in 0..ops.len() {
+                        let op = if written_ops is .Some(order) {
+                            if i >= order.len() { fail Error { message: "missing method ordinal" } }
+                            order[i]
+                        } else { i.to_u32() }
+                        let cfg = blood.query.decode_answer<blood.cfg.Cfg>(ops[i].view_of())?
+                        scope.templates.insert((def, .Some(op)), Template { cfg, slots: rebased.clone() })
+                    }
+                }
+                _ => ()
+            }
+        }
+        concrete
+    } catch {
+        Error { message, .. } => fail Error { message }
+        _ => fail Error { message: "cannot read contract: $name" }
+    }
+}
+
+/// Import a unique public definition, along with its private dependencies.
+/// Publish the extended scope only after every requested answer is available.
+pub fn Session.import_name(mut s: Session, mut project: Project, name: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if project.request is .None { fail Error { message: "use repl --project to enable imports" } }
+    if s.scope.names.bindings.contains(name) { fail Error { message: "already declared: $name" } }
+    let id = project.entries.get_cloned(name) ?? fail Error { message: "no unique public definition: $name" }
+    let scope = s.scope.clone()
+    let pending: Vec<blood_core.DefId> = [id]
+    let at: u64 = 0
+    while at < pending.len() {
+        let next = pending[at]
+        let def = blood.DefSubject.id(.Definition { hi: next.hi, lo: next.lo })
+        at += 1
+        if next != id && (scope.templates.contains((def, .None)) || scope.units.any(|u| u.id == def)) && scope.rows.get_cloned(def) is .Some(r) && scope.facts[r.to_u64()] is .Some { continue }
+        let concrete = {
+            let cs = checked(mut project, blood.query.member_product(next, .Access))?
+            defer cs.into_resident(mut project.state)
+            import_contract(mut scope, project, name, next, mut cs, next == id, mut pending)?
+        }
+        let handle = blood.slot_lineage_handle(next.hi, next.lo)
+        if scope.rows.contains(handle) && !scope.consts.any(|c| c.def == handle) {
+            let root = blood.query.member_product(next, .Bake)
+            let cs = checked(mut project, root)?
+            defer cs.into_resident(mut project.state)
+            try {
+                let bytes = cs.output(root, .BakedValue)? ?? fail Error { message: "missing baked value" }
+                let item = blood.query.decode_answer<blood.query.BakedWire>(bytes.view_of())?
+                if item.def != handle { fail Error { message: "wrong baked value" } }
+                scope.consts.push(blood.Baked { def: item.def, ty: item.ty, refs: item.refs, nodes: item.nodes, root: item.root })
+            } catch { _ => fail Error { message: "cannot read constant: $name" } }
+        } else if concrete {
+            let root = blood.query.member_product(next, .Link)
+            let cs = checked(mut project, root)?
+            defer cs.into_resident(mut project.state)
+            let prog = try { cs.closed(root)? } catch { fault => fail Error { message: blood.drive.qv2_query_fault_text(fault) } }
+            install(mut scope, project, move prog)?
+        }
+    }
+    s.scope = move scope
+}

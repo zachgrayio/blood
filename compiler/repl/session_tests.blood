@@ -1,0 +1,281 @@
+namespace blood.repl;
+
+test "repl: declarations and heap values persist across cells" {
+    let s = Session.new()?
+    let _ = s.eval("let numbers = [10u64, 20u64, 30u64]")?
+    let _ = s.eval("fn double(x: u64) -> u64 { x * 2 }")?
+    let _ = s.eval("let result = double(numbers[1])")?
+    assert s.eval("result + 2")? == "42"
+    assert s.eval("numbers[2]")? == "30"
+}
+
+test "repl: values are not recipes and rejected cells do not commit" {
+    let s = Session.new()?
+    assert s.eval("let n = 2")? == "2"
+    assert s.eval("let was = n + 1")? == "3"
+    assert s.eval("n = 8")? == "()"
+    assert (try s.eval("n = unknown")).is_err()
+    assert (try s.eval("n = n / (n - n)")).is_err()
+    assert s.eval("was + n")? == "11"
+}
+
+test "repl: mutations follow guest control flow and roll back after a trap" {
+    let s = Session.new()?
+    let _ = s.eval("let a = [1u64, 2u64]")?
+    let _ = s.eval("a[1] = 9")?
+    let _ = s.eval("fn bump(mut x: u64) { x = x + 1 }")?
+    let _ = s.eval("bump(mut a[0])")?
+    assert s.eval("a[0] + a[1]")? == "11"
+    assert (try s.eval("{ a[0] = 0; 10u64 / a[0] }")).is_err()
+    assert s.eval("a[0]")? == "2"
+}
+
+test "repl: retain named data and use previously compiled functions" {
+    let s = Session.new()?
+    let _ = s.eval("struct Pair { a: u64, b: u64 }")?
+    let _ = s.eval("fn sum(p: Pair) -> u64 { p.a + p.b }")?
+    let _ = s.eval("fn twice(p: Pair) -> u64 { sum(p) * 2 }")?
+    let _ = s.eval("let p = Pair { a: 3, b: 4 }")?
+    assert s.eval("twice(p)")? == "14"
+    assert (try s.eval("fn sum(x: u64) -> u64 { x }")).is_err()
+    assert s.eval("sum(p)")? == "7"
+    let _ = s.eval("enum Flag { Off, On { n: u64 } }")?
+    let _ = s.eval("let flag = Flag.On { n: 10 }")?
+    assert s.eval("match flag { .Off => 0u64, .On { n } => n }")? == "10"
+}
+
+@derive(Copy)
+priv struct Counter { calls: u64 = 0 }
+impl blood.eval.TextHost for Counter {
+    fn call(mut host: Self, name: str, input: str) -> str fails { blood.eval.Gap } {
+        host.calls = host.calls + 1
+        if input == "fail" { fail blood.eval.Gap { what: "callback refused" } }
+        "$name:$input"
+    }
+}
+
+test "repl: host calls are explicit, occur in the VM, and are never replayed" {
+    let s = Session.new()?
+    let host = Counter {}
+    assert (try s.eval_with("fetch(\"x\")", mut host)).is_err()
+    s.bind_host("fetch")?
+    assert (try s.eval("fetch(\"x\")")).is_err()
+    assert s.eval_with("if false { fetch(\"skip\") } else { \"ok\" }", mut host)? == "ok"
+    assert host.calls == 0
+    let _ = s.eval("fn load(x: str) -> str { fetch(x) }")?
+    assert s.eval_with("let data = load(\"x\")", mut host)? == "fetch:x"
+    assert s.eval_with("data.len", mut host)? == "7"
+    assert s.eval("data.len")? == "7"
+    assert host.calls == 1
+    assert (try s.eval_with("data = fetch(\"fail\")", mut host)).is_err()
+    assert s.eval("data.len")? == "7"
+    assert host.calls == 2
+}
+
+test "repl: step limits and session isolation" {
+    let s = Session.new()?
+    let _ = s.eval("let n = 1")?
+    let limit = blood.eval.Budget { max_steps: 50 }
+    assert (try s.eval("{ while n < 1000000u64 { n = n + 1 }; n }", limit)).is_err()
+    assert s.eval("n")? == "1"
+    let other = Session.new()?
+    assert (try other.eval("n")).is_err()
+}
+
+test "repl: std intrinsic signatures do not displace user function summaries" {
+    let s = Session.new()?
+    let _ = s.eval("let name = \"hi\"")?
+    let _ = s.eval("let saved = name")?
+    let _ = s.eval("std.text.push(mut name, \"!\")")?
+    assert s.eval("name")? == "hi!"
+    assert s.eval("saved")? == "hi"
+    let _ = s.eval("let b = std.buf.new<u64>()")?
+    let _ = s.eval("std.buf.push(mut b, 21u64)")?
+    let _ = s.eval("fn twice(n: u64) -> u64 { n * 2 }")?
+    assert s.eval("twice(std.buf.get(b, 0))")? == "42"
+    assert (try s.eval("fn fake() -> u64 = @intrinsic(\"str_len\");")).is_err()
+}
+
+test "repl: generated identifiers never hide user names or break a later link" {
+    let s = Session.new()?
+    let _ = s.eval("fn repl_entry() -> u64 { 42 }")?
+    let _ = s.eval("let repl_result = \"abc\"")?
+    let _ = s.eval("let repl_probe = 3")?
+    assert s.eval("repl_entry() == 42u64")? == "true"
+    assert s.eval("repl_result.len + repl_probe")? == "6"
+}
+
+test "repl: syntax, type and ownership errors do not bind names" {
+    let s = Session.new()?
+    assert (try s.eval("let n! = 4")).is_err()
+    assert (try s.eval("let n: u64 = false")).is_err()
+    assert (try s.eval("fn bad(x: u64) -> str { x }")).is_err()
+    assert (try s.eval("fn bad(mut x: str) -> str { x }")).is_err()
+    let _ = s.eval("fn bad(x: u64) -> u64 { x + 1 }")?
+    let _ = s.eval("let n = 4")?
+    assert s.eval("bad(n)")? == "5"
+}
+
+test "repl: pipe accepts multiline definitions and unterminated final cell" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("fn twice(x: u64) -> u64 {\n x * 2\n}\nlet y = twice(4)\ny + 1")
+        let host = Permissions {}
+        stdio(mut host)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "twice\n8\n9\n"
+    }
+}
+
+test "repl: reset clears a partial cell; quit ignores queued input" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("let n = 4\n{\n:reset\nlet n = 7\n:quit\nn\n")
+        let host = Permissions {}
+        stdio(mut host)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "4\n7\n"
+    }
+}
+
+test "repl: typed aggregate previews and nested calls" {
+    let s = Session.new()?
+    assert s.eval("(-1i64, 0.5f64, true)")? == "(-1, 0.5, true)"
+    let _ = s.eval("fn fact(x: u64) -> u64 { if x == 0 { 1 } else { x * fact(x - 1) } }")?
+    assert s.eval("fact(5)")? == "120"
+}
+
+test "repl: host effects before a trap happen once; a retry is never implicit" {
+    let s = Session.new()?
+    s.bind_host("effect")?
+    let host = Counter {}
+    let _ = s.eval("let x = 4")?
+    assert (try s.eval_with("{ let _ = effect(\"now\"); x = 0; 1u64 / x }", mut host)).is_err()
+    assert s.eval_with("x", mut host)? == "4"
+    assert host.calls == 1
+}
+
+test "repl: a host binding must be a single fresh identifier" {
+    let s = Session.new()?
+    assert (try s.bind_host("bad()")).is_err()
+    s.bind_host("fetch")?
+    assert (try s.bind_host("fetch")).is_err()
+    assert (try s.eval("let invalid =")).is_err()
+    assert (try s.eval("let")).is_err()
+    assert (try s.eval("let x: = 2")).is_err()
+    assert s.eval("let x: u64 = 2")? == "2"
+}
+
+test "repl: binding types survive failed assignments and reset" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("let n = 2;\nlet c = false\n:bindings\n:reset\n:bindings\n")
+        let host = Permissions {}
+        stdio(mut host)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "2\nfalse\nn: u64\nc: bool\n"
+    }
+}
+
+test "repl: transient heaps do not accumulate across cells" {
+    let s = Session.new()?
+    let _ = s.eval("let pair = [0u64, 1u64]")?
+    for i in 0..64 {
+        let _ = s.eval("pair[0] = pair[1] + ${i}u64")?
+        assert blood.eval.heap_cell_count(s.bindings[0].heap) == 1
+    }
+    assert s.eval("pair[0]")? == "64"
+}
+
+test "repl: generic templates specialize by type and rebase later nominal arguments" {
+    let s = Session.new()?
+    let _ = s.eval("fn id<T>(move x: T) -> T { x }")?
+    let _ = s.eval("fn nested<T>(move x: T) -> T { id(move x) }")?
+    assert s.eval("nested(true)")? == "true"
+    assert s.eval("nested(42u64)")? == "42"
+    let count = s.scope.units.len()
+    assert s.eval("nested(41u64)")? == "41"
+    assert s.scope.units.len() == count
+    let _ = s.eval("struct Box<T> { x: T }")?
+    let _ = s.eval("fn make() -> Box<u64> { Box { x: 21 } }")?
+    assert s.eval("let b = nested(make())")? == "{ 21 }"
+    assert s.eval("b.x * 2")? == "42"
+    assert (try s.eval("nested<u64>(true)")).is_err()
+    assert s.eval("b.x")? == "21"
+}
+
+test "repl: closure identities relocate, capture by value and reject stack loans" {
+    let s = Session.new()?
+    let _ = s.eval("let base = 40")?
+    assert s.eval("let f: fn(u64) -> u64 = |x| x + base")? == "<closure>"
+    let _ = s.eval("base = 3")?
+    let _ = s.eval("let g: fn(u64) -> u64 = |x| x * base")?
+    let _ = s.eval("fn inc(x: u64) -> u64 { x + 1 }")?
+    let _ = s.eval("let h: fn(u64) -> u64 = inc")?
+    assert s.eval("f(2)")? == "42"
+    assert s.eval("g(4)")? == "12"
+    assert s.eval("h(3)")? == "4"
+    let _ = s.eval("let text = \"hello\"")?
+    let _ = s.eval("let length: fn(u64) -> u64 = |x| x + text.len")?
+    let _ = s.eval("text = \"changed\"")?
+    assert s.eval("length(37)")? == "42"
+    let _ = s.eval("let items = [21u64, 22u64]")?
+    let _ = s.eval("let get: fn(u64) -> u64 = |x| items[x]")?
+    let _ = s.eval("items[0] = 0")?
+    assert s.eval("get(0)")? == "21"
+    let _ = s.eval("let owned = std.buf.new<u64>()")?
+    assert (try s.eval("let bad: fn() -> u64 = || std.buf.len(owned)")).is_err()
+    assert (try s.eval("let bad: fn(u64) -> u64 = |x| { base = 9; x + base }")).is_err()
+    assert (try s.eval("{ base = 1; f(1) / 0u64 }")).is_err()
+    assert s.eval("f(2) + base")? == "45"
+}
+
+test "repl: two environments share code, never effects or capture storage" {
+    let s = Session.new()?
+    s.bind_host("effect")?
+    let host = Counter {}
+    let _ = s.eval("fn factory(n: u64) -> fn(u64) -> u64 { |x| x + n }")?
+    let _ = s.eval_with("let a = factory(effect(\"a\").len)", mut host)?
+    let _ = s.eval_with("let b = factory(21)", mut host)?
+    assert s.eval_with("b(21)", mut host)? == "42"
+    assert s.eval_with("a(1)", mut host)? == "9"
+    assert host.calls == 1
+}
+
+test "repl: reuse declaration bytecode but never cache the entry, trap or result" {
+    let s = Session.new()?
+    let _ = s.eval("fn plus(x: u64) -> u64 { x + 1 }")?
+    assert s.eval("plus(2)")? == "3"
+    assert s.eval("plus(3)")? == "4"
+    assert s.code.reused == 1
+    assert (try s.eval("plus(42) / 0u64")).is_err()
+    assert s.eval("plus(4)")? == "5"
+    let _ = s.eval("fn twice(x: u64) -> u64 { plus(x) * 2 }")?
+    let prior = s.code.reused
+    assert s.eval("plus(8)")? == "9"
+    assert s.code.reused == prior + 1
+    let hits = s.code.reused
+    assert s.eval("twice(20)")? == "42"
+    assert s.code.reused == hits
+    assert s.eval("twice(21)")? == "44"
+    assert s.code.reused == hits + 1
+}
+
+test "repl: discard transient lifted bodies, keep a stored callback" {
+    let s = Session.new()?
+    let _ = s.eval("fn apply(f: fn(u64) -> u64) -> u64 { f(1) }")?
+    let _ = s.eval("let kept: fn(u64) -> u64 = |x| x + 41")?
+    let count = s.scope.units.len()
+    for i in 0..32 {
+        assert s.eval("apply(|x| x + $i)")? == "${i + 1}"
+        assert s.scope.units.len() == count
+    }
+    assert s.eval("apply(kept)")? == "42"
+}
+
+test "repl: retained callbacks execute only when called, including on cache hits" {
+    let s = Session.new()?
+    s.bind_host("effect")?
+    let host = Counter {}
+    let _ = s.eval_with("let prefix = \"abc\"", mut host)?
+    let _ = s.eval_with("let f: fn(str) -> str = |x| effect(std.text.concat(prefix, x))", mut host)?
+    let _ = s.eval_with("prefix = \"def\"", mut host)?
+    assert host.calls == 0
+    assert s.eval_with("f(\"1\")", mut host)? == "effect:abc1"
+    assert s.eval_with("f(\"2\")", mut host)? == "effect:abc2"
+    assert host.calls == 2
+}

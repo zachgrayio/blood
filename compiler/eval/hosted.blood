@@ -1,0 +1,118 @@
+/// Explicit opt-in runtime boundary for embedders of the BIR VM. Neither
+/// compiler evaluation nor the test engine installs guest callbacks.
+namespace blood.eval;
+
+/// A callback receives owned guest text by read borrow, never a guest pointer,
+/// frame or heap ID. The caller chooses the set of linked functions to serve.
+pub trait TextHost {
+    fn call(mut host: Self, name: str, input: str) -> str fails { Gap }
+}
+
+@derive(Copy)
+pub struct NoTextHost {}
+impl TextHost for NoTextHost {
+    fn call(mut host: Self, name: str, input: str) -> str fails { Gap } {
+        fail Gap { what: "host call disabled: $name" }
+    }
+}
+
+/// One generation of code for a resident guest. Never reuse the entry body,
+/// heap, clock, ABI memo, constant initializers or type caches between runs.
+pub struct HostedCode {
+    priv key: Option<blood.Hash> = .None
+    priv code: ByteCode = ByteCode {}
+    pub reused: u64 = 0
+}
+
+pub fn HostedCode.new() -> HostedCode { HostedCode {} }
+
+/// Bytecode includes immediate indices, absolute call targets and layout-
+/// dependent fast paths. A stable symbol alone is NOT a safe reuse key.
+priv fn hosted_key(m: compiler.BirModule, entry: u32, hosts: MetaHostTable) -> Option<blood.Hash> {
+    if m.functions.len() <= 1 || hosts.ops.len() != 0 { return .None }
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(entry, mut bytes.items)
+    bind.Pack.pack(m.refs, mut bytes.items)
+    bind.Pack.pack(m.types, mut bytes.items)
+    bind.Pack.pack(m.names, mut bytes.items)
+    bind.Pack.pack(m.structs, mut bytes.items)
+    bind.Pack.pack(m.enums, mut bytes.items)
+    bind.Pack.pack(m.consts, mut bytes.items)
+    bind.Pack.pack(m.functions.len(), mut bytes.items)
+    for i in 0..m.functions.len() {
+        bind.Pack.pack(m.functions[i].def, mut bytes.items)
+        if i != entry.to_u64() { bind.Pack.pack(m.functions[i].function, mut bytes.items) }
+    }
+    .Some(blood.digest("blood.eval.hosted", bytes.view_of()))
+}
+
+/// The table is indexed by linked function number, NOT module ref or symbol.
+/// Only plain (str) -> str calls can cross the host boundary. Successful runs
+/// also publish the entry function's mut arguments in declaration order.
+pub fn eval_hosted<H: TextHost>(
+    m: compiler.BirModule, entry: u32, args: Vec<Val>, mut h: Heap, move how: EvalRun,
+    callbacks: Vec<Option<str>>, mut host: H, mut updated: Vec<Val>, mut cache: HostedCode,
+) -> EvalAnswer fails { Trap, Gap } {
+    if entry.to_u64() >= m.functions.len() || callbacks.len() > m.functions.len() {
+        fail Gap { what: "invalid host entry or callback table" }
+    }
+    for i in 0..callbacks.len() {
+        if callbacks[i] is .None { continue }
+        let f = m.functions[i].function
+        if i == entry.to_u64() || f.params.len() != 1 || !(f.params[0].convention is .Read)
+            || f.fails is .Some || f.needs.len() != 0 || f.return_type.to_u64() >= m.types.len()
+            || f.params[0].ty.to_u64() >= m.types.len() || !(m.types[f.return_type.to_u64()] is .Str)
+            || !(m.types[f.params[0].ty.to_u64()] is .Str) {
+            fail Gap { what: "expected a (str) -> str host function" }
+        }
+    }
+    let cap = TraceCapture {}
+    let deadline = NoDeadline {}
+    let key = hosted_key(m, entry, how.hosts)
+    let index = eval_callees(m)
+    let bc = bc_new(m)
+    if key is .Some(k) && cache.key is .Some(old) && k == old {
+        let saved = std.mem.replace(mut cache.code, ByteCode {})
+        cache.key = .None
+        bc.words = move saved.words
+        bc.imms = move saved.imms
+        bc.block_off = move saved.block_off
+        bc.funcs = move saved.funcs
+        cache.reused += 1
+    } else if key is .Some {
+        for i in 0..m.functions.len() {
+            if i == entry.to_u64() { continue }
+            let _ = bc_func(mut bc, m, index, how.hosts, i.to_u32(), m.functions[i].function)
+        }
+    }
+    let words = bc.words.len()
+    let imms = bc.imms.len()
+    let offsets = bc.block_off.len()
+    let o = eval_run_opts_with_bc(m, mut h, move how, move bc)
+    let cov = EdgeCoverage {}
+    let writes: Vec<Val> = []
+    let ans = eval_loop(m, index, entry, args, mut h, o.hosts, mut cap, mut o.bc, mut o.clk,
+        mut cov, mut deadline, FIBER_SEED, callbacks, mut host, mut writes, true)?
+    if key is .Some {
+        // All transient code was appended after the stable prefix. A trap
+        // discards this run's code instead of publishing a partial table.
+        o.bc.words.truncate(words)
+        o.bc.imms.truncate(imms)
+        o.bc.block_off.truncate(offsets)
+        o.bc.funcs[entry.to_u64()] = BC_NONE
+        for i in m.functions.len()..o.bc.funcs.len() { o.bc.funcs[i] = BC_NONE }
+        cache.code = ByteCode { words: move o.bc.words, imms: move o.bc.imms, block_off: move o.bc.block_off, funcs: move o.bc.funcs }
+        cache.key = key
+    }
+    updated = move writes
+    ans
+}
+
+priv fn guest_call<H: TextHost>(mut host: H, name: str, vals: Vec<Val>, dst: u32, mut f: EvalFrame, mut clk: EvalClock) fails { Trap, Gap } {
+    if vals.len() != 1 || clk.const_stack.len() != 0 { fail Gap { what: "invalid host call" } }
+    let .Str { s, .. } = vals[0] else { fail Gap { what: "expected a string argument" } }
+    let pos = eval_at(f, dst)?
+    let result = host.call(name, s)?
+    heap_reserve(mut clk, f, Spend { host_bytes: result.len, native_allocs: 1 })?
+    eval_put(mut f, pos, move Val.Str { s: result })
+}

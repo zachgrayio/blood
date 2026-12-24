@@ -1,0 +1,214 @@
+/// A declaration is checked and lowered once. Its signature edges and ownership
+/// summary are in the same row order as the session's definition table.
+namespace blood.repl;
+
+priv struct Scope {
+    names: blood.Names
+    rows: Map<blood.Hash, u32> = Map.new()
+    sigs: blood.Sigs
+    facts: Vec<Option<blood.FactsSig>> = []
+    units: Vec<blood.link.LinkUnit> = []
+    consts: Vec<blood.Baked> = []
+    // Functions referenced from committed values are indirect link roots.
+    live: Vec<blood.Hash> = []
+    templates: Map<(blood.Hash, Option<u32>), Template> = Map.new()
+    hosts: Map<blood.Hash, str> = Map.new()
+}
+
+priv struct Item {
+    id: blood.Hash
+    name: str
+    sig: blood.Sig
+    env: blood.Sigs
+    cfg: blood.cfg.Cfg
+    locals: Vec<str>
+}
+
+priv fn diagnose(move diags: Vec<blood.Diag>) -> Error {
+    let code = if diags.len() > 0 { Option.Some(diags[0].code) } else { Option<blood.Code>.None }
+    Error { code, message: blood.drive_core.render_why_human(blood.drive.Why.Rejected { diags }) }
+}
+
+priv fn unsupported(move gap: blood.Unsupported) -> Error {
+    Error { message: blood.drive_core.render_why_human(blood.drive.Why.Unsupported { gap }) }
+}
+
+priv fn dependencies(scope: Scope, d: blood.Def) -> blood.Sigs fails { Error } {
+    let env = scope.sigs.clone()
+    for dep in d.slots {
+        let .Some(row) = scope.rows.get_cloned(dep.target) else { fail Error { message: "unknown dependency" } }
+        env.slot.push(row)
+    }
+    env
+}
+
+priv fn check_item(scope: Scope, tree: blood.Surface) -> Item fails { Error } {
+    if tree.items.len() != 1 || tree.ns != "" { fail Error { message: "expected one declaration" } }
+    try {
+        let p = blood.resolve.resolve_presented_at(tree, 0, scope.names, "")?
+        let name = tree.items[0].name.clone()
+        let id = blood.digest("blood.repl.decl", name)
+        let env = dependencies(scope, p.draft.def)?
+        let sig = blood.check.sig_of(p.draft.def, env)?
+        // Methods and impls are not lexical dependencies. The checker selects
+        // from the tail; keep only explicitly bound names in that search.
+        for i in 0..env.defs.len() {
+            if p.draft.dots.len() == 0 && !(env.sig_view(i).node is .Impl) { continue }
+            if scope.names.bindings.get_cloned(env.names[i]) == .Some(env.defs[i]) && !env.slot.contains(i.to_u32()) { env.slot.push(i.to_u32()) }
+        }
+        let (checked, resolved) = blood.check.check_subject_with_sig(
+            move p.draft, move env, .Some(id), sig, "", "", .Some(.User),
+            .None, .None, [], [], .None, [], .Public, true,
+        )?
+        // Filling a local type or dot call can add and reorder slots.
+        resolved.slot = blood.link.checked_instance_slots(checked, resolved)?
+        resolved.slot_index = blood.query.sigs_slot_index(resolved.slot, resolved.defs.len())
+        Item { id, name, sig, env: resolved, cfg: checked.cfg, locals: p.presentation.locals }
+    } catch {
+        blood.Rejected { diags } => fail diagnose(move diags)
+        blood.Unsupported { feature, .. } => fail Error { message: blood.feature_name(feature) }
+        _ => ?
+    }
+}
+
+/// Generic definitions retain the checked graph, not source. Slots are local
+/// to that graph; specialization may also need rows declared after the template.
+priv struct Template { cfg: blood.cfg.Cfg, slots: Vec<u32> }
+
+priv fn solve(scope: Scope, move cfg: blood.cfg.Cfg, env: blood.Sigs) -> blood.own.CheckedBody fails { Error } {
+    let callees: Vec<Option<blood.FactsSig>> = []
+    for row in env.slot {
+        callees.push(if row.to_u64() < scope.facts.len() { scope.facts[row.to_u64()].clone() } else { .None })
+    }
+    let input = blood.own.SccMemberInput {
+        cfg, env: env.clone(), base_callees: callees, slot_to_member: [], self_row: .None,
+    }
+    try {
+        let bodies = blood.own.solve_scc_sigs([input])?
+        bodies.pop() ?? fail Error { message: "no ownership result" }
+    } catch {
+        blood.own.SccRejected { diags, .. } => fail diagnose(move diags)
+        blood.own.SccGap { gap, .. } => fail unsupported(move gap)
+        _ => fail Error { message: "ownership solve failed" }
+    }
+}
+
+/// Resolve the same canonical specialization keys and lifted callback targets
+/// as the project compiler. Keep additions private until the whole link succeeds.
+priv fn build_units(scope: Scope, id: blood.Hash, body: blood.own.CheckedBody, env: blood.Sigs,
+    args: Vec<blood.TyTree>, mut units: Vec<blood.link.LinkUnit>, depth: u32 = 0) fails { Error } {
+    if depth > 64 { fail Error { message: "instance nesting too deep" } }
+    try {
+        let plan = blood.link.plan_unit(body, args, env)?
+        let scan = blood.link.instance_scan(plan.unit, id, env)?
+        units.push(blood.link.LinkUnit { id, unit: plan.unit, refs: scan.refs, nominals: scan.nominals })
+        for call in scan.calls {
+            if units.any(|u| u.id == call.id) || scope.units.any(|u| u.id == call.id) { continue }
+            if call.key.def is .Lifted { ordinal, .. } {
+                let lit = blood.link.lift_cfg(id, body.cfg, env, ordinal)?
+                let checked = solve(scope, move lit.cfg, lit.env)?
+                build_units(scope, lit.target, checked, lit.env, [], mut units, depth + 1)?
+            } else {
+                let def = blood.DefSubject.id(call.key.def)
+                let .Some(template) = scope.templates.get_cloned((def, call.key.op)) else {
+                    let label = if scope.rows.get_cloned(def) is .Some(r) { scope.sigs.names[r.to_u64()].clone() } else { "" }
+                    fail Error { message: "missing instance template: $label" }
+                }
+                let own = scope.sigs.clone()
+                own.slot = move template.slots
+                let input = blood.link.instance_concrete(call.key, move template.cfg, move own)?
+                let checked = solve(scope, move input.cfg, input.env)?
+                build_units(scope, call.id, checked, input.env, input.args, mut units, depth + 1)?
+            }
+        }
+    } catch {
+        blood.Unsupported { feature, .. } => fail Error { message: "instance: ${blood.feature_name(feature)}" }
+        Error { message, .. } => fail Error { message }
+        compiler.InvalidBir { rule } => fail Error { message: "BIR verification failed (rule ${compiler.rule_code(rule)})" }
+        std.Malformed { at } => fail Error { message: "malformed BIR at $at" }
+    }
+}
+
+priv fn declare(mut scope: Scope, tree: blood.Surface) -> str fails { Error } {
+    let item = check_item(scope, tree)?
+    if scope.rows.contains(item.id) { fail Error { message: "already declared: ${item.name}" } }
+    let fact = match item.sig.node {
+        .Fn { .. } => {
+            let checked = solve(scope, move item.cfg, item.env)?
+            if item.sig.generics.len() != 0 {
+                scope.templates.insert((item.id, .None), Template { cfg: move checked.cfg, slots: item.env.slot.clone() })
+            } else {
+                let units: Vec<blood.link.LinkUnit> = []
+                build_units(scope, item.id, checked, item.env, [], mut units)?
+                for u in move units { scope.units.push(move u) }
+            }
+            Option.Some(checked.facts.sig.clone())
+        }
+        .Struct { .. } | .Enum { .. } => Option<blood.FactsSig>.None
+        _ => fail Error { message: "expected fn, struct or enum" }
+    }
+    insert_signature(mut scope, item.name, item.id, move item.sig, item.env.slot, move fact)
+    item.name
+}
+
+priv fn insert_signature(mut scope: Scope, name: str, id: blood.Hash, move sig: blood.Sig, slots: Vec<u32>, move fact: Option<blood.FactsSig>) {
+    scope.names.bind(name, id)
+    scope.rows.insert(id, scope.sigs.defs.len().to_u32())
+    scope.sigs.defs.push(id)
+    scope.sigs.lineages.push(.Instance { id })
+    scope.sigs.names.push(name.clone())
+    scope.sigs.push_sig(move sig)
+    scope.sigs.edges.push([Option.Some(row) for row in slots])
+    scope.facts.push(move fact)
+}
+
+priv struct Program {
+    m: compiler.BirModule
+    callbacks: Vec<Option<str>>
+    ids: Vec<blood.Hash>
+    extra: Vec<blood.link.LinkUnit>
+}
+
+priv fn link_cell(scope: Scope, item: Item) -> Program fails { Error } {
+    let checked = solve(scope, item.cfg.clone(), item.env)?
+    let extra: Vec<blood.link.LinkUnit> = []
+    build_units(scope, item.id, checked, item.env, [], mut extra)?
+    // Reuse all lowered declarations, but only relink those needed by this
+    // cell. Take the transitive closure including function-valued arguments.
+    let units = extra.clone()
+    let pending = scope.live.clone()
+    for u in extra { for edge in u.refs { if edge is .Some(id) { pending.push(id) } } }
+    let seen = Set.new<blood.Hash>()
+    while pending.len() > 0 {
+        let id = pending.pop() ?? break
+        if seen.contains(id) { continue }
+        let _ = seen.insert(id)
+        for u in scope.units {
+            if u.id != id { continue }
+            units.push(u.clone())
+            for edge in u.refs { if edge is .Some(h) { pending.push(h) } }
+            break
+        }
+    }
+    units.sort_by(|a: blood.link.LinkUnit, b: blood.link.LinkUnit| -> Ordering {
+        if blood.hash_before(a.id, b.id) { .Less } else if a.id == b.id { .Equal } else { .Greater }
+    })
+    try {
+        let linked = blood.link.link_bir_named(
+            units, item.env, scope.consts, [], [], blood.drive_core.physical_host_target().triple(),
+            .Library, .Some(item.id), .AllowWithProof, .Gap,
+        )?
+        // The VM supplies its own runtime. Never execute a gap stub.
+        if linked.gaps.len() > 0 { fail Error { message: linked.gaps[0].what.clone() } }
+        let callbacks: Vec<Option<str>> = if scope.hosts.len() == 0 { [] } else {
+            [scope.hosts.get_cloned(linked.row_hashes[f.def.to_u64()]) for f in linked.wire.module.functions]
+        }
+        let ids = [linked.row_hashes[f.def.to_u64()] for f in linked.wire.module.functions]
+        Program { m: linked.wire.module, callbacks, ids, extra }
+    } catch {
+        compiler.BodyGap { reason } => fail Error { message: reason }
+        blood.Unsupported { feature, .. } => fail Error { message: "link: ${blood.feature_name(feature)}" }
+        Error { message, .. } => fail Error { message }
+        _ => fail Error { message: "could not link cell" }
+    }
+}

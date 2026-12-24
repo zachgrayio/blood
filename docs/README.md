@@ -4,6 +4,7 @@ For people working on Blood itself. To learn or use the language, start with [`b
 
 | Page | Covers |
 | --- | --- |
+| [`repl.md`](repl.md) | Running and embedding the in-memory Blood REPL |
 | [`compiler-workflow.md`](compiler-workflow.md) | Changing `compiler/`, `std/` or `pkg/`: edit, test, lint and build |
 | [`blood-style.md`](blood-style.md) | House style: packages, visibility, tests, build DSLs and lint |
 | [`lexicon.md`](lexicon.md) | Naming things and laying out folders |

@@ -1,0 +1,124 @@
+namespace blood.repl;
+
+/// No filesystem or process access unless explicitly granted by the caller.
+@derive(Copy)
+pub struct Permissions { pub allow_read: bool = false, pub allow_run: bool = false }
+
+impl blood.eval.TextHost for Permissions {
+    fn call(mut host: Self, name: str, input: str) -> str fails { blood.eval.Gap } {
+        if name == "read" && host.allow_read {
+            provide { std.sys.SystemFs } {
+                return try { std.text.from_utf8_slice(std.sys.Fs.read(input)?)? } catch {
+                    _ => fail blood.eval.Gap { what: "could not read UTF-8 file: $input" }
+                }
+            }
+        }
+        if name == "run" && host.allow_run {
+            provide { std.sys.SystemProcess } {
+                let words = std.text.split(input, " ")
+                if words.len() == 0 || words[0] == "" { fail blood.eval.Gap { what: "expected program" } }
+                let cmd = std.sys.command(words[0])
+                for i in 1..words.len() { cmd.args.push(words[i].clone()) }
+                return try { std.sys.Process.run(cmd)?.stdout } catch {
+                    _ => fail blood.eval.Gap { what: "command failed: $input" }
+                }
+            }
+        }
+        fail blood.eval.Gap { what: "disabled host operation: $name" }
+    }
+}
+
+priv fn new_session(host: Permissions) -> Session fails { Error } {
+    let session = Session.new()?
+    if host.allow_read { session.bind_host("read")? }
+    if host.allow_run { session.bind_host("run")? }
+    session
+}
+
+priv fn submit(mut session: Session, text: str, mut host: Permissions, mut project: Project) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let line = text.trim()
+    if line == ":quit" { return false }
+    if line == ":reset" { session = new_session(host)?; return true }
+    if line == ":bindings" {
+        for (name, ty) in session.variables() { std.sys.Stdio.write_out("$name: $ty\n")? }
+        return true
+    }
+    if line.starts_with(":import ") {
+        let name = line[8..line.len].trim()
+        let output = provide { std.sys.SystemFs, std.sys.SystemProcess } {
+            try { session.import_name(mut project, name)?; name.clone() } catch { Error { message, .. } => "error: $message" }
+        }
+        std.sys.Stdio.write_out("$output\n")?
+        return true
+    }
+    if line == "" { return true }
+    let output = try {
+        if host.allow_read || host.allow_run { session.eval_with(line, mut host)? }
+        else { session.eval(line)? }
+    } catch { Error { message, .. } => "error: $message" }
+    std.sys.Stdio.write_out("$output\n")?
+    true
+}
+
+/// Count delimiter tokens, not characters inside strings or comments. A bad
+/// closer belongs to the parser; don't keep waiting for more lines on error.
+priv fn incomplete(text: str) -> bool {
+    let tokens = (try blood.parse_lex(text)).ok() ?? return false
+    let closes: Vec<str> = []
+    for token in tokens {
+        match token.text {
+            "(" => closes.push(")")
+            "[" => closes.push("]")
+            "{" => closes.push("}")
+            ")" | "]" | "}" => if (closes.pop() ?? "") != token.text { return false }
+            _ => ()
+        }
+    }
+    closes.len() > 0
+}
+
+/// Read through matching delimiters, prompting only on a terminal. A failed cell leaves the
+/// session live. Accept a final unterminated line from a pipe.
+priv fn stdio(mut host: Permissions, move project: Project = Project {}) needs { std.sys.Stdio } fails { std.sys.IoError, Error } {
+    defer project.close()
+    let session = new_session(host)?
+    let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if tty { std.sys.Stdio.write_out("blood> ")? }
+    let pending = ""
+    let line = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        if std.sys.Stdio.read_in_max(mut chunk, 4096)? == 0 {
+            pending.push(line.into_str_lossy())
+            let _ = submit(mut session, pending, mut host, mut project)?
+            return
+        }
+        for byte in chunk.view_of() {
+            if byte == 10 {
+                let part = line.into_str_lossy()
+                line = std.bytes.Bytes.new()
+                if part.trim() == ":quit" { return }
+                if part.trim() == ":reset" { pending = "" }
+                pending.push(part)
+                if incomplete(pending) {
+                    pending.push("\n")
+                    if tty { std.sys.Stdio.write_out("   ... ")? }
+                } else {
+                    if !submit(mut session, pending, mut host, mut project)? { return }
+                    pending = ""
+                    if tty { std.sys.Stdio.write_out("blood> ")? }
+                }
+            } else { line.push_byte(byte) }
+        }
+    }
+}
+
+pub fn run(permissions: Permissions, move project: Project = Project {}) -> u8 {
+    let host = permissions
+    provide { std.sys.SystemStdio } {
+        try { stdio(mut host, move project)?; 0 } catch {
+            Error { message, .. } => { std.sys.Stdio.eprintln(message); 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("repl: stdio failed"); 1 }
+        }
+    }
+}

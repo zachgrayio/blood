@@ -547,7 +547,8 @@ priv fn write_assert_op(ctx: OpCtx, at: u64, cond: TempId, mut out: Vec<compiler
     }
 }
 
-/// Lower `Op.Closure` into either a capturing stack closure or a non-capturing function value.
+/// Stack closures borrow places. A VM function owns a verified snapshot of
+/// each capture. A plain function pointer has no captures and no expansion.
 priv fn write_closure_op(ctx: OpCtx, dst: TempId, captures: Vec<UseId>, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
     let code = ctx.env.call_refs.lookup(ctx.oi) ?? fail WriteGap.Call
     if code.to_u64() >= ctx.env.module.refs.len() || compiler.bir_ref_symbol(ctx.env.module.refs[code.to_u64()]) is Option.None { fail WriteGap.Call }
@@ -561,8 +562,23 @@ priv fn write_closure_op(ctx: OpCtx, dst: TempId, captures: Vec<UseId>, mut out:
         }
         compiler.BirOp.MakeStackFn { dst: dst_id, code, captures: cap_args }
     } else {
-        if captures.len() != 0 { fail WriteGap.Shape }
-        compiler.BirOp.MakeFn { dst: dst_id, code, captures: [] }
+        let held: Vec<u32> = []
+        if captures.len() != 0 {
+            let steps = for ex in ctx.plan.temps.layout.expansions {
+                if ex.op == ctx.oi { break ex.steps.clone() }
+            } else { fail WriteGap.Expansion }
+            if steps.len() != captures.len() + 1 { fail WriteGap.Expansion }
+            for i in 0..captures.len() {
+                let u = ctx.g.use_site(captures[i])
+                if !(u.how is .Value) { fail WriteGap.Shape }
+                let place = write_place(ctx.env, ctx.g, u.place)?
+                let reg = write_id(steps[i].def ?? fail WriteGap.Expansion)
+                let own = compiler.OwnershipOp.Copy { dst: reg, access: .Root { at: place.clone() } }
+                out.push(write_inst(.LoadPlace { dst: reg, place }, .Some(own), ctx.origin))
+                held.push(reg)
+            }
+        }
+        compiler.BirOp.MakeFn { dst: dst_id, code, captures: held }
     }
     out.push(write_inst(move op, Option.None, ctx.origin))
 }
