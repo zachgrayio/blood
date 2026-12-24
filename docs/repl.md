@@ -25,6 +25,10 @@ assign a new value of the same type instead of repeating a binding
 place). An isolated integer defaults to `u64`. Annotate ambiguous expressions,
 for example `let items: [u64; 2] = [1, 2]`.
 
+Ordinary strings interpolate values: `let n = 42; "answer: $n"` displays
+`answer: 42`. Use `r#"..."#` for literal `$` and backslashes. If the text
+contains `"#`, use `r##"..."##` instead.
+
 Generic functions specialize on use. Give a stored function a concrete type:
 
 ~~~text
@@ -150,8 +154,8 @@ functions by identity. A transient callback does not become a declaration.
 
 ## Current limits
 
-- Without `--project` the prelude includes only built-in string and buffer
-  operations. Project mode loads the real library, not a native runtime.
+- Without `--project` the prelude includes built-in string and buffer
+  operations and interpolation for `str`, `bool` and `u64`. Project mode loads the real library, not a native runtime.
   Not all library code can run in the VM. Native FFI, arbitrary host services
   and automatic discovery of trait implementations are not provided.
 - Submit `:import` on its own. Functions can call previous

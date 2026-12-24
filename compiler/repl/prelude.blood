@@ -1,5 +1,5 @@
-/// The store-free prelude imports signatures, not implementations. These are
-/// the built-in string and buffer primitives from std/text.blood and std/vec.blood.
+/// The store-free prelude provides string and buffer primitives and the
+/// Show implementations used by ordinary string interpolation.
 /// The checker and the VM use their ordinary intrinsic table. Only this fixed
 /// source is resolved in the std realm; session input always has User trust.
 namespace blood.repl
@@ -7,6 +7,7 @@ namespace blood.repl
 priv const PRELUDE: str = """
 namespace std;
 @prelude pub trait std.Discard {}
+@prelude pub trait std.Show { fn show(x: Self, mut s: str); }
 pub fn std.text.byte(s: str, i: u64) -> u8 = @intrinsic(\"str_byte\");
 pub fn std.text.len(s: str) -> u64 = @intrinsic(\"str_len\");
 pub fn std.text.concat(a: str, b: str) -> str = @intrinsic(\"str_concat\");
@@ -19,6 +20,19 @@ pub fn std.buf.get<T>(b: buf<T>, i: u64) -> T = @intrinsic(\"buf_get\");
 pub fn std.buf.set<T>(mut b: buf<T>, i: u64, move x: T) = @intrinsic(\"buf_set\");
 pub fn std.buf.swap<T: ?Discard>(mut b: buf<T>, i: u64, j: u64) = @intrinsic(\"buf_swap\");
 pub fn std.buf.push<T: ?Discard>(mut b: buf<T>, move x: T) = @intrinsic(\"buf_push\");
+impl std.Show for str { fn show(x: Self, mut s: str) { std.text.push(mut s, x) } }
+impl std.Show for bool { fn show(x: Self, mut s: str) { std.text.push(mut s, if x { \"true\" } else { \"false\" }) } }
+impl std.Show for u64 {
+    fn show(x: Self, mut s: str) {
+        let place = 1u64
+        while place <= x / 10 { place *= 10 }
+        while place > 0 {
+            let digit = (x / place) % 10
+            std.text.push(mut s, \"0123456789\"[digit..digit + 1])
+            place /= 10
+        }
+    }
+}
 """
 
 /// An independent session with the built-in prelude and no host grants.
@@ -31,8 +45,22 @@ pub fn Session.new() -> Session fails { Error } {
             let p = blood.resolve.resolve_presented_at(tree, i.to_u32(), s.scope.names, "std/repl.blood")?
             let env = dependencies(s.scope, p.draft.def)?
             let sig = blood.check.sig_of(p.draft.def, env)?
-            let name = tree.items[i].name.clone()
+            let name = if tree.items[i].kind is .Impl { trait_ty, for_ty, generics, .. } {
+                let label = blood.resolve.impl_marker(tree, trait_ty, for_ty, generics) ?? fail Error { message: "invalid prelude impl" }
+                "std.$label"
+            } else { tree.items[i].name.clone() }
             let id = blood.digest("blood.repl.decl", name)
+            // Like imported implementations, specialize Show's single method on demand.
+            if sig.node is .Impl {
+                let (checked, resolved) = blood.check.check_subject_with_sig(
+                    move p.draft, move env, .Some(id), sig, "std", "std/repl.blood", .Some(.Std),
+                    .None, .None, [], [], .None, [], .Public, true,
+                )?
+                env = move resolved
+                env.slot = blood.link.checked_instance_slots(checked, env)?
+                let cfg = checked.ops.pop() ?? fail Error { message: "missing Show implementation" }
+                s.scope.templates.insert((id, .Some(0)), Template { cfg, slots: env.slot.clone() })
+            }
             insert_signature(mut s.scope, name, id, move sig, env.slot, move Option<blood.FactsSig>.None)
         }
     } catch {
