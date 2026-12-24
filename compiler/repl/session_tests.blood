@@ -328,3 +328,59 @@ test "repl: stdio handles multiline triple-quoted strings and malformed meta-com
         assert out.ends_with("2\n")
     }
 }
+
+test "repl: batch declarations, bindings and calls in source order" {
+    let s = Session.new()?
+    assert s.eval("let x = 10\nlet y: u64 = x + 1; y = y + 1\ny")? == "12"
+    assert s.eval("fn add(a: u64, b: u64) -> u64 { a + b }\nadd(x, y)")? == "22"
+    assert s.eval("let z = add(x, y); z + y")? == "34"
+    assert s.eval("add(z, x)")? == "32"
+}
+
+test "repl: batch boundaries respect nested expressions and strings" {
+    let s = Session.new()?
+    assert s.eval("let a: [u64; 2] = [1,\n2] // a\nlet b = { let t = a[0]; t + a[1] }\nb")? == "3"
+    assert s.eval("let text = r#\"; let ghost = 1\nfn phantom() {}\"#; text")? == "; let ghost = 1\nfn phantom() {}"
+    assert s.variables().len() == 3
+    assert (try s.eval("t")).is_err()
+}
+
+test "repl: batch rollback covers declarations and mutations but never replays effects" {
+    let s = Session.new()?
+    let host = Counter {}
+    s.bind_host("effect")?
+    let _ = s.eval("let n = 42")?
+    assert (try s.eval_with("effect(\"skip\"); let x = )", mut host)).is_err()
+    assert host.calls == 0
+    let batch = "fn inc(x: u64) -> u64 { x + 1 }\nlet x = effect(\"once\"); n = 0; inc(n) / n"
+    assert (try s.eval_with(batch, mut host)).is_err()
+    assert host.calls == 1
+    assert s.eval("n")? == "42"
+    assert (try s.eval("inc(1)")).is_err()
+    assert (try s.eval("let x = 1; let x = 2")).is_err()
+    assert s.eval("let x = n")? == "42"
+}
+
+test "repl: batch shares the VM budget and preserves saved functions on error" {
+    let s = Session.new()?
+    assert s.eval("let n = 40; let f: fn(u64) -> u64 = |x| x + n; f(2)")? == "42"
+    let limit = blood.eval.Budget { max_steps: 50 }
+    assert s.eval("f(2)", limit)? == "42"
+    assert (try s.eval("n = 0; f(1); f(2); f(3); f(4); f(5); f(6); f(7); f(8); f(9); f(10)", limit)).is_err()
+    assert s.eval("n + f(2)")? == "82"
+    let host = Counter {}
+    s.bind_host("effect")?
+    let once = blood.eval.Budget { max_steps: 1000, max_allocs: 1 }
+    assert s.eval_with("effect(\"ok\")", mut host, once)? == "effect:ok"
+    assert (try s.eval_with("effect(\"a\"); effect(\"b\")", mut host, once)).is_err()
+}
+
+test "repl: batch declaration attributes, semicolons and syntax-only checks" {
+    let s = Session.new()?
+    let source = "struct Pair { a: u64, b: u64 };\n@inline\npub fn sum(p: Pair) -> u64 { p.a + p.b }; sum(Pair { a: 11, b: 31 })"
+    assert (try parse_cell(source)).is_ok()
+    assert s.eval(source)? == "42"
+    assert (try parse_cell("let a = 1 let b = 2")).is_err()
+    assert (try parse_cell("let a = 1\nfn broken(\n")).is_err()
+    assert (try s.eval("let sum = 41; sum + 1")).is_err()
+}

@@ -1,16 +1,13 @@
 # Blood REPL
 
 Run `blood repl` to start an independent, in-memory session. It does not load a
-project or require a store. Type an expression, a `let` binding, or one function,
-struct or enum definition. An unmatched opening delimiter continues a cell on
-the next line. Input can also come from a pipe.
+project or require a store. Combine expressions, `let` bindings and function, struct or enum definitions
+in one cell. Separate them with semicolons at the prompt, or with newlines
+in the session API. The prompt continues on the next line while a delimiter
+is open. Input can also come from a pipe.
 
 ~~~text
-blood> let numbers = [10u64, 20u64, 30u64]
-[10, 20, 30]
-blood> fn double(x: u64) -> u64 { x * 2 }
-double
-blood> let result = double(numbers[1])
+blood> let numbers = [10u64, 20u64, 30u64]; fn double(x: u64) -> u64 { x * 2 }; let result = double(numbers[1])
 40
 blood> numbers[1] = 99
 ()
@@ -94,7 +91,9 @@ names and values, but does not reload edited files. Restart to pick up edits.
 
 ## State and effects
 
-A failed check, VM trap or exhausted step budget leaves bindings unchanged.
+The whole cell is parsed before execution. Statements run in order and share
+one VM budget. The last result is displayed. A failed check, VM trap or
+exhausted budget leaves all declarations and bindings unchanged.
 Previously submitted cells are **never executed again**. A side effect that
 happened before a trap is **not** undone.
 
@@ -155,7 +154,7 @@ functions by identity. A transient callback does not become a declaration.
   operations. Project mode loads the real library, not a native runtime.
   Not all library code can run in the VM. Native FFI, arbitrary host services
   and automatic discovery of trait implementations are not provided.
-- Submit one item or expression at a time. Functions can call previous
+- Submit `:import` on its own. Functions can call previous
   functions and recurse. Pass session variables to named functions explicitly.
   There is no project write-back or declaration redefinition.
 - Session values must have a nameable, owned representation. Escaping

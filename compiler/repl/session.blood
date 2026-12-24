@@ -13,25 +13,41 @@ pub fn Session.variables(s: Session) -> Vec<(str, str)> {
 
 priv struct Cell { name: str = "", body: str, ty: str = "" }
 
-priv fn parse_cell(s: Session, text: str, tokens: Vec<blood.LexToken>) -> Cell fails { Error } {
-    if tokens.len() > 0 && tokens[0].text == "let" {
-        let eq = for i in 2..tokens.len() {
-            if tokens[i].text == "=" { break i }
-        } else { fail Error { message: "expected let name = expression" } }
-        let name = tokens[1].text.clone()
-        let cursor = blood.ParseCursor { tokens: tokens.clone(), pos: 1 }
-        if (try blood.parse_ident(mut cursor)).ok() is .None || name == "_" { fail Error { message: "expected a name" } }
-        for b in s.bindings { if b.name == name { fail Error { message: "already bound: $name" } } }
-        if s.scope.names.bindings.contains(name) { fail Error { message: "already declared: $name" } }
-        let ty = if eq == 2 { "" } else if tokens[2].text == ":" && eq > 3 {
-            text[tokens[2].span.hi.to_u64()..tokens[eq].span.lo.to_u64()].trim()
-        } else { fail Error { message: "expected = or : type =" } }
-        let rest = text[tokens[eq].span.hi.to_u64()..text.len()].trim()
-        let body = std.text.strip_suffix(rest, ";") ?? rest
-        if body == "" { fail Error { message: "expected expression" } }
-        return Cell { name, body, ty }
+priv enum Part { Declaration { tree: blood.Surface }, Expression { cell: Cell } }
+
+/// Parse the whole submission before granting a callback. The ordinary parser
+/// consumes exactly one item or expression, including any nested delimiters.
+priv fn parse_cell(text: str) -> Vec<Part> fails { blood.Rejected } {
+    let parts: Vec<Part> = []
+    let docs: Vec<blood.SurfaceDoc> = []
+    let c = blood.ParseCursor { tokens: blood.lex_for_parse_docs(text, mut docs)?, pos: 0 }
+    while !(blood.peek_kind(c) is .End) {
+        let tree = blood.new_surface()
+        if blood.peek_kind(c) is .Keyword { k: .Fn | .Struct | .Enum | .Priv } | .Context { k: .Pub } | .Punct { p: .At } {
+            blood.parse_file_item(mut c, mut tree, "")?
+            parts.push(.Declaration { tree })
+        } else {
+            let name = ""
+            let ty = ""
+            if blood.eat_kw(mut c, .Let) {
+                name = blood.parse_ident(mut c)?
+                if blood.eat_punct(mut c, .Colon) {
+                    let lo = blood.peek_lo(c).to_u64()
+                    let _ = blood.parse_type(mut c, mut tree)?
+                    ty = text[lo..c.last_hi.to_u64()].clone()
+                }
+                blood.expect_punct(mut c, .Assign)?
+            }
+            let lo = blood.peek_lo(c).to_u64()
+            let _ = blood.parse_expr(mut c, mut tree)?
+            let body = text[lo..c.last_hi.to_u64()].clone()
+            parts.push(.Expression { cell: Cell { name, ty, body } })
+        }
+        if !blood.eat_punct(mut c, .Semi) && !blood.peek_newline(c) && !(blood.peek_kind(c) is .End) {
+            fail blood.parse_gap(blood.peek_lo(c), "expected a newline or semicolon between statements")
+        }
     }
-    Cell { body: text.clone() }
+    parts
 }
 
 priv fn parse_item(scope: Scope, source: str) -> Item fails { Error } {
@@ -81,32 +97,13 @@ priv fn prepare(scope: Scope, params: str, ty: str, body: str) -> (Program, str)
     (link_cell(scope, item)?, result_ty)
 }
 
-priv fn first_item_token(tokens: Vec<blood.LexToken>) -> u64 {
-    let i: u64 = 0
-    while i < tokens.len() {
-        if tokens[i].kind is .Doc { i += 1; continue }
-        if tokens[i].text == "@" {
-            i += 1
-            while i < tokens.len() && (tokens[i].kind is .Word || tokens[i].text == ".") { i += 1 }
-            if i < tokens.len() && tokens[i].text == "(" {
-                let depth: u64 = 1
-                i += 1
-                while i < tokens.len() && depth > 0 {
-                    if tokens[i].text == "(" { depth += 1 }
-                    else if tokens[i].text == ")" { depth -= 1 }
-                    i += 1
-                }
-            }
-            continue
-        }
-        break
-    }
-    i
-}
-
 priv fn evaluate<H: blood.eval.TextHost>(
-    mut s: Session, cell: Cell, budget: blood.eval.Budget, mut host: H,
+    mut s: Session, cell: Cell, mut budget: blood.eval.Budget, mut host: H,
 ) -> str fails { Error, blood.eval.Trap, blood.eval.Gap } {
+    if cell.name != "" {
+        if s.bindings.any({ b => b.name == cell.name }) { fail Error { message: "already bound: ${cell.name}" } }
+        if s.scope.names.bindings.contains(cell.name) { fail Error { message: "already declared: ${cell.name}" } }
+    }
     let parameters: Vec<str> = [if b.ty.starts_with("fn(") { "${b.name}: ${b.ty}" } else { "mut ${b.name}: ${b.ty}" } for b in s.bindings]
     let params = std.text.join(parameters, ", ")
     let ty = if cell.ty == "" { inferred(s.scope, params, cell.body)? } else { cell.ty.clone() }
@@ -127,14 +124,7 @@ priv fn evaluate<H: blood.eval.TextHost>(
     let live: Vec<blood.Hash> = []
     let args: Vec<blood.eval.Val> = [transfer(b.heap, b.value, mut heap, s.ids, ids, mut live)? for b in s.bindings]
     let writes: Vec<blood.eval.Val> = []
-    let how = blood.eval.EvalRun { budget }
-    // A standalone expression has neither linked callbacks nor argument
-    // writes or reusable code. Use the ordinary interpreter directly.
-    let ans = if args.len() == 0 && m.functions.len() == 1 {
-        blood.eval.eval_run(m, 0, args, mut heap, move how)?
-    } else {
-        blood.eval.eval_hosted(m, 0, args, mut heap, move how, callbacks, mut host, mut writes, mut s.code)?
-    }
+    let ans = blood.eval.eval_hosted(m, 0, args, mut heap, mut budget, callbacks, mut host, mut writes, mut s.code)?
     let output = preview(ans.value, heap, m, m.functions[0].function.return_type)?
     live.clear()
     let next: Vec<Binding> = []
@@ -179,8 +169,27 @@ priv fn evaluate<H: blood.eval.TextHost>(
     output
 }
 
-/// Submit one declaration, binding or expression. Errors do not commit any
-/// binding writes. The budget limits interpreter work, not compilation.
+priv fn run_parts<H: blood.eval.TextHost>(
+    mut s: Session, parts: Vec<Part>, mut host: H, budget: blood.eval.Budget,
+) -> str fails { Error, blood.eval.Trap, blood.eval.Gap } {
+    let remaining = budget
+    let output = ""
+    for part in parts {
+        output = match part {
+            .Declaration { tree } => {
+                if s.bindings.any({ b => b.name == tree.items[0].name }) {
+                    fail Error { message: "already bound: ${tree.items[0].name}" }
+                }
+                declare(mut s.scope, tree)?
+            }
+            .Expression { cell } => evaluate(mut s, cell, mut remaining, mut host)?
+        }
+    }
+    output
+}
+
+/// Submit declarations, bindings and expressions in source order. The last
+/// result is displayed. The VM budget is shared by all parts of the cell.
 pub fn Session.eval(
     mut s: Session, source: str, budget: blood.eval.Budget = blood.eval.Budget { max_steps: 1000000 },
 ) -> str fails { Error } {
@@ -209,21 +218,14 @@ pub fn Session.bind_host(mut s: Session, name: str) fails { Error } {
 pub fn Session.eval_with<H: blood.eval.TextHost>(
     mut s: Session, source: str, mut host: H, budget: blood.eval.Budget = blood.eval.Budget { max_steps: 1000000 },
 ) -> str fails { Error } {
-    let text = source.trim()
-    if text == "" { return "" }
     try {
-        let tokens = blood.parse_lex(text)?
-        let first = first_item_token(tokens)
-        if first >= tokens.len() || tokens[first].kind is .End { return "" }
-        if tokens[first].text is "fn" | "struct" | "enum" | "pub" | "priv" {
-            let tree = blood.parse(text)?
-            if tree.items.len() == 1 && s.bindings.any({ b => b.name == tree.items[0].name }) {
-                fail Error { message: "already bound: ${tree.items[0].name}" }
-            }
-            return declare(mut s.scope, tree)?
-        }
-        let cell = parse_cell(s, text, tokens)?
-        evaluate(mut s, cell, budget, mut host)?
+        let parts = parse_cell(source)?
+        // A single declaration or expression already publishes only on success.
+        if parts.len() <= 1 { return run_parts(mut s, parts, mut host, budget)? }
+        let pending = s.clone()
+        let output = run_parts(mut pending, parts, mut host, budget)?
+        s = move pending
+        output
     } catch {
         blood.Rejected { diags } => fail diagnose(move diags)
         blood.eval.Gap { what } => fail Error { message: what }
