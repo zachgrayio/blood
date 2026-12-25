@@ -6,6 +6,12 @@ namespace blood.eval
 /// frame or heap ID. The caller chooses the set of linked functions to serve.
 pub trait TextHost {
     fn call(mut host: Self, name: str, input: str) -> str fails { Gap }
+    fn measure(mut host: Self, name: str, text: str, pattern: str) -> u64 fails { Gap } {
+        fail Gap { what: "host call disabled: $name" }
+    }
+    fn edit(mut host: Self, name: str, text: str, pattern: str, replacement: str) -> str fails { Gap } {
+        fail Gap { what: "host call disabled: $name" }
+    }
 }
 
 @derive(Copy)
@@ -47,7 +53,7 @@ priv fn hosted_key(m: compiler.BirModule, entry: u32, hosts: MetaHostTable) -> O
 }
 
 /// The table is indexed by linked function number, NOT module ref or symbol.
-/// Only plain (str) -> str calls can cross the host boundary. Successful runs
+/// Only read-only string inputs can cross the host boundary. Successful runs
 /// also publish the entry function's mut arguments in declaration order.
 pub fn eval_hosted<H: TextHost>(
     m: compiler.BirModule, entry: u32, args: Vec<Val>, mut h: Heap, mut budget: Budget,
@@ -59,12 +65,19 @@ pub fn eval_hosted<H: TextHost>(
     for i in 0..callbacks.len() {
         if callbacks[i] is .None { continue }
         let f = m.functions[i].function
-        if i == entry.to_u64() || f.params.len() != 1 || !(f.params[0].convention is .Read)
-            || f.fails is .Some || f.needs.len() != 0 || f.return_type.to_u64() >= m.types.len()
-            || f.params[0].ty.to_u64() >= m.types.len() || !(m.types[f.return_type.to_u64()] is .Str)
-            || !(m.types[f.params[0].ty.to_u64()] is .Str) {
-            fail Gap { what: "expected a (str) -> str host function" }
+        if i == entry.to_u64() || f.params.len() < 1 || f.params.len() > 3
+            || f.fails is .Some || f.needs.len() != 0 || f.return_type.to_u64() >= m.types.len() {
+            fail Gap { what: "invalid text host signature" }
         }
+        for p in f.params {
+            if !(p.convention is .Read) || p.ty.to_u64() >= m.types.len() || !(m.types[p.ty.to_u64()] is .Str) {
+                fail Gap { what: "expected read-only string parameters" }
+            }
+        }
+        let ret = m.types[f.return_type.to_u64()]
+        if f.params.len() == 2 {
+            if !(ret is .Scalar { scalar: .U64 }) { fail Gap { what: "expected a u64 result" } }
+        } else if !(ret is .Str) { fail Gap { what: "expected a string result" } }
     }
     let cap = TraceCapture {}
     let deadline = NoDeadline {}
@@ -115,10 +128,19 @@ pub fn eval_hosted<H: TextHost>(
 }
 
 priv fn guest_call<H: TextHost>(mut host: H, name: str, vals: Vec<Val>, dst: u32, mut f: EvalFrame, mut clk: EvalClock) fails { Trap, Gap } {
-    if vals.len() != 1 || clk.const_stack.len() != 0 { fail Gap { what: "invalid host call" } }
+    if vals.len() < 1 || vals.len() > 3 || clk.const_stack.len() != 0 { fail Gap { what: "invalid host call" } }
     let .Str { s, .. } = vals[0] else { fail Gap { what: "expected a string argument" } }
     let pos = eval_at(f, dst)?
-    let result = host.call(name, s)?
+    let result = if vals.len() == 1 { host.call(name, s)? } else {
+        let .Str { s: pattern, .. } = vals[1] else { fail Gap { what: "expected a string pattern" } }
+        if vals.len() == 2 {
+            let bits = host.measure(name, s, pattern)?
+            eval_put(mut f, pos, move Val.Bits { bits })
+            return
+        }
+        let .Str { s: replacement, .. } = vals[2] else { fail Gap { what: "expected a string replacement" } }
+        host.edit(name, s, pattern, replacement)?
+    }
     heap_reserve(mut clk, f, Spend { host_bytes: result.len(), native_allocs: 1 })?
     eval_put(mut f, pos, move Val.Str { s: result })
 }

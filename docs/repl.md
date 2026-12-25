@@ -128,7 +128,10 @@ let result = session.eval("n * 7")?
 names and types without evaluating anything. To supply a callback, implement
 `blood.eval.TextHost`, register its name with `session.bind_host(name)?` and pass
 the host to `session.eval_with(source, mut host)?`. The VM validates the
-`(str) -> str` signature and dispatches by linked function identity. Merely
+signature and dispatches by linked function identity. The default `call` takes
+one `str` and returns `str`. Register `.Measure` for `measure` (two `str` to
+`u64`) or `.Edit` for `edit` (three `str` to `str`). These optional methods
+refuse calls unless implemented. Arguments are borrowed separately. Merely
 declaring a function with a matching name cannot install a host operation.
 The ordinary compiler and test interpreter do not install callbacks.
 
