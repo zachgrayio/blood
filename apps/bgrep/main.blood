@@ -674,43 +674,68 @@ pub fn regex_error(from: u64, to: u64, why: str) -> u8 needs { std.sys.Stdio } {
 
 pub fn main() -> u8 {
     provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
-        let guard: Option<std.sys.SigpipeGuard> = try {
-            .Some(std.sys.ignore_sigpipe_scoped()?)
-        } catch {
-            std.os.Errno { .. } => .None,
-        }
-        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
-        let outcome: MainExit = try {
-            MainExit.Code { code: exit_code_for(run_with_raw_args(raw_args)?) }
-        } catch {
-            Fault.Help => write_info_line(help_text()),
-            Fault.Version => write_info_line(VERSION_TEXT),
-            Fault.TypeList => {
-                let eff_argv: Vec<std.bytes.Bytes> = expand_config_argv_bytes(raw_args.view_of())
-                write_info_line(format_type_list_for_argv_bytes(eff_argv.view_of()))
-            },
-            Fault.Usage { msg } => { std.sys.Stdio.eprintln(msg); MainExit.Code { code: 2u8 } },
-            regex.Refused { from, to, why } => MainExit.Code { code: regex_error(from, to, why) },
-            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bgrep: $path: $kind"); MainExit.Code { code: 2u8 } },
-            Malformed { .. } => { std.sys.Stdio.eprintln("bgrep: a .gitignore is not UTF-8"); MainExit.Code { code: 2u8 } },
-            std.os.Errno { code } => if code == std.os.EPIPE {
-                MainExit.BrokenPipe
-            } else {
-                MainExit.Code { code: errno_exit(code) }
-            },
-            NotFound { .. } => { std.sys.Stdio.eprintln("bgrep: internal: an empty context window"); MainExit.Code { code: 2u8 } },
-        }
-        match move guard {
-            .Some(g) => if outcome is .BrokenPipe {
-                g.reraise()
-            } else {
-                g.restore()
-            },
-            .None => (),
-        }
-        match outcome {
-            .BrokenPipe => errno_exit(std.os.EPIPE),
-            .Code { code } => code,
-        }
+        run_cli(std.os.args_bytes())
+    }
+}
+
+/// Multicall entry for static library hosts. Each argument after argv[0] is
+/// NUL-terminated, including empty words. POSIX paths need not be UTF-8.
+@export("bgrep_run")
+pub fn bgrep_run(args: [u8]) -> u8 {
+    let .Some(words) = unpack_args(args) else { return 2 }
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live } {
+        run_cli(words)
+    }
+}
+
+priv fn unpack_args(args: [u8]) -> Option<Vec<std.bytes.Bytes>> {
+    let words: Vec<std.bytes.Bytes> = []
+    let word = std.bytes.Bytes.new()
+    for b in args {
+        if b == 0 {
+            words.push(std.mem.replace(mut word, std.bytes.Bytes.new()))
+        } else { word.push_byte(b) }
+    }
+    if word.len() != 0 { return .None }
+    .Some(move words)
+}
+
+pub fn run_cli(raw_args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Process, walk.DarwinBulkSys, std.sys.Clock } {
+    let guard: Option<std.sys.SigpipeGuard> = try {
+        .Some(std.sys.ignore_sigpipe_scoped()?)
+    } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let outcome: MainExit = try {
+        MainExit.Code { code: exit_code_for(run_with_raw_args(raw_args)?) }
+    } catch {
+        Fault.Help => write_info_line(help_text()),
+        Fault.Version => write_info_line(VERSION_TEXT),
+        Fault.TypeList => {
+            let eff_argv: Vec<std.bytes.Bytes> = expand_config_argv_bytes(raw_args.view_of())
+            write_info_line(format_type_list_for_argv_bytes(eff_argv.view_of()))
+        },
+        Fault.Usage { msg } => { std.sys.Stdio.eprintln(msg); MainExit.Code { code: 2u8 } },
+        regex.Refused { from, to, why } => MainExit.Code { code: regex_error(from, to, why) },
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bgrep: $path: $kind"); MainExit.Code { code: 2u8 } },
+        Malformed { .. } => { std.sys.Stdio.eprintln("bgrep: a .gitignore is not UTF-8"); MainExit.Code { code: 2u8 } },
+        std.os.Errno { code } => if code == std.os.EPIPE {
+            MainExit.BrokenPipe
+        } else {
+            MainExit.Code { code: errno_exit(code) }
+        },
+        NotFound { .. } => { std.sys.Stdio.eprintln("bgrep: internal: an empty context window"); MainExit.Code { code: 2u8 } },
+    }
+    match move guard {
+        .Some(g) => if outcome is .BrokenPipe {
+            g.reraise()
+        } else {
+            g.restore()
+        },
+        .None => (),
+    }
+    match outcome {
+        .BrokenPipe => errno_exit(std.os.EPIPE),
+        .Code { code } => code,
     }
 }
