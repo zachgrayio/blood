@@ -1,0 +1,104 @@
+namespace tui.gpu
+
+/// Cell metrics in points. Supply matching monospaced faces for styled text.
+@derive(Copy)
+pub struct Options {
+    pub width: f32 = 8.0
+    pub height: f32 = 18.0
+    pub size: f32 = 13.0
+    pub foreground: u32 = 0xe0e4eb
+    pub background: u32 = 0x0f1116
+    pub face: u8 = ui.FACE_MONO
+    pub bold: u8 = ui.FACE_MONO
+    pub italic: u8 = ui.FACE_MONO
+    pub bold_italic: u8 = ui.FACE_MONO
+}
+
+priv fn color(c: terminal.Color, fallback: u32) -> ui.Color {
+    let rgb = match c {
+        .Default => fallback
+        .Ansi { idx } => terminal.indexed_rgb(idx)
+        .Palette { idx } => terminal.indexed_rgb(idx)
+        .Rgb { r, g, b } => return ui.Color.srgb(r, g, b, 1.0)
+    }
+    ui.Color.srgb(((rgb >> 16) & 255).to_u8(), ((rgb >> 8) & 255).to_u8(), (rgb & 255).to_u8(), 1.0)
+}
+
+priv fn Options.font(o: Options, attr: terminal.Attr) -> ui.Font {
+    let italic = terminal.attr_has(attr, terminal.ATTR_ITALIC)
+    let face = if terminal.attr_has(attr, terminal.ATTR_BOLD) {
+        if italic { o.bold_italic } else { o.bold }
+    } else if italic { o.italic } else { o.face }
+    ui.Font.sized(o.size, face)
+}
+
+priv fn ascii(cell: terminal.Cell) -> bool {
+    let glyph = terminal.unpack_glyph(cell.a)
+    glyph >= 32 && glyph < 127 && terminal.unpack_width(cell.a) == 1
+}
+
+/// Only contiguous ASCII of one style shares a text run. Pin every other cluster
+/// to its own column so font fallback cannot move the following cells.
+priv fn run_end(grid: terminal.Grid, col: u64, row: u64, first: terminal.Cell) -> u64 {
+    if !ascii(first) { return col + std.num.max(1, terminal.unpack_width(first.a).to_u64()) }
+    let end = col + 1
+    while end < grid.cols {
+        let c = terminal.cell(grid, end, row)
+        if c.b != first.b || terminal.unpack_attr(c.a) != terminal.unpack_attr(first.a) || !ascii(c) { break }
+        end += 1
+    }
+    end
+}
+
+priv fn paint_run<Msg>(mut v: ui.View<Msg>, rect: ui.Rect, o: Options, style: terminal.Style, text: str) {
+    let fg = color(style.fg, o.foreground)
+    let bg = color(style.bg, o.background)
+    let reverse = terminal.attr_has(style.attr, terminal.ATTR_REVERSE)
+    if reverse || style.bg != terminal.Color.Default {
+        let _ = v.paint_rect(ui.PaintRect { at: rect, fill: if reverse { fg } else { bg } })
+    }
+    if terminal.attr_has(style.attr, terminal.ATTR_HIDDEN) { return }
+    let ink = if reverse { bg } else { fg }
+    if terminal.attr_has(style.attr, terminal.ATTR_DIM) { ink.a = 0.5 }
+    if !text.trim_view().is_empty() {
+        let _ = v.paint_text(text, ui.PaintText { at: rect, color: ink, font: o.font(style.attr) })
+    }
+    if terminal.attr_has(style.attr, terminal.ATTR_UNDERLINE) {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(rect.x, rect.y + rect.h - 1.0, rect.w, 1.0), fill: ink })
+    }
+    if terminal.attr_has(style.attr, terminal.ATTR_STRIKE) {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(rect.x, rect.y + rect.h * 0.5, rect.w, 1.0), fill: ink })
+    }
+}
+
+/// Paint the grid's next frame without committing damage or modifying its grapheme pool.
+/// The frame owns one clipped node, not a retained widget per glyph.
+pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, grid: terminal.Grid, options: Options) {
+    if grid.cols == 0 || grid.rows == 0 || options.width <= 0.0 || options.height <= 0.0 { return }
+    let style = v.style(ui.Style { bg: .Some(color(.Default, options.background)), clip_children: true })
+    v.stack(key, ui.Box {
+        style, w: .Fixed { pt: grid.cols.to_f32() * options.width },
+        h: .Fixed { pt: grid.rows.to_f32() * options.height },
+    }) { mut v =>
+        let scratch = std.bytes.Bytes.new()
+        for row in 0..grid.rows {
+            let col: u64 = 0
+            while col < grid.cols {
+                let c = terminal.cell(grid, col, row)
+                let end = run_end(grid, col, row, c)
+                scratch.clear()
+                for i in col..end { terminal.write_cell_utf8(grid, terminal.cell(grid, i, row).a, mut scratch) }
+                let rect = ui.Rect.new(col.to_f32() * options.width, row.to_f32() * options.height,
+                    (end - col).to_f32() * options.width, options.height)
+                paint_run(mut v, rect, options, terminal.unpack_style(c.a, c.b), scratch.to_str() ?? "�")
+                col = end
+            }
+        }
+        if grid.cursor_visible && grid.cursor_col < grid.cols && grid.cursor_row < grid.rows {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(grid.cursor_col.to_f32() * options.width, grid.cursor_row.to_f32() * options.height, 1.0, options.height),
+                fill: color(.Default, options.foreground),
+            })
+        }
+    }
+}
