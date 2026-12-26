@@ -1,0 +1,90 @@
+/// Best-effort, live accounting for one owned Windows Job Object. Never use
+/// a sample for cleanup: tasks can exit or change between kernel queries.
+namespace std
+
+pub struct std.sys.JobProcessSample {
+    pub pid: u32
+    pub parent: Option<u32>
+    pub image: str
+    /// Creation FILETIME, in 100 ns units since 1601 (distinguishes PID reuse).
+    pub created: u64
+    pub duration_s: f64
+    pub cpu_seconds: f64
+    pub resident_bytes: u64
+}
+
+pub struct std.sys.JobSample {
+    /// Total user and kernel time, including exited members.
+    pub cpu_seconds: f64
+    pub logical_cpus: u32
+    pub physical_bytes: u64
+    pub members: Vec<std.sys.JobProcessSample>
+}
+
+@repr(C)
+priv struct WinMemoryStatus { length: u32 = 64, load: u32 = 0, total: u64 = 0, rest: [u64; 6] }
+
+@repr(C)
+priv struct WinBasicProcessInfo { fields: [u64; 6] }
+
+@repr(C)
+priv struct WinWorkingSet { size: u32 = 72, faults: u32 = 0, peak: u64 = 0, bytes: u64 = 0, other: [u64; 6] }
+
+@target(os: "windows")
+priv shareable extern service JobSampleSys {
+    fn id(h: u64) -> u32 = "GetProcessId"
+    fn working_set(h: u64, mut out: WinWorkingSet, size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn memory(mut status: WinMemoryStatus) -> i32 = "GlobalMemoryStatusEx"
+    fn times(h: u64, mut start: u64, mut exit: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    @indirect fn basic(fp: u64, h: u64, kind: u32, mut out: WinBasicProcessInfo, size: u32, mut written: u32) -> i32
+}
+
+priv fn winp_sample_member(h: u64, query: u64) -> Option<std.sys.JobProcessSample> {
+    if !(std.os.target() is .Windows) { return .None }
+    let (start, exit, kernel, user) = (0u64, 0u64, 0u64, 0u64)
+    let counters = WinWorkingSet { other: [0; 6] }
+    provide { std.rt.WinRtSys, JobSampleSys } {
+        let pid = JobSampleSys.id(h)
+        if pid == 0 || JobSampleSys.working_set(h, mut counters, 72) == 0 { return .None }
+        if JobSampleSys.times(h, mut start, mut exit, mut kernel, mut user) == 0 || exit != 0 { return .None }
+        let time = std.rt.WinFileTime { lo: 0, hi: 0 }
+        std.rt.WinRtSys.get_system_time_precise_as_file_time(mut time)
+        let now = (time.hi.to_u64() << 32) | time.lo.to_u64()
+        // Only read the parent identifier from the pinned member. Never
+        // open a parent or follow identifiers outside this job.
+        let info = WinBasicProcessInfo { fields: [0; 6] }
+        let written = 0u32
+        let parent: Option<u32> = if query != 0 && JobSampleSys.basic(query, h, 0, mut info, 48, mut written) >= 0 && written == 48 {
+            .Some(info.fields[5].to_u32())
+        } else { .None }
+        .Some(std.sys.JobProcessSample { pid, parent, image: winp_image(h) ?? "", created: start,
+            duration_s: now.saturating_sub(start).to_f64() / 1e7, cpu_seconds: (kernel.to_f64() + user.to_f64()) / 1e7,
+            resident_bytes: counters.bytes })
+    }
+}
+
+/// Snapshot a grouped Windows child without cloning its job handle. Each
+/// member is verified against this job before reading its counters. Returns
+/// `None` outside Windows, with a virtual process service or on query failure.
+pub fn std.sys.IoChild.job_sample(c: std.sys.IoChild) -> Option<std.sys.JobSample> needs { std.sys.Process } {
+    if !(std.os.target() is .Windows) || !std.sys.allows_native_spawn() || !c.win.child.grouped { return .None }
+    let job = c.win.child.h_job
+    if job == 0 { return .None }
+    let info = WinJobExtLimitInfo { words: [0; 18] }
+    let written = 0u32
+    let memory = WinMemoryStatus { rest: [0; 6] }
+    provide { WinProcSys, JobSampleSys, std.rt.WinKernelSys, std.rt.WinRtSys } {
+        if WinProcSys.query_job(job, 1, mut info, 48, mut written) == 0 || written < 48 { return .None }
+        let logical_cpus = std.rt.WinRtSys.get_active_processor_count(0xffff)
+        if logical_cpus == 0 { return .None }
+        let physical_bytes = if JobSampleSys.memory(mut memory) != 0 { memory.total } else { 0u64 }
+        let lib = std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_module_handle_a("ntdll.dll"))
+        let query = if lib != 0 { std.rt.win_opt_ptr_raw(std.rt.WinKernelSys.get_proc_address(lib, "NtQueryInformationProcess")) } else { 0u64 }
+        let members: Vec<std.sys.JobProcessSample> = []
+        if winp_job_handles(job, 0, 0, false) is .Some(handles) {
+            defer winp_close_members(handles)
+            for h in handles { if winp_sample_member(h, query) is .Some(row) { members.push(move row) } }
+        }
+        .Some(std.sys.JobSample { cpu_seconds: (info.words[0].to_f64() + info.words[1].to_f64()) / 1e7, logical_cpus, physical_bytes, members })
+    }
+}

@@ -29,6 +29,7 @@ priv fn PipeJobEnd.verify(end: PipeJobEnd, poll: PipeJobPoll)
     let ok = std.sys.Exit.Code { code: 0 }
     let (gc_h, h_job_after): (u64, u64) = (0, 0)
     let (held, repeats_ok) = (false, false)
+    let measured = false
     let leader_exit: Option<std.sys.Exit> = .None
     let pre: Result<(), std.sys.IoError> = try {
         let buf = std.bytes.Bytes.new()
@@ -45,6 +46,13 @@ priv fn PipeJobEnd.verify(end: PipeJobEnd, poll: PipeJobPoll)
         }
         held = pid != 0 && (c.try_wait()? is .None)
         if held {
+            if c.job_sample() is .Some(snapshot) {
+                assert snapshot.logical_cpus > 0 && snapshot.physical_bytes > 0
+                for row in snapshot.members {
+                    assert row.pid != std.os.current_pid()
+                    if row.pid == pid && row.created != 0 && row.parent == .Some(c.pid()) { measured = true }
+                }
+            }
             let unrelated = c.pin_member(std.os.current_pid())
             let extra = !c.job_alone(unrelated, false)
             if move unrelated is .Some(other) { std.sys.JobMember.close(move other); assert false }
@@ -98,6 +106,7 @@ priv fn PipeJobEnd.verify(end: PipeJobEnd, poll: PipeJobPoll)
     PipeJobEnd.stop_handle(gc_h)
     assert leader_exit == .Some(ok)
     assert alive_after_poll
+    assert measured
     assert after.child.h_process == 0
     assert h_job_after != 0
     assert after.child.h_job == h_job_after
@@ -183,6 +192,7 @@ test "IoChild.abort_with_usage retains job accounting after leader exit" {
             let state = try child.try_wait()
             if !(state is .Ok(.None)) { break state }
         }
+        if !windows { assert child.job_sample() is .None }
         let usage = std.sys.IoChild.abort_with_usage(move child)
         assert exit is .Ok(.Some(.Code { code: 0 }))
         if windows {
