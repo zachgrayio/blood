@@ -3358,3 +3358,36 @@ test "Runtime.route_event settles DeviceAttrs, keeps VS Code Kitty suppression, 
     let _ = rt_hl.route_event(.DeviceAttrs)
     assert rt_hl.caps.osc8 && rt_hl.caps.reply_settled && rt_hl.dirty && rt_hl.enc.osc8
 }
+
+/// Both callbacks must be able to borrow the same non-discardable application
+/// resource without duplicating the handle or capturing it in two closures.
+priv linear struct LinearApp {
+    priv log: std.sync.Channel<u8>
+}
+
+test "tui borrows linear state across message and terminal callbacks" {
+    let rx = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move rx)
+    let app = LinearApp { log: std.sync.Channel.new<u8>(2) }
+    defer {
+        let LinearApp { log } = move app
+        std.sync.Channel.release(move log)
+    }
+    let rt = Runtime.new<u8>(12, 2, .Dark, test_caps(.Truecolor, .Octant, false), RunConfig {})
+    let _ = rx.try_send(42u8)
+    let (quit, dirty, _) = drain_rx_batch(rx, mut app, |mut s, move n| {
+        let _ = s.log.try_send(n)
+        Action.Redraw
+    }, 4)
+    assert !quit && dirty
+    let keys: Vec<terminal.Event> = [.Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS }]
+    let stopped = dispatch_events(mut rt, mut app, keys.view_of(), 0,
+        |mut _s, mut v| { v.text("app") }, |mut _s, move _m| Action.None,
+        |mut s, ev, _rx| {
+            if ev is .Key { code, .. } { let _ = s.log.try_send(code.to_u8()) }
+            Action.Quit
+        })
+    assert stopped
+    assert app.log.try_recv().ok() == .Some(42u8)
+    assert app.log.try_recv().ok() == .Some(120u8)
+}
