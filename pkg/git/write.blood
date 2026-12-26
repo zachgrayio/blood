@@ -1,0 +1,100 @@
+/// Loose object publication for a caller-owned object directory. No ref, index,
+/// working tree or alternate is ever modified. Writers must exclude concurrent
+/// directory replacement. Existing files must decode to the exact same object.
+namespace git.object
+
+priv fn Store.publish(store: Store, kind: git.ObjectKind, data: [u8]) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if data.len > store.max_object_bytes { fail git.Error.ObjectTooLarge { size: data.len } }
+    let id = git.Oid.hash_object(store.format, kind, data)
+    let path = loose_path(store.objects_dir, id)
+    let parent = std.path.parent(path) ?? fail std.sys.io(.Invalid, path)
+    if std.sys.Fs.lstat(store.objects_dir)?.kind != .Dir { fail std.sys.io(.NotDir, store.objects_dir) }
+    std.sys.Fs.make_dir_all(parent)?
+    if std.sys.Fs.lstat(parent)?.kind != .Dir { fail std.sys.io(.NotDir, parent) }
+    let existing: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow(path, MAX_LOOSE_COMPRESSED)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        _ => ?
+    }
+    if existing is .Some(bytes) {
+        let old = parse_loose(bytes.view_of(), store.max_object_bytes)?
+        if old.kind != kind || !std.bytes.eq(old.data.view_of(), data) { fail git.Error.ChecksumMismatch }
+        return id
+    }
+    let raw = git.internal.object_header(kind, data.len)
+    raw.push_bytes(data)
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+    if compressed.len() > MAX_LOOSE_COMPRESSED { fail git.Error.ObjectTooLarge { size: compressed.len() } }
+    std.sys.Fs.write_atomic(path, compressed.view_of())?
+    id
+}
+
+/// Stores bytes verbatim, without checkout filters or line ending conversion.
+pub fn Store.write_blob(store: Store, data: [u8]) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    store.publish(.Blob, data)?
+}
+
+priv fn check_id(format: git.ObjectFormat, id: git.Oid) fails { git.Error } {
+    if id.format() != format || id.is_zero() { fail git.Error.InvalidOid }
+}
+
+/// Entries are immediate children, in any order. As with git mktree --missing,
+/// the caller owns reachability. In particular submodules need not be present.
+pub fn Store.write_tree(store: Store, move entries: Vec<TreeEntry>) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    // A file and a directory of the same name need not sort adjacent.
+    let names: std.Set<str> = std.Set.new()
+    let raw = std.bytes.Bytes.new()
+    entries.sort_by(|a: TreeEntry, b: TreeEntry| -> std.Ordering {
+        git.internal.cmp_tree_names(a.name, a.is_dir(), b.name, b.is_dir())
+    })
+    for e in entries {
+        check_id(store.format, e.oid)?
+        if e.name.is_empty() || e.name == "." || e.name == ".." || e.name.eq_ignore_ascii_case(".git") ||
+            e.name.contains("/") || e.name.contains("\0") || !names.insert(e.name.clone()) {
+            fail git.Error.BadObject { at: raw.len() }
+        }
+        let mode = match e.mode {
+            0x4000 => "40000"
+            0x81A4 | 0x81ED | 0xA000 | 0xE000 => git.diff.format_octal_mode(e.mode)
+            _ => fail git.Error.BadObject { at: raw.len() }
+        }
+        raw.push_str(mode)
+        raw.push_byte(' ')
+        raw.push_str(e.name)
+        raw.push_byte(0)
+        for i in 0..e.oid.raw_len() { raw.push_byte(e.oid.byte(i)) }
+        if raw.len() > store.max_object_bytes { fail git.Error.ObjectTooLarge { size: raw.len() } }
+    }
+    store.publish(.Tree, raw.view_of())?
+}
+
+priv fn Signature.line(s: Signature) -> str fails { git.Error } {
+    for part in [s.name.clone(), s.email.clone()] {
+        if part.is_empty() || part.contains("\n") || part.contains("\r") || part.contains("\0") || part.contains("<") || part.contains(">") {
+            fail git.Error.BadObject { at: 0 }
+        }
+    }
+    let offset = s.tz_offset_min
+    if offset < -1439 || offset > 1439 || s.timestamp < 0 { fail git.Error.BadObject { at: 0 } }
+    let sign = if offset < 0 { "-" } else { "+" }
+    let minutes = if offset < 0 { -offset } else { offset }
+    let h = minutes / 60
+    let m = minutes % 60
+    "${s.name} <${s.email}> ${s.timestamp} $sign${h / 10}${h % 10}${m / 10}${m % 10}"
+}
+
+/// Writes an unsigned commit. The message is exact, including any final newline.
+pub fn Store.write_commit(store: Store, tree: git.Oid, parents: Vec<git.Oid>, author: Signature, committer: Signature, message: str) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    check_id(store.format, tree)?
+    if message.contains("\0") { fail git.Error.BadObject { at: 0 } }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("tree ${tree.to_hex()}\n")
+    for id in parents {
+        check_id(store.format, id)?
+        raw.push_str("parent ${id.to_hex()}\n")
+    }
+    raw.push_str("author ${author.line()?}\ncommitter ${committer.line()?}\n\n")
+    raw.push_str(message)
+    store.publish(.Commit, raw.view_of())?
+}

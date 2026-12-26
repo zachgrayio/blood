@@ -1,0 +1,73 @@
+namespace git
+
+priv fn entry(name: str, oid: Oid, mode: u32) -> git.object.TreeEntry {
+    git.object.TreeEntry { name: name.clone(), oid, mode }
+}
+
+priv fn writer() -> git.object.Signature {
+    git.object.Signature { name: "Blood Test", email: "test@blood.dev", timestamp: 1700000000, tz_offset_min: -210 }
+}
+
+test "Git validates native object chains and agrees on both commit IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for fmt in ["sha1", "sha256"] {
+            let dir = std.path.join(tmp.path(), fmt)
+            std.sys.Fs.make_dir_all(dir)?
+            let _ = git_ok(dir, ["init", "-q", "--object-format=$fmt"])?
+            let store = git.object.Store.open(open(dir)?)?
+            let blob = store.write_blob(b"test\n")?
+            let inner = store.write_tree([entry("file", blob, 0x81ED)])?
+            let root = store.write_tree([entry("a", inner, 0x4000), entry("a.txt", blob, 0x81A4)])?
+            let who = writer()
+            let first = store.write_commit(root, [], who, who, "snapshot\n")?
+            let second = store.write_commit(root, [first], who, who, "unchanged\n")?
+            let _ = git_ok(dir, ["fsck", "--strict", second.to_hex()])?
+            assert git_ok(dir, ["show", "${second.to_hex()}:a/file"])?.stdout == "test\n"
+            assert git_ok(dir, ["ls-tree", "--name-only", root.to_hex()])?.stdout == "a.txt\na\n"
+            let date = "@1700000000 -0330"
+            assert trim_nl(git_ok_dated(dir, ["commit-tree", root.to_hex(), "-m", "snapshot"], date)?.stdout) == first.to_hex()
+            assert trim_nl(git_ok_dated(dir, ["commit-tree", root.to_hex(), "-p", first.to_hex(), "-m", "unchanged"], date)?.stdout) == second.to_hex()
+            assert store.read_commit(second)?.committer == who
+            assert git.refs.resolve_head(open(dir)?)? is .None
+            assert !std.sys.Fs.exists(open(dir)?.index_path())?
+        }
+    }
+}
+
+test "loose publication preserves binary bytes and refuses damaged existing objects" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/objects")?
+        let store = git.object.Store.open_dir("/objects", .Sha1)?
+        let binary: [u8; 3] = [0, 1, 255]
+        let id = store.write_blob(binary)?
+        assert store.write_blob(binary)? == id
+        assert std.bytes.eq(store.read_blob(id)?.view_of(), binary)
+        let hex = id.to_hex()
+        let path = "/objects/${hex[0..2]}/${hex[2..hex.len()]}"
+        std.sys.write_text(path, "broken")?
+        assert try { let _ = store.write_blob(binary)?; false } catch { Error.DecompressFailed => true, _ => ? }
+        assert std.sys.Fs.stat(path)?.len == 6
+        store.max_object_bytes = 2
+        assert try { let _ = store.write_blob(binary)?; false } catch { Error.ObjectTooLarge { .. } => true, _ => ? }
+    }
+}
+
+test "tree and commit validation rejects ambiguous names, modes and identities" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/objects")?
+        let store = git.object.Store.open_dir("/objects", .Sha1)?
+        let id = store.write_blob(b"a")?
+        for name in [".", "..", "", "a/b", "a\0b", ".Git"] {
+            assert try { let _ = store.write_tree([entry(name, id, 0x81A4)])?; false } catch { Error.BadObject { .. } => true, _ => ? }
+        }
+        assert try { let _ = store.write_tree([entry("a", id, 0x4000), entry("a.txt", id, 0x81A4), entry("a", id, 0x81ED)])?; false } catch { Error.BadObject { .. } => true, _ => ? }
+        assert try { let _ = store.write_tree([entry("a", id, 0x81FF)])?; false } catch { Error.BadObject { .. } => true, _ => ? }
+        assert try { let _ = store.write_tree([entry("a", Oid.zero(.Sha1), 0x81A4)])?; false } catch { Error.InvalidOid => true, _ => ? }
+        assert try { let _ = store.write_tree([entry("a", Oid.hash_object(.Sha256, .Blob, b""), 0x81A4)])?; false } catch { Error.InvalidOid => true, _ => ? }
+        let who = writer()
+        who.name = "Bad\nparent"
+        assert try { let _ = store.write_commit(id, [], who, who, "bad")?; false } catch { Error.BadObject { .. } => true, _ => ? }
+    }
+}
