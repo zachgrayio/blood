@@ -246,6 +246,10 @@ priv shareable extern service WinProcSys {
     fn set_information_job_object_ext(h_job: u64, info_class: u32, mut info: WinJobExtLimitInfo, info_len: u32) -> i32 = "SetInformationJobObject";
     fn assign_process_to_job_object(h_job: u64, h_process: u64) -> i32 = "AssignProcessToJobObject";
     fn terminate_job_object(h_job: u64, exit_code: u32) -> i32 = "TerminateJobObject";
+    fn image_path(process: u64, flags: u32, path: Option<std.rt.WinPtr>, mut length: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn system_directory(path: Option<std.rt.WinPtr>, capacity: u32) -> u32 = "GetSystemDirectoryW";
+    fn member(process: u64, job: u64, mut member: i32) -> i32 = "IsProcessInJob";
+    fn list_job(job: u64, class_id: u32, ids: Option<std.rt.WinPtr>, bytes: u32, mut written: u32) -> i32 = "QueryInformationJobObject";
     fn query_job(h_job: u64, info_class: u32, mut info: WinJobExtLimitInfo, info_len: u32, mut written: u32) -> i32 = "QueryInformationJobObject";
 
     fn create_named_pipe_w(
@@ -642,10 +646,18 @@ pub fn std.sys.IoChild.abort_with_usage(move child: std.sys.IoChild) -> Option<s
     defer std.sys.IoChild.abort(move child)
     if !(std.os.target() is .Windows) || !child.win.child.grouped { return .None }
     let job = child.win.child.h_job
-    if job == 0 || winp_terminate_job(job, WINP_KILL_EXIT_CODE) == 0 { return .None }
+    if job == 0 { return .None }
+    // ActiveProcesses can drop to zero before the kernel signals the last
+    // process object. Pin the current members before initiating termination.
+    let handles = winp_job_handles(job, 0, 0, false) ?? return .None
+    defer winp_close_members(handles)
+    if winp_terminate_job(job, WINP_KILL_EXIT_CODE) == 0 { return .None }
     // TerminateJobObject initiates termination. Waiting on the leader alone
     // misses descendants. The active count remains queryable after leader exit.
     let budget = winp_stuck_reap_budget()
+    for h in handles {
+        if winp_wait_single(h, winp_budget_wait_ms(budget) ?? 0) != WINP_WAIT_OBJECT_0 { return .None }
+    }
     let info = WinJobExtLimitInfo { words: [0u64; 18] }
     let written = 0u32
     provide { WinProcSys, std.os.Libc } {

@@ -5,7 +5,7 @@ namespace std
 priv enum PipeJobPoll { TryWait, WaitWithin }
 
 @derive(Copy)
-priv enum PipeJobEnd { Detach, Abort, Wait, Close }
+priv enum PipeJobEnd { Detach, Abort, Wait, Close, Account }
 
 priv fn PipeJobEnd.stop_handle(h: u64) {
     let _ = winp_terminate_process(h, 1)
@@ -40,6 +40,15 @@ $s.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($s)
         // Confirm the leader still holds `$p` after OpenProcess so a recycled PID is never killed.
         held = gc_h != 0 && (c.try_wait()? is .None)
         if held {
+            let unrelated = c.pin_member(std.os.current_pid())
+            let extra = !c.job_alone(unrelated, false)
+            if move unrelated is .Some(other) { std.sys.JobMember.close(move other); assert false }
+            let pinned = c.pin_member(pid)
+            assert pinned is .Some(_)
+            let alone = c.job_alone(pinned, false)
+            if move pinned is .Some(pin) { std.sys.JobMember.close(move pin) }
+            assert alone
+            assert extra
             c.close_stdin()
             leader_exit = match poll {
                 .WaitWithin => c.wait_within(10_000_000_000)?,
@@ -69,11 +78,15 @@ $s.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($s)
     match end {
         .Detach => { detached_pid = io_test_detach_ok(move c)? },
         .Abort => c.abort(),
+        .Account => {
+            let totals = std.sys.IoChild.abort_with_usage(move c)
+            assert totals is .Some(usage) && usage.peak_commit_bytes > 0
+        },
         .Wait => { end_exit = c.wait()? },
         .Close => { end_exit = c.close()?.status },
     }
     // Observe and stop `gc_h` before asserting so a trap cannot leave a grandchild running.
-    let after_wait = winp_wait_single(gc_h, if end is .Detach { 200 } else { 5000 })
+    let after_wait = winp_wait_single(gc_h, if end is .Detach { 200 } else if end is .Account { 0 } else { 5000 })
     let gc_code: u32 = 0
     let gc_exit_ok = after_wait == WINP_WAIT_OBJECT_0
         && winp_get_exit_code_process(gc_h, mut gc_code) != 0
@@ -90,11 +103,11 @@ $s.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($s)
         assert detached_pid == 0
         assert after_wait == WINP_WAIT_TIMEOUT
     } else {
-        if !(end is .Abort) { assert end_exit == ok }
+        if !(end is .Abort | .Account) { assert end_exit == ok }
         assert after_wait == WINP_WAIT_OBJECT_0
         assert gc_exit_ok
         // Wait/Close do not call TerminateJobObject; exit 0 (not 1) proves KILL_ON_JOB_CLOSE.
-        assert gc_code == if end is .Abort { WINP_KILL_EXIT_CODE } else { 0 }
+        assert gc_code == if end is .Abort | .Account { WINP_KILL_EXIT_CODE } else { 0 }
     }
 }
 
@@ -103,6 +116,7 @@ test "Windows IoChild try_wait and wait_within keep surviving grandchildren aliv
     provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess } {
         PipeJobEnd.verify(.Detach, .TryWait)?
         PipeJobEnd.verify(.Abort, .WaitWithin)?
+        PipeJobEnd.verify(.Account, .TryWait)?
         PipeJobEnd.verify(.Wait, .TryWait)?
         PipeJobEnd.verify(.Close, .WaitWithin)?
     }
@@ -131,7 +145,7 @@ test "Windows win_pipe terminal paths close retained job handles without leaking
             assert win_pipe_try_wait(mut wp) == .Some(ok)
             assert wp.child.h_job == job
             match end {
-                .Abort => win_pipe_abort(mut wp),
+                .Abort | .Account => win_pipe_abort(mut wp),
                 .Wait => assert win_pipe_wait(mut wp, "t", mut out, mut err)? == ok,
                 .Close => assert win_pipe_close(mut wp, "t", mut out, mut err)?.status == ok,
                 .Detach => {
@@ -152,8 +166,8 @@ test "Windows win_pipe terminal paths close retained job handles without leaking
 test "IoChild.abort_with_usage retains job accounting after leader exit" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv } {
         let windows = std.os.target() is .Windows
-        let cmd = std.sys.command(if windows { std.sys.Env.var("ComSpec") ?? "cmd.exe" } else { "/bin/true" })
-        if windows { cmd.args = ["/d", "/c", "exit 0"] }
+        let cmd = std.sys.command(if windows { "${win_sysroot()}\\System32\\cmd.exe" } else { "/bin/sh" })
+        cmd.args = if windows { ["/d", "/c", "exit 0"] } else { ["-c", "exit 0"] }
         let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
         let child = std.sys.spawn_io(cmd, opts)?
         let exit = loop {

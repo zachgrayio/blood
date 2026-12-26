@@ -1,0 +1,123 @@
+/// Private Job Object membership. A PID from a list is never authority to
+/// signal a process: pin the object and verify it against the open job first.
+namespace std
+
+priv fn winp_job_handles(job: u64, leader: u32, keep: u32, terminate: bool) -> Option<Vec<u64>> {
+    let capacity = 16u64
+    while capacity <= 65536 {
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST: assigned/listed DWORDs, then
+        // ULONG_PTR process ids. The job can grow during the query.
+        let bytes = 8 + capacity * 8
+        let ptr = winp_alloc_zeroed(bytes) ?? return .None
+        defer std.rt.cell_free(ptr)
+        let written = 0u32
+        let ok = provide { WinProcSys } {
+            WinProcSys.list_job(job, 3, std.rt.win_opt_ptr(ptr), bytes.to_u32(), mut written)
+        }
+        if ok == 0 {
+            if winp_get_last_error() != 234 { return .None } // ERROR_MORE_DATA
+            capacity *= 2
+            continue
+        }
+        let assigned = winp_load_u32_le(ptr, 0)
+        let listed = winp_load_u32_le(ptr, 4)
+        if listed < assigned { capacity *= 2; continue }
+        if listed.to_u64() > capacity { return .None }
+        let handles: Vec<u64> = []
+        let saw_leader = leader == 0
+        let saw_keep = keep == 0
+        let complete = true
+        for i in 0..listed.to_u64() {
+            let pid = winp_rt_load_u64(ptr, 8 + i * 8).to_u32()
+            if pid == leader { saw_leader = true; continue }
+            if pid == keep { saw_keep = true; continue }
+            if winp_job_member(job, pid, terminate) is .Some(h) { handles.push(h) }
+            else { complete = false }
+        }
+        // Whole-job shutdown also checks the final active count. An
+        // incomplete live census, however, never proves the leader is alone.
+        if leader != 0 && (!complete || !saw_leader || !saw_keep) {
+            winp_close_members(handles)
+            return .None
+        }
+        return .Some(handles)
+    }
+    .None
+}
+
+priv fn winp_close_members(handles: Vec<u64>) {
+    for h in handles { winp_close_handle(h) }
+}
+
+priv fn winp_job_member(job: u64, pid: u32, terminate: bool) -> Option<u64> {
+    let rights = WINP_SYNCHRONIZE | 0x1000u32 | (if terminate { WINP_PROCESS_TERMINATE } else { 0u32 })
+    let h = winp_open_process(rights, pid)
+    if h == 0 { return .None }
+    let member = 0i32
+    let verified = provide { WinProcSys } { WinProcSys.member(h, job, mut member) }
+    if verified == 0 || member == 0 { winp_close_handle(h); return .None }
+    .Some(h)
+}
+
+/// A pinned, verified process in an owned Windows Job Object.
+pub linear struct std.sys.JobMember {
+    priv handle: u64
+    priv pid: u32
+}
+
+/// Pin a child of a launcher by ID. Unsupported outside grouped Windows jobs.
+pub fn std.sys.IoChild.pin_member(c: std.sys.IoChild, pid: u32) -> Option<std.sys.JobMember> needs { std.sys.Process } {
+    if !(std.os.target() is .Windows) || !std.sys.allows_native_spawn() || !c.win.child.grouped || c.win.child.h_job == 0 || pid == 0 { return .None }
+    let handle = winp_job_member(c.win.child.h_job, pid, false) ?? return .None
+    .Some(std.sys.JobMember { handle, pid })
+}
+
+/// Release the pin without signalling the process.
+pub fn std.sys.JobMember.close(move pin: std.sys.JobMember) {
+    let std.sys.JobMember { handle, .. } = move pin
+    winp_close_handle(handle)
+}
+
+// A basename comparison would incorrectly exempt an arbitrary conhost.exe.
+priv fn winp_image(handle: u64) -> Option<str> {
+    let buf = Vec.filled<u16>(1024, 0)
+    let length = 1024u32
+    let path = std.rt.win_opt_ptr(winp_slice_u16_ptr(std.buf.slice_mut<u16>(mut buf.items, 0, 1024)))
+    provide { WinProcSys } {
+        if handle == 0 { length = WinProcSys.system_directory(path, length) }
+        else if WinProcSys.image_path(handle, 0, path, mut length) == 0 { return .None }
+    }
+    if length == 0 || length >= 1024 { return .None }
+    buf.truncate(length.to_u64())
+    .Some(std.sys.utf16_to_utf8(buf) ?? return .None)
+}
+
+/// Check for surviving helpers of a grouped Windows child. Exempt only its
+/// leader, a pinned secondary process and the system console host. Request
+/// termination on the same verified handles if asked. Returns false on any
+/// uncertainty or if another census is needed after requesting termination.
+pub fn std.sys.IoChild.job_alone(c: std.sys.IoChild, keep: Option<std.sys.JobMember>, terminate: bool) -> bool needs { std.sys.Process } {
+    if !(std.os.target() is .Windows) || !std.sys.allows_native_spawn() || !c.win.child.grouped || c.pid() == 0 { return false }
+    let job = c.win.child.h_job
+    if job == 0 { return false }
+    let exempt = if keep is .Some(pin) {
+        let member = 0i32
+        let ok = provide { WinProcSys } { WinProcSys.member(pin.handle, job, mut member) }
+        if ok == 0 || member == 0 || winp_wait_single(pin.handle, 0) != WINP_WAIT_TIMEOUT { return false }
+        pin.pid
+    } else { 0u32 }
+    let handles = winp_job_handles(job, c.pid(), exempt, terminate) ?? return false
+    defer winp_close_members(handles)
+    if handles.is_empty() { return true }
+    let system = winp_image(0) ?? return false
+    let console = "$system\\conhost.exe"
+    let alone = true
+    for h in handles {
+        let image = winp_image(h) ?? return false
+        if !std.text.eq_ignore_ascii_case(console, image) {
+            alone = false
+            if terminate { let _ = winp_terminate_process(h, WINP_KILL_EXIT_CODE) }
+        }
+    }
+    alone
+}
