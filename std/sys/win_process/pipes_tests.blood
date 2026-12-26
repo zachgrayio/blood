@@ -13,18 +13,18 @@ priv fn PipeJobEnd.stop_handle(h: u64) {
     winp_close_handle(h)
 }
 
-/// Starts a 30s `waitfor.exe` grandchild (exits 1 on timeout, 0 on `KILL_ON_JOB_CLOSE`), holds `$p`
-/// until stdin EOF to prevent PID reuse before `OpenProcess`, polls, and consumes via `end`.
+@target(os: "windows")
+priv extern service PipeJobTest {
+    fn process_id(handle: u64) -> u32 = "GetProcessId"
+}
+
+/// No PowerShell startup or redirected script input. START returns after
+/// CreateProcess; hold cmd.exe on stdin while pinning the actual grandchild
+/// through the private Job Object. Redirect its streams away from our pipes.
 priv fn PipeJobEnd.verify(end: PipeJobEnd, poll: PipeJobPoll)
     needs { std.os.Libc, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let script = r#"$e = Join-Path ([Environment]::SystemDirectory) 'waitfor.exe'
-$a = '/t 30 BloodPipeJob' + [guid]::NewGuid().ToString('N')
-$s = New-Object Diagnostics.ProcessStartInfo $e, $a; $s.UseShellExecute = $false
-$s.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($s)
-[Console]::Out.WriteLine($p.Id); [Console]::Out.Flush(); [void][Console]::In.Read()
-[GC]::KeepAlive($p)"#
-    let cmd = std.sys.command("${win_sysroot()}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
-    for a in ["-NoProfile", "-NonInteractive", "-Command", script] { std.sys.arg(mut cmd, a) }
+    let script = r#"start "" /b "%SystemRoot%\System32\waitfor.exe" /t 30 BloodPipeJob%RANDOM%%RANDOM% <nul >nul 2>&1 & echo ready& set /p hold= & exit /b 0"#
+    let cmd = std.sys.shell_command(script)
     let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let ok = std.sys.Exit.Code { code: 0 }
     let (gc_h, h_job_after): (u64, u64) = (0, 0)
@@ -32,13 +32,18 @@ $s.CreateNoWindow = $true; $p = [Diagnostics.Process]::Start($s)
     let leader_exit: Option<std.sys.Exit> = .None
     let pre: Result<(), std.sys.IoError> = try {
         let buf = std.bytes.Bytes.new()
-        io_test_read_line(mut c, false, mut buf, 10_000_000_000)?
-        let pid = (std.num.parse_u64((buf.to_str() ?? "").trim()) ?? 0).to_u32()
-        // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION for GetExitCodeProcess.
-        let access = WINP_SYNCHRONIZE | WINP_PROCESS_TERMINATE | 0x1000
-        if pid > 0 { gc_h = winp_open_process(access, pid) }
-        // Confirm the leader still holds `$p` after OpenProcess so a recycled PID is never killed.
-        held = gc_h != 0 && (c.try_wait()? is .None)
+        while !io_test_has_nl(buf) && c.read_stdout_some(mut buf)? != 0 {}
+        if (buf.to_str() ?? "").trim() != "ready" { fail std.sys.io(.Invalid, "job ready") }
+        let members = winp_job_handles(c.win.child.h_job, c.pid(), 0, true) ?? fail std.sys.io(.Invalid, "job members")
+        let pid = 0u32
+        let system = winp_image(0) ?? ""
+        for h in members {
+            if gc_h == 0 && std.text.eq_ignore_ascii_case(winp_image(h) ?? "", "$system\\waitfor.exe") {
+                gc_h = h
+                pid = provide { PipeJobTest } { PipeJobTest.process_id(h) }
+            } else { winp_close_handle(h) }
+        }
+        held = pid != 0 && (c.try_wait()? is .None)
         if held {
             let unrelated = c.pin_member(std.os.current_pid())
             let extra = !c.job_alone(unrelated, false)
