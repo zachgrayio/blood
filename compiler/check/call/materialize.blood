@@ -440,95 +440,12 @@ priv fn call_elem_may_be_u8(env: Env, mut s: State, elem: blood.TyId, at: blood.
     may
 }
 
-/// Lower `std.slice.to_vec(xs)` on a `Copy + Storable + Discard` element to `buf_new` +
-/// `buf_grow_u8(0, xs.len())` + `buf_copy_bytes(0, xs, 0, xs.len())` (plus `buf_truncate(xs.len())`
-/// whenever the element may lower to `BirScalar.U8`, since `BufGrowU8` exposes capacity as length
-/// on `u8`) wrapped in `Vec`.
-///
-/// Empty slices stay zero-allocation (`buf_grow_u8` and `buf_copy_bytes` short-circuit on `0`).
-/// Owning (`str`, `Vec`), non-`Copy` affine, borrow-bearing, and unresolved generic
-/// `<T: std.Clone>` elements return `.None` so the ordinary `Op.Call` into `std.slice.to_vec`
-/// runs element `.clone()`.
-priv fn call_try_slice_to_vec(env: Env, mut s: State, origin: std.meta.Expr, params: Vec<blood.SigParam>, checked: Vec<CArg>, out: blood.TyId, at: blood.Site) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
-    if !(params[0].binder is blood.Binder.View) || !(checked[0].access is blood.Binder.View) { return .None }
-    let xs_raw = node_ty(mut s, checked[0].value)?
-    if ty_open(mut s, xs_raw) || ty_open(mut s, out) { return .None }
-    let xs_ty = elab_head(mut s, xs_raw)
-    if blood.Ordinal.index(xs_ty) >= s.b.g.types.nodes.len() { return .None }
-    let blood.TyNode.Slice { elem: slice_elem } = s.b.g.types.nodes[blood.Ordinal.index(xs_ty)] else { return .None }
-    let .Some(elem) = std_vec(env, s, out, at)? else { return .None }
-    if !ty_same(env, s.b.g.types, slice_elem, elem, blood.ViewRule.Exact, at)?
-        || !call_type_ok(env, mut s, elem, CallTypeRule.Bits, at)?
-        || !call_discardable(env, mut s, elem, at)?
-        || !call_type_ok(env, mut s, elem, CallTypeRule.NoReferences, at)?
-    {
-        return .None
-    }
-    let may_be_u8 = call_elem_may_be_u8(env, mut s, elem, at)?
-    v_settle_args(env, mut s, checked)?
-    let .Some(xs_t) = v_value(env, mut s, checked[0].value)? else {
-        s.b.at = .None
-        return .Some(v_dead(mut s, out, origin))
-    }
-    let word_ty = index_ty(mut s, at)?
-    let buf_ty = ty(mut s, blood.TyNode.Buf { elem }, at)?
-    let unit_ty = ty(mut s, blood.TyNode.Unit, at)?
-    let xs_local = new_view_local(mut s, xs_ty)
-    let xs_init = v_temp(mut s, xs_t, xs_ty, origin)
-    if !v_bind(env, mut s, xs_local, xs_init)? {
-        return .Some(v_dead(mut s, out, origin))
-    }
-    let xs_len_arg = v_local_read(mut s, xs_local, [], xs_ty, origin)
-    let len_v = v_intrinsic_vals(env, mut s, "slice_len", [xs_len_arg], [], word_ty, origin)?
-    let .Some(len_t) = v_value(env, mut s, len_v)? else {
-        s.b.at = .None
-        return .Some(v_dead(mut s, out, origin))
-    }
-    let local_u32 = new_view_local(mut s, buf_ty)
-    let empty_v = v_intrinsic_vals(env, mut s, "buf_new", [], [elem], buf_ty, origin)?
-    if !v_bind(env, mut s, local_u32, empty_v)? { return .Some(v_dead(mut s, out, origin)) }
-    let zero_t = s.b.pure(word_ty, blood.cfg.Scalar.Lit { bits: 0 }, [])?
-    let b_grow_mut = v_new(mut s, VShape.Place { local: local_u32, path: [] }, buf_ty, origin)
-    let grow_zero = v_temp(mut s, zero_t, word_ty, origin)
-    let grow_len = v_temp(mut s, len_t, word_ty, origin)
-    let _ = v_intrinsic(env, mut s, "buf_grow_u8", [
-        v_carg(s, b_grow_mut, blood.Binder.Mut),
-        v_carg(s, grow_zero, blood.Binder.View),
-        v_carg(s, grow_len, blood.Binder.View),
-    ], [elem], unit_ty, origin)?
-    let b_copy_mut = v_new(mut s, VShape.Place { local: local_u32, path: [] }, buf_ty, origin)
-    let copy_at = v_temp(mut s, zero_t, word_ty, origin)
-    let xs_copy_arg = v_local_read(mut s, xs_local, [], xs_ty, origin)
-    let copy_from = v_temp(mut s, zero_t, word_ty, origin)
-    let copy_len = v_temp(mut s, len_t, word_ty, origin)
-    let _ = v_intrinsic(env, mut s, "buf_copy_bytes", [
-        v_carg(s, b_copy_mut, blood.Binder.Mut),
-        v_carg(s, copy_at, blood.Binder.View),
-        v_carg(s, xs_copy_arg, blood.Binder.View),
-        v_carg(s, copy_from, blood.Binder.View),
-        v_carg(s, copy_len, blood.Binder.View),
-    ], [elem], unit_ty, origin)?
-    if may_be_u8 {
-        let b_trunc_mut = v_new(mut s, VShape.Place { local: local_u32, path: [] }, buf_ty, origin)
-        let trunc_len = v_temp(mut s, len_t, word_ty, origin)
-        let _ = v_intrinsic(env, mut s, "buf_truncate", [
-            v_carg(s, b_trunc_mut, blood.Binder.Mut),
-            v_carg(s, trunc_len, blood.Binder.View),
-        ], [elem], unit_ty, origin)?
-    }
-    let b_mv_p = v_new(mut s, VShape.Place { local: local_u32, path: [] }, buf_ty, origin)
-    let b_mv = v_new(mut s, VShape.Use { place: b_mv_p, access: blood.Binder.Move, copy: false }, buf_ty, origin)
-    .Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [b_mv], [0u32], out, origin)?)
-}
-
 /// Lower `Vec.len` / `Arena.len` to `buf_len` on field 0, `Vec.view_of` on a pure place to
 /// `buf_slice(v.items, 0, buf_len(v.items))`, `Vec.slice_mut` on a mutable addressable place to
 /// `buf_slice_mut(mut v.items, from, to)`, `Vec.filled` to `Vec { items: buf_filled(...) }`,
 /// concretely non-`u8` `Vec.with_capacity` to `buf_new` + `buf_grow_u8` wrapped in `Vec`, `Vec.push` on a
 /// mutable addressable place to `buf_push(mut v.items, move x)`, `Vec.swap` on a mutable
-/// addressable place to `buf_swap(mut v.items, i, j)`, and `std.slice.to_vec` on `Copy + Storable`
-/// elements to bulk `buf_new` + `buf_grow_u8` + `buf_copy_bytes` (+ `buf_truncate` when the element
-/// may lower to `u8`) wrapped in `Vec`
+/// addressable place to `buf_swap(mut v.items, i, j)`
 /// after generic bounds and `SealPatch`s have been recorded, so contracts/refined rules, the BIR
 /// bounds prover, and LLVM's pre-inliner `SROAPass`/`IPSCCPPass` see the buffer ops directly
 /// without losing dependency or dead-code edges.
@@ -697,9 +614,6 @@ priv fn call_try_container_intrinsic(env: Env, mut s: State, origin: std.meta.Ex
             return Option.Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [b_mv], [0u32], out, origin)?)
         }
         return Option.None
-    }
-    if checked.len() == 1 && params.len() == 1 && call_sig_is(env, t.path, "std.slice.to_vec") {
-        return call_try_slice_to_vec(env, mut s, origin, params, checked, out, at)?
     }
     Option.None
 }

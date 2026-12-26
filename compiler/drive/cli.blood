@@ -126,7 +126,7 @@ priv fn exec_self_opening(mut disk: blood.drive_core.Disk, inv: CliInvocation, i
         Command.New { path, name, kind } => exec_new(path, name, kind, inv.format)
         Command.Run { target_entry, dev, symbols, target, args } => exec_run(mut disk, inv, identity, target_entry, dev, symbols, target, args, mut tel)
         .Rewrite { target, apply, dirty, in_dirs } => exec_rewrite(
-            mut disk, inv.format, target.clone(), apply, dirty, in_dirs.clone(),
+            mut disk, inv, target.clone(), apply, dirty, in_dirs.clone(),
         )
         Command.Pkg { req, offline } => exec_pkg_with_opts(req, inv.frozen, offline, inv.format)
         .Cache { req } => match cli_resolve_invocation_db(mut disk, inv, .ReadOnly, .OptionalEmpty, .EmitStderr) {
@@ -151,7 +151,7 @@ priv fn exec_self_opening(mut disk: blood.drive_core.Disk, inv: CliInvocation, i
             if !disk.is_system() {
                 return cli_usage_refusal("`blood lsp` requires a live filesystem", inv.format)
             }
-            let id = match (try blood.emit.resolve_image_identity_cached()) {
+            let id = match (try blood.emit.resolve_image_identity_cached(.ReadWrite)) {
                 .Ok(v) => v
                 .Err(err) => return blood.diag.render_store_error(blood.diag.StoreError.Corrupt { store: inv.db.clone(), what: blood.emit.emit_fault_to_fault(err, "emitter").item, at: 0 }, inv.format)
             }
@@ -730,13 +730,15 @@ priv fn profile_trace_write(path: str, prof: blood.drive_core.RunProfile, pid: u
     }
 }
 
-/// Render `blood --version` / `blood -V` / `blood version` without opening a store or dumping
-/// usage: the image hash names this build, and the store vintage digests the live identity domains
-/// and wire formats (`store_vintage()` feeds version output only; opening a store does not check it).
-priv fn render_version(identity: Option<blood.emit.BinaryIdentity>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+/// Render `blood --version` / `blood -V` / `blood version` without opening a store, hashing the
+/// executable, writing `v1/bin-id`, or dumping usage: when `identity` is `.None`, reads only the
+/// O(1) embedded stage-id record (omitting the compiler hash when absent or invalid). The store
+/// vintage digests live identity domains and wire formats (`store_vintage()` feeds version output
+/// only; opening a store does not check it).
+priv fn render_version(identity: Option<blood.emit.BinaryIdentity>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     let resolved: Option<blood.emit.BinaryIdentity> = match identity {
         .Some(value) => .Some(value.clone())
-        .None => (try blood.emit.resolve_binary_identity_cached()).ok()
+        .None => blood.emit.BinaryIdentity.embedded()
     }
     let vintage = blood.drive_core.store_vintage()
     let store_short = blood.drive_core.short_hash(vintage)
@@ -781,10 +783,10 @@ fn identity_route(inv: CliInvocation, use_query: bool) -> IdentityRoute {
     if verb_identity(inv.verb) { .Binary } else { .StoreOnly }
 }
 
-fn IdentityRoute.resolve(r: IdentityRoute) -> blood.emit.BinaryIdentity needs { std.os.Libc } fails { blood.emit.EmitFault } {
+fn IdentityRoute.resolve(r: IdentityRoute, access: blood.host.CacheAccess) -> blood.emit.BinaryIdentity needs { std.os.Libc } fails { blood.emit.EmitFault } {
     match r {
-        .Image => blood.emit.resolve_image_identity_cached()?
-        .Binary => blood.emit.resolve_binary_identity_cached()?
+        .Image => blood.emit.resolve_image_identity_cached(access)?
+        .Binary => blood.emit.resolve_binary_identity_cached(access)?
         .StoreOnly => store_only_identity()?
     }
 }
@@ -892,8 +894,9 @@ priv fn drive_route_with_db_origin(mut disk: blood.drive_core.Disk, args: Vec<st
         Option.Some(value) => Result<blood.emit.BinaryIdentity, blood.emit.EmitFault>.Ok(value.clone())
         Option.None => try {
             // A refusal reads no compiler state, so it never hashes the image.
+            let access: blood.host.CacheAccess = if inv.read_only_store { .ReadOnly } else { .ReadWrite }
             let resolved = if route is DriveRoute.Refused { .. } { store_only_identity()? }
-                else { identity_route(inv, route is (DriveRoute.K2Query | DriveRoute.K2Test)).resolve()? }
+                else { identity_route(inv, route is (DriveRoute.K2Query | DriveRoute.K2Test)).resolve(access)? }
             Result<blood.emit.BinaryIdentity, blood.emit.EmitFault>.Ok(resolved)
         } catch { err => Result<blood.emit.BinaryIdentity, blood.emit.EmitFault>.Err(err) }
     }

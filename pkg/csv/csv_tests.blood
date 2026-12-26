@@ -2602,3 +2602,74 @@ test "scan_all keeps the entry unescape setting when a sink toggles mid-scan" {
     assert std.bytes.eq(dec.second.view_of(), b"b\"c")
     assert dec.second_q == .Escaped
 }
+
+test "scan_all keeps entry unescape on cold and tail rows" {
+    let opts = Options.rfc4180()
+    let cold = std.bytes.Bytes.with_capacity(16)
+    cold.push_str("a,\"b\"\"c\"\n")
+    let raw = ToggleSink { decode: false, second: std.bytes.Bytes.new() }
+    let _ = scan_all(cold.view_of(), opts, mut raw)?
+    assert std.bytes.eq(raw.second.view_of(), b"b\"\"c")
+    let dec = ToggleSink { decode: true, second: std.bytes.Bytes.new() }
+    let _ = scan_all(cold.view_of(), opts, mut dec)?
+    assert std.bytes.eq(dec.second.view_of(), b"b\"c")
+    let tail = std.bytes.Bytes.with_capacity(128)
+    push_rep(mut tail, 'x', 62)
+    tail.push_str(",\"b\"\"c\"\n")
+    let t_raw = ToggleSink { decode: false, second: std.bytes.Bytes.new() }
+    let _ = scan_all(tail.view_of(), opts, mut t_raw)?
+    assert std.bytes.eq(t_raw.second.view_of(), b"b\"\"c")
+    let t_dec = ToggleSink { decode: true, second: std.bytes.Bytes.new() }
+    let _ = scan_all(tail.view_of(), opts, mut t_dec)?
+    assert std.bytes.eq(t_dec.second.view_of(), b"b\"c")
+}
+
+priv fn toggle_sink_reset(mut s: ToggleSink) {
+    s.seen = 0
+    s.second.clear()
+}
+
+test "streaming sink keeps entry unescape on split, carry, and finish rows" {
+    let opts = Options.rfc4180()
+    let split = StreamReader.new(opts)
+    let r1 = ToggleSink { decode: false, second: std.bytes.Bytes.new() }
+    let _ = split.feed_sink(b"a,\"b\"\"c\"", mut r1)?
+    let _ = split.feed_sink(b"\n", mut r1)?
+    assert std.bytes.eq(r1.second.view_of(), b"b\"\"c")
+    let split2 = StreamReader.new(opts)
+    let d1 = ToggleSink { decode: true, second: std.bytes.Bytes.new() }
+    let _ = split2.feed_sink(b"a,\"b\"\"c\"", mut d1)?
+    let _ = split2.feed_sink(b"\n", mut d1)?
+    assert std.bytes.eq(d1.second.view_of(), b"b\"c")
+    let carry = StreamReader.new(opts)
+    let c1 = ToggleSink { decode: false, second: std.bytes.Bytes.new() }
+    let _ = carry.feed_sink(b"x", mut c1)?
+    let _ = carry.feed_sink(b"\n\"e\"\"f\"\n", mut c1)?
+    assert std.bytes.eq(c1.second.view_of(), b"e\"\"f")
+    let carry2 = StreamReader.new(opts)
+    let c2 = ToggleSink { decode: true, second: std.bytes.Bytes.new() }
+    let _ = carry2.feed_sink(b"x", mut c2)?
+    let _ = carry2.feed_sink(b"\n\"e\"\"f\"\n", mut c2)?
+    assert std.bytes.eq(c2.second.view_of(), b"e\"f")
+    let fin = StreamReader.new(opts)
+    let f1 = ToggleSink { decode: false, second: std.bytes.Bytes.new() }
+    let _ = fin.feed_sink(b"x,\"b\"\"c\"", mut f1)?
+    let _ = fin.finish_sink(mut f1)?
+    assert std.bytes.eq(f1.second.view_of(), b"b\"\"c")
+    let fin2 = StreamReader.new(opts)
+    let f2 = ToggleSink { decode: true, second: std.bytes.Bytes.new() }
+    let _ = fin2.feed_sink(b"x,\"b\"\"c\"", mut f2)?
+    let _ = fin2.finish_sink(mut f2)?
+    assert std.bytes.eq(f2.second.view_of(), b"b\"c")
+}
+
+test "streaming sink resamples unescape at each feed entry" {
+    let opts = Options.rfc4180()
+    let sr = StreamReader.new(opts)
+    let s = ToggleSink { decode: false, second: std.bytes.Bytes.new() }
+    let _ = sr.feed_sink(b"x,\"b\"\"c\"\n", mut s)?
+    assert s.decode && std.bytes.eq(s.second.view_of(), b"b\"\"c")
+    toggle_sink_reset(mut s)
+    let _ = sr.feed_sink(b"y,\"e\"\"f\"\n", mut s)?
+    assert !s.decode && std.bytes.eq(s.second.view_of(), b"e\"f")
+}

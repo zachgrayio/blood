@@ -30,6 +30,8 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         "RadioButton", "ImageView"
     };
     private static final int FLAG_LIVE_POLITE = 256;
+    // Virtual child id bit for a text field's non-focusable label node (keeps EditText contentDescription unset).
+    private static final int FIELD_LABEL_BIT = 1 << 30;
     // TalkBack treats ids in the Android framework range as system actions.
     private static final int CUSTOM = 0x7f010000;
     private static final class Node {
@@ -264,18 +266,24 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             for (int child : roots) root.addChild(host, child);
             return root;
         }
-        Node n = nodes.get(id);
-        if (n == null) return null;
+        boolean fieldLabel = id > 0 && (id & FIELD_LABEL_BIT) != 0;
+        Node n = nodes.get(fieldLabel ? (id & ~FIELD_LABEL_BIT) : id);
+        if (n == null || (fieldLabel && (n.role != 8 || n.label.isEmpty()))) return null;
         AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
         info.setSource(host, id);
-        if (n.parent == null) info.setParent(host);
+        if (fieldLabel) info.setParent(host, n.id);
+        else if (n.parent == null) info.setParent(host);
         else info.setParent(host, n.parent.id);
-        for (int child : n.children) info.addChild(host, child);
+        if (!fieldLabel) {
+            for (int child : n.children) info.addChild(host, child);
+            if (n.role == 8 && !n.label.isEmpty()) info.addChild(host, n.id | FIELD_LABEL_BIT);
+        }
         info.setPackageName(host.getContext().getPackageName());
-        info.setClassName(className(n));
-        if (n.paneTitle != null && Build.VERSION.SDK_INT >= 28) info.setPaneTitle(n.paneTitle);
+        info.setClassName(fieldLabel ? "android.view.View" : className(n));
+        if (!fieldLabel && n.paneTitle != null && Build.VERSION.SDK_INT >= 28) info.setPaneTitle(n.paneTitle);
         Rect relative = new Rect(n.bounds);
-        if (n.parent != null) relative.offset(-n.parent.bounds.left, -n.parent.bounds.top);
+        if (fieldLabel) relative.offset(-n.bounds.left, -n.bounds.top);
+        else if (n.parent != null) relative.offset(-n.parent.bounds.left, -n.parent.bounds.top);
         info.setBoundsInParent(relative);
         Rect screen = new Rect(n.bounds);
         int[] xy = new int[2];
@@ -283,6 +291,11 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         screen.offset(xy[0], xy[1]);
         info.setBoundsInScreen(screen);
         info.setVisibleToUser(host.isShown());
+        if (fieldLabel) {
+            info.setContentDescription(withLocale(n.label, n.locale));
+            info.setEnabled((n.flags & 8) == 0);
+            return info;
+        }
         String value = n.value;
         if (n.role == 8) {
             BloodEditor editor = host.editor;

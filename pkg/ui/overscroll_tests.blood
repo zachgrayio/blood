@@ -878,3 +878,188 @@ test "overscroll: stretch outset expands span and card stretch_rect while keepin
     assert w.eph.scroll_clock == c2 + 3u64
     assert w.eph.stretch_outset_at(other) == (0.0, 0.0)
 }
+
+@derive(Copy)
+priv struct CardSlotApp {
+    priv hide_first: bool = false
+    priv overscroll: ui.Overscroll = .None
+    priv rotate_tail: f32 = 0.0
+}
+
+priv fn card_slot_draw(s: CardSlotApp, mut v: ui.View<u64>) {
+    let op = if s.hide_first { 0.0f32 } else { 1.0f32 }
+    let first_st = v.style(ui.Style {
+        opacity: op, overscroll: s.overscroll, scroll_fade_top: 24u8,
+    })
+    let second_st = v.style(ui.Style { overscroll: .None, scroll_fade_top: 16u8 })
+    let rot_st = v.style(ui.Style { rotation: s.rotate_tail })
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll("first", ui.Box { style: first_st, w: .Fixed(100.0), h: .Fixed(100.0) }) { mut v =>
+            v.button_box("a", "row", .Fixed(100.0), .Fixed(300.0), ui.StyleId.none(), 1u64)
+        }
+        let b2 = ui.Box { style: second_st, w: .Fixed(100.0), h: .Fixed(100.0) }
+        v.scroll("second", b2) { mut v =>
+            v.button_box("b", "row", .Fixed(100.0), .Fixed(300.0), ui.StyleId.none(), 2u64)
+        }
+        v.col("spin", ui.Box { style: rot_st, w: .Fixed(40.0), h: .Fixed(40.0) }) { _v => }
+    }
+}
+
+test "overscroll: non-card stretch outset guards overflow and keeps single-sided delta finite" {
+    let app = OutsetApp {}
+    let w = ui.Scene.open<u64>(128, 200.0, 400.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let list = list_id()
+    let row0 = list.child("r0")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, outset_draw)
+    let .Some(r0_ix) = w.slab.shown.find(row0) else { assert false; return }
+    let .Some(list_ix) = w.slab.shown.find(list) else { assert false; return }
+
+    // Baseline top pull with no outset (rotation_supported == false).
+    assert w.eph.stretch_pull(list, -100.0, 200.0, 0u64)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, outset_draw)
+    let base_top_y = w.slab.shown.presented[r0_ix].y
+    let base_top_sy = w.slab.shown.scale_y_at(r0_ix)
+    assert base_top_sy > 1.0
+
+    // Overflowing (top + bottom) falls back to p_inner, matching the card path and stretch_span.
+    for huge in [2.0e38f32, std.f32.MAX] {
+        assert w.eph.set_stretch_outset(list, huge, huge)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, outset_draw)
+        assert w.slab.shown.presented[r0_ix].y == base_top_y
+    }
+
+    // Single-sided f32.MAX set mid-stretch stays finite (no f32.MAX * (1 + st) overflow).
+    assert w.eph.set_stretch_outset(list, std.f32.MAX, 0.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, outset_draw)
+    assert std.f32.is_finite(w.slab.shown.presented[r0_ix].y)
+
+    // Negative p_inner.y overflowing sy = p_inner.y - out_top to -Inf also falls back to p_inner.
+    w.slab.laid.target[list_ix].y = -1.0e38
+    w.slab.laid.target[r0_ix].y = -1.0e38
+    let _ = w.eph.set_stretch_outset(list, 3.0e38, 0.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, outset_draw)
+    assert w.slab.shown.presented[r0_ix].y == -1.0e38
+
+    // Bottom pull with overflowing (top + bottom) also matches the unexpanded bottom anchor.
+    let wb = ui.Scene.open<u64>(128, 200.0, 400.0)
+    wb.prefer(.Instant)
+    let _ = wb.step_with(app, mut sh, ui.OutlineText {}, outset_draw)
+    assert wb.eph.stretch_pull(list, 100.0, 200.0, 0u64)
+    let _ = wb.step_with(app, mut sh, ui.OutlineText {}, outset_draw)
+    let base_bot_y = wb.slab.shown.presented[r0_ix].y
+    assert base_bot_y < 80.0
+    // Overflowing (top + bottom) falls back, and a huge top-only outset must not cancel bottom.
+    for (ot, ob) in [(std.f32.MAX, std.f32.MAX), (std.f32.MAX, 0.0), (1.0e10f32, 0.0)] {
+        assert wb.eph.set_stretch_outset(list, ot, ob)
+        let _ = wb.step_with(app, mut sh, ui.OutlineText {}, outset_draw)
+        assert wb.slab.shown.presented[r0_ix].y == base_bot_y
+    }
+    // Positive p_inner.y overflowing sb = base_bot + out_bot to +Inf also falls back to p_inner.
+    wb.slab.laid.target[list_ix].y = 1.0e38
+    wb.slab.laid.target[r0_ix].y = 1.0e38
+    assert wb.eph.set_stretch_outset(list, 0.0, 3.0e38)
+    let _ = wb.step_with(app, mut sh, ui.OutlineText {}, outset_draw)
+    assert wb.slab.shown.presented[r0_ix].y == 1.0e38
+}
+
+test "overscroll: scroll_fade_top clamps, skips invisible containers, and yields to rotation" {
+    let w = ui.Scene.open<u64>(64, 200.0, 400.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    w.slab.shown.rotation_supported = true
+    w.slab.prev.rotation_supported = true
+    let root = ui.key("root")
+    let first = root.child("first")
+    let second = root.child("second")
+    let spin = root.child("spin")
+    let app = CardSlotApp {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, card_slot_draw)
+    let .Some(a_ix) = w.slab.shown.find(first.child("a")) else { assert false; return }
+    let .Some(b_ix) = w.slab.shown.find(second.child("b")) else { assert false; return }
+    let .Some(spin_ix) = w.slab.shown.find(spin) else { assert false; return }
+
+    // Fade-only (overscroll: .None): 0.0 and 0.001 skip the slot; mid tracks scroll_y; >24 clamps.
+    assert w.slab.shown.rotation_end == 0u64
+    assert w.slab.shown.stretch_fade_top == 0.0
+    let _ = w.eph.scroll_by(first, 0.001, 200.0, 0u64)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, card_slot_draw)
+    assert w.slab.shown.rotation_end == 0u64
+    assert w.slab.shown.stretch_fade_top == 0.0
+    let _ = w.eph.scroll_by(first, 9.999, 200.0, 0u64)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, card_slot_draw)
+    assert w.slab.shown.rotation_from == a_ix
+    assert (w.slab.shown.stretch_fade_top - 10.0).abs() < 0.001
+    let _ = w.eph.scroll_by(first, 40.0, 200.0, 0u64)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, card_slot_draw)
+    assert w.slab.shown.stretch_fade_top == 24.0
+    let _ = w.eph.scroll_by(first, -50.0, 200.0, 0u64)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, card_slot_draw)
+    assert w.slab.shown.rotation_end == 0u64
+    assert w.slab.shown.stretch_fade_top == 0.0
+
+    // Invisible scrolled `first` must not starve visible scrolled `second`.
+    let _ = w.eph.scroll_by(first, 30.0, 200.0, 0u64)
+    let _ = w.eph.scroll_by(second, 30.0, 200.0, 0u64)
+    let hidden = CardSlotApp { hide_first: true }
+    w.invalidate()
+    let _ = w.step_with(hidden, mut sh, ui.OutlineText {}, card_slot_draw)
+    assert w.slab.shown.rotation_from == b_ix
+    assert w.slab.shown.stretch_fade_top == 16.0
+
+    // Active stretch and fade yield the sole card slot to a later rotated node and stay linear.
+    let rot = CardSlotApp { overscroll: .Stretch, rotate_tail: 0.5 }
+    assert w.eph.stretch_pull(first, -50.0, 100.0, 0u64)
+    w.invalidate()
+    let _ = w.step_with(rot, mut sh, ui.OutlineText {}, card_slot_draw)
+    assert w.slab.shown.rotation_from == spin_ix
+    assert w.slab.shown.style[spin_ix].rotation == 0.5
+    assert w.slab.shown.stretch_y == 0.0
+    assert w.slab.shown.stretch_fade_top == 0.0
+    assert w.slab.shown.scale_y_at(a_ix) > 1.0
+}
+
+test "overscroll: set_stretch_outset evicts least-recently-set idle entry at capacity" {
+    let w = ui.Scene.open<u64>(16, 100.0, 100.0)
+    let k1 = ui.key("s1")
+    let k2 = ui.key("s2")
+    let k3 = ui.key("s3")
+    let k4 = ui.key("s4")
+    let k5 = ui.key("s5")
+    let k6 = ui.key("s6")
+    assert w.eph.set_stretch_outset(k1, 1.0, 0.0)
+    assert w.eph.set_stretch_outset(k2, 2.0, 0.0)
+    assert w.eph.set_stretch_outset(k3, 3.0, 0.0)
+    assert w.eph.set_stretch_outset(k4, 4.0, 0.0)
+
+    // Equal-value set refreshes recency without bumping scroll_clock; order is [k2, k3, k4, k1].
+    let c0 = w.eph.scroll_clock
+    assert !w.eph.set_stretch_outset(k1, 1.0, 0.0)
+    assert w.eph.scroll_clock == c0
+    // In-place update while full bumps scroll_clock; order is [k2, k4, k1, k3].
+    assert w.eph.set_stretch_outset(k3, 30.0, 0.0)
+    assert w.eph.scroll_clock == c0 + 1u64
+    assert w.eph.stretch_outset_at(k3) == (30.0, 0.0)
+
+    // Active stretch on oldest k2 protects it, so k5 evicts k4; order is [k2, k1, k3, k5].
+    assert w.eph.stretch_pull(k2, -20.0, 100.0, 0u64)
+    assert w.eph.set_stretch_outset(k5, 5.0, 0.0)
+    assert w.eph.stretch_outset_at(k4) == (0.0, 0.0)
+    assert w.eph.stretch_outset_at(k2) == (2.0, 0.0)
+    assert w.eph.stretch_outset_at(k5) == (5.0, 0.0)
+
+    // Clear shifts to preserve order ([k2, k3, k5]), then re-insert k4 ([k2, k3, k5, k4]).
+    assert w.eph.clear_stretch_outset(k1)
+    assert w.eph.set_stretch_outset(k4, 40.0, 0.0)
+    // With only k2 active, k6 must evict k3 (not k5, ruling out swap-remove): [k2, k5, k4, k6].
+    assert w.eph.set_stretch_outset(k6, 6.0, 0.0)
+    assert w.eph.stretch_outset_at(k3) == (0.0, 0.0)
+    assert w.eph.stretch_outset_at(k5) == (5.0, 0.0)
+    // When all four are actively stretching, the oldest overall (k2) is evicted.
+    for id in [k5, k4, k6] { assert w.eph.stretch_pull(id, -20.0, 100.0, 0u64) }
+    assert w.eph.set_stretch_outset(k1, 10.0, 0.0)
+    assert w.eph.stretch_outset_at(k2) == (0.0, 0.0)
+    assert w.eph.stretch_outset_at(k5) == (5.0, 0.0)
+    assert w.eph.stretch_outset_at(k1) == (10.0, 0.0)
+}

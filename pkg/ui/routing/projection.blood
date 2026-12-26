@@ -335,6 +335,15 @@ priv fn inherit_hover_bits(decl: ui.engine.Decl, i: u64, n: u64, hover_ix: u64, 
 }
 
 @budget(max_heap_allocs: 0)
+priv fn subtree_same_layer(decl: ui.engine.Decl, i: u64, end_i: u64, root_ov: bool, any_overlay: bool) -> bool {
+    if root_ov || !any_overlay { return true }
+    for j in (i + 1u64)..end_i {
+        if decl.is_overlay(j) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
 priv fn resolve_hover_node(decl: ui.engine.Decl, eph: ui.engine.Ephemera, st: ui.Style, i: u64, limit: u64,
     base_op: f32, p_alpha: f32, show_focus: bool, mut hover_ix: u64, mut press_ix: u64) -> (u8, f32, bool) {
     let inh = st.inherit_hover
@@ -353,6 +362,27 @@ priv fn resolve_hover_node(decl: ui.engine.Decl, eph: ui.engine.Ephemera, st: ui
         }
     }
     (node_state, p_alpha * st.opacity_window.apply(eff_op), has_fx)
+}
+
+/// Selects the first live node with a finite non-zero rotation at `t_ns` and its sampled angle.
+/// Checks the interned style palette and active tracks first so unrotated frames skip scanning.
+priv fn first_rotation(
+    decl: ui.engine.Decl, motion: ui.engine.Tracks, t_ns: u64,
+) -> Option<(u64, f32)> {
+    let has_style_rot: bool = for k in 0..decl.styles.len() {
+        let a = decl.styles[k].rotation
+        if a != 0.0 && std.f32.is_finite(a) { break true }
+    } else { false }
+    let has_track_rot: bool = for k in 0..motion.items.len() {
+        if motion.items[k].prop is .Rotation { break true }
+    } else { false }
+    if !has_style_rot && !has_track_rot { return .None }
+    for j in 0..decl.len() {
+        let angle = decl.styles[decl.style[j].to_u64()].rotation
+        if has_track_rot { angle = motion.value(decl.id[j], .Rotation, angle, t_ns).x }
+        if angle != 0.0 && std.f32.is_finite(angle) { return .Some((j, angle)) }
+    }
+    .None
 }
 
 /// Phase 3 seals Shown for both the scheduler and synchronous live resize.
@@ -387,6 +417,9 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     let hover_ix: u64 = std.u64.MAX
     let press_ix: u64 = std.u64.MAX
     let any_hover_fx = false
+    let rot_pick: Option<(u64, f32)> = if shown.rotation_supported {
+        first_rotation(decl, motion, t_ns)
+    } else { .None }
     for i in 0..n {
         let id = decl.id[i]
         let l = laid.target[i]
@@ -465,6 +498,22 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                     } else {
                         (0.0f32, 0.0f32)
                     }
+                    // Keep the bottom edge separately so a huge out_top cannot cancel sy + sh.
+                    let base_bot = p_inner.y + p_inner.h
+                    let (sr, sr_bot) = if out_top > 0.0 || out_bot > 0.0 {
+                        let sy = p_inner.y - out_top
+                        let sh = p_inner.h + out_top + out_bot
+                        let sb = base_bot + out_bot
+                        if std.f32.is_finite(sy) && std.f32.is_finite(sh) && sh > 0.0
+                            && std.f32.is_finite(sb) && std.f32.is_finite(sy + sh)
+                        {
+                            (ui.Rect.new(p_inner.x, sy, p_inner.w, sh), sb)
+                        } else {
+                            (p_inner, base_bot)
+                        }
+                    } else {
+                        (p_inner, base_bot)
+                    }
                     let use_card = false
                     if st != 0.0 || stx != 0.0 || fade_top > 0.0 {
                         let first_child = p_ix + 1u64
@@ -474,22 +523,12 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                         {
                             use_card = true
                         } else if shown.rotation_supported && shown.rotation_end == 0u64
+                            && rot_pick is .None && p_alpha > 0.0
                             && i == first_child && first_child < end_child
                             && p_inner.w > 0.0 && p_inner.h > 0.0
                             && p_clip.w > 0.0 && p_clip.h > 0.0
                             && std.f32.is_finite(st) && std.f32.is_finite(stx)
                         {
-                            let sr = if out_top > 0.0 || out_bot > 0.0 {
-                                let sy = p_inner.y - out_top
-                                let sh = p_inner.h + out_top + out_bot
-                                if std.f32.is_finite(sy) && std.f32.is_finite(sh) && sh > 0.0 {
-                                    ui.Rect.new(p_inner.x, sy, p_inner.w, sh)
-                                } else {
-                                    p_inner
-                                }
-                            } else {
-                                p_inner
-                            }
                             shown.rotation_from = first_child
                             shown.rotation_end = end_child
                             shown.stretch_x = stx
@@ -503,12 +542,12 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                         }
                     }
                     if !use_card && wants_stretch {
-                        if st > 0.0 {
+                        if st > 0.0 && std.f32.is_finite(st) {
                             p_stretch = 1.0 + st
-                            p_anchor_y = p_inner.y - out_top
-                        } else if st < 0.0 {
+                            p_anchor_y = sr.y
+                        } else if st < 0.0 && std.f32.is_finite(st) {
                             p_stretch = 1.0 - st
-                            p_anchor_y = p_inner.y + p_inner.h + out_bot
+                            p_anchor_y = sr_bot
                         }
                         if stx > 0.0 {
                             p_stretch_x = 1.0 + stx
@@ -583,7 +622,8 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
         }
         if p_stretch != 1.0 {
             // Pin the pulled viewport edge and keep the scroll container's own clip fixed.
-            r.y = p_anchor_y + (r.y - p_anchor_y) * p_stretch
+            let dy_st = (r.y - p_anchor_y) * (p_stretch - 1.0)
+            if std.f32.is_finite(dy_st) && std.f32.is_finite(r.y + dy_st) { r.y += dy_st }
             parent_scale_y *= p_stretch
         }
         if p_child_sx != 1.0 {
@@ -594,16 +634,10 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
             r.y = p_child_ay + (r.y - p_child_ay) * p_child_sy
             parent_scale_y *= p_child_sy
         }
-        if shown.rotation_supported && shown.rotation_end == 0u64 {
-            let angle = shown.style[i].rotation
-            if tracked { angle = motion.value(id, .Rotation, angle, t_ns).x }
-            if angle != 0.0 && std.f32.is_finite(angle) {
-                shown.rotation_from = i
-                shown.rotation_end = decl.end[i].to_u64()
-                shown.style[i].rotation = angle
-            } else {
-                shown.style[i].rotation = 0.0
-            }
+        if rot_pick is .Some((rot_ix, angle)) && i == rot_ix {
+            shown.rotation_from = i
+            shown.rotation_end = decl.end[i].to_u64()
+            shown.style[i].rotation = angle
         } else {
             shown.style[i].rotation = 0.0
         }
@@ -615,9 +649,6 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
             r.x += r.w * parent_scale * (1.0 - scale) * shown.style[i].anchor_x
             r.y += r.h * parent_scale_y * (1.0 - scale) * shown.style[i].anchor_y
         }
-        let override_anchor = false
-        let ov_ax: f32 = 0.5
-        let ov_ay: f32 = 0.5
         if any_scale_xy {
             if eph.scale_xy_at(id) is .Some(sxy) {
                 if sxy.sx != 1.0 {
@@ -628,11 +659,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                     r.y += r.h * total_y * (1.0 - sxy.sy) * sxy.anchor_y
                     total_y *= sxy.sy
                 }
-                if scale == 1.0 && (sxy.sx != 1.0 || sxy.sy != 1.0) {
-                    override_anchor = true
-                    ov_ax = sxy.anchor_x
-                    ov_ay = sxy.anchor_y
-                }
+                record_scale_origin(mut shown, i.to_u32(), scale, sxy)
             }
         }
         r.w *= total
@@ -659,7 +686,9 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
             }
         }
         let has_pad = decl.pad[i].specified
-        if tracked || motion.styling || inherit_ov || next_fade != cur_fade || has_pad || total != 1.0 || total_y != 1.0 || override_anchor {
+        if tracked || motion.styling || inherit_ov || next_fade != cur_fade || has_pad
+            || total != 1.0 || total_y != 1.0
+        {
             let st = std.buf.slice_mut<ui.Style>(mut shown.style.items, i, i + 1u64)
             if tracked {
                 op = motion.opacity(id, op, t_ns).x
@@ -686,15 +715,31 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                 st[0u64].overlay = true
                 st[0u64].frost = 0.0
             }
-            if override_anchor {
-                st[0u64].anchor_x = ov_ax
-                st[0u64].anchor_y = ov_ay
-            }
             if next_fade != cur_fade { st[0u64].fade_exit = next_fade }
         }
         let (node_state, alpha, has_fx) = resolve_hover_node(decl, eph, shown.style[i], i, n, op, p_alpha, show_focus, mut hover_ix, mut press_ix)
         if has_fx { any_hover_fx = true }
-        shown.alpha.push(alpha)
+        let pushed_alpha = alpha
+        if shown.rotation_supported && shown.style[i].group_opacity
+            && alpha > 0.001 && alpha < 0.999
+            && (shown.rotation_end == 0u64
+                || (shown.rotation_from == i && shown.stretch_x == 0.0 && shown.stretch_y == 0.0 && shown.stretch_fade_top == 0.0))
+        {
+            let end_i = decl.end[i].to_u64()
+            if end_i > i + 1u64 && end_i <= n
+                && std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+                && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+                && r.w > 0.0 && r.h > 0.0 && r.w * r.h <= 16777216.0
+                && (is_no_clip(p_clip) || (p_clip.w > 0.0 && p_clip.h > 0.0))
+                && subtree_same_layer(decl, i, end_i, shown.style[i].overlay, any_overlay)
+            {
+                shown.rotation_from = i
+                shown.rotation_end = end_i
+                shown.group_alpha = alpha
+                pushed_alpha = 1.0
+            }
+        }
+        shown.alpha.push(pushed_alpha)
         shown.state.push(node_state)
         if show_focus && alpha > 0.0 && shown.style[i].focus_for == eph.focus {
             shown.focus_anchor = i.to_u32()
@@ -1120,7 +1165,19 @@ fn sync_hover_effects(decl: ui.engine.Decl, eph: ui.engine.Ephemera, mut shown: 
         let p_alpha: f32 = if p_node != ui.NO_NODE && p_node.to_u64() < i { shown.alpha[p_node.to_u64()] } else { 1.0 }
         let (node_state, alpha, _) = resolve_hover_node(decl, eph, shown.style[i], i, limit, shown.style[i].opacity, p_alpha, show_focus, mut hover_ix, mut press_ix)
         shown.state[i] = node_state
-        shown.alpha[i] = alpha
+        if shown.group_alpha < 1.0 && shown.rotation_end > 0u64 && i == shown.rotation_from
+            && shown.stretch_x == 0.0 && shown.stretch_y == 0.0 && shown.stretch_fade_top == 0.0
+        {
+            if alpha > 0.001 && alpha < 0.999 {
+                shown.group_alpha = alpha
+                shown.alpha[i] = 1.0
+            } else {
+                shown.group_alpha = 1.0
+                shown.alpha[i] = alpha
+            }
+        } else {
+            shown.alpha[i] = alpha
+        }
         if show_focus && alpha > 0.0 && shown.style[i].focus_for == eph.focus {
             shown.focus_anchor = i.to_u32()
         }

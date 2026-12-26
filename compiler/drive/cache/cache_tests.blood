@@ -5106,20 +5106,21 @@ test "objs_lease: shared readers, read-only, busy skip, stamp cooldown, and turn
 test "cache prune: busy-project ws alias, subtree guards, tier2 isolation, hex64 overlaps, and hysteresis" {
     // Pure `.Auto` excluded 64-hex root derivation.
     let base_env = HostCacheEnv { home: "/home/alice" }
-    assert excluded_hex64_roots(base_env, .Explicit).len() == 0
-    let def_excl = excluded_hex64_roots(base_env, .Auto)
+    let no_aliases = HcSystemAliases {}
+    assert excluded_hex64_roots(base_env, .Explicit, no_aliases).len() == 0
+    let def_excl = excluded_hex64_roots(base_env, .Auto, no_aliases)
     assert def_excl == [
         "/home/alice/.cache/blood/v1/pkgs",
         "/home/alice/.cache/blood/objs/dev-provider",
         "/home/alice/.cache/blood/v1/run",
     ]
-    let ov_excl = excluded_hex64_roots(HostCacheEnv { home: "/home/alice", obj_cache: "/ext/objs" }, .Auto)
+    let ov_excl = excluded_hex64_roots(HostCacheEnv { home: "/home/alice", obj_cache: "/ext/objs" }, .Auto, no_aliases)
     assert ov_excl == [
         "/home/alice/.cache/blood/v1/pkgs",
         "/ext/objs/dev-provider",
         "/home/alice/.cache/blood/v1/run",
     ]
-    let off_excl = excluded_hex64_roots(HostCacheEnv { home: "/home/alice", obj_cache: "off" }, .Auto)
+    let off_excl = excluded_hex64_roots(HostCacheEnv { home: "/home/alice", obj_cache: "off" }, .Auto, no_aliases)
     assert off_excl == [
         "/home/alice/.cache/blood/v1/pkgs",
         "/home/alice/.cache/blood/v1/run",
@@ -5196,15 +5197,16 @@ test "cache prune: busy-project ws alias, subtree guards, tier2 isolation, hex64
         defer std.os.DirFd.close_quiet(move ofd_c)
         let .Some(other_id) = hc_dir_id_from_raw(ofd_c.raw_fd()) else { assert false; return }
         let empty_ps = HcProjectStore {}
-        assert !dir_aliases_busy_project(cfd_c.raw_fd(), empty_ps, .Some(other_id))
-        assert dir_aliases_busy_project(cfd_c.raw_fd(), empty_ps, .None)
+        assert dir_aliases_busy_project(cfd_c.raw_fd(), empty_ps, .Some(other_id)) is .Disjoint
+        assert dir_aliases_busy_project(ofd_c.raw_fd(), empty_ps, .Some(other_id)) is .Aliases
+        assert dir_aliases_busy_project(cfd_c.raw_fd(), empty_ps, .None) is .Unknown
         if blood.drive_core.dir_cache_euid() != 0 {
             let pfd = std.os.DirFd.open_dir_nofollow(parent_c)?
             defer std.os.DirFd.close_quiet(move pfd)
             std.os.fchmod(pfd.raw_fd(), 0o111)?
             defer { std.os.fchmod(pfd.raw_fd(), 0o700) ?? () }
             assert hc_collect_db_ancestor_ids(cfd_c.raw_fd()) is .Incomplete
-            assert dir_aliases_busy_project(cfd_c.raw_fd(), empty_ps, .Some(other_id))
+            assert dir_aliases_busy_project(cfd_c.raw_fd(), empty_ps, .Some(other_id)) is .Unknown
         }
 
         // 4. Empty-slot and downward subtree protection (protect_all, slot root, v1/ws root, --db).
@@ -5368,5 +5370,306 @@ test "cache prune: busy-project ws alias, subtree guards, tier2 isolation, hex64
         let rep_h = hc_prune_configured(0, 0, now, false, .Explicit, true, 0, mut ctx_h)?
         assert !rep_h.skipped_busy && rep_h.skipped_busy_stores == 1 && rep_h.freed_bytes == 0
         assert std.sys.Fs.exists("${ws_h.store_dir}/k2/pack")?
+    }
+}
+
+test "cache prune: excluded_auto_roots partitions explicit roots and item_needs_objs_lease handles k2-std" {
+    let no_aliases = HcSystemAliases {}
+    let envs: Vec<HostCacheEnv> = [
+        HostCacheEnv { home: "/home/alice" },
+        HostCacheEnv { home: "/home/alice", obj_cache: "/ext/objs" },
+        HostCacheEnv { home: "/home/alice", pkg_cache: "/ext/pkgs" },
+        HostCacheEnv { home: "/home/alice", obj_cache: "/ext/objs", pkg_cache: "/ext/pkgs" },
+        HostCacheEnv { home: "/home/alice", obj_cache: "off" },
+    ]
+    for env in envs {
+        assert excluded_auto_roots(env, .Explicit, no_aliases).len() == 0
+        let obj_raw = hc_obj_host_cache_dir_for(env)
+        let k2_raw = hc_k2_host_cache_dir_for(env)
+        let auto_roots = hc_collect_roots(env, obj_raw, k2_raw, .Auto, no_aliases)
+        let exp_roots = hc_collect_roots(env, obj_raw, k2_raw, .Explicit, no_aliases)
+        let excl = excluded_auto_roots(env, .Auto, no_aliases)
+        let combined: Vec<str> = [r.path.clone() for r in auto_roots]
+        for (ep, _) in excl {
+            assert !combined.contains(ep)
+            combined.push(ep.clone())
+        }
+        let want: Vec<str> = [r.path.clone() for r in exp_roots]
+        combined.sort_by({ a: str, b: str => a.cmp(b) })
+        want.sort_by({ a: str, b: str => a.cmp(b) })
+        assert combined == want
+    }
+
+    let thin_k2 = "8001800180018001"
+    let prov_k2 = "8080808080808001808080808080800180808080808080018080808080808001"
+    let plain_k2 = "00000000"
+    assert host_cache_k2_std_entry_ok(thin_k2) && host_cache_thinlto_entry_ok(thin_k2)
+    assert host_cache_k2_std_entry_ok(prov_k2) && host_cache_pkgs_entry_ok(prov_k2)
+    assert host_cache_k2_std_entry_ok(plain_k2) && !host_cache_thinlto_entry_ok(plain_k2) && !host_cache_pkgs_entry_ok(plain_k2)
+
+    let unleased = HostCacheRoot { path: "/m", allow_k2_std: true, allow_thinlto: true, allow_dev_provider: true, objs_lease: .Unleased }
+    assert !item_needs_objs_lease(unleased, .Objs, "o${HC_HEX_1}.o")
+    assert !item_needs_objs_lease(unleased, .K2Std, thin_k2)
+    assert !item_needs_objs_lease(unleased, .K2Std, prov_k2)
+
+    let leased_thin = HostCacheRoot { path: "/m", allow_k2_std: true, allow_thinlto: true, objs_lease: .Child }
+    assert item_needs_objs_lease(leased_thin, .K2Std, thin_k2)
+    assert !item_needs_objs_lease(leased_thin, .K2Std, prov_k2)
+    assert !item_needs_objs_lease(leased_thin, .K2Std, plain_k2)
+
+    let leased_prov = HostCacheRoot { path: "/m", allow_k2_std: true, allow_dev_provider: true, objs_lease: .Child }
+    assert item_needs_objs_lease(leased_prov, .K2Std, prov_k2)
+    assert !item_needs_objs_lease(leased_prov, .K2Std, thin_k2)
+    assert !item_needs_objs_lease(leased_prov, .K2Std, plain_k2)
+
+    let leased_owner = HostCacheRoot { path: "/m", allow_objs: true, allow_pkgs: true, allow_k2_std: true, objs_lease: .Owner }
+    assert item_needs_objs_lease(leased_owner, .Objs, "o${HC_HEX_1}.o")
+    assert !item_needs_objs_lease(leased_owner, .Pkgs, HC_HEX_1)
+    assert !item_needs_objs_lease(leased_owner, .K2Std, plain_k2)
+}
+
+@target(os: "linux", os: "macos")
+test "cache prune: merged k2-std lease, non-hex64 auto exclusions, and unknown busy-project alias" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = hc_test_temp("cache-prune-merged-guards")?
+        defer { std.os.remove_all(root) ?? () }
+        let saved_env = bp_save_env([
+            "BLOOD_CACHE_DIR", "HOME", "XDG_CACHE_HOME", "BLOOD_OBJ_CACHE",
+            "BLOOD_PKG_CACHE", "BLOOD_CACHE_MAX_GB", "BLOOD_RT_NOCACHE",
+        ])
+        defer { bp_restore_env(saved_env) }
+        for k in ["BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_PKG_CACHE", "BLOOD_CACHE_MAX_GB", "BLOOD_RT_NOCACHE"] {
+            bp_unsetenv(k)
+        }
+        let old_stamp = "202001010000"
+        let mid_stamp = "202001020000"
+        let now = std.rt.wall_ns()
+        let no_guard = HcAncestorGuard.None
+
+        // 1. Merged k2-std + thinlto/dev-provider root honors ObjsReadLease for .K2Std-shadowed
+        //    entries while evicting k2-std-only entries; objs_bytes excludes non-objs entries.
+        let thin_k2 = "8001800180018001"
+        let prov_k2 = "8080808080808001808080808080800180808080808080018080808080808001"
+        let plain_k2 = "00000000"
+        let objs_m = "$root/objs-m"
+        let merged = "$root/merged-m"
+        for d in [objs_m.clone(), "$merged/$thin_k2", "$merged/$prov_k2", "$merged/$plain_k2"] {
+            std.os.mkdir_all(d)?
+        }
+        hc_test_write_sized("$merged/$thin_k2/part.bin", 100, 1)?
+        hc_test_write_sized("$merged/$prov_k2/prov.bin", 100, 2)?
+        hc_test_write_sized("$merged/$plain_k2/std.pack", 100, 3)?
+        for p in ["$merged/$thin_k2/part.bin", "$merged/$thin_k2", "$merged/$prov_k2/prov.bin", "$merged/$prov_k2"] {
+            hc_test_touch(p, old_stamp)?
+        }
+        for p in ["$merged/$plain_k2/std.pack", "$merged/$plain_k2"] {
+            hc_test_touch(p, mid_stamp)?
+        }
+        let ofd = std.os.DirFd.open_dir_nofollow(objs_m)?
+        defer std.os.DirFd.close_quiet(move ofd)
+        let mfd1 = std.os.DirFd.open_dir_nofollow(merged)?
+        defer std.os.DirFd.close_quiet(move mfd1)
+        let mfd2 = std.os.DirFd.open_dir_nofollow(merged)?
+        defer std.os.DirFd.close_quiet(move mfd2)
+        let m_spec = HostCacheRoot { path: merged.clone(), allow_k2_std: true, allow_thinlto: true, allow_dev_provider: true, objs_lease: .Child }
+        let m_rep = HostCachePruneReport {}
+        let m_items: Vec<HostCacheItem> = []
+        let m_trash: Vec<HcTrashItem> = []
+        let mfd_scan = std.os.DirFd.open_dir_nofollow(merged)?
+        defer std.os.DirFd.close_quiet(move mfd_scan)
+        let m_leased = hc_scan_root_raw(m_spec, 0, mfd_scan.raw_fd(), false, true, true, 0, now, no_guard, mut m_rep, mut m_items, mut m_trash)?
+        assert m_rep.total_before == 300 && m_leased == 200
+
+        let r_lease = acquire_objs_read_lease(.Some(objs_m.clone()), .ReadWrite)
+        defer release_objs_read_lease(move r_lease)
+        assert objs_read_lease_is_held(r_lease)
+        let m_roots: Vec<HostCacheRoot> = [
+            HostCacheRoot { path: objs_m.clone(), allow_objs: true, objs_lease: .Owner },
+            HostCacheRoot { path: merged.clone(), allow_k2_std: true, objs_lease: .Unleased },
+            HostCacheRoot { path: merged.clone(), allow_thinlto: true, allow_dev_provider: true, objs_lease: .Child },
+        ]
+        let m_fds: Vec<i32> = [ofd.raw_fd(), mfd1.raw_fd(), mfd2.raw_fd()]
+        let m_false: Vec<bool> = [false, false, false]
+        let m_empty_ids: Vec<std.sys.FileId> = []
+        let m_ws = WsPruneInput {}
+        // total=300 > max=250 (target=212); objs_bytes=200 <= 312, so .gate.lock never blocks.
+        let m_out = hc_prune_roots_unlocked(m_roots, m_fds, HC_FD_NONE, m_false, m_false, m_empty_ids, .None, no_guard, 250, 0, now, false, .None, mut m_ws)?
+        assert m_out.report.total_before == 300
+        assert m_out.objs_skipped_busy
+        assert std.sys.Fs.exists("$merged/$thin_k2/part.bin")?
+        assert std.sys.Fs.exists("$merged/$prov_k2/prov.bin")?
+        assert !(std.sys.Fs.exists("$merged/$plain_k2") ?? true)
+        assert m_out.report.remaining_bytes == 200
+
+        // Merged objs + pkgs + k2-std root counts only leased entries (including grace-ineligible
+        // ones) in the returned objs_bytes total.
+        let pkg_only = "1111111111111111111111111111111111111111111111111111111111111111"
+        assert host_cache_pkgs_entry_ok(pkg_only) && !host_cache_k2_std_entry_ok(pkg_only)
+        let mix = "$root/mix"
+        for d in ["$mix/$plain_k2", "$mix/$pkg_only"] { std.os.mkdir_all(d)? }
+        hc_test_write_sized("$mix/o${HC_HEX_1}.o", 100, 1)?
+        hc_test_touch("$mix/o${HC_HEX_1}.o", old_stamp)?
+        hc_test_write_sized("$mix/o${HC_HEX_2}.o", 40, 2)?
+        hc_test_write_sized("$mix/$plain_k2/std.pack", 500, 3)?
+        hc_test_write_sized("$mix/$pkg_only/pkg.bin", 2000, 4)?
+        let mix_fd = std.os.DirFd.open_dir_nofollow(mix)?
+        defer std.os.DirFd.close_quiet(move mix_fd)
+        let mix_spec = HostCacheRoot { path: mix.clone(), allow_objs: true, allow_pkgs: true, allow_k2_std: true, objs_lease: .Owner }
+        let mix_rep = HostCachePruneReport {}
+        let mix_items: Vec<HostCacheItem> = []
+        let mix_trash: Vec<HcTrashItem> = []
+        let grace = 3_600_000_000_000i64
+        let mix_leased = hc_scan_root_raw(mix_spec, 0, mix_fd.raw_fd(), true, false, true, grace, hc_sub_ns_sat(now, grace), no_guard, mut mix_rep, mut mix_items, mut mix_trash)?
+        assert mix_rep.total_before == 2640 && mix_leased == 140
+
+        // 2. Under `.Auto`, symlinked non-64-hex excluded roots (`v1/pkgs/git` and
+        //    `objs/dev-provider/objects`) protect their target `v1/ws` slots from eviction.
+        let cache_e = "$root/cache-e"
+        let repo_eg = "$root/repo-eg"
+        let repo_ep = "$root/repo-ep"
+        let repo_ed = "$root/repo-ed"
+        for d in [repo_eg.clone(), repo_ep.clone(), repo_ed.clone()] { std.os.mkdir_all(d)? }
+        let ws_eg = blood.drive_core.WorkspaceStore.resolve(repo_eg, .None, .ReadWrite, .Some(cache_e.clone()))?
+        let ws_ep = blood.drive_core.WorkspaceStore.resolve(repo_ep, .None, .ReadWrite, .Some(cache_e.clone()))?
+        let ws_ed = blood.drive_core.WorkspaceStore.resolve(repo_ed, .None, .ReadWrite, .Some(cache_e.clone()))?
+        for (sd, key, rp) in [
+            (ws_eg.store_dir.clone(), ws_eg.key.clone(), repo_eg),
+            (ws_ep.store_dir.clone(), ws_ep.key.clone(), repo_ep),
+            (ws_ed.store_dir.clone(), ws_ed.key.clone(), repo_ed),
+        ] {
+            std.os.mkdir_all("$sd/k2")?
+            hc_test_write_sized("$sd/k2/pack", 100, 5)?
+            for p in ["$sd/k2/pack", "$sd/k2", "$sd/.prune.lock", sd.clone(), "$cache_e/v1/ws/$key/origin", "$cache_e/v1/ws/$key"] {
+                hc_test_touch(p, old_stamp)?
+            }
+            std.os.remove_all(rp)?
+        }
+        std.os.mkdir_all("${ws_eg.store_dir}/git-target")?
+        hc_test_touch("${ws_eg.store_dir}/git-target", old_stamp)?
+        hc_test_touch(ws_eg.store_dir, old_stamp)?
+        std.os.mkdir_all("$cache_e/v1/pkgs")?
+        std.os.mkdir_all("$cache_e/objs/dev-provider")?
+        std.os.symlink("${ws_eg.store_dir}/git-target", "$cache_e/v1/pkgs/git")?
+        std.os.symlink(ws_ep.store_dir, "$cache_e/objs/dev-provider/objects")?
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_e)
+        let ctx_e = hc_ctx_new(hc_current_env())
+        let _ = hc_prune_configured(0, 0, now, false, .Auto, true, 0, mut ctx_e)?
+        assert std.sys.Fs.exists("${ws_eg.store_dir}/k2/pack")?
+        assert std.sys.Fs.exists("${ws_ep.store_dir}/k2/pack")?
+        assert !(std.sys.Fs.exists(ws_ed.store_dir) ?? true)
+
+        // 3. When `project_busy` is set and a host root returns `.Incomplete`, dropping it from
+        //    `open_fds` propagates `ws.protect_all` so `v1/ws` is not evicted; also verify
+        //    `ws.extra_tracked_ids` protects a dropped slot identity.
+        if blood.drive_core.dir_cache_euid() != 0 {
+            let cache_f = "$root/cache-f"
+            let db_f = "$root/db-f"
+            let repo_f = "$root/repo-f"
+            let ext_parent = "$root/ext-parent-f"
+            let ext_objs = "$ext_parent/objs"
+            for d in ["$db_f/k2", "$db_f/k2-objects", repo_f.clone(), ext_objs.clone()] {
+                std.os.mkdir_all(d)?
+            }
+            let ws_f = blood.drive_core.WorkspaceStore.resolve(repo_f, .None, .ReadWrite, .Some(cache_f.clone()))?
+            std.os.mkdir_all("${ws_f.store_dir}/k2")?
+            hc_test_write_sized("${ws_f.store_dir}/k2/pack", 100, 6)?
+            for p in ["${ws_f.store_dir}/k2/pack", "${ws_f.store_dir}/k2", "${ws_f.store_dir}/.prune.lock", ws_f.store_dir.clone(), "$cache_f/v1/ws/${ws_f.key}/origin", "$cache_f/v1/ws/${ws_f.key}"] {
+                hc_test_touch(p, old_stamp)?
+            }
+            std.os.remove_all(repo_f)?
+            let dbfd_f = std.os.DirFd.open_dir_nofollow(db_f)?
+            defer std.os.DirFd.close_quiet(move dbfd_f)
+            let .Some(db_f_id) = hc_dir_id_from_raw(dbfd_f.raw_fd()) else { assert false; return }
+            let pfd_f = std.os.DirFd.open_dir_nofollow(ext_parent)?
+            defer std.os.DirFd.close_quiet(move pfd_f)
+            let efd_f = std.os.DirFd.open_dir_nofollow(ext_objs)?
+            let .Some(ext_id) = hc_dir_id_from_raw(efd_f.raw_fd()) else {
+                std.os.DirFd.close_quiet(move efd_f)
+                assert false
+                return
+            }
+            let f_fds: Vec<i32> = [std.os.DirFd.into_raw(move efd_f)]
+            defer hc_close_raw_dirs(mut f_fds)
+            // Open before chmod 0111 (simulating a parent mode change after hc_open_roots, since
+            // hc_open_safe_root rejects a 0111 ancestor during its root-down reopen with EACCES).
+            std.os.fchmod(pfd_f.raw_fd(), 0o111)?
+            defer { std.os.fchmod(pfd_f.raw_fd(), 0o700) ?? () }
+            assert hc_collect_db_ancestor_ids(f_fds[0]) is .Incomplete
+
+            blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_f)
+            let ctx_f = hc_ctx_new(hc_current_env())
+            let ws_f_in = ws_input_open(ws_config_for(.Some(cache_f.clone()), .Explicit), HC_FD_NONE, mut ctx_f)?
+            defer ws_input_close(mut ws_f_in)
+            let empty_ps = HcProjectStore {}
+            let rem_f = drop_busy_project_host_aliases(1, HC_FD_NONE, empty_ps, .Some(db_f_id), mut f_fds, mut ws_f_in)
+            assert rem_f == 0 && ws_f_in.protect_all && f_fds[0] == HC_FD_NONE
+            assert ws_id_list_contains(ws_f_in.extra_tracked_ids, ext_id)
+            let f_roots: Vec<HostCacheRoot> = [HostCacheRoot { path: ext_objs.clone(), allow_objs: true }]
+            let f_false: Vec<bool> = [false]
+            let out_f = hc_prune_roots_unlocked(f_roots, f_fds, HC_FD_NONE, f_false, f_false, m_empty_ids, .None, no_guard, 0, 0, now, false, .None, mut ws_f_in)?
+            ws_input_close(mut ws_f_in)
+            assert out_f.report.removed_entries == 0 && std.sys.Fs.exists("${ws_f.store_dir}/k2/pack")?
+
+            // Restoring read permission lets the ancestor walk finish and evicts `ws_f`.
+            std.os.fchmod(pfd_f.raw_fd(), 0o700)?
+            let efd_f2 = std.os.DirFd.open_dir_nofollow(ext_objs)?
+            let f_fds2: Vec<i32> = [std.os.DirFd.into_raw(move efd_f2)]
+            defer hc_close_raw_dirs(mut f_fds2)
+            let ctx_f2 = hc_ctx_new(hc_current_env())
+            let ws_f_in2 = ws_input_open(ws_config_for(.Some(cache_f.clone()), .Explicit), HC_FD_NONE, mut ctx_f2)?
+            defer ws_input_close(mut ws_f_in2)
+            let rem_f2 = drop_busy_project_host_aliases(1, HC_FD_NONE, empty_ps, .Some(db_f_id), mut f_fds2, mut ws_f_in2)
+            assert rem_f2 == 1 && !ws_f_in2.protect_all && f_fds2[0] >= 0
+            let _ = hc_prune_roots_unlocked(f_roots, f_fds2, HC_FD_NONE, f_false, f_false, m_empty_ids, .None, no_guard, 0, 0, now, false, .None, mut ws_f_in2)?
+            ws_input_close(mut ws_f_in2)
+            assert !(std.sys.Fs.exists(ws_f.store_dir) ?? true)
+        }
+
+        // 4. `ws.extra_tracked_ids` is merged into both `protected_ids` and `subtree_ids`.
+        let cache_x = "$root/cache-x"
+        let repo_x = "$root/repo-x"
+        std.os.mkdir_all(repo_x)?
+        let ws_x = blood.drive_core.WorkspaceStore.resolve(repo_x, .None, .ReadWrite, .Some(cache_x.clone()))?
+        let slot_x = "$cache_x/v1/ws/${ws_x.key}"
+        let sfd_x = std.os.DirFd.open_dir_nofollow(slot_x)?
+        defer std.os.DirFd.close_quiet(move sfd_x)
+        let .Some(slot_x_id) = hc_dir_id_from_raw(sfd_x.raw_fd()) else { assert false; return }
+        let x_ws = WsPruneInput { extra_tracked_ids: [slot_x_id] }
+        let x_fds: Vec<i32> = []
+        let x_opts = ws_collect_scan_opts(x_fds, HC_FD_NONE, m_empty_ids, x_ws, no_guard, 0, now)
+        assert !x_opts.protect_all
+        assert ws_id_list_contains(x_opts.protected_ids, slot_x_id)
+        assert ws_id_list_contains(x_opts.subtree_ids, slot_x_id)
+
+        // Dropping an `.Aliases` host root nested under `f<N>/k2-objects` (matched via `ps.fds`
+        // with a disjoint `proj_dir_id`) keeps `f<N>` and `<key>` in `protected_ids` only, while
+        // placing only `k2-objects` itself in `extra_tracked_ids` and `subtree_ids`.
+        let k2o_x = "${ws_x.store_dir}/k2-objects"
+        let ext_db_x = "$root/ext-db-x"
+        for d in [k2o_x.clone(), ext_db_x.clone()] { std.os.mkdir_all(d)? }
+        let fmt_fd_x = std.os.DirFd.open_dir_nofollow(ws_x.store_dir)?
+        defer std.os.DirFd.close_quiet(move fmt_fd_x)
+        let ext_fd_x = std.os.DirFd.open_dir_nofollow(ext_db_x)?
+        defer std.os.DirFd.close_quiet(move ext_fd_x)
+        let k2o_ps_fd = std.os.DirFd.open_dir_nofollow(k2o_x)?
+        defer std.os.DirFd.close_quiet(move k2o_ps_fd)
+        let .Some(fmt_x_id) = hc_dir_id_from_raw(fmt_fd_x.raw_fd()) else { assert false; return }
+        let .Some(ext_x_id) = hc_dir_id_from_raw(ext_fd_x.raw_fd()) else { assert false; return }
+        let .Some(k2o_x_id) = hc_dir_id_from_raw(k2o_ps_fd.raw_fd()) else { assert false; return }
+        let k2o_host_fd = std.os.DirFd.open_dir_nofollow(k2o_x)?
+        let x_open: Vec<i32> = [std.os.DirFd.into_raw(move k2o_host_fd)]
+        defer hc_close_raw_dirs(mut x_open)
+        let ps_x = HcProjectStore { fds: [k2o_ps_fd.raw_fd()] }
+        let x_ws2 = WsPruneInput {}
+        let rem_x = drop_busy_project_host_aliases(1, HC_FD_NONE, ps_x, .Some(ext_x_id), mut x_open, mut x_ws2)
+        assert rem_x == 0 && !x_ws2.protect_all && x_open[0] == HC_FD_NONE
+        assert ws_id_list_contains(x_ws2.extra_tracked_ids, k2o_x_id)
+        assert !ws_id_list_contains(x_ws2.extra_tracked_ids, fmt_x_id)
+        assert !ws_id_list_contains(x_ws2.extra_tracked_ids, slot_x_id)
+        let x_opts2 = ws_collect_scan_opts(x_open, HC_FD_NONE, m_empty_ids, x_ws2, no_guard, 0, now)
+        assert !x_opts2.protect_all
+        assert ws_id_list_contains(x_opts2.protected_ids, k2o_x_id) && ws_id_list_contains(x_opts2.subtree_ids, k2o_x_id)
+        assert ws_id_list_contains(x_opts2.protected_ids, fmt_x_id) && !ws_id_list_contains(x_opts2.subtree_ids, fmt_x_id)
+        assert ws_id_list_contains(x_opts2.protected_ids, slot_x_id) && !ws_id_list_contains(x_opts2.subtree_ids, slot_x_id)
     }
 }

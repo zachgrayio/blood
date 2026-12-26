@@ -15,7 +15,15 @@ priv fn migration_read_error_parts(err: MigrationReadError) -> (str, str) {
 }
 
 priv struct LoadedMigration { priv path: str, priv migration: blood.rewrite.Migration, priv identity: Option<std.sys.FileId> }
-priv struct PlannedFile { priv edits: Vec<blood.rewrite.SpanEdit>, priv notes: Vec<blood.rewrite.Migration.Note> }
+priv struct PlannedFile {
+    priv edits: Vec<blood.rewrite.SpanEdit> = []
+    priv replace_edits: Vec<blood.rewrite.SpanEdit> = []
+    /// Verified `leading-dot` edits; offsets refer to post-`.Rename`/post-`.Replace` text.
+    priv leading_dot_edits: Vec<blood.rewrite.SpanEdit> = []
+    priv notes: Vec<blood.rewrite.Migration.Note> = []
+    /// Notes emitted by `.Replace`, whose byte offsets refer to the post-`.Rename` text.
+    priv replace_notes: Vec<blood.rewrite.Migration.Note> = []
+}
 
 /// Pre-planned `.Rename` edits, `.Note`s, and atomic blockers pinned to each local file's staged
 /// content digest (from one `pkg_discover_tool` walk). When `blocked` is non-empty, `files` is
@@ -25,6 +33,8 @@ priv struct RewritePlan {
     priv files: std.BTreeMap<str, PlannedFile>
     priv blocked: Vec<RewriteBlockedJson>
     priv notes: Vec<RewriteNoteJson>
+    priv retired_remaining: bool = false
+    priv unbound_replace: Vec<str> = []
 }
 
 priv struct BlockerSites {
@@ -86,13 +96,29 @@ priv fn parse_migration_bytes(path: str, bytes: [u8]) -> Result<blood.rewrite.Mi
         }
     }
     for rule in migration.rules {
-        if rule is .Pass { from_before: .Some(fb), .. } {
-            if (try blood.drive_core.lock_semver(fb)) is .Err {
-                return .Err(.Invalid("$path: field `from_before` (`$fb`) is not a valid SemVer version (no leading 'v')"))
+        match rule {
+            .Pass { from_before: .Some(fb), .. } => {
+                if (try blood.drive_core.lock_semver(fb)) is .Err {
+                    return .Err(.Invalid("$path: field `from_before` (`$fb`) is not a valid SemVer version (no leading 'v')"))
+                }
             }
+            .Replace { pattern, to } => {
+                if (try blood.find.Pattern.check_rule(pattern, to)) is .Err(blood.find.PatFault { why }) {
+                    return .Err(.Invalid("$path: .Replace `$pattern`: ${why.text()}"))
+                }
+            }
+            .Rename | .Note | .Pass => ()
         }
     }
     .Ok(migration)
+}
+
+/// Whether `build_rewrite_plan` probes the post-`.Rename` snapshot for remaining retired external
+/// symbols before a downstream type-checked phase (`.Replace` or `leading-dot`) runs.
+@derive(Copy, Eq)
+priv enum RetiredProbe {
+    Skip
+    CheckRemaining
 }
 
 /// Whether `build_rewrite_plan` overlays already-removed external symbols when upgrading on a
@@ -100,7 +126,7 @@ priv fn parse_migration_bytes(path: str, bytes: [u8]) -> Result<blood.rewrite.Mi
 @derive(Copy, Eq)
 priv enum RetiredPolicy {
     Ignore
-    OverlayExternal { allow_absent_std_dest: bool }
+    OverlayExternal { allow_absent_std_dest: bool, probe: RetiredProbe = .Skip }
 }
 
 priv struct RetiredExternals {
@@ -220,7 +246,7 @@ priv fn collect_retired_externals(
                     record_retired_symbol(mut origins, mut spellings, mut ambiguous, symbol, .Blood)
                 }
             }
-            .Pass => ()
+            .Replace | .Pass => ()
         }
     }
     let names: Vec<str> = Vec.with_capacity(spellings.len())
@@ -236,6 +262,18 @@ priv fn local_file_id(root: str, rel: str) -> Option<std.sys.FileId> needs { std
     std.sys.stat_meta(st).file_id()
 }
 
+priv fn resolve_rewrite_identity() -> Result<blood.emit.BinaryIdentity, str> needs { std.os.Libc } {
+    match (try blood.emit.resolve_image_identity_cached(.ReadWrite)) {
+        .Ok(v) => .Ok(v)
+        .Err(err) => {
+            let f = blood.emit.emit_fault_to_fault(err, "emitter")
+            let msg = blood.drive_core.diag_row_message(blood.drive_core.diag_row(f.why, blood.drive_core.slot_names_of(.None)))
+            let detail = if f.item != "" && f.item != "emitter" { "${f.item}: $msg" } else { msg }
+            .Err("cannot resolve compiler image identity: $detail")
+        }
+    }
+}
+
 priv fn load_rewrite_std(mut disk: blood.drive_core.Disk, root: str) -> Result<QueryStd, str> needs { std.os.Libc } {
     // Resolve against `root` (not CWD), bounded at `.GitRepo`, before hashing the compiler image.
     let dir = match (try resolve_std_store(mut disk, "", root, .GitRepo)) {
@@ -243,14 +281,9 @@ priv fn load_rewrite_std(mut disk: blood.drive_core.Disk, root: str) -> Result<Q
         .Ok(.None) => return .Ok(QueryStd {})
         .Err(blood.drive_core.IoFailed { path, code }) => return .Err(blood.drive_core.io_code_text(path, code))
     }
-    let id = match (try blood.emit.resolve_image_identity_cached()) {
+    let id = match resolve_rewrite_identity() {
         .Ok(v) => v
-        .Err(err) => {
-            let f = blood.emit.emit_fault_to_fault(err, "emitter")
-            let msg = blood.drive_core.diag_row_message(blood.drive_core.diag_row(f.why, blood.drive_core.slot_names_of(.None)))
-            let detail = if f.item != "" && f.item != "emitter" { "${f.item}: $msg" } else { msg }
-            return .Err("cannot resolve compiler image identity: $detail")
-        }
+        .Err(msg) => return .Err(msg)
     }
     let lib = try { query_std(mut disk, dir, id.image)? } catch {
         blood.drive_core.IoFailed { path, code } => return .Err(blood.drive_core.io_code_text(path, code))
@@ -580,6 +613,22 @@ priv fn build_rewrite_plan(
     )
 }
 
+/// Remove local files matching `exclude_id` (an in-workspace `RULES.blood`) from `program.files`.
+priv fn strip_excluded_files(
+    mut program: blood.drive_core.PkgProgram,
+    root: str,
+    exclude_id: Option<std.sys.FileId>,
+) needs { std.os.Libc } {
+    let .Some(eid) = exclude_id else { return }
+    let old_files = std.mem.take(mut program.files)
+    let kept: Vec<blood.drive_core.ManifestFile> = Vec.with_capacity(old_files.len())
+    for mf in move old_files {
+        if !blood.drive_core.pkg_external_dir(mf.path) && local_file_id(root, mf.path) == .Some(eid) { continue }
+        kept.push(move mf)
+    }
+    program.files = move kept
+}
+
 priv fn build_rewrite_plan_with_std(
     mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
     lib: QueryStd, migration_path: str, migration: blood.rewrite.Migration,
@@ -588,14 +637,7 @@ priv fn build_rewrite_plan_with_std(
 ) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
     let program = move discovered.program
     let lock = move discovered.lock
-    if exclude_id is .Some(eid) {
-        let kept: Vec<blood.drive_core.ManifestFile> = Vec.with_capacity(program.files.len())
-        for mf in move program.files {
-            if !blood.drive_core.pkg_external_dir(mf.path) && local_file_id(root, mf.path) == .Some(eid) { continue }
-            kept.push(move mf)
-        }
-        program.files = move kept
-    }
+    strip_excluded_files(mut program, root, exclude_id)
     if lib.mount(mut program) is .Some(reason) { return .Err(rewrite_error("discover_failed", reason, fmt, 1)) }
     let frozen_origin: blood.rewrite.Migration.Origin = if lib.paths.len() != 0 { .Std } else { .Workspace }
     let origins = build_package_origins_from_lock(program.pkgs.view_of(), program.names, lock)
@@ -618,9 +660,10 @@ priv fn build_rewrite_plan_with_std(
         blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
     }
     let retired = RetiredExternals {}
+    let used_retired_overlay = false
     let orig_faults = std.mem.replace(mut pre_cand.faults, [])
     let allow_absent: Option<bool> = match retired_policy {
-        .OverlayExternal { allow_absent_std_dest } =>
+        .OverlayExternal { allow_absent_std_dest, .. } =>
             if orig_faults.len() == 0 || faults_have_unbound(orig_faults.view_of()) {
                 .Some(allow_absent_std_dest)
             } else {
@@ -644,6 +687,7 @@ priv fn build_rewrite_plan_with_std(
                     let msg = qv2_import_text(.Rejected(orig_faults), capture.delta, .Compact).trim()
                     return .Err(rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi))
                 }
+                used_retired_overlay = true
                 let meta = blood.ingest.StageMeta.Projection { assumed_public: retired.names.clone() }
                 pre_cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers(), meta)? } catch {
                     blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
@@ -712,7 +756,7 @@ priv fn build_rewrite_plan_with_std(
         .Ok(p) => p
         .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_migration", message, fmt, 2))
     }
-    if plan.is_empty() { return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), blocked: [], notes: [] }) }
+    if plan.is_empty() { return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), blocked: [], notes: [], retired_remaining: used_retired_overlay }) }
 
     let ops = capture.delta.ops.view_of()
     let op_by_path: Map<str, u64> = Map.with_capacity(ops.len())
@@ -783,6 +827,26 @@ priv fn build_rewrite_plan_with_std(
     }
     if post_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move post_blocked)) }
 
+    let retired_remaining = false
+    if retired_policy is .OverlayExternal { probe: .CheckRemaining, .. } {
+        let has_absent_dest = for dest in plan.external_destinations {
+            if pre_proj.find_public(dest) is .None || retired.origins.contains(canon_symbol_key(dest)) { break true }
+        } else { false }
+        if used_retired_overlay || has_absent_dest {
+            match splice_candidate_delta(capture.delta, drafts, filters, fmt) {
+                .Ok(.None) => { retired_remaining = used_retired_overlay }
+                .Ok(.Some(cand_delta)) => {
+                    let probe = try { lib.stage(cand_delta, .WhenClean, ingest_workers(), .Projection {})? } catch {
+                        blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "candidate staging failed: $what", fmt, 1))
+                        blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "candidate staging hit an unsupported construct", fmt, 1))
+                    }
+                    retired_remaining = probe.faults.len() > 0
+                }
+                .Err(err) => return .Err(err)
+            }
+        }
+    }
+
     let files: std.BTreeMap<str, PlannedFile> = std.BTreeMap.new()
     for oi in scan_order {
         let .Upsert { unit } = ops[oi] else { continue }
@@ -792,7 +856,7 @@ priv fn build_rewrite_plan_with_std(
             files.insert(unit.path.clone(), PlannedFile { edits: fp.edits, notes: fp.notes })
         }
     }
-    .Ok(RewritePlan { digests, files, blocked: [], notes: [] })
+    .Ok(RewritePlan { digests, files, blocked: [], notes: [], retired_remaining })
 }
 
 /// Verify `text` still matches the staged content digest for `rel` and take its pre-planned

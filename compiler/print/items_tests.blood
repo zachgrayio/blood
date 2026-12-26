@@ -403,6 +403,32 @@ test "a requires condition with a brace initializer prints parenthesized" {
     assert blood.parse(printed.text)?.items.len() == 1
 }
 
+/// `parse_contracts` rejects a leading `{` right after `requires`, so a braced sequence keeps its
+/// parentheses while a collapsed scalar block stays bare and `ensures` keeps its brace closure.
+test "a requires block with a local variable prints parenthesized and round-trips" {
+    let wrapped = [
+        "namespace t; fn f(x: u64) requires ({ let y = x; y > 0u64 }) { () }",
+        "namespace t; fn f(pair: (u64, u64)) requires ({ let (a, b) = pair; a > b }) { () }",
+        "namespace t; fn f(x: u64) requires ({ (); x > 0u64 }) { () }",
+        "namespace t; fn f(x: u64) requires ({ defer (); x > 0u64 }) { () }",
+    ]
+    for src in wrapped {
+        let (one, two) = expr_reprint_open(src, [])?
+        assert two == one
+        assert one.contains("requires ({")
+    }
+    let (and1, and2) = expr_reprint_open("namespace t; fn f(x: u64) requires ({ let y = x; y > 0u64 }) && true { () }", [])?
+    assert and2 == and1
+    assert and1.contains("requires ({")
+    assert !and1.contains("requires (({")
+    let (bare1, bare2) = expr_reprint_open("namespace t; fn f() requires ({ true }) { () }", [])?
+    assert bare2 == bare1
+    assert bare1.contains("requires true")
+    let (ens1, ens2) = expr_reprint_open("namespace t; fn f(x: u64) -> u64 ensures { r => { let y = r; y >= x } } { x }", [])?
+    assert ens2 == ens1
+    assert ens1.contains("ensures { v1 => {")
+}
+
 /// An `Any` node has one spelling, `dyn Trait`: the printer writes it (never the legacy `any`)
 /// and the type parser reads it back as the same head, so a trait object round-trips through the
 /// store even while the checker refuses to give it a layout.
@@ -1373,4 +1399,29 @@ test "malformed ServiceDefaults bodies fail closed as Malformed" {
         assert malformed_defaults_refused(2u64, 2u32, Option.None, as_trait)
         assert malformed_defaults_refused(0u64, 0u32, Option.None, as_trait)
     }
+}
+
+test "printed internal runtime hook keeps @c_fn and resolves in std.rt" {
+    let names = blood.resolve.spec_names([])
+    let cases = [
+        ("blood_rt_thread_entry", "std/rt/thread.blood"),
+        ("blood_win_fls_dtor", "std/rt/win32.blood"),
+    ]
+    for (hook, path) in cases {
+        let src = "namespace std.rt;\n@c_fn(\"${hook}\")\nfn entry() {}"
+        let first = blood.resolve.resolve_presented_at(blood.parse(src)?, 0, names, path)?
+        let p = blood.Presentation { name: "std.rt.entry", ..first.presentation }
+        let text = print_open(first.draft.def, p, first.draft.open)?.text
+        assert text.contains("@c_fn(\"${hook}\")") && !text.contains("@export(")
+        let again = blood.resolve.resolve_presented_at(blood.parse(text)?, 0, names, path)?
+        let p2 = blood.Presentation { name: "std.rt.entry", ..again.presentation }
+        assert print_open(again.draft.def, p2, again.draft.open)?.text == text
+    }
+    let sig_src = "namespace std.rt;\n@c_fn(\"blood_run_on_signal\", signal_safe: true)\nfn on_sig() {}"
+    let sig = blood.resolve.resolve_presented_at(blood.parse(sig_src)?, 0, names, "std/rt/sigterm_latch.blood")?
+    let sig_p = blood.Presentation { name: "std.rt.on_sig", ..sig.presentation }
+    let sig_text = print_open(sig.draft.def, sig_p, sig.draft.open)?.text
+    assert sig_text.contains("@c_fn(\"blood_run_on_signal\", signal_safe: true)")
+    let (plain, plain2) = expr_reprint_open("namespace t;\n@export(\"app_cb\")\nfn cb() {}", [])?
+    assert plain2 == plain && plain.contains("@export(\"app_cb\")")
 }

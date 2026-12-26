@@ -261,7 +261,32 @@ pub fn elf_rosetta_data_anchor_bytes() -> std.bytes.Bytes {
     out
 }
 
-fn link_stage_response(plan: LinkPlan, inputs: LinkInputs, scratch: LinkScratch) needs { std.os.Libc } fails { std.os.Errno } {
+priv fn link_win_res_spec(plan: LinkPlan, inputs: LinkInputs, dpi: WinDpiMode) -> WinResSpec needs { std.os.Libc } fails { LinkFault } {
+    let base = WinResSpec.for_link(plan.out_path, plan.kind, dpi)
+    let .Some(meta) = inputs.win_res else { return base }
+    let icon: Option<WinIcon> = if meta.icon == "" {
+        .None
+    } else {
+        match (try win_ico_read_file(meta.icon)) {
+            .Ok(parsed) => .Some(parsed)
+            .Err(err) => fail LinkFault.Cc {
+                at: "link ${plan.out_path}",
+                exit: 1,
+                stderr: "windows.icon '${meta.icon}': ${err.message()}",
+            }
+        }
+    }
+    match (try WinResSpec.with_meta(move base, meta, move icon)) {
+        .Ok(spec) => spec
+        .Err(err) => fail LinkFault.Cc {
+            at: "link ${plan.out_path}",
+            exit: 1,
+            stderr: err.message(),
+        }
+    }
+}
+
+fn link_stage_response(plan: LinkPlan, inputs: LinkInputs, scratch: LinkScratch) needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     let win_res_path: Option<str> = Option.None
     if scratch.pe_stage is Option.Some(st) {
         if scratch.scratch_dir is Option.None {
@@ -269,7 +294,7 @@ fn link_stage_response(plan: LinkPlan, inputs: LinkInputs, scratch: LinkScratch)
         }
         if win_res_should_embed(plan, inputs) {
             let dpi = win_res_detect_dpi_mode(inputs)
-            let spec = WinResSpec.for_link(plan.out_path, plan.kind, dpi)
+            let spec = link_win_res_spec(plan, inputs, dpi)?
             let res_bytes = win_res_encode(spec)
             write_file_bytes(st.res_tmp.clone(), res_bytes.view_of())?
             win_res_path = Option.Some(st.res_tmp.clone())

@@ -4509,3 +4509,48 @@ test "AArch64 +noaes/+nosha2/+nocrypto expand full crypto negation and clear sha
     let attr_c = eval_arm_crypto(TargetCpuAttrs { cpu: "generic", features: "+sha3,-crypto,+sha2" })
     assert !attr_c.aes && attr_c.sha256 && attr_c.sha3 is .Enabled && attr_c.sha512
 }
+
+test "x86-64 +soft-float disables AVX-512 VNNI/VBMI2, cpu_has mask, and all x86 crypto fields" {
+    let lx = LlvmTarget.X86_64Linux
+    let win = LlvmTarget.X86_64Windows
+    let mac = LlvmTarget.X86_64MacOs
+    let disabled_feats = [
+        "+soft-float",
+        "+soft-float,+nosoft-float",
+        "+soft-float,+avx512f,+avx512bw,+avx512vl,+avx512vnni,+avx512vbmi2",
+        "+soft-float,+ssse3,+avx2,+aes,+pclmul,+sha",
+    ]
+    for f in disabled_feats {
+        let a = TargetCpuAttrs { cpu: "znver4", features: f.clone() }
+        for t in [lx, win, mac] {
+            for w in [16u64, 32u64, 64u64] {
+                assert !target_has_avx512_vnni(t, a, w)
+                assert !target_has_avx512_vbmi2(t, a, w)
+            }
+            let cs = target_crypto_state(t, a)
+            assert !cs.ssse3 && !cs.avx2 && !cs.aes && !cs.clmul && !cs.sha1 && !cs.sha256
+        }
+        for t in [lx, win] {
+            assert x86_cpu_has_mask_allowed(t, a, SimdIsa.X86Avx2) == 0u16
+            assert x86_cpu_has_mask_allowed(t, a, SimdIsa.X86Avx512Bw) == 0u16
+            assert x86_target_feature_effective(
+                t, a, SimdIsa.X86Avx2, TARGET_FEATURE_AVX512_V4,
+            ) == 0u16
+        }
+    }
+    let cpu_sf = target_crypto_state(lx, TargetCpuAttrs { cpu: "znver4+soft-float", features: "" })
+    assert !cpu_sf.ssse3 && !cpu_sf.avx2 && !cpu_sf.aes
+    assert !cpu_sf.clmul && !cpu_sf.sha1 && !cpu_sf.sha256
+
+    // A later `-soft-float` clears `soft_float` and restores all queries.
+    let clr = TargetCpuAttrs { cpu: "znver4", features: "+soft-float,-soft-float" }
+    for w in [16u64, 32u64, 64u64] {
+        assert target_has_avx512_vnni(lx, clr, w)
+        assert target_has_avx512_vbmi2(lx, clr, w)
+    }
+    let cs_clr = target_crypto_state(lx, clr)
+    assert cs_clr.ssse3 && cs_clr.avx2 && cs_clr.aes
+    assert cs_clr.clmul && cs_clr.sha1 && cs_clr.sha256
+    assert x86_cpu_has_mask_allowed(lx, clr, SimdIsa.X86Avx2) == TARGET_FEATURE_ALL_MASK
+    assert x86_cpu_has_mask_allowed(win, clr, SimdIsa.X86Avx512Bw) == TARGET_FEATURE_ALL_MASK
+}

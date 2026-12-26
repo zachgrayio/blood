@@ -11,6 +11,10 @@ layout(push_constant) uniform Pose {
     float fade_top;
     vec4 clip;
     vec4 clip_radii;
+    float alpha;
+    float _pad0;
+    float _pad1;
+    float _pad2;
 } pose;
 layout(location = 0) out vec2 uv;
 layout(location = 1) out vec2 v_pt;

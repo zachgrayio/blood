@@ -63,6 +63,8 @@ pub struct CountResult { pub consumed: u64, pub rows: u64, pub line: u64 }
 /// Zero-allocation field and record consumer monomorphized into [[Cursor.scan_row]] and [[scan_all]].
 /// When `unescape` returns `true`, `Quoting.Escaped` fields arrive in `field` already collapsed
 /// (`""` -> `"`) from a hoisted scratch slice; span-only sinks return `false` for zero unescape work.
+/// `unescape` is sampled once at entry to each scan, feed, or finish call; toggling it in
+/// `on_field` or `on_row` takes effect on the next call, not mid-pass.
 pub trait FieldSink {
     fn unescape(s: Self) -> bool
     fn on_field(mut s: Self, field: [u8], opts: Options, span: FieldSpan)
@@ -367,6 +369,7 @@ priv fn cursor_try_plain_row<S: FieldSink>(mut c: Cursor, data: [u8], o: Options
 /// growable unescape scratch buffer with zero per-field heap allocations.
 @overflow(wrap)
 pub fn Cursor.scan_row<S: FieldSink>(mut c: Cursor, data: [u8], o: Options, mut sink: S) -> Option<Row> fails { Error } {
+    let unesc = unescape_mode(sink)
     let at = c.at
     if at >= data.len { return .None }
     if data[at] != o.quote && cursor_try_plain_row(mut c, data, o, o.track_lines, mut sink) is .Some(row) { return .Some(row) }
@@ -392,7 +395,7 @@ pub fn Cursor.scan_row<S: FieldSink>(mut c: Cursor, data: [u8], o: Options, mut 
         line
     }
     let plan = ScanPlan { start_at: at, start_line, origin, base_offset: 0, blk: b, blk_valid: b_valid }
-    let res = scan_direct(data, mut sink, mut plan, o, mut c.ubuf, OneRow {})?
+    let res = scan_direct(data, mut sink, mut plan, o, unesc, mut c.ubuf, OneRow {})?
     if line != 0 {
         c.anchor = origin
     }
@@ -476,6 +479,7 @@ priv fn scan_plain<S: FieldSink, L: LinePolicy, C: CrMode>(data: [u8], o: Option
 /// Scan every record of `data` into `sink` using linear 64-byte block streaming and reusable
 /// growable unescape scratch.
 pub fn scan_all<S: FieldSink>(data: [u8], o: Options, mut sink: S) -> ScanStats fails { Error } {
+    let unesc = unescape_mode(sink)
     if data.len == 0 { return ScanStats { rows: 0, fields: 0, line: if o.track_lines { 1 } else { 0 } } }
     let pk = plain_all_kind(data, o)
     if pk == 1u8 {
@@ -488,7 +492,7 @@ pub fn scan_all<S: FieldSink>(data: [u8], o: Options, mut sink: S) -> ScanStats 
     }
     let plan = scan_plan(1, 0)
     let ubuf = unesc_buf_new()
-    let res = scan_direct(data, mut sink, mut plan, o, mut ubuf, AllRows {})?
+    let res = scan_direct(data, mut sink, mut plan, o, unesc, mut ubuf, AllRows {})?
     ScanStats { rows: res.rows, fields: res.fields, line: res.line }
 }
 
@@ -754,7 +758,7 @@ priv fn next_batch_plain(data: [u8], opts: Options, mut plan: ScanPlan, mut batc
 
 priv fn next_batch(data: [u8], opts: Options, mut plan: ScanPlan, mut batch: BatchSink, mut ubuf: UnescBuf) -> PrefixResult fails { Error } {
     batch_sink_reset(mut batch)
-    let res = scan_direct(data, mut batch, mut plan, opts, mut ubuf, RowBatch {})?
+    let res = scan_direct(data, mut batch, mut plan, opts, unescape_mode(batch), mut ubuf, RowBatch {})?
     plan.start_at = res.consumed
     plan.start_line = res.line
     res

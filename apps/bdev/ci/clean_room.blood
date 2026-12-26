@@ -160,11 +160,17 @@ pub fn ci_clean_room_file_url(dir: str) -> Result<str, str> {
 
 /// Environment variables stripped from clean-room child invocations so ambient caches,
 /// daemons, dev-backend overrides, and linker selections never leak into the hermetic run.
-priv const CI_CLEAN_ROOM_ENV_UNSETS: [str; 14] = [
+priv const CI_CLEAN_ROOM_ENV_UNSETS: [str; 31] = [
     "BLOOD_DB", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE", "BLOOD_DAEMON",
-    "BLOOD_DEV_BACKEND", "BLOOD_TOOLCHAIN_REPO", "BLOOD_TOOLCHAIN_ACTIVE",
-    "BLOOD_STD_STORE", "BLOOD_OBJ_CACHE", "FORCE_COLOR", "CLICOLOR_FORCE",
-    "BLOOD_LD", "BLOOD_DIRECT_LD", "BLOOD_USE_MOLD",
+    "BLOOD_DEV_BACKEND", "BLOOD_DEV_CC", "BLOOD_DEV_JIT", "BLOOD_DEV_STANDALONE",
+    "BLOOD_DEV_PROVISION", "BLOOD_DEV_STRICT", "BLOOD_RELEASE_CC",
+    "BLOOD_TOOLCHAIN_REPO", "BLOOD_TOOLCHAIN_ACTIVE",
+    "BLOOD_STD_STORE", "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE",
+    "FORCE_COLOR", "CLICOLOR_FORCE",
+    "BLOOD_LD", "BLOOD_DIRECT_LD", "BLOOD_WIN_DIRECT_LLD", "BLOOD_USE_MOLD",
+    "BLOOD_NO_RELR", "BLOOD_NATIVE_TARGET", "BLOOD_LTO", "BLOOD_NO_LTO",
+    "BLOOD_PGO_GENERATE", "BLOOD_PGO_USE", "BLOOD_EMIT_RELOCS",
+    "BLOOD_KEEP_SYMS", "BLOOD_CODESIGN",
 ]
 
 /// Builds the isolated clean-room child environment from `base_env`, stripping ambient knobs
@@ -599,6 +605,7 @@ priv struct CiCleanRoomPkgInfo {
     command: str,
     name: str,
     caps: Vec<str>,
+    allow_ffi: bool,
 }
 
 /// Parses structured `PkgAuthorityErrJson` emitted by `blood --json pkg update` (exit 3) via
@@ -664,10 +671,11 @@ priv fn ci_clean_room_parse_authority_json(
 }
 
 /// Decodes `blood --json pkg info <name>` output from the staged `mirror` workspace (no
-/// `package.lock`), returning that workspace member's own declared `manifest.caps` (`[]` when
-/// omitted). Used to verify that `PkgAuthorityItemJson.caps` (which unions incoming sibling
-/// `Dep.caps` and direct-root dependency caps) never widens a package's own `caps` ceiling.
-priv fn ci_clean_room_parse_pkg_info_caps(json_text: str, expected_name: str) -> Result<Vec<str>, str> {
+/// `package.lock`), returning that workspace member's own declared `(manifest.caps, has_ffi)`.
+/// Used to verify that `PkgAuthorityItemJson.caps` and `allow_ffi` (which `pkg_edge_authority`
+/// unions from incoming sibling `Dep` edges) never widen a package's own `caps` ceiling or grant
+/// `allow_ffi: true` (and seed `ffi_pkgs`) for a package that declares no `ffi:` block of its own.
+priv fn ci_clean_room_parse_pkg_info(json_text: str, expected_name: str) -> Result<(Vec<str>, bool), str> {
     let parsed: Result<CiCleanRoomPkgInfo, str> = try {
         .Ok(std.json.decode<CiCleanRoomPkgInfo>(json_text)?)
     } catch {
@@ -683,7 +691,7 @@ priv fn ci_clean_room_parse_pkg_info_caps(json_text: str, expected_name: str) ->
     for c in info.caps.view_of() {
         if !ci_clean_room_safe_ident(c) { return .Err("${expected_name}: unsafe identifier in `pkg info` caps") }
     }
-    .Ok(info.caps)
+    .Ok((info.caps, info.allow_ffi))
 }
 
 /// Pure-Blood wrappers (e.g. `ui.app` -> `ui`, `http.h3` -> `quic`) whose `extern service`
@@ -709,9 +717,11 @@ priv fn ci_clean_room_propagate_wrapper_ffi(mut specs: Vec<CiCleanRoomPkgSpec>, 
 /// dependency in `<tmp>/all-pkgs`. `blood --json pkg update` computes required authority entries
 /// via `pkg_decode` (returning exit 3 `PkgAuthorityErrJson`); because `pkg_cli_collect_authority`
 /// unions incoming sibling `Dep.caps` and direct-root child/grandchild caps onto direct root
-/// entries, every non-empty `required[].caps` is cross-checked against `blood --json pkg info`
-/// in `mirror` (which reports each workspace member's own `manifest.caps ?? []`), failing closed
-/// if any cap would widen a package's own ceiling (including packages that omit `caps:`).
+/// entries, every non-empty `required[].caps`, `allow_callbacks`, and `allow_ffi == true` is
+/// cross-checked against `blood --json pkg info` in `mirror` (which reports each workspace
+/// member's own `manifest.caps ?? []` and `manifest.ffi is .Some`). `ffi_pkgs` is seeded strictly
+/// from packages with `manifest.ffi is .Some`; `allow_ffi: true` on a `!declared_ffi` package is
+/// accepted only if 1-hop `ci_clean_room_propagate_wrapper_ffi` promotes it (never seeding callers).
 /// `blood check` then enforces `provide_external_needs_ok` under `locked_cache`'s external policy.
 priv fn ci_clean_room_run_all_pkgs_check(
     blood_bin: str,
@@ -759,29 +769,40 @@ priv fn ci_clean_room_run_all_pkgs_check(
             },
         }
         let ffi_pkgs: Set<str> = Set.new<str>()
+        let deferred_ffi: Vec<str> = []
         for up in updates {
-            if up.caps.len() > 0u64 {
+            let declared_ffi: bool = false
+            if up.caps.len() > 0u64 || up.allow_ffi || up.allow_callbacks.len() > 0u64 {
                 let info_run: CiRun = ci_exec(blood_bin, ["--json", "pkg", "info", up.name.clone()], mirror, .Some(env))
                 if !info_run.spawned || info_run.code != 0u64 {
                     let detail: str = ci_first_output(info_run.stderr, info_run.stdout)
                     return .Err((if info_run.spawned { 1u8 } else { 2u8 }, "all-pkgs `blood --json pkg info ${up.name}` failed (exit=${info_run.code}): ${detail}"))
                 }
-                let declared_caps: Vec<str> = match ci_clean_room_parse_pkg_info_caps(info_run.stdout, up.name) {
-                    .Ok(cs) => cs,
+                let (declared_caps, pkg_ffi): (Vec<str>, bool) = match ci_clean_room_parse_pkg_info(info_run.stdout, up.name) {
+                    .Ok(v) => v,
                     .Err(e) => return .Err((1u8, "all-pkgs authority check failed (${e})")),
                 }
+                declared_ffi = pkg_ffi
                 for cap in up.caps.view_of() {
                     if !ci_vec_contains(declared_caps.view_of(), cap) {
                         return .Err((1u8, "all-pkgs authority check failed: package '${up.name}' received cap '.${cap}' not declared in its own manifest caps"))
                     }
                 }
+                if up.allow_callbacks.len() > 0u64 && !declared_ffi {
+                    return .Err((1u8, "all-pkgs authority check failed: package '${up.name}' received 'allow_callbacks' without declaring an 'ffi:' block in its own manifest"))
+                }
             }
-            if up.allow_ffi { let _ = ffi_pkgs.insert(up.name.clone()) }
+            let seed_ffi: bool = up.allow_ffi && declared_ffi
+            if seed_ffi {
+                let _ = ffi_pkgs.insert(up.name.clone())
+            } else if up.allow_ffi {
+                deferred_ffi.push(up.name.clone())
+            }
             let i: u64 = 0u64
             while i < specs.len() {
                 if specs[i].name == up.name {
                     specs[i].caps = up.caps.clone()
-                    specs[i].allow_ffi = up.allow_ffi
+                    specs[i].allow_ffi = seed_ffi
                     specs[i].allow_callbacks = up.allow_callbacks.clone()
                     break
                 }
@@ -789,6 +810,18 @@ priv fn ci_clean_room_run_all_pkgs_check(
             }
         }
         ci_clean_room_propagate_wrapper_ffi(mut specs, ffi_pkgs)
+        for name in deferred_ffi.view_of() {
+            let promoted: bool = false
+            for sp in specs.view_of() {
+                if sp.name == name {
+                    promoted = sp.allow_ffi
+                    break
+                }
+            }
+            if !promoted {
+                return .Err((1u8, "all-pkgs authority check failed: package '${name}' received 'allow_ffi: true' without declaring an 'ffi:' block or wrapping a direct FFI dependency"))
+            }
+        }
         if release_write(manifest_path, ci_clean_room_all_pkgs_manifest(specs.view_of())) is .Err(e) {
             return .Err((2u8, e))
         }

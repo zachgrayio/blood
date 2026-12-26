@@ -349,6 +349,56 @@ test "dropin JSON malformed input and flags fail as SQL errors" {
     }
 }
 
+test "json() accepts JSON text in BLOBs and rejects malformed BLOBs" {
+    // Avoid 8-byte `{...}` objects: SQLite 3.45+ treats them as JSONB headers,
+    // and bsqlite parses BLOBs as JSON text only.
+    let ddl = "CREATE TABLE docs(raw BLOB);"
+    let ins = "INSERT INTO docs VALUES(CAST('  { \"name\" : \"x\" , \"n\" : 42 }  ' AS BLOB));"
+    let cases: [(str, str, str); 5] = [
+        (
+            "cast object",
+            "SELECT json(CAST('{\"name\": \"x\"}' AS BLOB))",
+            "{\"name\":\"x\"}\n",
+        ),
+        (
+            "two computed blobs preserve subtype",
+            "SELECT json_array(json(unhex('5B312C325D')), json(unhex('5B332C345D')))",
+            "[[1,2],[3,4]]\n",
+        ),
+        (
+            "json5 blob",
+            "SELECT json(CAST('{unquoted: 1, items: [2, 3,]}' AS BLOB))",
+            "{\"unquoted\":1,\"items\":[2,3]}\n",
+        ),
+        (
+            "raw high byte literal",
+            "SELECT hex(json(X'22FF22')), typeof(json(X'22FF22'))",
+            "22FF22\ttext\n",
+        ),
+        (
+            "inline table blob row",
+            "$ddl $ins SELECT json(raw) FROM docs;",
+            "{\"name\":\"x\",\"n\":42}\n",
+        ),
+    ]
+    check_dropin(cases)?
+
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let rows = db.query_params("SELECT json(?1)", [OwnedVal.blob(b"{\"bound\": [1, 2, 3]}")])?
+        assert rows.rows.len() == 1
+        let .Some(cell) = rows.cell(0, 0) else { assert false; return }
+        match cell.to_owned() {
+            .Text(b) => assert std.bytes.to_str(b.view_of())? == "{\"bound\":[1,2,3]}",
+            _ => assert false,
+        }
+        assert (try drop_script("SELECT json(X'')")) is .Err(.Sql { .. })
+        let trailing = "SELECT json(CAST('{\"name\": \"x\"} extra' AS BLOB))"
+        assert (try drop_script(trailing)) is .Err(.Sql { .. })
+    }
+}
+
 /// Additional SQL drop-in regression scripts.
 priv const DROPIN_EXTRA: [(str, str, str); 10] = [
     ("dropin zeroblob and unhex", "SELECT hex(zeroblob(3)), length(zeroblob(4)), hex(zeroblob(0)), length(zeroblob(-1)), length(zeroblob(NULL)), quote(zeroblob(2)), hex(unhex('4142')), unhex('4'), unhex('4g'), quote(unhex('')), unhex(NULL), unhex('61', '2')", "000000\t4\t\t0\t0\tX'0000'\t4142\t\t\tX''\t\ta\n"),

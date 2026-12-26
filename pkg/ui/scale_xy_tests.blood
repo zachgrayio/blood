@@ -167,3 +167,120 @@ test "scale_xy mutations bump scroll_clock and repaint without invalidate" {
     let .Some(r4) = w.rect_of(panel) else { assert false; return }
     assert near(r4.w, 200.0)
 }
+
+namespace ui.engine
+
+@derive(Copy)
+priv struct PivotApp {
+    priv panel_scale: f32 = 1.0
+    priv row_scale: f32 = 1.0
+    priv leaf_scale: f32 = 1.0
+    priv rotation: f32 = 0.0
+}
+
+priv fn pivot_draw(s: PivotApp, mut v: ui.View<u64>) {
+    let p_st = v.style(ui.Style {
+        scale: s.panel_scale, rotation: s.rotation, anchor_x: 0.25, anchor_y: 0.75,
+    })
+    let r_st = v.style(ui.Style { scale: s.row_scale, anchor_x: 0.5, anchor_y: 0.5 })
+    let l_st = v.style(ui.Style { scale: s.leaf_scale, anchor_x: 0.0, anchor_y: 0.0 })
+    let root_box = ui.Box {
+        w: .Fixed(400.0), h: .Fixed(800.0), pad: ui.Insets { left: 20.0, top: 100.0 },
+    }
+    v.col("root", root_box) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(200.0), h: .Fixed(300.0), style: p_st }) { mut v =>
+            v.col("row", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0), style: r_st }) { mut v =>
+                v.button_box("leaf", "ok", .Fixed(80.0), .Fixed(20.0), l_st, 1u64)
+            }
+        }
+    }
+}
+
+priv fn rot_marker_anchor(fb: FrameBuffers) -> Option<(f32, f32)> {
+    for q in fb.quads {
+        if q.kind == 0x524f5400u32 {
+            let c = std.simd.f32x4.to_array(q.clip)
+            return .Some((c[1u64], c[2u64]))
+        }
+    }
+    .None
+}
+
+test "scale_xy: preserves rotation pivot and isolates unscaled_origin from composed scales" {
+    let w = ui.Scene.open<u64>(64, 400.0, 800.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    w.slab.shown.rotation_supported = true
+    w.slab.prev.rotation_supported = true
+    let panel = ui.key("root").child("panel")
+    let row = panel.child("row")
+    let leaf = row.child("leaf")
+
+    // Rotated node with uniform and non-uniform unclamped set_scale_xy keeps Style.anchor_x/y
+    // for both shown.style (hit-test pivot) and the encoded rotation_boundary marker.
+    let rot_app = PivotApp { rotation: 15.0 }
+    assert w.eph.set_scale_xy(panel, 0.8, 0.8, -0.5, 1.5)
+    let _ = w.step_with(rot_app, mut sh, ui.OutlineText {}, pivot_draw)
+    let .Some(p_ix) = w.slab.shown.find(panel) else { assert false; return }
+    let .Some(r_ix) = w.slab.shown.find(row) else { assert false; return }
+    let .Some(l_ix) = w.slab.shown.find(leaf) else { assert false; return }
+    assert w.slab.shown.style[p_ix].anchor_x == 0.25
+    assert w.slab.shown.style[p_ix].anchor_y == 0.75
+    let fb = FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert rot_marker_anchor(fb) == .Some((0.25f32, 0.75f32))
+    // Uniform self-only set_scale_xy still inverts around its own unclamped anchor (-0.5, 1.5).
+    let .Some((ux, uy)) = unscaled_origin(w.slab.v.decl, w.slab.shown, p_ix) else {
+        assert false
+        return
+    }
+    assert (ux - 20.0).abs() < 1e-3
+    assert (uy - 100.0).abs() < 1e-3
+
+    assert w.eph.set_scale_xy(panel, 0.75, 1.0, 2.0, -1.0)
+    let _ = w.step_with(rot_app, mut sh, ui.OutlineText {}, pivot_draw)
+    assert w.slab.shown.style[p_ix].anchor_x == 0.25
+    assert w.slab.shown.style[p_ix].anchor_y == 0.75
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, p_ix) is .None
+
+    // Composed Style.scale (0.5) + uniform set_scale_xy (0.8) falls back to loose snapping.
+    let comp = PivotApp { panel_scale: 0.5 }
+    assert w.eph.set_scale_xy(panel, 0.8, 0.8, 0.0, 0.0)
+    w.invalidate()
+    let _ = w.step_with(comp, mut sh, ui.OutlineText {}, pivot_draw)
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, p_ix) is .None
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, l_ix) is .None
+
+    // Cancelling Style.scale (0.5) * set_scale_xy (2.0) == 1.0 still blocks a scaled descendant.
+    let cancel = PivotApp { panel_scale: 0.5, leaf_scale: 0.5 }
+    assert w.eph.set_scale_xy(panel, 2.0, 2.0, 0.0, 0.0)
+    w.invalidate()
+    let _ = w.step_with(cancel, mut sh, ui.OutlineText {}, pivot_draw)
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, l_ix) is .None
+
+    // Uniform child_sx/child_sy blocks direct child and grandchild (even when row cancels to 1.0),
+    // while leaving panel's own Style.scale invertible.
+    let child_app = PivotApp { panel_scale: 0.5, row_scale: 1.25, leaf_scale: 0.5 }
+    assert w.eph.set_scale_xy(panel, 1.0, 1.0, 0.5, 0.5, 0.8, 0.8, 0.5, 0.0)
+    w.invalidate()
+    let _ = w.step_with(child_app, mut sh, ui.OutlineText {}, pivot_draw)
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, p_ix) is .Some
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, r_ix) is .None
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, l_ix) is .None
+
+    // Clearing scale_xy resets Shown metadata on the next commit and restores inversion.
+    assert w.eph.clear_all_scale_xy()
+    let _ = w.step_with(child_app, mut sh, ui.OutlineText {}, pivot_draw)
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, l_ix) is .Some
+
+    // Overflow past SCALE_XY_CAP (e.g. duplicate ids) conservatively returns .None until clear.
+    let dummy = ScaleXy { sx: 0.5, sy: 0.5 }
+    for k in 0u64..=SCALE_XY_CAP {
+        record_scale_origin(mut w.slab.shown, 100u32 + k.to_u32(), 1.0, dummy)
+    }
+    assert unscaled_origin(w.slab.v.decl, w.slab.shown, p_ix) is .None
+    w.slab.shown.clear()
+    assert !w.slab.shown.scale_origin_overflow
+    assert w.slab.shown.scale_origin_len == 0u64
+}

@@ -31,6 +31,14 @@ priv fn cfg_range_whole(env: Env, g: blood.cfg.Cfg, t: blood.TyId) -> RangeFact 
     cfg_range_type(env, g.types, t, blood.SlotPath { slots: [] }, 0)?
 }
 
+/// A read-only pattern guard's view local paired with the arm-body local bound from the same
+/// place once the guard holds.
+@derive(Copy)
+priv struct GuardBindAlias {
+    priv view_local: u32
+    priv arm_local: u32
+}
+
 /// Each temp is evaluated at its definition, each block from the same seed facts.
 /// Use-site facts narrow local reads separately; a cached value never captures a caller's path.
 pub struct CfgRangeMemo {
@@ -39,6 +47,7 @@ pub struct CfgRangeMemo {
     active_values: Vec<bool>
     active_blocks: Vec<bool>
     seed: Vec<Fact>
+    priv guard_aliases: Map<u32, u32> = Map.new()
 }
 
 /// Result of querying a temp or operand without pushing a new frame onto the iterative work stack.
@@ -134,9 +143,16 @@ priv fn cfg_range_compare_now(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, memo
         }
     } else {
         let bound = law_from_uspan(blood.prove.uspan_cmp_bound(cop, law_to_uspan(other), whole.hi))
-        bound ?? range_empty_span()
+        match bound {
+            .Some(value) => range_meet(value, whole) ?? range_empty_span()
+            .None => range_empty_span()
+        }
     }
-    facts.push(Fact { local: blood.Ordinal.index(local).to_u32(), span })
+    let lid = blood.Ordinal.index(local).to_u32()
+    facts.push(Fact { local: lid, span })
+    if memo.guard_aliases.get_cloned(lid) is .Some(arm_local) {
+        facts.push(Fact { local: arm_local, span })
+    }
     .None
 }
 
@@ -615,6 +631,13 @@ priv fn refine_snapshot(s: State, env: Env, key: RefineKey) -> RefineSnapshot {
         }
     }
     let memo = cfg_range_memo_new(snapshot, ix, [])
+    for alias in s.guard_aliases {
+        if !ix.written_locals.contains(blood.Ordinal.of(alias.view_local.to_u64()))
+            && !ix.written_locals.contains(blood.Ordinal.of(alias.arm_local.to_u64()))
+        {
+            memo.guard_aliases.insert(alias.view_local, alias.arm_local)
+        }
+    }
     RefineSnapshot { key, graph: snapshot, index: ix, memo }
 }
 

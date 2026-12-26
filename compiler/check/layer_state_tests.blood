@@ -437,24 +437,12 @@ test "provide defers Shared.release cleanup for Shared<T> and Shared<Mutex<T>> l
     let defers = s.b.defers.len()
     let sub_ats: u64 = 0; let acq_loads: u64 = 0; let loads: u64 = 0
     let aligns: u64 = 0; let frees: u64 = 0; let unwraps: u64 = 0
-    let last_sub_place: Option<blood.cfg.PlaceId> = .None
-    for op in s.b.g.ops.rows {
-        if op is blood.cfg.Op.Intrinsic { row, args } {
+    let ops = s.b.g.ops.rows.view_of()
+    for op in ops {
+        if op is blood.cfg.Op.Intrinsic { row, .. } {
             let name = blood.Name.name(row)
-            if name == "atomic_fetch_sub_at" {
-                sub_ats += 1
-                assert args.len() == 3 && args[0] is .Temp { temp: pt } && s.b.read_site(pt) is .Some(u)
-                if args[0] is .Temp { temp: pt } && s.b.read_site(pt) is .Some(u) {
-                    last_sub_place = .Some(s.b.uses[blood.Ordinal.index(u)].place)
-                }
-            }
-            if name == "atomic_load_at" {
-                acq_loads += 1
-                assert sub_ats == acq_loads && loads == (acq_loads - 1) * 2
-                assert args.len() == 2 && args[0] is .Temp { temp: pt } && s.b.read_site(pt) is .Some(u)
-                    && last_sub_place is .Some(sp) && s.b.uses[blood.Ordinal.index(u)].place == sp
-                assert args[1] is .Temp { temp: ot } && s.b.g.ops.rows.any(|r| r is .Pure { dst, scalar: .Lit { bits }, .. } && dst == ot && bits == C_ORD_ACQUIRE)
-            }
+            if name == "atomic_fetch_sub_at" { sub_ats += 1 }
+            if name == "atomic_load_at" { acq_loads += 1 }
             assert name != "atomic_fence"
             if name == "cell_load_at" { loads += 1 }
             assert name != "rt_load_u64"
@@ -464,6 +452,57 @@ test "provide defers Shared.release cleanup for Shared<T> and Shared<Mutex<T>> l
             if name == "atomic_into_inner" { unwraps += 1 }
         }
     }
+    // Verify Release decrement and that the Acquire load is gated inside the `prev == 1` branch
+    // before any `cell_load_at`, never in the decrement block or reachable from the `no` edge.
+    let gated: u64 = 0
+    for bi in 0..s.b.blocks.len() {
+        let sub_bb: blood.cfg.BlockId = blood.Ordinal.of(bi)
+        for oid in s.b.blocks[bi].ops {
+            let blood.cfg.Op.Intrinsic { dst: prev, row, args, .. } = ops[blood.Ordinal.index(oid)] else { continue }
+            if blood.Name.name(row) != "atomic_fetch_sub_at" { continue }
+            assert args.len() == 3
+            let .Temp { temp: pt } = args[0] else { fail emit_malformed() }
+            let .Some(su) = s.b.read_site(pt) else { fail emit_malformed() }
+            let sub_place = s.b.uses[blood.Ordinal.index(su)].place
+            assert args[1] is .Temp { temp: dt } && ops.any({ r => r is .Pure { dst, scalar: .Lit { bits: 1 }, .. } && dst == dt })
+            assert args[2] is .Temp { temp: rt } && ops.any({ r => r is .Pure { dst, scalar: .Lit { bits }, .. } && dst == rt && bits == C_ORD_RELEASE })
+            let blood.cfg.Term.Branch { cond, yes, no } = s.b.blocks[bi].term else { fail emit_malformed() }
+            assert yes != sub_bb && no != sub_bb && yes != no
+            assert ops.any({ r => r is .Pure { dst, scalar: .Binary { op: .Eq }, args: ca, .. } && dst == cond && ca.len() == 2
+                && ca[0] is .Temp { temp: lhs } && lhs == prev
+                && ca[1] is .Temp { temp: rhs } && ops.any({ l => l is .Pure { dst: ld, scalar: .Lit { bits: 1 }, .. } && ld == rhs }) })
+            let yes_acq: u64 = 0
+            for yid in s.b.blocks[blood.Ordinal.index(yes)].ops {
+                if ops[blood.Ordinal.index(yid)] is .Intrinsic { row: yr, args: ya, .. } {
+                    let yn = blood.Name.name(yr)
+                    if yn == "cell_load_at" { assert yes_acq == 1 }
+                    if yn == "atomic_load_at" {
+                        yes_acq += 1
+                        assert ya.len() == 2 && ya[0] is .Temp { temp: ap } && s.b.read_site(ap) is .Some(au) && s.b.uses[blood.Ordinal.index(au)].place == sub_place
+                        assert ya[1] is .Temp { temp: ot } && ops.any({ r => r is .Pure { dst, scalar: .Lit { bits }, .. } && dst == ot && bits == C_ORD_ACQUIRE })
+                    }
+                }
+            }
+            assert yes_acq == 1
+            let yes_loads: u64 = 0
+            for rbb in s.b.reach_from(yes) {
+                for rid in s.b.blocks[blood.Ordinal.index(rbb)].ops {
+                    if ops[blood.Ordinal.index(rid)] is .Intrinsic { row: rr, .. } && blood.Name.name(rr) == "cell_load_at" { yes_loads += 1 }
+                }
+            }
+            assert yes_loads == 2
+            for nbb in s.b.reach_from(no) {
+                for nid in s.b.blocks[blood.Ordinal.index(nbb)].ops {
+                    if ops[blood.Ordinal.index(nid)] is .Intrinsic { row: nr, .. } {
+                        let nn = blood.Name.name(nr)
+                        assert nn != "atomic_load_at" && nn != "cell_load_at"
+                    }
+                }
+            }
+            gated += 1
+        }
+    }
+    assert gated == 2
     assert defers == 2
     assert sub_ats == 2
     assert acq_loads == 2

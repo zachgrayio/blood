@@ -5,9 +5,10 @@ priv extern service CfsTestPosix {
     @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
 }
 
-/// Forwards `native_fd` while denying native child mutations.
+/// Forwards `native_fd` while denying native child mutations; traps if `temp_seed` is read.
 priv layer CfsDenyNativeMutFs: std.sys.Fs needs { std.sys.Fs } {
     fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+    fn temp_seed(_leaf: str) -> (i32, u64) { assert false; (0i32, 0u64) }
     ..
 }
 
@@ -34,7 +35,7 @@ priv layer CfsCheckVirtualFs(unlock_marker: str): std.sys.Fs needs { std.sys.Fs 
 priv layer CfsReplaceOnLockFs(target: str, marker: str): std.sys.Fs needs { std.sys.Fs } {
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
         std.sys.Fs.lock(fd, how)?
-        if (std.sys.Fs.exists(marker) ?? false) {
+        if std.sys.Fs.exists(marker)? {
             std.sys.Fs.remove(marker)?
             let tmp = "${target}.swap"
             let nfd = std.sys.Fs.open(tmp, .CreateNew)?
@@ -118,6 +119,7 @@ test "confined_fs: leaf validation, control-byte escaping, and MemFs round-trip"
             cfs_try_lock_err(try dir.try_lock("run.lock", Lock.Options {}))
         }
         assert swapped == .Some(.IdentityChanged)
+        assert !std.sys.Fs.exists("/work/sub/vswap.once")?
         assert (std.sys.Fs.exists("/work/sub/unlocked") ?? false)
 
         dir.remove_file("note.txt")?
@@ -125,8 +127,90 @@ test "confined_fs: leaf validation, control-byte escaping, and MemFs round-trip"
     }
 }
 
+
+/// Verifies `dir.lock` retries onto the replacement inode after `CfsReplaceOnLockFs` fires,
+/// consuming the marker, changing `FileId` when `leaf` already existed, and holding the new lock.
+priv fn assert_lock_swap_retry(
+    dir: StageDir,
+    dir_path: str,
+    leaf: str,
+    options: Lock.Options,
+    timeout: Option<std.time.Duration> = .None,
+) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, FsError } {
+    let target = "${dir_path}/${leaf}"
+    let marker = "${dir_path}/${leaf}.swap.once"
+    let before_id = (try std.sys.Fs.lstat(target)).ok()
+    std.os.replace_file(marker, std.bytes.of_str("1"), .RenameOnly)?
+    let slk = provide { CfsReplaceOnLockFs(target.clone(), marker.clone()) } {
+        dir.lock(leaf, options, timeout)?
+    }
+    defer Lock.release(move slk)
+    assert !std.sys.Fs.exists(marker)?
+    if before_id is .Some(st) {
+        let after_id = (std.sys.Fs.lstat(target)?).file_id()
+        assert after_id is .Some(_) && after_id != st.file_id()
+    }
+    match dir.try_lock(leaf, options)? {
+        .None => (),
+        .Some(extra) => { Lock.release(move extra); assert false }
+    }
+}
+
+/// Shared symlink, hard-link, and lock-swap checks run on both `Pinned` and `Virtual` handles.
+priv fn assert_posix_confinement(
+    dir: StageDir,
+    dir_path: str,
+    outside: str,
+) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno, FsError } {
+    assert cfs_dir_err(try dir.open_child("sym_child", StageDir.OpenOptions {})) == .Some(.Symlink)
+    assert cfs_dir_err(try dir.open_child("sym_child", StageDir.OpenOptions { create: .CreateMissing })) == .Some(.Symlink)
+    assert (try dir.read_bounded("sym_file", 64)) is .Err(e) && e.kind is .Symlink
+    assert (try dir.remove_file("sym_file")) is .Err(e) && e.kind is .Symlink
+    assert cfs_lock_err(try dir.lock("sym_file", Lock.Options {})) == .Some(.Symlink)
+    // Neither the symlink itself nor its outside-root target may be removed or modified.
+    assert (std.sys.Fs.lstat("${dir_path}/sym_file")?).kind is .Symlink
+    assert (std.sys.Fs.lstat("${outside}/secret")?).kind is .File
+    assert (try std.sys.Fs.read("${outside}/secret")?.to_str()).ok() == .Some("keep")
+
+    // Hard-linked lock file is refused before `fchmod` when `tighten_mode` is set.
+    assert cfs_lock_err(try dir.lock("hl.lock", Lock.Options { mode: 0o600, tighten_mode: true })) == .Some(.HardLinked)
+    assert ((std.sys.Fs.lstat("${outside}/hl_src")?).mode & 0o7777u16) == 0o644u16
+
+    // Lock file replaced while waiting: `lock` retries onto the new inode; `try_lock` fails.
+    let swap_path = "${dir_path}/swap.lock"
+    let marker = "${dir_path}/swap.once"
+    std.os.replace_file(swap_path, std.bytes.of_str("0"), .RenameOnly)?
+    assert_lock_swap_retry(dir, dir_path, "swap.lock", Lock.Options {})?
+    std.os.replace_file(marker, std.bytes.of_str("1"), .RenameOnly)?
+    let try_swap = provide { CfsReplaceOnLockFs(swap_path, marker.clone()) } {
+        cfs_try_lock_err(try dir.try_lock("swap.lock", Lock.Options {}))
+    }
+    assert try_swap == .Some(.IdentityChanged)
+    assert !std.sys.Fs.exists(marker)?
+}
+
+/// Verifies every `Pinned` operation except `close` fails `.Unsupported` with no host mutation
+/// inside a nested virtual or narrowing `std.sys.Fs` layer.
+priv fn assert_pinned_refused_in_layer(
+    dir: StageDir,
+    nested: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert cfs_dir_err(try dir.open_child("cross_dir", StageDir.OpenOptions { create: .CreateMissing })) == .Some(.Unsupported)
+    assert cfs_dir_err(try dir.open_child("existing_dir", StageDir.OpenOptions {})) == .Some(.Unsupported)
+    assert (try dir.read_bounded("keep.bin", 64)) is .Err(e) && e.kind is .Unsupported
+    assert (try dir.write("cross.bin", "nope", StageDir.WriteOptions {})) is .Err(e) && e.kind is .Unsupported
+    assert (try dir.list()) is .Err(e) && e.kind is .Unsupported
+    assert (try dir.remove_file("keep.bin")) is .Err(e) && e.kind is .Unsupported
+    assert cfs_try_lock_err(try dir.try_lock("cross.lock", Lock.Options {})) == .Some(.Unsupported)
+    assert cfs_lock_err(try dir.lock("cross.lock", Lock.Options {})) == .Some(.Unsupported)
+    assert !std.sys.Fs.exists("${nested}/cross_dir")?
+    assert !std.sys.Fs.exists("${nested}/cross.bin")?
+    assert !std.sys.Fs.exists("${nested}/cross.lock")?
+    assert (try std.sys.Fs.read("${nested}/keep.bin")?.to_str()).ok() == .Some("stay")
+}
+
+@target(os: "linux", os: "macos")
 test "confined_fs: POSIX symlinks at every level, FIFO, hard link, lock swap, and Fs decorators" {
-    if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs } {
         let root = std.os.temp_dir("/tmp", "b2-cfs-test")?
         defer { std.os.remove_all(root) ?? () }
@@ -152,28 +236,21 @@ test "confined_fs: POSIX symlinks at every level, FIFO, hard link, lock swap, an
         let dfd2 = std.os.DirFd.open_dir_nofollow(root)?
         assert provide { CfsHideNativeFs } { cfs_dir_err(try StageDir.from_pinned(move dfd2, "r")) } == .Some(.Unsupported)
 
-        // Pinned operations: child symlink, file symlink, and cross-namespace lock refusal.
+        // Pinned operations: nested narrowing/virtual Fs layers refuse every op except close.
         let dir = StageDir.open("${root}/real/nested", StageDir.OpenOptions { create: .CreateMissing })?
         defer StageDir.close(move dir)
+        assert dir.backing is .Pinned(_)
         let nested = "${root}/real/nested"
+        std.sys.Fs.create_dir_mode("${nested}/existing_dir", 0o700)?
+        std.os.replace_file("${nested}/keep.bin", std.bytes.of_str("stay"), .RenameOnly)?
+        let before_count = dir.list()?.len()
+        provide { CfsHideNativeFs } { assert_pinned_refused_in_layer(dir, nested)? }
+        provide { CfsDenyNativeMutFs } { assert_pinned_refused_in_layer(dir, nested)? }
+        assert dir.list()?.len() == before_count
+
+        // Symlink, hard-link, and lock-swap guards hold on both `Pinned` and `Virtual` handles.
         std.os.symlink(outside, "${nested}/sym_child")?
         std.os.symlink("${outside}/secret", "${nested}/sym_file")?
-        assert cfs_dir_err(try dir.open_child("sym_child", StageDir.OpenOptions {})) == .Some(.Symlink)
-        assert cfs_dir_err(try dir.open_child("sym_child", StageDir.OpenOptions { create: .CreateMissing })) == .Some(.Symlink)
-        assert (try dir.read_bounded("sym_file", 64)) is .Err(e) && e.kind is .Symlink
-        assert (try dir.remove_file("sym_file")) is .Err(e) && e.kind is .Symlink
-        assert cfs_lock_err(try dir.lock("sym_file", Lock.Options {})) == .Some(.Symlink)
-        assert provide { CfsHideNativeFs } { cfs_try_lock_err(try dir.try_lock("cross.lock", Lock.Options {})) } == .Some(.Unsupported)
-        assert !(std.sys.Fs.exists("${nested}/cross.lock") ?? true)
-        assert provide { CfsDenyNativeMutFs } { cfs_try_lock_err(try dir.try_lock("cross.lock", Lock.Options {})) } == .Some(.Unsupported)
-        assert !(std.sys.Fs.exists("${nested}/cross.lock") ?? true)
-
-        // FIFO as lock file and read target fails `.NotRegular` without blocking.
-        let _ = provide { CfsTestPosix } { CfsTestPosix.mkfifo("${nested}/fifo.lock", 0o600)? }
-        assert cfs_lock_err(try dir.lock("fifo.lock", Lock.Options {})) == .Some(.NotRegular)
-        assert (try dir.read_bounded("fifo.lock", 64)) is .Err(e) && e.kind is .NotRegular
-
-        // Hard-linked lock file is refused before `fchmod` when `tighten_mode` is set.
         std.os.replace_file("${outside}/hl_src", std.bytes.of_str("x"), .RenameOnly)?
         {
             let hfd = std.os.open("${outside}/hl_src", std.os.O_WRONLY, 0)?
@@ -181,8 +258,18 @@ test "confined_fs: POSIX symlinks at every level, FIFO, hard link, lock swap, an
             std.os.fchmod(hfd.borrow().raw_fd(), 0o644)?
         }
         std.os.link("${outside}/hl_src", "${nested}/hl.lock")?
-        assert cfs_lock_err(try dir.lock("hl.lock", Lock.Options { mode: 0o600, tighten_mode: true })) == .Some(.HardLinked)
-        assert ((std.sys.Fs.lstat("${outside}/hl_src")?).mode & 0o7777u16) == 0o644u16
+        assert_posix_confinement(dir, nested, outside)?
+        provide { CfsHideNativeFs } {
+            let vdir = StageDir.open(nested, StageDir.OpenOptions {})?
+            defer StageDir.close(move vdir)
+            assert vdir.backing is .Virtual(_)
+            assert_posix_confinement(vdir, nested, outside)?
+        }
+
+        // FIFO as lock file and read target fails `.NotRegular` without blocking.
+        let _ = provide { CfsTestPosix } { CfsTestPosix.mkfifo("${nested}/fifo.lock", 0o600)? }
+        assert cfs_lock_err(try dir.lock("fifo.lock", Lock.Options {})) == .Some(.NotRegular)
+        assert (try dir.read_bounded("fifo.lock", 64)) is .Err(e) && e.kind is .NotRegular
 
         // `tighten_mode` narrows a single-link 0o644 lock file to 0o600 without truncating it.
         std.os.replace_file("${nested}/wide.lock", std.bytes.of_str("ok"), .RenameOnly)?
@@ -195,26 +282,6 @@ test "confined_fs: POSIX symlinks at every level, FIFO, hard link, lock swap, an
         Lock.release(move wlk)
         assert ((std.sys.Fs.lstat("${nested}/wide.lock")?).mode & 0o7777u16) == 0o600u16
         assert (try dir.read_bounded("wide.lock", 16)?.to_str()).ok() == .Some("ok")
-
-        // Lock file replaced while waiting: `lock` retries onto the new inode; `try_lock` fails.
-        let swap_path = "${nested}/swap.lock"
-        let marker = "${nested}/swap.once"
-        std.os.replace_file(marker, std.bytes.of_str("1"), .RenameOnly)?
-        {
-            let slk = provide { CfsReplaceOnLockFs(swap_path.clone(), marker.clone()) } {
-                dir.lock("swap.lock", Lock.Options {})?
-            }
-            defer Lock.release(move slk)
-            match dir.try_lock("swap.lock", Lock.Options {})? {
-                .None => (),
-                .Some(extra) => { Lock.release(move extra); assert false }
-            }
-        }
-        std.os.replace_file(marker, std.bytes.of_str("1"), .RenameOnly)?
-        let try_swap = provide { CfsReplaceOnLockFs(swap_path, marker) } {
-            cfs_try_lock_err(try dir.try_lock("swap.lock", Lock.Options {}))
-        }
-        assert try_swap == .Some(.IdentityChanged)
 
         // Atomic write with `.File(.Ordered)` and `remove_file` on Pinned.
         dir.write("data.bin", "payload", StageDir.WriteOptions { mode: 0o600, durability: .File(.Ordered) })?
@@ -232,8 +299,8 @@ priv fn cfs_fd_err(
     match move r { .Ok(fd) => { std.os.close_quiet(move fd); .None }, .Err(e) => .Some(e.kind) }
 }
 
+@target(os: "linux", os: "macos")
 test "confined_fs: Ownership.Private, bounded lock timeout, and open_private_rw_at" {
-    if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs } {
         let base = std.os.temp_dir("/tmp", "blood-cfs-priv")?
         defer { std.os.remove_all(base) ?? () }
@@ -258,6 +325,10 @@ test "confined_fs: Ownership.Private, bounded lock timeout, and open_private_rw_
         // `.CreateMissing` under a non-0700 existing ancestor still checks the created child.
         std.os.fchmod(lfd.raw_fd(), 0o750u32)?
         StageDir.close(StageDir.open("${loose}/ok", p_mk)?)
+        assert ((std.sys.Fs.lstat("${loose}/ok")?).mode & 0o7777u16) == 0o700u16
+        let bad_mk = StageDir.OpenOptions { create: .CreateMissing, ownership: .Private, mode: 0o500 }
+        assert cfs_dir_err(try StageDir.open("${loose}/bad", bad_mk)) == .Some(.InsecurePermissions)
+        assert cfs_dir_err(try dir.open_child("loose", p_mk)) == .Some(.InsecurePermissions)
 
         // `open_private_rw_at` and `.Private` checked before `tighten_mode` `fchmod`.
         let dfd = std.os.DirFd.open_dir_nofollow(priv_path)?
@@ -303,11 +374,7 @@ test "confined_fs: Ownership.Private, bounded lock timeout, and open_private_rw_
                 assert cfs_lock_err(move r) == .Some(.TimedOut)
             }
         }
-        let marker = "${priv_path}/swap.once"
-        std.os.replace_file(marker, std.bytes.of_str("1"), .RenameOnly)?
-        Lock.release(provide { CfsReplaceOnLockFs("${priv_path}/ep.busy", marker) } {
-            dir.lock("ep.busy", p_lk, .Some(std.time.millis(100)))?
-        })
+        assert_lock_swap_retry(dir, priv_path, "ep.busy", p_lk, .Some(std.time.millis(100)))?
 
         // `open_private_rw_at` stays pinned to `dfd` across directory rename and replacement.
         let moved = "${base}/moved"

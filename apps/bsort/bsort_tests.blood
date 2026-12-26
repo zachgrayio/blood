@@ -2534,7 +2534,8 @@ test "signal watcher exit codes, interruption propagation, deferred temp removal
         let target = td.join("target.txt")?
         std.sys.write_text(staged, "a\nb\n")?
         std.sys.write_text(target, "orig\n")?
-        let orig_ino = std.sys.Fs.stat(target)?.inode
+        let orig_id = std.sys.Fs.stat(target)?.file_id()
+        assert orig_id is .Some(_)
         std.sys.Signals.Test.inject(.Int)
         assert try {
             defer { let _ = try std.sys.Fs.remove(staged) }
@@ -2542,7 +2543,7 @@ test "signal watcher exit codes, interruption propagation, deferred temp removal
             false
         } catch { SortFault.Interrupted { sig } => sig == .Int, fault => fail fault }
         assert !(std.sys.Fs.exists(staged)?)
-        assert std.sys.Fs.stat(target)?.inode == orig_ino
+        assert std.sys.Fs.stat(target)?.file_id() == orig_id
         assert std.sys.Fs.read_text(target)? == "orig\n"
     }
 }
@@ -2651,6 +2652,30 @@ test "mapped passthrough handles sparse and oversized -z records and declines be
         assert !main_mapped(opts_two, ext_limits(opts_two))?
         let untouched = std.sys.Fs.read(f_out)?
         assert eq_bytes(untouched.view_of(), "untouched\n")
+        // Tiny -S with small --batch-size keeps work >= per_line + 1 (no u64 underflow in main_mapped).
+        let lim_cases: Vec<(str, str, u64, u64)> = [
+            ("--batch-size=2", "--parallel=1", 48, 49),
+            ("--batch-size=4", "--parallel=8", 128, 129),
+            ("--batch-size=7", "--parallel=8", 128, 129),
+            ("--batch-size=8", "--parallel=8", 128, 158),
+        ]
+        for (batch_flag, par_flag, want_per_line, want_work) in lim_cases {
+            let lo = cli_parse_args("bsort", ["-S", "1b", batch_flag.clone(), par_flag.clone()], 0, CliContext {})?
+            let got_lim = ext_limits(lo)
+            assert got_lim.per_line == want_per_line && got_lim.work == want_work
+        }
+        let opts_huge = cli_parse_args("bsort", ["-S", "1b", "--parallel=8"], 0, CliContext {})?
+        opts_huge.batch_size = std.u64.MAX
+        assert ext_limits(opts_huge).work == EXT_MAX_CHUNK
+        let opts_tiny = cli_parse_args("bsort", ["-z", "-S", "1b", "--batch-size=4", "--parallel=8", "-o", f_out.clone(), f_in.clone()], 0, CliContext {})?
+        assert !main_mapped(opts_tiny, ext_limits(opts_tiny))?
+        assert !main_mapped(opts_tiny, RunLimits { work: 30, per_line: 128, delim: 0 })?
+        assert eq_bytes(std.sys.Fs.read(f_out)?.view_of(), "untouched\n")
+        assert exec_words(["-z", "-S", "1b", "--batch-size=4", "--parallel=8", "-T", td.path(), "-o", f_out.clone(), f_in.clone()]) == 0
+        let got_tiny = std.sys.Fs.read(f_out)?
+        assert got_tiny.len() == body_len + 3 && got_tiny[0] == 'a' && got_tiny[1] == 0
+        assert std.bytes.eq(got_tiny.view_of()[2..body_len + 2], body.view_of()[0..body_len]) && got_tiny[body_len + 2] == 0
+        std.sys.write_text(f_out, "untouched\n")?
         assert exec_words(["-z", "-S1K", "-T", td.path(), "-o", f_out.clone(), f_in]) == 0
         let got3 = std.sys.Fs.read(f_out)?
         assert got3.len() == body_len + 3
@@ -2714,15 +2739,16 @@ test "presorted and reversed fast paths cover 1T, parallel, boundary inversions,
         assert rdx_sort_bounded(big_asc.view_of(), parse_args(["-S", "64K"])?, 4, 100) is .None
         assert rdx_sort(b"only-one-line", parse_args(["-n"])?, 4) is .Input
         assert_cap_ok(["--parallel=1", "-z"], "b\0a", "a\0b\0")
-        let orig_ino = std.sys.Fs.stat(f_asc)?.inode
+        let orig_id = std.sys.Fs.stat(f_asc)?.file_id()
+        assert orig_id is .Some(_)
         if !std.os.windows() {
             let link = td.join("asc.link")?
             assert run_tool("ln", ["-s", f_asc.clone(), link.clone()])
             assert_par_ok(["--parallel=4", "-o", link, f_asc.clone()], f_asc, want_big_asc.view_of())?
-            assert std.sys.Fs.stat(f_asc)?.inode == orig_ino
+            assert std.sys.Fs.stat(f_asc)?.file_id() == orig_id
         }
         assert_par_ok(["--parallel=4", "-o", f_asc.clone(), f_asc.clone()], f_asc, want_big_asc.view_of())?
-        assert std.sys.Fs.stat(f_asc)?.inode == orig_ino
+        assert std.sys.Fs.stat(f_asc)?.file_id() == orig_id
         let cuts = rdx_split(want_big_asc.view_of(), '\n', 4, 39)
         let cut_row = assert_four_cuts(cuts.view_of())
         let lo = (cut_row - 1) * 40
@@ -3313,6 +3339,7 @@ test "overlap detection compares full 128-bit FileId and stages conservatively o
         // Same low word with distinct inode_hi does not alias.
         provide { std.sys.Fs = OverrideFileIdFs(a, 42, 1, 42, 2, .File) } {
             assert !io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+            assert !io_output_overlaps_inputs_os(os_path(a), [os_path("/./a.txt")])
             assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
         }
         // Missing FileId (0, 0) treats two existing regular files (or regular-file stdin) as
@@ -3324,6 +3351,63 @@ test "overlap detection compares full 128-bit FileId and stages conservatively o
         }
         provide { std.sys.Fs = OverrideFileIdFs(a, 0, 0, 0, 0, .Other) } {
             assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
+        }
+    }
+}
+
+priv layer FailStatFollowFs(
+    fail_a: str,
+    fail_b: str,
+    err_kind: std.sys.IoKind,
+    stdin_kind: std.sys.FileKind,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let raw = path.view_of()
+        if (fail_a.len() > 0 && std.bytes.eq(raw, std.bytes.of_str(fail_a).view_of()))
+            || (fail_b.len() > 0 && std.bytes.eq(raw, std.bytes.of_str(fail_b).view_of()))
+        {
+            fail std.sys.io(err_kind, fail_a)
+        }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let _ = fd
+        std.sys.Stat { kind: stdin_kind, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 77, inode_hi: 0, dev: 9 }
+    }
+    ..
+}
+
+test "overlap detection fails closed on non-absence stat_follow_os errors" {
+    provide { std.sys.MemFs } {
+        let a = "/a.txt"
+        let b = "/b.txt"
+        let missing = "/new.txt"
+        std.sys.Fs.write(a, b"2\n1\n")?
+        std.sys.Fs.write(b, b"4\n3\n")?
+        let empty_paths: Vec<std.path.OsPath> = []
+        // Non-absence error on output, input, or both fails closed against regular files and Unknown.
+        for kind in [std.sys.IoKind.Denied, std.sys.IoKind.Other { code: std.os.EIO }] {
+            provide { std.sys.Fs = FailStatFollowFs(a, "", kind, .File) } {
+                assert io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+                assert io_output_overlaps_inputs_os(os_path(b), [os_path(a)])
+                assert io_output_overlaps_inputs_os(os_path(a), empty_paths)
+                assert io_output_overlaps_inputs_os(os_path(a), [os_path("-")])
+                assert !io_output_overlaps_inputs_os(os_path(a), [os_path(missing)])
+                assert !io_output_overlaps_inputs_os(os_path(missing), [os_path(a)])
+            }
+            provide { std.sys.Fs = FailStatFollowFs(a, "", kind, .Other) } {
+                assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
+            }
+            provide { std.sys.Fs = FailStatFollowFs(a, b, kind, .Other) } {
+                assert io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+            }
+        }
+        // Confirmed absence (NotFound / NotDir) stays non-overlapping.
+        for kind in [std.sys.IoKind.NotFound, std.sys.IoKind.NotDir] {
+            provide { std.sys.Fs = FailStatFollowFs(a, "", kind, .File) } {
+                assert !io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+                assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
+            }
         }
     }
 }

@@ -412,38 +412,6 @@ priv fn lsp_def_location(
     .Some(blood.lsp.Location { uri, range })
 }
 
-/// Maps a half-open `ByteSpan` recorded in `snap_text` forward into `live_text` using their
-/// longest common byte prefix and suffix (preserving unchanged prefix spans and shifting
-/// unchanged suffix spans by the edit delta).
-priv fn lsp_map_span_to_live(snap_text: str, live_text: str, span: blood.lsp.ByteSpan) -> blood.lsp.ByteSpan {
-    let snap_len = snap_text.len()
-    let live_len = live_text.len()
-    let min_len = if snap_len < live_len { snap_len } else { live_len }
-    let pref: u64 = 0u64
-    while pref < min_len && snap_text.byte(pref) == live_text.byte(pref) {
-        pref += 1u64
-    }
-    let rem_snap = snap_len - pref
-    let rem_live = live_len - pref
-    let max_suff = if rem_snap < rem_live { rem_snap } else { rem_live }
-    let suff: u64 = 0u64
-    while suff < max_suff && snap_text.byte(snap_len - 1u64 - suff) == live_text.byte(live_len - 1u64 - suff) {
-        suff += 1u64
-    }
-    let suff_start = snap_len - suff
-    if span.hi <= pref {
-        return span
-    }
-    if suff > 0u64 && span.lo >= suff_start {
-        let new_lo = live_text.floor_char_boundary(live_len - (snap_len - span.lo))
-        let new_hi = live_text.floor_char_boundary(live_len - (snap_len - span.hi))
-        return blood.lsp.ByteSpan.new(new_lo, if new_hi >= new_lo { new_hi } else { new_lo })
-    }
-    let new_lo = blood.lsp.map_offset_to_old(live_text, snap_text, span.lo)
-    let new_hi = blood.lsp.map_offset_to_old(live_text, snap_text, span.hi)
-    blood.lsp.ByteSpan.new(new_lo, if new_hi >= new_lo { new_hi } else { new_lo })
-}
-
 /// Converts a same-document `snap`-relative `ByteSpan` to a `Location`, mapping it forward to
 /// `doc` when serving from a last-good fallback snapshot after an unindexed edit.
 priv fn lsp_same_doc_location(
@@ -455,7 +423,7 @@ priv fn lsp_same_doc_location(
     let range = if snap.text == doc.text {
         span.to_range(snap.line_index, snap.text, encoding)
     } else {
-        let live_span = lsp_map_span_to_live(snap.text, doc.text, span)
+        let live_span = blood.lsp.map_span_to_live(snap.text, doc.text, span)
         live_span.to_range(doc.index, doc.text, encoding)
     }
     blood.lsp.Location { uri: snap.uri.clone(), range }
@@ -692,8 +660,21 @@ priv fn lsp_backend_handle(
                         })
                     }
                     match be.snapshots.get_cloned(doc.uri) {
-                        .Some(snap) => blood.lsp.build_document_symbols(drafts, snap.line_index, snap.text, be.encoding)
-                        .None => blood.lsp.build_document_symbols(drafts, doc.index, doc.text, be.encoding)
+                        .Some(snap) => if snap.text == doc.text {
+                            blood.lsp.build_document_symbols(
+                                drafts, snap.line_index, snap.text, be.encoding,
+                            )
+                        } else {
+                            let mapped = blood.lsp.map_symbol_drafts_to_live(
+                                snap.text, doc.text, move drafts,
+                            )
+                            blood.lsp.build_document_symbols(
+                                mapped, doc.index, doc.text, be.encoding,
+                            )
+                        }
+                        .None => blood.lsp.build_document_symbols(
+                            drafts, doc.index, doc.text, be.encoding,
+                        )
                     }
                 }
                 .None => []

@@ -1,0 +1,260 @@
+/// End-to-end tests for declarative `.Replace { pattern, to }` migrations in `blood rewrite`.
+namespace blood.drive
+
+priv fn run_replace_file(
+    mut disk: blood.drive_core.Disk,
+    ws: str,
+    db: str,
+    rules_path: str,
+    apply: Apply = .DryRun,
+    fmt: blood.diag.RenderFormat = .Compact,
+    in_dirs: Vec<str> = [],
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    run_rewrite_with(mut disk, fmt, RewriteOptions {
+        target: .File { path: rules_path.clone(), from: .None },
+        apply,
+        dirty: .AllowDirty,
+        in_dirs: in_dirs.clone(),
+        root_override: .Some(ws.clone()),
+        db: db.clone(), db_explicit: true, db_from_flag: true,
+    })
+}
+
+test "rewrite .Replace disambiguates overloaded dot calls, skips comments, and orders phases" {
+    // `blood rewrite` requires `.DirFd` (Linux/macOS live filesystem).
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-replace")?
+        defer { let _ = try tmp.close() }
+        let ws = "${tmp.path}/ws"
+        let db = "${tmp.path}/db"
+        b2b_put(ws, "workspace.blood", "Workspace {\n    toolchain: \"0.0.23\"\n    members: [\"app\", \"other\"]\n}\n")
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "app/lib.blood", """
+            namespace app;
+            pub struct Box { pub n: u64 }
+            pub fn Box.cap(b: Box) -> u64 { b.n }
+            pub fn Box.capacity(b: Box) -> u64 { b.n }
+            pub struct Bag { pub n: u64 }
+            pub fn Bag.cap(b: Bag) -> u64 { b.n }
+            pub fn old_add(a: u64, b: u64) -> u64 { a + b }
+            pub fn mid_add(a: u64, b: u64) -> u64 { a + b }
+            pub fn new_add(a: u64, b: u64) -> u64 { a + b }
+            pub fn use_all(x: Box, y: Bag) -> u64 {
+                let c1 = x.cap()
+                let c2 = y.cap()
+                let c3 = old_add(1u64, 2u64)
+                let c4 = old_add(
+                    // keep me
+                    3u64,
+                    4u64,
+                )
+                c1 + c2 + c3 + c4
+            }
+            """)
+        b2b_put(ws, "app/lib_tests.blood", "namespace app\ntest \"t\" {\n    let b = Box { n: 1u64 }\n    let _ = b.cap()\n}\n")
+        b2b_put(ws, "other/package.blood", "Package { name: \"other\", deps: [Dep { name: \"app\" }] }\n")
+        b2b_put(ws, "other/mod.blood", "namespace other\npub fn keep(x: app.Box) -> u64 { x.cap() }\npub fn broken(x: app.Box) -> u64 { let _: str = 1u64; x.cap() }\n")
+        // In-workspace `RULES.blood` exercises `exclude_id` blanking in `qv2_b2b_prepare`,
+        // `.Rename` -> `.Replace` -> `.Pass` ordering (listed in reverse!), absent-symbol skip,
+        // and both `r#"..."#` and `"$$..."` pattern spellings.
+        let rules = "$ws/app/mig.blood"
+        b2b_put(ws, "app/mig.blood", r##"
+            Migration {
+                rules: [
+                    .Pass { name: "namespace-semicolon" }
+                    .Replace { pattern: r#"app.Box.cap($x)"#, to: r#"$x.capacity()"# }
+                    .Replace { pattern: "app.mid_add($$a, $$b)", to: "app.new_add($$b, $$a)" }
+                    .Replace { pattern: r#"absent.pkg.gone($x)"#, to: r#"absent.pkg.fresh($x)"# }
+                    .Rename { from: "app.old_add", to: "app.mid_add" }
+                ]
+            }
+        "##)
+        let disk = blood.drive_core.system_disk()
+
+        // Scoped `--in app` preview rewrites `Box.cap` (not `Bag.cap`), chains `old_add -> mid_add -> new_add`,
+        // notes the comment-losing call, rewrites `app/lib_tests.blood`, and leaves `other/mod.blood` alone.
+        let prev = run_replace_file(mut disk, ws, db, rules, .DryRun, .Compact, ["app"])
+        assert prev.code == 0 && !(std.sys.Fs.exists(db)?)
+        assert prev.text.contains("+    let c1 = x.capacity()")
+        assert !prev.text.contains("y.capacity()")
+        assert prev.text.contains("+    let c3 = app.new_add(2u64, 1u64)")
+        assert prev.text.contains("comment inside matched span would be lost")
+        assert prev.text.contains("+namespace app")
+        assert prev.text.contains("app/lib_tests.blood") && !prev.text.contains("other/mod.blood")
+
+        // Apply and verify on-disk bytes (including `app/mig.blood` untouched and `// keep me` preserved).
+        let app = run_replace_file(mut disk, ws, db, rules, .Commit, .Compact, ["app"])
+        assert app.code == 0 && !(std.sys.Fs.exists(db)?)
+        let after = b2b_read(ws, "app/lib.blood")
+        assert after.contains("let c1 = x.capacity()") && after.contains("let c2 = y.cap()")
+        assert after.contains("let c3 = app.new_add(2u64, 1u64)")
+        assert after.contains("// keep me") && after.contains("let c4 = mid_add(")
+        assert b2b_read(ws, "other/mod.blood").contains("x.cap()")
+        assert b2b_read(ws, "app/mig.blood").contains("Migration {")
+
+        // Remove in-workspace `mig.blood` before running external `.Replace`-only files and `--to`.
+        std.sys.Fs.remove(rules)?
+        // `.Replace`-only: invalid syntax/template hole exits 2; overlapping rules block (exit 1, 0 writes).
+        let bad_syn = "${tmp.path}/bad_syn.blood"
+        b2b_put(tmp.path, "bad_syn.blood", r##"Migration { rules: [.Replace { pattern: r#"app.new_add("#, to: "1u64" }] }"##)
+        let r_syn = run_replace_file(mut disk, ws, db, bad_syn)
+        assert r_syn.code == 2
+
+        let bad_to = "${tmp.path}/bad_to.blood"
+        b2b_put(tmp.path, "bad_to.blood", r##"Migration { rules: [.Replace { pattern: r#"absent.f($x)"#, to: r#"1 +"# }] }"##)
+        let r_to = run_replace_file(mut disk, ws, db, bad_to)
+        assert r_to.code == 2
+
+        let bad_hole = "${tmp.path}/bad_hole.blood"
+        b2b_put(tmp.path, "bad_hole.blood", r##"Migration { rules: [.Replace { pattern: r#"absent.f($x)"#, to: r#"$missing"# }] }"##)
+        let r_hole = run_replace_file(mut disk, ws, db, bad_hole)
+        assert r_hole.code == 2
+
+        let ov = "${tmp.path}/ov.blood"
+        b2b_put(tmp.path, "ov.blood", r##"
+            Migration {
+                rules: [
+                    .Replace { pattern: r#"app.Bag.cap($x)"#, to: "1u64" }
+                    .Replace { pattern: r#"app.Bag.cap($x)"#, to: "2u64" }
+                ]
+            }
+        "##)
+        let r_ov = run_replace_file(mut disk, ws, db, ov, .Commit)
+        assert r_ov.code == 1 && r_ov.text.contains("overlapping")
+        assert b2b_read(ws, "app/lib.blood").contains("let c2 = y.cap()")
+
+        // `blood rewrite --to` stops after a `.Replace` step before a later migration file.
+        let migs = "${tmp.path}/migs"
+        b2b_put(migs, "to-0.0.24.blood", r##"Migration { to: "0.0.24", rules: [.Replace { pattern: r#"app.Box.cap($x)"#, to: r#"$x.capacity()"# }] }"##)
+        b2b_put(migs, "to-0.0.25.blood", r##"Migration { to: "0.0.25", rules: [.Rename { from: "app.Bag", to: "app.Sack" }] }"##)
+        let to_res = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .To { version: "0.0.25", from: .None },
+            apply: .DryRun,
+            dirty: .AllowDirty,
+            in_dirs: [],
+            root_override: .Some(ws.clone()),
+            migrations_dir_override: .Some(migs),
+            current_version: "0.0.30",
+            db, db_explicit: true, db_from_flag: true,
+        })
+        assert to_res.code == 0
+        assert to_res.text.contains("+pub fn keep(x: app.Box) -> u64 { x.capacity() }") && !to_res.text.contains("Sack")
+        assert !to_res.text.contains("let _: str = 1u64; x.capacity()")
+        assert to_res.text.contains("other.broken: skipped open dot-call `.Replace` check: definition did not type-check")
+        assert to_res.text.contains("Stopped at release 0.0.24 before composing across `.Replace` rules (requested 0.0.25)")
+    }
+}
+
+test "rewrite .Replace enforces exact public binding, full catalog names, strict walk, and --to guards" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-replace-guards")?
+        defer { let _ = try tmp.close() }
+        let disk = blood.drive_core.system_disk()
+        let db = "${tmp.path}/absent_db"
+
+        // `NameSpace.of` indexes `testing_alias` without polluting a real exact entry; `check_rule`
+        // rejects empty/shape/unfilled rules even when symbols are unbound.
+        let z = blood.zero_hash()
+        let (id1, id2) = (blood_core.DefId { hi: 1, lo: 1 }, blood_core.DefId { hi: 1, lo: 2 })
+        let ns_alias = blood.find.NameSpace.of([
+            blood.find.NameEntry { display: "std.test.A", id: id1, stem: z },
+            blood.find.NameEntry { display: "std.test.B", id: id1, stem: z },
+            blood.find.NameEntry { display: "std.testing.B", id: id2, stem: z },
+        ], .Exact)
+        assert (try blood.find.Pattern.parse_with("std.testing.A", ns_alias)) is .Ok
+        let pb = blood.find.Pattern.parse_with("std.testing.B", ns_alias)?
+        assert pb.nodes[pb.root.raw.to_u64()] is .Ref { targets } && targets.len() == 1 && targets[0].id == id2
+        assert (try blood.find.Pattern.check_rule("   ", "1u64")) is .Err
+        assert (try blood.find.Pattern.check_rule(r#"absent.f($x)"#, r#"$missing"#)) is .Err(blood.find.PatFault { why: .Unfilled })
+        assert (try blood.find.Pattern.check_rule(r#"absent.f($x)"#, r#"a(); b()"#)) is .Err(blood.find.PatFault { why: .Shape })
+        assert (try blood.find.Pattern.check_rule(r#"absent.f(..$a, ..$b)"#, "1u64")) is .Err(blood.find.PatFault { why: .Shape })
+
+        // Repeated holes and typed holes across `--in app` see out-of-scope `other.*` names/returns;
+        // exact public binding skips `app.cache.old`, `priv fn cache.old`, and unbound `app.Box.cap`.
+        let ws = "${tmp.path}/ws"
+        b2b_put(ws, "workspace.blood", "Workspace {\n    toolchain: \"0.0.23\"\n    members: [\"other\", \"app\"]\n}\n")
+        b2b_put(ws, "other/package.blood", "Package { name: \"other\" }\n")
+        b2b_put(ws, "other/lib.blood", "namespace other\npub struct Widget { pub v: u64 }\npub fn make() -> Widget { Widget { v: 1u64 } }\npub fn one() -> u64 { 1u64 }\npub fn two() -> u64 { 2u64 }\npub struct Bag { pub n: u64 }\npub fn Bag.cap(b: Bag) -> u64 { b.n }\n")
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"other\" }] }\n")
+        b2b_put(ws, "app/lib.blood", "namespace app\npub struct Box { pub n: u64 }\npub fn pair(a: u64, b: u64) -> u64 { a + b }\npub fn take(w: other.Widget) -> u64 { w.v }\npub fn keep(w: other.Widget) -> u64 { w.v }\npub fn run() -> u64 {\n    let d = pair(other.one(), other.two())\n    let s = pair(other.one(), other.one())\n    let t = take(other.make())\n    d + s + t\n}\n")
+        b2b_put(ws, "app/cache.blood", "namespace app.cache\npub fn old(x: u64) -> u64 { x }\npub fn go() -> u64 { old(1u64) }\n")
+        b2b_put(ws, "app/priv_cache.blood", "namespace cache\npriv fn old(x: u64) -> u64 { x }\npub fn go() -> u64 { old(2u64) }\n")
+        let rules_a = "${tmp.path}/rules_a.blood"
+        b2b_put(tmp.path, "rules_a.blood", r##"Migration { rules: [
+            .Replace { pattern: r#"app.pair($x, $x)"#, to: r#"$x"# }
+            .Replace { pattern: r#"app.take($x: other.Widget)"#, to: r#"app.keep($x)"# }
+            .Replace { pattern: r#"cache.old($x)"#, to: r#"cache.new($x)"# }
+        ] }"##)
+        let res = run_replace_file(mut disk, ws, db, rules_a, .DryRun, .Compact, ["app"])
+        assert res.code == 0 && !(std.sys.Fs.exists(db)?)
+        assert res.text.contains("+    let s = other.one()") && !res.text.contains("-    let d = pair(other.one(), other.two())")
+        assert res.text.contains("+    let t = app.keep(other.make())")
+        assert !res.text.contains("cache.new") && res.text.contains("no public definition is named `cache.old`")
+        assert run_replace_file(mut disk, ws, db, rules_a, .DryRun, .Json, ["app"]).code == 0
+
+        // Warm existing store is reused read-only without changing `HEAD`.
+        let warm = "${tmp.path}/warm"
+        let .Ok(id) = resolve_rewrite_identity() else { assert false; return }
+        let slib = QueryStd {}
+        let sprof = blood.drive_core.RunProfile.off()
+        assert qv2_run(b2b_inv(warm, .Check { names: [] }), ws, mut slib, id, mut sprof)?.code == 0u8
+        let head_path = "${k2_store_dir(warm)}/HEAD"
+        let head_before = std.sys.Fs.read(head_path)?
+        assert run_replace_file(mut disk, ws, warm, rules_a, .DryRun, .Compact, ["app"]).code == 0
+        assert std.sys.Fs.read(head_path)? == head_before
+
+        // `--to` stops BEFORE a later `.Replace` step, holds pin on unbound `std`/present-pkg
+        // `.Replace` (including `app.Box.cap` when `app.Box` and `other.Bag.cap` both exist), and
+        // still bumps pin when the unbound rule targets a package absent from the workspace.
+        let m_before = "${tmp.path}/m_before"
+        b2b_put(m_before, "to-0.0.24.blood", "Migration { to: \"0.0.24\", rules: [.Rename { from: \"app.take\", to: \"app.keep\" }] }\n")
+        b2b_put(m_before, "to-0.0.25.blood", r##"Migration { to: "0.0.25", rules: [.Replace { pattern: r#"app.pair($x, $x)"#, to: r#"$x"# }] }"##)
+        let stop_b = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .To { version: "0.0.25", from: .None }, apply: .DryRun, dirty: .AllowDirty, in_dirs: [],
+            root_override: .Some(ws.clone()), migrations_dir_override: .Some(m_before), current_version: "0.0.30",
+            db: db.clone(), db_explicit: true, db_from_flag: true,
+        })
+        assert stop_b.code == 0 && stop_b.text.contains("Stopped at release 0.0.24 before composing across `.Replace`")
+        assert !stop_b.text.contains("+    let s = other.one()")
+
+        let m_hold = "${tmp.path}/m_hold"
+        b2b_put(m_hold, "to-0.0.24.blood", r##"Migration { to: "0.0.24", rules: [
+            .Replace { pattern: r#"std.Vec.removed_cap($x)"#, to: r#"$x.capacity()"# }
+            .Replace { pattern: r#"app.Box.cap($x)"#, to: r#"$x.capacity()"# }
+        ] }"##)
+        let held = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .To { version: "0.0.24", from: .None }, apply: .Commit, dirty: .AllowDirty, in_dirs: [],
+            root_override: .Some(ws.clone()), migrations_dir_override: .Some(m_hold), current_version: "0.0.30",
+            db: db.clone(), db_explicit: true, db_from_flag: true,
+        })
+        assert held.code == 0 && held.text.contains("toolchain pin left at 0.0.23")
+        assert held.text.contains("unbound symbol(s) (std.Vec.removed_cap, app.Box.cap)")
+        assert b2b_read(ws, "workspace.blood").contains("toolchain: \"0.0.23\"")
+
+        let m_opt = "${tmp.path}/m_opt"
+        b2b_put(m_opt, "to-0.0.24.blood", r##"Migration { to: "0.0.24", rules: [.Replace { pattern: r#"unusedpkg.old($x)"#, to: r#"unusedpkg.new($x)"# }] }"##)
+        let bumped = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .To { version: "0.0.24", from: .None }, apply: .Commit, dirty: .AllowDirty, in_dirs: [],
+            root_override: .Some(ws.clone()), migrations_dir_override: .Some(m_opt), current_version: "0.0.30",
+            db: db.clone(), db_explicit: true, db_from_flag: true,
+        })
+        assert bumped.code == 0 && b2b_read(ws, "workspace.blood").contains("toolchain: \"0.0.24\"")
+
+        // Strict discovery prunes root `target/` (including symlink) and nested `.git` for `.Rename` + `.Replace`.
+        let rws = "${tmp.path}/rws"
+        b2b_put(rws, "package.blood", "Package { name: \"r\" }\n")
+        b2b_put(rws, "a.blood", "namespace r\npub fn old(x: u64) -> u64 { x }\npub fn mid(x: u64) -> u64 { x }\npub fn fresh(x: u64) -> u64 { x }\npub fn f() -> u64 { old(1u64) }\n")
+        b2b_put(rws, "target/ignored.blood", "namespace r\npub fn ig() -> u64 { mid(1u64) }\n")
+        std.os.symlink("$rws/a.blood", "$rws/target/link.blood")?
+        std.os.mkdir_all("$rws/nested/.git")?
+        b2b_put(rws, "nested/sub.blood", "not valid blood {{{\n")
+        let rr = "${tmp.path}/rr.blood"
+        b2b_put(tmp.path, "rr.blood", r##"Migration { rules: [.Rename { from: "r.old", to: "r.mid" }, .Replace { pattern: r#"r.mid($x)"#, to: r#"r.fresh($x)"# }] }"##)
+        assert run_replace_file(mut disk, rws, db, rr, .Commit).code == 0
+        assert b2b_read(rws, "a.blood").contains("r.fresh(1u64)")
+        assert b2b_read(rws, "target/ignored.blood").contains("mid(1u64)")
+        assert b2b_read(rws, "nested/sub.blood").contains("not valid blood")
+    }
+}

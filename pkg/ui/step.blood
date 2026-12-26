@@ -182,6 +182,8 @@ pub struct Scene<Msg> {
     scroll_moved: bool = false
     /// At most one deferred `Effect.Focus` request waiting for a newly mounted route in this update.
     pending_focus: Option<ui.authority.Target> = .None
+    /// At most one unresolved `Effect.Focus` key queued before a draw (e.g. `Session.next_send`).
+    priv pending_focus_key: ui.Id = ui.Id.none()
     /// Fingerprint of `members` after the latest live `Membership.sync`.
     live_routes_hash: u64 = 0
     /// Tracked reserved capacities for lazily-allocated `Decl` and rotating `Shown` sidecars.
@@ -457,6 +459,7 @@ pub fn Scene.pressed<Msg>(w: ui.Scene<Msg>) -> ui.Id {
 @budget(max_heap_allocs: 0)
 pub fn Scene.needs_routes_step<Msg>(w: ui.Scene<Msg>) -> bool {
     let dirty = !(w.pending is ui.engine.FrameKind.Idle) || w.staged
+    if !w.pending_focus_key.is_none() && dirty { return true }
     if w.pending_focus is .Some(pf) && target_live_admitted(w.authority, pf) {
         if dirty || w.now_ns > w.shown_ns { return true }
     }
@@ -472,6 +475,7 @@ fn target_live_admitted(a: ui.authority.ControlRegistry, t: ui.authority.Target)
 fn clear_pending_focus<Msg>(mut w: Scene<Msg>) {
     w.hover_only_paint = false
     w.pending_focus = .None
+    w.pending_focus_key = ui.Id.none()
     w.routing.clear_provisional_focus()
 }
 
@@ -637,7 +641,8 @@ fn purge_retired_simple_fields<Msg>(mut w: Scene<Msg>) {
 priv fn prepare_build_view<Msg>(mut w: Scene<Msg>) -> bool {
     let measure_dropped = w.staged_measure_dropped
     w.staged_measure_dropped = false
-    if w.staged && !measure_dropped && w.draft.now_ns == w.now_ns && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh
+    if w.staged && !measure_dropped && w.pending_focus_key.is_none()
+        && w.draft.now_ns == w.now_ns && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh
         && (!w.draft.reads_hover || w.draft.hovered == w.eph.hover)
         && !w.draft.measure_stale() && !(w.draft.springs.moving && w.draft.springs.pref != w.motion.pref) {
         swap_draw_target(mut w)
@@ -692,6 +697,7 @@ fn step_end_draw<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) {
     if w.slab.v.reads_hover && w.eph.hover != w.slab.v.hovered {
         w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
     }
+    let _ = resolve_pending_focus_key(mut w)
     validate_pending_focus(mut w)
     let _ = ui.engine.reconcile_field_selection(mut w)
     w.live_routes_hash = members_fingerprint(w.members, w.slab.v.fields.view_of())
@@ -1000,6 +1006,7 @@ fn finish_refresh_live<Msg>(mut w: Scene<Msg>) {
     if had_drag && w.eph.drag is .None {
         w.drag_cleared_leave_target = if w.eph.pointer is .Touches { .. } { .None } else { w.eph.input_hover }
     }
+    if resolve_pending_focus_key(mut w) { w.pending = w.pending.join(.Paint) }
     validate_pending_focus(mut w)
     let _ = ui.engine.reconcile_field_selection(mut w)
     w.live_routes_hash = members_fingerprint(w.members, w.draft.fields.view_of())
@@ -1293,6 +1300,7 @@ priv fn can_reuse_shown_pose<Msg>(
         // unchanged and `caret`, `selection`, and `preedit` are all `.None`, leaving
         // `ensure_field_text` and `refresh_field_chrome_with` invariant across hover.
         && w.pending_focus is .None
+        && w.pending_focus_key.is_none()
         && (w.auto_confirm || w.routing.staged.focus is .None)
         && w.auto_confirm == w.last_commit_auto_confirm
         && w.eph.focus == w.last_commit_focus
@@ -1576,7 +1584,47 @@ fn Scene.note_measure_stale<Msg>(mut w: ui.Scene<Msg>) {
     w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
 }
 
-priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
+@derive(Copy, Eq)
+priv enum FocusTiming { AfterDraw, BeforeDraw }
+
+/// Applies `Effect.Focus` against the current scene and authority registry, returning `true`
+/// when the caller should queue a `.Paint` frame. Under `.BeforeDraw`, an unresolved non-none
+/// key clears existing focus immediately and waits in `pending_focus_key` for the next draw.
+priv fn apply_focus_effect<Msg>(mut w: ui.Scene<Msg>, key: ui.Id, timing: FocusTiming) -> bool {
+    clear_pending_focus(mut w)
+    if key.is_none() {
+        return focus_button(mut w.eph, ui.Id.none())
+    }
+    if w.control(key) is .Some(pick) {
+        let moved = focus_button(mut w.eph, key)
+        w.eph.focus_owner = .Some(pick.target.owner)
+        let field_moved = ui.engine.place_field_focus(mut w, key)
+        return moved || field_moved
+    }
+    let moved = focus_button(mut w.eph, ui.Id.none())
+    if w.authority.right(key.bits) is .Some(r) && r.enabled
+        && r.target.window == w.routing.window
+        && (r.target.action == ui.engine.Action.Press.to_u32()
+            || r.target.action == ui.engine.Action.Field.to_u32()) {
+        w.pending_focus = .Some(r.target)
+        return true
+    }
+    if timing is .BeforeDraw {
+        w.pending_focus_key = key
+        w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
+        return false
+    }
+    moved
+}
+
+priv fn resolve_pending_focus_key<Msg>(mut w: Scene<Msg>) -> bool {
+    let key = w.pending_focus_key
+    if key.is_none() { return false }
+    w.pending_focus_key = ui.Id.none()
+    apply_focus_effect(mut w, key, .AfterDraw)
+}
+
+priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>, timing: FocusTiming) {
     w.hover_only_paint = false
     match effect {
         ui.Effect.Send { .. } => ()
@@ -1585,25 +1633,7 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
             w.later.push(ui.engine.Later<Msg> { due_ns, msg: move msg })
         }
         ui.Effect.Focus { key } => {
-            clear_pending_focus(mut w)
-            if key.is_none() {
-                if focus_button(mut w.eph, ui.Id.none()) { w.pending = w.pending.join(.Paint) }
-            } else if w.control(key) is .Some(pick) {
-                let moved = focus_button(mut w.eph, key)
-                w.eph.focus_owner = .Some(pick.target.owner)
-                let field_moved = ui.engine.place_field_focus(mut w, key)
-                if moved || field_moved { w.pending = w.pending.join(.Paint) }
-            } else {
-                let moved = focus_button(mut w.eph, ui.Id.none())
-                if w.authority.right(key.bits) is .Some(r) && r.enabled
-                    && r.target.window == w.routing.window
-                    && (r.target.action == ui.engine.Action.Press.to_u32() || r.target.action == ui.engine.Action.Field.to_u32()) {
-                    w.pending_focus = .Some(r.target)
-                    w.pending = w.pending.join(.Paint)
-                } else if moved {
-                    w.pending = w.pending.join(.Paint)
-                }
-            }
+            if apply_focus_effect(mut w, key, timing) { w.pending = w.pending.join(.Paint) }
         }
         ui.Effect.Animate { key, prop, to, token } => {
             let from = if w.motion.has_track(key, prop) { w.motion.at(key, prop, w.now_ns) }
@@ -1647,12 +1677,20 @@ fn dispatch_commit<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
 
 /// Internal to `pkg/ui`: runs non-`Send` effects above `floor` and returns the next `Send` message.
 fn pop_next_send<Msg>(mut w: ui.Scene<Msg>, floor: u64) -> Option<Msg> {
+    pop_next_send_at(mut w, floor, .AfterDraw)
+}
+
+priv fn pop_next_send_at<Msg>(
+    mut w: ui.Scene<Msg>,
+    floor: u64,
+    timing: FocusTiming,
+) -> Option<Msg> {
     loop {
         if w.cmd_pending.len() <= floor { return .None }
         let eff = try { w.cmd_pending.pop()? } catch { NotFound {} => { return .None } }
         match move eff {
             ui.Effect.Send { msg } => return .Some(move msg)
-            other => run_effect(mut w, move other)
+            other => run_effect(mut w, move other, timing)
         }
     }
 }

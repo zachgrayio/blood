@@ -83,7 +83,7 @@ priv fn has_recede_motion(s: EdgeStretch) -> bool {
 
 @inline
 priv fn active_distance(s: EdgeStretch) -> f32 {
-    if s.is_active() { std.num.min<f32>(1.0, s.distance) } else { 0.0 }
+    if s.is_active() && s.distance > 0.0 { std.num.min<f32>(1.0, s.distance) } else { 0.0 }
 }
 
 /// True while this edge is visibly stretched or newly absorbed with finite outward velocity.
@@ -115,14 +115,15 @@ pub fn EdgeStretch.step(s: EdgeStretch, t_ns: u64) -> EdgeStretch {
         return EdgeStretch {}
     }
     let h = s.height_px
-    let disp0 = s.distance * h
+    let d0 = active_distance(s)
+    let disp0 = d0 * h
     if s.velocity.abs() <= STRETCH_LINEAR_VEL_TAKEOVER
         && disp0 < STRETCH_LINEAR_DIST_TAKEOVER
         && s.velocity < 0.0
     {
         let v = -STRETCH_LINEAR_VEL_TAKEOVER
-        let target = s.distance + (v * dt) / h
-        if !(target > 0.0) || !std.f32.is_finite(target) {
+        let target = d0 + (v * dt) / h
+        if !is_pos_finite(target) {
             return EdgeStretch {}
         }
         return EdgeStretch { phase: .Recede, distance: target, velocity: v, height_px: h, last_ns: t_ns }
@@ -145,9 +146,12 @@ pub fn EdgeStretch.step(s: EdgeStretch, t_ns: u64) -> EdgeStretch {
     }
     let nd = disp / h
     let nv = vel
-    if nd > 1.0 {
+    if !std.f32.is_finite(nd) || nd > 1.0 {
         nd = 1.0
         nv = 0.0
+    } else if !(nd > 0.0) {
+        if !(nv > 0.0) { return EdgeStretch {} }
+        nd = 0.0
     }
     EdgeStretch { phase: .Recede, distance: nd, velocity: nv, height_px: h, last_ns: t_ns }
 }
@@ -157,7 +161,7 @@ pub fn EdgeStretch.step(s: EdgeStretch, t_ns: u64) -> EdgeStretch {
 /// Returns the updated edge and the consumed normalized delta (negative when relaxing).
 pub fn EdgeStretch.pull_distance(s: EdgeStretch, delta_dist: f32, height_px: f32, t_ns: u64) -> (EdgeStretch, f32) {
     let cur = s.step(t_ns)
-    if !std.f32.is_finite(delta_dist) || !std.f32.is_finite(height_px) || !(height_px > 0.0) {
+    if !std.f32.is_finite(delta_dist) || !is_pos_finite(height_px) {
         return (cur, 0.0)
     }
     let base_d = active_distance(cur)
@@ -193,7 +197,7 @@ pub fn EdgeStretch.release(s: EdgeStretch, t_ns: u64) -> EdgeStretch {
 /// edge back toward zero. Rounds to integer px/s and scales by `STRETCH_ABSORB_VEL_ADJUST`.
 pub fn EdgeStretch.absorb(s: EdgeStretch, velocity_px_s: f32, height_px: f32, t_ns: u64) -> EdgeStretch {
     let cur = s.step(t_ns)
-    if !std.f32.is_finite(velocity_px_s) || !std.f32.is_finite(height_px) || !(height_px > 0.0) {
+    if !std.f32.is_finite(velocity_px_s) || !is_pos_finite(height_px) {
         return cur
     }
     let clamped = std.num.min<f32>(STRETCH_MAX_ABSORB_VEL, std.num.max<f32>(-STRETCH_MAX_ABSORB_VEL, velocity_px_s))
@@ -208,7 +212,7 @@ pub fn EdgeStretch.absorb(s: EdgeStretch, velocity_px_s: f32, height_px: f32, t_
 
 /// Estimated physical-pixel travel of an Android spline fling (`EdgeEffectCompat.flingDistance`).
 pub fn stretch_fling_distance_px(density: f32, velocity_px_s: f32) -> f32 {
-    if !std.f32.is_finite(density) || !(density > 0.0) || !std.f32.is_finite(velocity_px_s) {
+    if !is_pos_finite(density) || !std.f32.is_finite(velocity_px_s) {
         return 0.0
     }
     let speed = velocity_px_s.abs().to_f64()
@@ -265,6 +269,7 @@ pub fn StretchPair.intensity_at(p: StretchPair, t_ns: u64) -> f32 {
 /// Stores `stretch` for `id` on one axis inside `e.scroll` without allocating; drops the slot when
 /// `y` and both stretch axes are at rest at zero. Returns true when the stored stretch changed.
 priv fn stretch_set_axis(mut e: ui.engine.Ephemera, id: ui.Id, stretch: StretchPair, horizontal: bool, t_ns: u64) -> bool {
+    if id.is_none() { return false }
     let n = e.scroll.len()
     let i = scroll_slot(e, id)
     let was = if i < n {
@@ -311,13 +316,14 @@ priv fn stretch_set_axis(mut e: ui.engine.Ephemera, id: ui.Id, stretch: StretchP
 }
 
 priv fn stretch_pair_axis(e: ui.engine.Ephemera, id: ui.Id, horizontal: bool) -> StretchPair {
+    if id.is_none() { return StretchPair {} }
     let i = scroll_slot(e, id)
     if i >= e.scroll.len() { return StretchPair {} }
     if horizontal { e.scroll[i].stretch_x } else { e.scroll[i].stretch }
 }
 
 priv fn stretch_catch_axis(mut e: ui.engine.Ephemera, id: ui.Id, span: f32, horizontal: bool, t_ns: u64) -> bool {
-    if !(span > 0.0) || !std.f32.is_finite(span) { return false }
+    if !is_pos_finite(span) { return false }
     let p = stretch_pair_axis(e, id, horizontal)
     if !p.is_active() { return false }
     let span_px = span * e.pixel_scale
@@ -336,13 +342,13 @@ priv fn stretch_relax_axis(
     t_ns: u64,
     hold: bool,
 ) -> (f32, bool) {
-    if !std.f32.is_finite(delta) || delta == 0.0 || !std.f32.is_finite(span) || !(span > 0.0) {
+    if !std.f32.is_finite(delta) || delta == 0.0 || !is_pos_finite(span) {
         return (0.0, false)
     }
     let p = stretch_pair_axis(e, id, horizontal)
     if !p.is_active() { return (0.0, false) }
     let span_px = span * e.pixel_scale
-    if !std.f32.is_finite(span_px) || !(span_px > 0.0) { return (0.0, false) }
+    if !is_pos_finite(span_px) { return (0.0, false) }
     let mult = if is_fling { STRETCH_FLING_DESTRETCH } else { 1.0 }
     if delta > 0.0 && p.top.is_active() {
         let raw_d = (delta / span) * mult
@@ -378,7 +384,7 @@ priv fn stretch_relax_axis(
 }
 
 priv fn stretch_pull_axis(mut e: ui.engine.Ephemera, id: ui.Id, delta: f32, span: f32, horizontal: bool, t_ns: u64) -> bool {
-    if !std.f32.is_finite(delta) || delta == 0.0 || !std.f32.is_finite(span) || !(span > 0.0) {
+    if !std.f32.is_finite(delta) || delta == 0.0 || !is_pos_finite(span) {
         return false
     }
     let span_px = span * e.pixel_scale
@@ -393,11 +399,11 @@ priv fn stretch_pull_axis(mut e: ui.engine.Ephemera, id: ui.Id, delta: f32, span
 }
 
 priv fn stretch_absorb_axis(mut e: ui.engine.Ephemera, id: ui.Id, v_px_s: f32, span: f32, horizontal: bool, t_ns: u64) -> bool {
-    if !std.f32.is_finite(v_px_s) || std.f32.round(v_px_s) == 0.0 || !std.f32.is_finite(span) || !(span > 0.0) {
+    if !std.f32.is_finite(v_px_s) || std.f32.round(v_px_s) == 0.0 || !is_pos_finite(span) {
         return false
     }
     let span_px = span * e.pixel_scale
-    if !std.f32.is_finite(span_px) || !(span_px > 0.0) { return false }
+    if !is_pos_finite(span_px) { return false }
     let p = stretch_pair_axis(e, id, horizontal)
     if v_px_s < 0.0 {
         let top = p.top.absorb(-v_px_s, span_px, t_ns)
@@ -409,22 +415,24 @@ priv fn stretch_absorb_axis(mut e: ui.engine.Ephemera, id: ui.Id, v_px_s: f32, s
 }
 
 priv fn stretch_absorb_to_relax_axis(mut e: ui.engine.Ephemera, id: ui.Id, v_px_s: f32, span: f32, horizontal: bool, t_ns: u64) -> bool {
-    if !std.f32.is_finite(v_px_s) || std.f32.round(v_px_s) == 0.0 || !std.f32.is_finite(span) || !(span > 0.0) {
+    if !std.f32.is_finite(v_px_s) || std.f32.round(v_px_s) == 0.0 || !is_pos_finite(span) {
         return false
     }
     let span_px = span * e.pixel_scale
-    if !std.f32.is_finite(span_px) || !(span_px > 0.0) { return false }
+    if !is_pos_finite(span_px) { return false }
     let p = stretch_pair_axis(e, id, horizontal)
     if v_px_s > 0.0 && p.top.is_active() {
         let cur = p.top.step(t_ns)
-        if cur.distance > 0.0 && stretch_fling_distance_px(e.pixel_scale, v_px_s) <= cur.distance * span_px {
+        let d = active_distance(cur)
+        if d > 0.0 && stretch_fling_distance_px(e.pixel_scale, v_px_s) <= d * span_px {
             let top = cur.absorb(-v_px_s, span_px, t_ns)
             let _ = stretch_set_axis(mut e, id, StretchPair { top, bottom: p.bottom }, horizontal, t_ns)
             return true
         }
     } else if v_px_s < 0.0 && p.bottom.is_active() {
         let cur = p.bottom.step(t_ns)
-        if cur.distance > 0.0 && stretch_fling_distance_px(e.pixel_scale, v_px_s) <= cur.distance * span_px {
+        let d = active_distance(cur)
+        if d > 0.0 && stretch_fling_distance_px(e.pixel_scale, v_px_s) <= d * span_px {
             let bottom = cur.absorb(v_px_s, span_px, t_ns)
             let _ = stretch_set_axis(mut e, id, StretchPair { top: p.top, bottom }, horizontal, t_ns)
             return true
@@ -450,11 +458,11 @@ pub fn Ephemera.stretch_active(e: ui.engine.Ephemera, id: ui.Id) -> bool {
 }
 
 priv fn stretch_span(e: ui.engine.Ephemera, id: ui.Id, height: f32) -> f32 {
-    if !(height > 0.0) || !std.f32.is_finite(height) { return height }
+    if !is_pos_finite(height) { return height }
     let (top, bottom) = e.stretch_outset_at(id)
     if top > 0.0 || bottom > 0.0 {
         let sum = height + top + bottom
-        if std.f32.is_finite(sum) { return sum }
+        if is_pos_finite(sum) { return sum }
     }
     height
 }
@@ -664,7 +672,7 @@ pub fn Scene.absorb_fling<Msg>(mut w: Scene<Msg>, x: f32, y: f32, vy_px_s: f32, 
     loop {
         let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
         let id = ui.Id { bits: s.key }
-        let can_stretch = s.overscroll is ui.Overscroll.Stretch && s.height > 0.0 && s.most > 0.0
+        let can_stretch = s.overscroll is .Stretch && s.height > 0.0 && s.most > 0.0
         if pre_fling && can_stretch {
             if w.eph.stretch_absorb_to_relax(id, vy_px_s, s.height, w.now_ns) {
                 w.scroll_moved = true

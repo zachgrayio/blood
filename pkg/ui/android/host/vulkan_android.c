@@ -176,9 +176,13 @@ typedef struct CardPose {
     float fade_top;
     float clip[4];
     float clip_radii[4];
+    float alpha;
+    float _pad[3];
 } CardPose;
 
-_Static_assert(sizeof(CardPose) == 96u, "CardPose must be 96 bytes");
+_Static_assert(sizeof(CardPose) == 112u, "CardPose must be 112 bytes");
+_Static_assert(sizeof(CardPose) <= 128u, "CardPose must fit Vulkan 1.1 push-constant minimum");
+_Static_assert(offsetof(CardPose, alpha) == 96u, "CardPose.alpha offset");
 
 typedef struct Card {
     VkExtent2D size;
@@ -1375,6 +1379,7 @@ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws 
 
 typedef struct CardRange {
     uint32_t first, last;
+    VkExtent2D size;
     CardPose pose;
 } CardRange;
 
@@ -1391,6 +1396,55 @@ static void card_point(float p[2], float x, float y) {
     p[1] = roundf((p[1] - y) * 1024) / 1024;
 }
 
+static uint32_t card_grow_dim(uint32_t cur, uint32_t need, uint32_t limit) {
+    uint32_t want = need > cur ? need : cur;
+    if (cur > 0u && need > cur && cur <= VK_CARD_MAX_PIXELS) {
+        uint32_t grown = cur + cur / 2u;
+        if (grown > want) want = grown;
+    }
+    return want > limit ? limit : want;
+}
+
+// When an offscreen group-opacity card cannot be allocated or exceeds device
+// limits, scale the already-unpacked premultiplied draws in [first, last] so
+// the subtree falls back to per-primitive alpha instead of popping to opaque.
+static void card_scale_fallback_alpha(const BloodVkFrame *f, const VkDraws *draws,
+    const BloodVkTextFramePrep *text, uint32_t first, uint32_t last, float alpha) {
+    if (!(alpha < 1.0f)) return;
+    VkQuadGpu *q = (VkQuadGpu *)((uint8_t *)f->vb_mapped + f->pixel_capacity);
+    uint32_t idx[DRAW_TYPES], t = 0;
+    memcpy(idx, draws->first, sizeof(idx));
+    for (uint32_t b = 0; b <= last; b++) {
+        for (uint32_t type = 0; type < DRAW_TYPES; type++) {
+            uint32_t n = draws->counts[type][b];
+            if (b >= first && n) {
+                for (uint32_t i = idx[type]; i < idx[type] + n; i++) {
+                    VkQuadGpu *g = &q[i];
+                    for (uint32_t k = 0; k < 4u; k++) g->fill[k] *= alpha;
+                    if (type == RECT) {
+                        for (uint32_t k = 0; k < 4u; k++) g->second_ink[k] *= alpha;
+                        if (g->meta[0] == 0u) g->shadow[3] *= alpha;
+                        else if (g->meta[0] == 5u) g->shadow[1] *= alpha;
+                    } else if (type == TRIANGLE) {
+                        for (uint32_t k = 0; k < 4u; k++) {
+                            g->second_ink[k] *= alpha;
+                            g->shadow[k] *= alpha;
+                        }
+                    }
+                }
+            }
+            idx[type] += n;
+        }
+        uint32_t end = t + text->band_counts[b];
+        if (b >= first) {
+            for (uint32_t i = t; i < end; i++) {
+                for (uint32_t k = 0; k < 4u; k++) text->vertices[i].color[k] *= alpha;
+            }
+        }
+        t = end;
+    }
+}
+
 static bool card_prepare(BloodAndroidRenderer *r, const BloodVkFrame *f, VkDraws *draws,
     const BloodVkTextFramePrep *text, float s, CardRange *range) {
     Card *c = &r->card;
@@ -1398,7 +1452,9 @@ static bool card_prepare(BloodAndroidRenderer *r, const BloodVkFrame *f, VkDraws
     bool is_stretch = marker && marker->kind == VK_CARD_STRETCH;
     float box[4], data[4];
     VkExtent2D size = {0};
+    uint32_t max_w = 0u, max_h = 0u;
     float pad = is_stretch ? 0.0f : 2.0f;
+    float alpha = 1.0f;
     if (marker) {
         memcpy(box, &marker->rect, sizeof(box));
         memcpy(data, &marker->clip, sizeof(data));
@@ -1409,6 +1465,9 @@ static bool card_prepare(BloodAndroidRenderer *r, const BloodVkFrame *f, VkDraws
             data[3] < 0 || data[3] > 255 || data[3] + layer < range->first) return false;
         range->last = layer + (uint32_t)data[3];
         if (!is_stretch) {
+            float border[4];
+            vk_unpack_f16x4(border, &marker->border);
+            alpha = border[0] > 0.0f ? (border[0] < 1.0f ? border[0] : 1.0f) : 0.0f;
             // Match quad.vert's full shadow support, plus a transparent filter gutter.
             VkQuadGpu *q = (VkQuadGpu *)((uint8_t *)f->vb_mapped + f->pixel_capacity);
             uint32_t at = 0;
@@ -1423,31 +1482,53 @@ static bool card_prepare(BloodAndroidRenderer *r, const BloodVkFrame *f, VkDraws
             pad = ceilf(pad*s) + 2;
         }
         float w = ceilf(box[2]*s) + 2*pad, h = ceilf(box[3]*s) + 2*pad;
-        uint32_t max_w = r->max_image_dim_2d < r->max_fb_width ? r->max_image_dim_2d : r->max_fb_width;
-        uint32_t max_h = r->max_image_dim_2d < r->max_fb_height ? r->max_image_dim_2d : r->max_fb_height;
+        max_w = r->max_image_dim_2d < r->max_fb_width ? r->max_image_dim_2d : r->max_fb_width;
+        max_h = r->max_image_dim_2d < r->max_fb_height ? r->max_image_dim_2d : r->max_fb_height;
         if (max_w > VK_CARD_MAX_PIXELS) max_w = VK_CARD_MAX_PIXELS;
         if (max_h > VK_CARD_MAX_PIXELS) max_h = VK_CARD_MAX_PIXELS;
-        if (!(w >= 1.0f && w <= (float)max_w) || !(h >= 1.0f && h <= (float)max_h)) return false;
+        if (!(w >= 1.0f && w <= (float)max_w) || !(h >= 1.0f && h <= (float)max_h)) goto fallback;
         size = (VkExtent2D){(uint32_t)w, (uint32_t)h};
-        if ((uint64_t)size.width * (uint64_t)size.height > VK_CARD_MAX_PIXELS) return false;
+        if ((uint64_t)size.width * (uint64_t)size.height > VK_CARD_MAX_PIXELS) goto fallback;
     }
-    if (c->image && (size.width != c->size.width || size.height != c->size.height)) {
+    VkExtent2D alloc = size;
+    if (c->image && (!marker || size.width > c->size.width || size.height > c->size.height)) {
+        if (marker) {
+            uint32_t gw = card_grow_dim(c->size.width, size.width, max_w);
+            uint32_t gh = card_grow_dim(c->size.height, size.height, max_h);
+            if ((uint64_t)gw * (uint64_t)gh <= VK_CARD_MAX_PIXELS) {
+                alloc = (VkExtent2D){ gw, gh };
+            } else {
+                uint32_t kw = size.width > c->size.width ? size.width : c->size.width;
+                uint32_t kh = size.height > c->size.height ? size.height : c->size.height;
+                if (kw <= max_w && kh <= max_h && (uint64_t)kw * (uint64_t)kh <= VK_CARD_MAX_PIXELS) {
+                    alloc = (VkExtent2D){ kw, kh };
+                }
+            }
+        }
         // The preceding frame may still sample this image.
         VkFence fence = r->frames[(r->frame_index + 1) % BLOOD_VK_FRAMES].in_flight;
         VkResult rc = r->vk.WaitForFences(r->device, 1, &fence, VK_TRUE, UINT64_MAX);
-        if (rc != VK_SUCCESS) { vk_note_err(r, rc); return false; }
+        if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto fallback; }
         card_free_texture(r);
     }
-    if (!marker || (!c->image && !card_create(r, size))) return false;
+    if (!marker) return false;
+    if (!c->image && !card_create(r, alloc)) {
+        if (r->device_lost || (alloc.width == size.width && alloc.height == size.height) ||
+            !card_create(r, size)) {
+            goto fallback;
+        }
+    }
+    range->size = size;
     float x = box[0] - pad/s, y = box[1] - pad/s;
     if (is_stretch) {
         range->pose = (CardPose){
             .rect = { box[0], box[1], box[2], box[3] },
             .pivot = { box[0], box[1] },
             .stretch = { data[0], data[1] },
-            .uv_scale = { (box[2] * s) / (float)size.width, (box[3] * s) / (float)size.height },
+            .uv_scale = { (box[2] * s) / (float)c->size.width, (box[3] * s) / (float)c->size.height },
             .scale = s,
             .fade_top = data[2] > 1e-3f ? data[2] : 0.0f,
+            .alpha = 1.0f,
         };
         float mc[4], mr[4];
         memcpy(mc, &draws->marker_clip.rect, sizeof(mc));
@@ -1461,13 +1542,15 @@ static bool card_prepare(BloodAndroidRenderer *r, const BloodVkFrame *f, VkDraws
     } else {
         range->pose = (CardPose){
             .angle = data[0] * 0.01745329252f,
-            .rect = { x, y, size.width/s, size.height/s },
+            .rect = { x, y, (float)size.width / s, (float)size.height / s },
             .pivot = { box[0] + data[1]*box[2], box[1] + data[2]*box[3] },
-            .uv_scale = { 1.0f, 1.0f },
+            .uv_scale = { (float)size.width / (float)c->size.width, (float)size.height / (float)c->size.height },
             .scale = s,
+            .alpha = alpha,
         };
     }
     uint64_t hash = card_hash(UINT64_C(14695981039346656037), &s, sizeof(s));
+    hash = card_hash(hash, &size, sizeof(size));
     VkQuadGpu *q = (VkQuadGpu *)((uint8_t *)f->vb_mapped + f->pixel_capacity);
     uint32_t idx[DRAW_TYPES], t = 0;
     memcpy(idx, draws->first, sizeof(idx));
@@ -1506,6 +1589,11 @@ static bool card_prepare(BloodAndroidRenderer *r, const BloodVkFrame *f, VkDraws
     }
     c->pending = hash | 1;
     return true;
+fallback:
+    if (marker && !is_stretch && alpha < 1.0f) {
+        card_scale_fallback_alpha(f, draws, text, range->first, range->last, alpha);
+    }
+    return false;
 }
 
 static bool vk_record_frame(
@@ -1531,7 +1619,7 @@ static bool vk_record_frame(
     }
     for (int pass = refresh ? 0 : 1; pass <= 1; pass++) {
         bool offscreen = pass == 0;
-        VkExtent2D size = offscreen ? c->size : r->extent;
+        VkExtent2D size = offscreen ? range.size : r->extent;
         const VkClearValue clear = { .color = { .float32 = { 0, 0, 0, offscreen || r->translucent ? 0.0f : 1.0f } } };
         const VkRenderPassBeginInfo rp = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .renderPass = offscreen ? c->pass : r->render_pass,

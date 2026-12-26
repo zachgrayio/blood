@@ -3357,7 +3357,7 @@ struct ReadyFrontier {
     // Ready claims held above `rank_cap` on a small ranked warm wave until `clean_prefix` advances.
     priv rank_wait: ReadyQueue = ReadyQueue {}
     priv rank_cap: u32 = std.u32.MAX
-    // High-water mark of `rank_cap` while `bands` is non-empty so released leftovers never bounce.
+    // Finite (< u32.MAX) high-water mark of `rank_cap` while `bands` is non-empty.
     priv rank_floor: u32 = 0
     priv rank_fallback: RankFallback = .Idle
     index: Map<blood_core.Product, u64> = Map.new()
@@ -4139,8 +4139,9 @@ priv fn ReadyFrontier.release_rank_wait(mut f: ReadyFrontier, wave: Wave, cap: u
 
 /// Refresh `f.rank_cap`, release newly eligible `f.rank_wait` claims, and return the lowest
 /// ready band. Skips `clean_prefix` when no ready or held work exists (such as during
-/// `retire_deferred`) or once `wave.invalidated` exceeds `RANKED_LINK_DIRTY_MAX`. Keeps
-/// `f.rank_floor` monotonic while any band is non-empty so released leftovers never bounce.
+/// `retire_deferred`) or once `wave.invalidated` exceeds `RANKED_LINK_DIRTY_MAX`. Keeps finite
+/// `f.rank_floor` (`< std.u32.MAX`) monotonic while any band is non-empty until a fallback anchor
+/// is passed, so released leftovers do not bounce and open states never latch the gate open.
 priv fn frontier_advance_rank_cap(
     mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave,
 ) -> Option<u64> needs { std.sys.Fs } fails { QueryFault } {
@@ -4155,14 +4156,17 @@ priv fn frontier_advance_rank_cap(
     let gate = wave.ranked && !wave.selection &&
         wave.invalidated.len() != 0 && wave.invalidated.len() <= RANKED_LINK_DIRTY_MAX
     let cut: u32 = 0
-    let rank_cap = if !gate || f.rank_floor == std.u32.MAX {
+    let rank_cap = if !gate {
         std.u32.MAX
     } else {
         cut = try { clean_prefix(mut cache, mut wave)? } catch {
             fault => fail QueryFault.Cache(fault)
         }
         match f.rank_fallback {
-            .Tried(prev) | .Open(prev) => if cut > prev { f.rank_fallback = .Idle }
+            .Tried(prev) | .Open(prev) => if cut > prev {
+                f.rank_fallback = .Idle
+                f.rank_floor = 0
+            }
             .Idle => ()
         }
         if cut == 0 || f.rank_fallback is .Open(_) {
@@ -4193,10 +4197,14 @@ priv fn frontier_advance_rank_cap(
                 f.release_rank_wait(wave, rank_cap)
                 next = f.first_ready_band()
             }
-            if next is .Some(_) { f.rank_fallback = .Tried(cut) }
+            if next is .Some(_) {
+                f.rank_fallback = if rank_cap == std.u32.MAX { .Open(cut) } else { .Tried(cut) }
+            }
         }
     }
-    if next is .Some(_) && rank_cap > f.rank_floor { f.rank_floor = rank_cap }
+    if next is .Some(_) && rank_cap < std.u32.MAX && rank_cap > f.rank_floor {
+        f.rank_floor = rank_cap
+    }
     f.rank_cap = rank_cap
     next
 }
@@ -4933,6 +4941,39 @@ priv fn frontier_work(mut stats: QueryStats, phase: blood_core.Phase, t: Ticket)
     }
 }
 
+/// Snapshot of the pairwise-disjoint counters that can be charged inside an admission span, so
+/// `accept_ns` stays exclusive of nested `replay_ns`, `reader_ns`, and `producer_ns` (`proof_ns`
+/// is already inside `replay_ns` on every path reachable from admission).
+@derive(Copy)
+priv struct AcceptSpan {
+    start_ns: u64
+    replay_ns: u64
+    reader_ns: u64
+    producer_ns: u64
+}
+
+priv fn accept_span_start(stats: QueryStats, start_ns: u64) -> AcceptSpan {
+    AcceptSpan {
+        start_ns,
+        replay_ns: stats.replay_ns,
+        reader_ns: stats.reader_ns,
+        producer_ns: stats.producer_ns,
+    }
+}
+
+priv fn accept_span_finish(mut stats: QueryStats, span: AcceptSpan, end_ns: u64) {
+    let nested = std.u64.saturating_add(
+        std.u64.saturating_add(
+            std.u64.saturating_sub(stats.replay_ns, span.replay_ns),
+            std.u64.saturating_sub(stats.reader_ns, span.reader_ns),
+        ),
+        std.u64.saturating_sub(stats.producer_ns, span.producer_ns),
+    )
+    let elapsed = std.u64.saturating_sub(end_ns, span.start_ns)
+    let own = std.u64.saturating_sub(elapsed, nested)
+    stats.accept_ns = std.u64.saturating_add(stats.accept_ns, own)
+}
+
 /// A round runs its ready claims first and any paired sinks (`frontier_pair`) after them, in one
 /// batch, and admits every ticket in that slice order.
 priv fn frontier_round<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, stage: S, tasks: [Claim], groups: [QueryGroup]) needs { std.sys.Fs } fails { QueryFault } {
@@ -4940,6 +4981,7 @@ priv fn frontier_round<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut f: Read
     let width = f.solve_width
     let round = frontier_batch(mut owner, mut wave, mut f, stage, tasks, groups, width)?
     let ordered = std.rt.monotonic_ns()
+    let accept = accept_span_start(cache.stats, ordered)
     let elapsed = ordered - start
     cache.stats.frontier_ns += elapsed
     let phase = tasks[0].product.phase
@@ -4969,7 +5011,7 @@ priv fn frontier_round<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut f: Read
     } catch { fault => .Some(fault) }
     wave.obs.finish_round()
     if accepted is .Some(fault) { fail fault }
-    cache.stats.accept_ns += std.rt.monotonic_ns() - ordered
+    accept_span_finish(mut cache.stats, accept, std.rt.monotonic_ns())
 }
 
 /// Bucket one batch by size and keep it if it is among the eight slowest (`ProfileTrace`).
@@ -5117,7 +5159,7 @@ priv fn frontier_group_ticket<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut 
     }
     match move ticket.answer {
         .Solved(batch) => {
-            let began = std.rt.monotonic_ns()
+            let accept = accept_span_start(cache.stats, std.rt.monotonic_ns())
             cache.stats.ring_calls += 1
             cache.stats.ring_attempts += members.len()
             if members.len() > cache.stats.ring_max { cache.stats.ring_max = members.len() }
@@ -5129,7 +5171,11 @@ priv fn frontier_group_ticket<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut 
             }
             cache.stats.work.pool_ready += members.len()
             cache.stats.phases[2].ready += 1
-            if paired { cache.stats.work.paired_sinks += 1 } else { cache.stats.accept_ns += std.rt.monotonic_ns() - began }
+            if paired {
+                cache.stats.work.paired_sinks += 1
+            } else {
+                accept_span_finish(mut cache.stats, accept, std.rt.monotonic_ns())
+            }
             true
         }
         .Ring => {
@@ -5307,6 +5353,16 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                     // ring once and inserts every member into `wave.computed` (keeping lazy
                     // `.Access` facets unloaded), avoiding `O(R * (R + E_ring))` re-walks.
                     prefetch_product_pages(mut cache, wave, cand.view_of())
+                    // Keep `memo_slot_holds`'s `proof_ns` inside `replay_ns` (`execute.blood`).
+                    let has_cand = cand.len() != 0
+                    let t_trust = if has_cand { std.rt.monotonic_ns() } else { 0u64 }
+                    defer {
+                        if has_cand {
+                            let dt = std.u64.saturating_sub(std.rt.monotonic_ns(), t_trust)
+                            cache.stats.replay_ns =
+                                std.u64.saturating_add(cache.stats.replay_ns, dt)
+                        }
+                    }
                     for p in cand {
                         let probe = blood_core.Probe { domain: wave.domains.access, product: p }
                         let holds = try {

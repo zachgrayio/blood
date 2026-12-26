@@ -774,3 +774,41 @@ test "lint and lint --fix skip read-only external .blood/pkgs dependencies unles
         assert empty_ext.code == 1 && empty_ext.text.contains("\"def_name\":\"extdep.ExtBox\"")
     }
 }
+
+test "lint_k2_select batches file and directory targets identically to lint_in_target_dir" {
+    let fmt = blood.diag.RenderFormat.Compact
+    let zero = blood.query.as_digest(blood.zero_hash())
+    let obs = Map.new<str, blood_core.ContentDigest>()
+    for p in ["a/x.blood", "a/b/y.blood", "a2/z.blood", "solo.blood", ".blood/pkgs/ext/e.blood"] {
+        obs.insert(p.clone(), zero)
+    }
+    let members: Vec<LintMember> = [
+        lft_k2_member(1, "app", "app", "x", "app.x", "a/x.blood"),
+        lft_k2_member(2, "app", "app", "y", "app.y", "a/b/y.blood"),
+        lft_k2_member(3, "app", "app", "z", "app.z", "a2/z.blood"),
+        lft_k2_member(4, "app", "app", "s", "app.s", "solo.blood"),
+        lft_k2_member(5, "ext", "ext", "e", "ext.e", ".blood/pkgs/ext/e.blood"),
+        lft_k2_member(6, "app", "app", "empty_p", "app.empty_p", ""),
+        LintMember { derived: true, ..lft_k2_member(7, "app", "app", "d", "app.d", "a/x.blood") },
+        LintMember { vis: .Private, key: "~priv:dup", ..lft_k2_member(8, "app", "app", "dup", "app.dup", "solo.blood") },
+        lft_k2_member(9, "app", "other", "dup", "other.dup", "a2/z.blood"),
+        lft_k2_member(10, "app", "sub", "dup", "sub.app.dup", "a2/z.blood"),
+    ]
+    let prog = blood.drive_core.PkgProgram { root: .None, files: [], pkgs: [] }
+    // `.blood` alone must not admit `.blood/pkgs/ext/e.blood`, and `a` must not admit `a2`.
+    let .Ok(sel) = lint_k2_select(members.view_of(), ["a/", ".blood/", "solo.blood", "other.dup"], ".", obs, prog, fmt) else { assert false; return }
+    assert sel.any_symbol && sel.wire_paths == ["a", ".blood", "solo.blood"]
+    assert sel.names.len() == 5 && sel.names.contains("app.x") && sel.names.contains("app.y")
+    assert sel.names.contains("app.s") && sel.names.contains("~priv:dup") && sel.names.contains("other.dup")
+    assert !sel.names.contains("app.z") && !sel.names.contains("ext.e") && !sel.names.contains("app.d")
+    // Explicit `.blood/pkgs` admits external files; `.` skips empty-path and external members.
+    let .Ok(ext_sel) = lint_k2_select(members.view_of(), [".blood/pkgs/", "app.x"], ".", obs, prog, fmt) else { assert false; return }
+    assert ext_sel.names.len() == 2 && ext_sel.names.contains("ext.e") && ext_sel.names.contains("app.x")
+    let .Ok(root_sel) = lint_k2_select(members.view_of(), ["."], ".", obs, prog, fmt) else { assert false; return }
+    assert !root_sel.names.contains("app.empty_p") && !root_sel.names.contains("ext.e") && root_sel.names.contains("app.z")
+    // Single-pass symbol matching preserves public-over-private and exact-over-suffix precedence.
+    assert lint_k2_symbol_match(members.view_of(), "dup") == [8u64, 9u64]
+    assert lint_k2_symbol_match(members.view_of(), "app.dup") == [7u64]
+    // Missing target still fails even when preceded by valid file targets.
+    assert lint_k2_select(members.view_of(), ["solo.blood", "nope.blood"], ".", obs, prog, fmt) is .Err(_)
+}

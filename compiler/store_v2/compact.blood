@@ -146,7 +146,7 @@ priv fn session_should_compact(s: Session, adding: u64) -> bool {
     should_compact(true, frames, base_bytes, tail_bytes)
 }
 
-pub struct Replacement { base: Base, anchor: Anchor, header: Vec<u8> }
+priv struct Replacement { priv base: Base, priv anchor: Anchor, priv header: Vec<u8> }
 
 priv struct StagedCheckpoint { meta: Replacement, objects_tmp: str, peak_buf: u64 }
 
@@ -219,7 +219,7 @@ priv fn stream_replacement(
     }
     let header = envelope(BASE_HEADER_DOMAIN, blood_core.packed(base))
     let anchor = base_anchor(base, header)?
-    (Replacement { base, anchor, header }, sink.max_buf)
+    (Replacement { base: move base, anchor, header }, sink.max_buf)
 }
 
 /// A pre-publication checkpoint cannot own a pin. Include the verified
@@ -300,16 +300,16 @@ priv fn write_staged_replacement(
 /// so even a tie on the first word descends into exactly one child.
 pub const FANOUT: u64 = 64
 
-@derive(bind.Pack, Copy)
-pub struct IndexPage {
-    first: blood_core.ContentDigest
-    last: blood_core.ContentDigest
-    start: u64
-    index: Locator
+@derive(bind.Pack)
+priv struct IndexPage {
+    priv first: blood_core.ContentDigest
+    priv last: blood_core.ContentDigest
+    priv start: u64
+    priv index: Locator
 }
 
-@derive(bind.Pack, Copy)
-pub struct IndexTree { height: u64 = 0, root: Option<IndexPage> = .None }
+@derive(bind.Pack)
+priv struct IndexTree { priv height: u64 = 0, priv root: Option<IndexPage> = .None }
 
 priv fn stream_page(mut sink: PackSink, fd: std.os.Fd, raw: [u8]) -> Locator needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let loc = Locator { address: blood_core.blob_id(raw), at: pack_sink_offset(sink), len: raw.len }
@@ -333,7 +333,7 @@ priv fn stream_finish_tree(mut sink: PackSink, fd: std.os.Fd, move leaves: Vec<I
         leaves = move upper
         height += 1
     }
-    IndexTree { height, root: .Some(leaves[0]) }
+    IndexTree { height, root: (try leaves.pop()).ok() }
 }
 
 priv enum StreamWriteFault { Fault { fault: DiskFault }, Io { err: std.sys.IoError } }
@@ -380,7 +380,7 @@ priv fn valid_page(p: IndexPage, end: u64) -> bool {
     !(digest_order(p.first, p.last) is .Greater) && p.start <= x.at && x.at <= end && x.len > 0 && x.len <= 32_768 && x.len <= end - x.at
 }
 
-pub fn check_tree(t: IndexTree, end: u64) fails { DiskFault } {
+priv fn check_tree(t: IndexTree, end: u64) fails { DiskFault } {
     if t.height > 10 { fail DiskFault.Corrupt }
     if t.root is .Some(p) {
         if !valid_page(p, end) { fail DiskFault.Corrupt }
@@ -428,15 +428,18 @@ priv fn find_child(nodes: [IndexPage], h: blood_core.ContentDigest) -> Option<In
         if digest_order(nodes[i].last, h) is .Less { lo = i + 1 } else { hi = i }
     }
     if lo == nodes.len() || digest_order(h, nodes[lo].first) is .Less { return .None }
-    .Some(nodes[lo])
+    .Some(nodes[lo].clone())
 }
 
-pub struct Directory { pages: Map<blood_core.ContentDigest, Vec<IndexPage>> }
+priv struct Directory { priv pages: Map<blood_core.ContentDigest, Vec<IndexPage>> }
 
-pub fn locate_leaf(mut d: Directory, fd: std.os.Fd, tree: IndexTree, h: blood_core.ContentDigest, mut reads: Reads) -> Option<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn locate_leaf(
+    mut d: Directory, fd: std.os.Fd, tree: IndexTree,
+    h: blood_core.ContentDigest, mut reads: Reads,
+) -> Option<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let .Some(root) = tree.root else { return .None }
     if digest_order(h, root.first) is .Less || digest_order(h, root.last) is .Greater { return .None }
-    let page = root
+    let page = root.clone()
     for _ in 0..tree.height {
         let key = page.index.address
         if d.pages.get_view(key) is .Some(nodes) {
@@ -453,14 +456,15 @@ pub fn locate_leaf(mut d: Directory, fd: std.os.Fd, tree: IndexTree, h: blood_co
     .Some(page)
 }
 
-pub fn all_leaves(fd: std.os.Fd, tree: IndexTree, mut reads: Reads) -> Vec<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn all_leaves(
+    fd: std.os.Fd, tree: IndexTree, mut reads: Reads,
+) -> Vec<IndexPage> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let .Some(root) = tree.root else { return [] }
-    let pages: Vec<IndexPage> = [root]
+    let pages: Vec<IndexPage> = [root.clone()]
     for _ in 0..tree.height {
         let lower: Vec<IndexPage> = []
         for page in pages {
-            let kids = children(fd, page, mut reads)?
-            for child_page in kids { lower.push(child_page) }
+            lower.append_move(children(fd, page, mut reads)?)
         }
         pages = move lower
     }

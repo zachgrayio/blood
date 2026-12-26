@@ -1309,3 +1309,86 @@ test "certified workspace check keeps ancestor instances across selections and n
         }
     }
 }
+
+/// When a `.Default(durable)` workspace seal certifies a new head after a durable `std` edit, a
+/// `.BranchGreen` selected-root ancestor (`library != 0`) bails out via `library_changed`,
+/// retries `borrow_workspace` at the exact head, and preserves `stats.library_changed`.
+test "ancestor library_changed bailout retries exact-head workspace borrow and keeps flag" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        for dir in ["/cache/ws", "/cache/sel"] { std.sys.Fs.make_dir_all(dir)? }
+        lr_init_store(7, "app")?
+        let std_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std,
+            allow_ffi: false, caps: 0, test_caps: 0,
+        }
+        let app_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root("pkg/app"), root: "pkg/app", entry: "", trust: .Std,
+            allow_ffi: false, is_root: true, is_external: false, caps: 0, test_caps: 0,
+        }
+        let names = Map.new<blood.PackageId, str>()
+        names.insert(std_pkg.id, "std")
+        names.insert(app_pkg.id, "app")
+        let std1 = "namespace std.ffi\npub fn bump(x: u64) -> u64 { x + 1 }\n"
+        let std2 = "namespace std.ffi\npub fn bump(x: u64) -> u64 { x + 10 }\n"
+        let app = "namespace app\npub fn a(x: u64) -> u64 { std.ffi.bump(x) }\n"
+        app.push("pub fn b(x: u64) -> u64 { std.ffi.bump(x) + 2 }\n")
+
+        let base = QueryRequest { durable: ["std"], ..cutoff_request() }
+        base.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_pkg))
+        base.parameters.insert(pkg_meta_key("app"), blood_core.packed(app_pkg))
+        let bare = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+        let dev = CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: true }
+        let ws_q = ft_with_target(QueryRequest {
+            cache_dir: "/cache/ws", scope: .Default(["std"]), ..base.clone()
+        }, bare)
+        let sel_base = ft_with_target(QueryRequest {
+            cache_dir: "/cache/sel", borrow_dir: .Some("/cache/ws"), ..base
+        }, dev)
+
+        let owner1 = stage_ffi_fixture(std_pkg, app_pkg, std1, app, names)?
+        let cat = owner1.admit_catalog()?
+        let a_id = for e in cat {
+            if blood.ingest.vis_label(e.name.label) == "a" { break e.id }
+        } else { fail NotFound {} }
+        let b_id = for e in cat {
+            if blood.ingest.vis_label(e.name.label) == "b" { break e.id }
+        } else { fail NotFound {} }
+        let ws1 = QuerySession.check(move owner1, ws_q)?
+        assert ws1.is_clean()
+        ws1.close()
+
+        // Standalone selected-root seal so a later workspace rebuild cannot retire its base pack.
+        let q_full = QueryRequest {
+            scope: .Roots([member_product(a_id, .Link), member_product(b_id, .Link)]),
+            borrow_dir: .None, ..sel_base.clone()
+        }
+        let q_b = QueryRequest { scope: .Roots([member_product(b_id, .Link)]), ..sel_base }
+        let full1 = QuerySession.check(blood.store_v2.recover_tip("/store")?, q_full)?
+        assert full1.is_clean()
+        full1.close()
+        let prior = read_seal("/cache/sel")?
+        let prior_lib = prior.library
+        assert prior_lib != 0
+        assert prior.image.borrowed is .None
+
+        // Edit a durable `std` member and advance the `.Default(["std"])` workspace seal.
+        let ws2 = QuerySession.check(stage_ffi_fixture(std_pkg, app_pkg, std2, app, names)?, ws_q)?
+        assert ws2.is_clean()
+        let pin2 = ws2.result.evaluated
+        ws2.close()
+        assert workspace_certifies_parent(pin2, "/cache/ws", q_b, prior_lib)
+
+        // Different `.Link` root hits `.SkipLibrary` ancestor -> `library_changed` -> borrow retry.
+        let sub2 = QuerySession.check(blood.store_v2.recover_tip("/store")?, q_b)?
+        let cold2 = cold_at_tip(q_b)?
+        assert sub2.is_clean()
+        assert !sub2.reader.cache.ancestor
+        assert sub2.result.stats.rebuilds == 0
+        assert sub2.result.stats.library_changed
+        assert !sub2.reader.wave.produced.contains(member_product(b_id, .Check))
+        assert !sub2.reader.wave.produced.contains(member_product(b_id, .Access))
+        assert sub2.replay_evidence()?.0 == cold2.replay_evidence()?.0
+        sub2.close()
+        cold2.close()
+    }
+}

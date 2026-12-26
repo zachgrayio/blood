@@ -104,6 +104,106 @@ test "Android routes Overscroll.Stretch children through a cached STR card marke
     assert hr.w > 120.5
 }
 
+priv fn group_opacity_draw(app: DummyApp, mut v: ui.View<DummyMsg>) {
+    let op: f32 = if app.clicks == 0u64 { 0.5 } else if app.clicks == 1u64 { 0.4 } else if app.clicks == 2u64 { 1.0 } else { 0.0 }
+    let rot: f32 = if app.clicks == 1u64 { 15.0 } else { 0.0 }
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(240u8, 240u8, 240u8, 1.0))
+            opacity: op
+            rotation: rot
+            group_opacity: true
+            transition: .Snap
+        })
+        v.col("card", ui.Box { w: .Fixed(120.0), h: .Fixed(60.0), style: card }) { mut v =>
+            let child = v.style(ui.Style { bg: .Some(ui.Color.srgb(30u8, 60u8, 90u8, 1.0)) })
+            v.col("child", ui.Box { w: .Fixed(80.0), h: .Fixed(30.0), style: child }) { mut _v => }
+        }
+    }
+}
+
+priv fn group_opacity_mixed_layer_draw(_app: DummyApp, mut v: ui.View<DummyMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let card = v.style(ui.Style { opacity: 0.5, group_opacity: true })
+        v.col("card", ui.Box { w: .Fixed(120.0), h: .Fixed(60.0), style: card }) { mut v =>
+            let ov = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.srgb(30u8, 60u8, 90u8, 1.0)) })
+            v.col("ov", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0), style: ov }) { mut _v => }
+        }
+    }
+}
+
+priv fn group_opacity_leaf_draw(_app: DummyApp, mut v: ui.View<DummyMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let leaf = v.style(ui.Style { opacity: 0.5, group_opacity: true })
+        v.col("leaf", ui.Box { w: .Fixed(40.0), h: .Fixed(20.0), style: leaf }) { mut _v => }
+    }
+}
+
+priv fn find_rot_marker(fb: ui.engine.FrameBuffers) -> Option<(f32, f32)> {
+    for q in fb.quads {
+        if q.kind == 0x524f5400u32 {
+            let d = std.simd.f32x4.to_array(q.clip)
+            let b = std.simd.f16x4.to_array(q.border)
+            return .Some((d[0], b[0].to_f32()))
+        }
+    }
+    .None
+}
+
+test "Android routes group_opacity subtrees through ROT card marker and keeps Style at 456 bytes" {
+    assert std.mem.size_of<ui.Style>() == 456u64
+    let app = DummyApp { clicks: 0u64 }
+    let s = ui.android.Surface.new<DummyMsg>(32u64, .Light)
+    s.inner.window.input_with(mut app, .Resize { width: 240.0, height: 240.0 }, group_opacity_draw, dummy_app_on)
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, group_opacity_draw)
+    let from = s.inner.window.slab.shown.rotation_from
+    let end = s.inner.window.slab.shown.rotation_end
+    assert end > from + 1u64
+    assert std.f32.abs(s.inner.window.slab.shown.group_alpha - 0.5) < 1e-4
+    assert s.inner.window.slab.shown.alpha[from] == 1.0
+    assert s.inner.window.slab.shown.alpha[from + 1u64] == 1.0
+    let .Some((ang0, a0)) = find_rot_marker(s.inner.shell.core.fb) else { assert false; return }
+    assert ang0 == 0.0 && std.f32.abs(a0 - 0.5) < 1e-3
+
+    // Simultaneous rotation + group_opacity shares the single ROT marker.
+    app.clicks = 1u64
+    s.inner.window.pending = .Rebuild { cause: .Msg }
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, group_opacity_draw)
+    let .Some((ang1, a1)) = find_rot_marker(s.inner.shell.core.fb) else { assert false; return }
+    assert std.f32.abs(ang1 - 15.0) < 1e-4 && std.f32.abs(a1 - 0.4) < 1e-3
+
+    // Opaque (1.0) and invisible (0.0) do not claim the card slot.
+    app.clicks = 2u64
+    s.inner.window.pending = .Rebuild { cause: .Msg }
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, group_opacity_draw)
+    assert s.inner.window.slab.shown.rotation_end == 0u64 && find_rot_marker(s.inner.shell.core.fb) is .None
+    app.clicks = 3u64
+    s.inner.window.pending = .Rebuild { cause: .Msg }
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, group_opacity_draw)
+    assert s.inner.window.slab.shown.rotation_end == 0u64 && find_rot_marker(s.inner.shell.core.fb) is .None
+
+    // Mixed base/overlay subtree and leaf node fall back to per-node alpha.
+    let s2 = ui.android.Surface.new<DummyMsg>(32u64, .Light)
+    s2.inner.window.input_with(mut app, .Resize { width: 240.0, height: 240.0 }, group_opacity_mixed_layer_draw, dummy_app_on)
+    let _ = s2.inner.window.step_with(app, mut s2.inner.shell, ui.OutlineText {}, group_opacity_mixed_layer_draw)
+    assert s2.inner.window.slab.shown.rotation_end == 0u64
+    assert std.f32.abs(s2.inner.window.slab.shown.alpha[1u64] - 0.5) < 1e-4
+    assert std.f32.abs(s2.inner.window.slab.shown.alpha[2u64] - 0.5) < 1e-4
+
+    let s3 = ui.android.Surface.new<DummyMsg>(32u64, .Light)
+    s3.inner.window.input_with(mut app, .Resize { width: 240.0, height: 240.0 }, group_opacity_leaf_draw, dummy_app_on)
+    let _ = s3.inner.window.step_with(app, mut s3.inner.shell, ui.OutlineText {}, group_opacity_leaf_draw)
+    assert s3.inner.window.slab.shown.rotation_end == 0u64
+
+    // Headless Scene without rotation_supported keeps per-child alpha.
+    app.clicks = 0u64
+    let w = ui.Scene.open<DummyMsg>(32, 240.0, 240.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, group_opacity_draw)
+    assert w.slab.shown.rotation_end == 0u64
+    assert std.f32.abs(w.slab.shown.alpha[2u64] - 0.5) < 1e-4
+}
+
 priv fn ev(kind: u32, a: i32, b: i32, t_ns: u64) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind, mods: 0u32, a, b, t_ns }
 }
@@ -2100,7 +2200,12 @@ priv const READER_RECT_BYTES: u64 = 16
 priv struct ReaderRecord {
     priv id: u64
     priv role: u32
+    priv flags: u32 = 0
     priv parent: u64
+    priv tags: u32 = 0
+    priv range_kind: u32 = 0
+    priv trav: u32 = 0
+    priv focus_seq: u64 = 0
 }
 
 priv fn skip_reader_text(bytes: [u8], offset: u64) -> u64 {
@@ -2123,6 +2228,7 @@ priv fn decode_reader_nodes(bytes: [u8]) -> Vec<ReaderRecord> {
         assert total - offset >= READER_RECORD_BYTES
         let id = std.bytes.load_u64_le(bytes, offset)
         let role = std.bytes.load_u32_le(bytes, offset + READER_ROLE_OFFSET)
+        let flags = std.bytes.load_u32_le(bytes, offset + READER_ROLE_OFFSET + READER_U32_BYTES)
         let parent = std.bytes.load_u64_le(bytes, offset + READER_PARENT_OFFSET)
         offset += READER_RECORD_BYTES
         if role == scroll_role || role == list_role {
@@ -2133,16 +2239,35 @@ priv fn decode_reader_nodes(bytes: [u8]) -> Vec<ReaderRecord> {
         offset += READER_RECT_BYTES
         offset = skip_reader_text(bytes, offset)
         offset = skip_reader_text(bytes, offset)
+        let tags = 0u32
+        let range_kind = 0u32
+        let trav = 0u32
+        let focus_seq = 0u64
         assert total - offset >= READER_U32_BYTES
         let action = std.bytes.load_u32_le(bytes, offset)
         offset += READER_U32_BYTES
         while action != 0 {
-            offset = skip_reader_text(bytes, offset)
+            if action < 32u32 { tags |= 1u32 << action }
+            if action == 11u32 {
+                assert total - offset >= 16u64
+                range_kind = std.bytes.load_u32_le(bytes, offset) + 1u32
+                offset += 16u64
+            } else if action == 12u32 {
+                assert total - offset >= READER_U32_BYTES
+                trav = std.bytes.load_u32_le(bytes, offset)
+                offset += READER_U32_BYTES
+            } else if action == 13u32 {
+                assert total - offset >= 8u64
+                focus_seq = std.bytes.load_u64_le(bytes, offset)
+                offset += 8u64
+            } else {
+                offset = skip_reader_text(bytes, offset)
+            }
             assert total - offset >= READER_U32_BYTES
             action = std.bytes.load_u32_le(bytes, offset)
             offset += READER_U32_BYTES
         }
-        records.push(ReaderRecord { id, role, parent })
+        records.push(ReaderRecord { id, role, flags, parent, tags, range_kind, trav, focus_seq })
     }
     assert offset == total
     records
@@ -2374,6 +2499,132 @@ test "Android reader ignores leaf, empty, clipped, and non-finite-alpha overlays
     sheet_s.inner.window.slab.shown.alpha[sheet_ix] = std.f32.INFINITY
     let inf_alpha = sheet_s.project_reader(actions.view_of())
     assert std.bytes.load_u32_le(inf_alpha.view_of(), READER_DEPTH_OFFSET) == 0u32
+}
+
+priv fn reader_marks_draw(_s: DummyApp, mut v: ui.View<DummyMsg>) {
+    let none = ui.StyleId.none()
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Unlabeled pane-title container + skipped nested focus request -> outer seq lands on ok.
+        v.col("pane", ui.Box { w: .Fill, h: .Fixed(60.0) }) { mut v =>
+            v.describe_pane_title("Dialog")
+            v.request_a11y_focus(7u64)
+            v.col("skip", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0) }) { mut v =>
+                v.request_a11y_focus(99u64)
+            }
+            v.button_box("ok", "OK", .Fixed(60.0), .Fixed(20.0), none, .Ping)
+            v.describe_locale("ja")
+            v.describe_traversal(3)
+        }
+        // Emitted nested focus request clears enclosing request so the later sibling stays 0.
+        v.col("nest", ui.Box { w: .Fill, h: .Fixed(50.0) }) { mut v =>
+            v.request_a11y_focus(10u64)
+            v.button_box("first", "First", .Fixed(60.0), .Fixed(20.0), none, .Ping)
+            v.request_a11y_focus(20u64)
+            v.button_box("second", "Second", .Fixed(60.0), .Fixed(20.0), none, .Ping)
+        }
+        // Unlabeled live container propagates to descendants only; value-only and click-label stay.
+        v.col("live", ui.Box { w: .Fill, h: .Fixed(40.0) }) { mut v =>
+            v.describe_live_polite()
+            v.text("msg", "Saved", none)
+        }
+        v.text("after", "Plain", none)
+        v.button_box("val", "", .Fixed(40.0), .Fixed(20.0), none, .Ping)
+        v.describe(0u8, "42%")
+        v.describe_live_polite()
+        v.button_box("icon_btn", "", .Fixed(40.0), .Fixed(20.0), none, .Ping)
+        v.describe_click_label("Dismiss")
+        v.button_box("radio", "Opt", .Fixed(40.0), .Fixed(20.0), none, .Ping)
+        v.describe_radio(true)
+        v.describe_range(0.5, 0.0, 1.0, true, false)
+        v.col("img", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { mut _v => }
+        v.describe_image("Logo")
+    }
+}
+
+priv fn reader_nested_scrim_draw(_s: DummyApp, mut v: ui.View<DummyMsg>) {
+    let ov = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.stack("scrim", ui.Box { style: ov, w: .Fill, h: .Fill }) { mut v =>
+            v.button_box("dismiss", "", .Fixed(300.0), .Fixed(300.0), ui.StyleId.none(), .Ping)
+            v.describe_click_label("Dismiss")
+            v.stack("panel", ui.Box { style: ov, w: .Fixed(300.0), h: .Fixed(150.0) }) { mut v =>
+                v.button_box("ok", "OK", .Fixed(60.0), .Fixed(30.0), ui.StyleId.none(), .Ping)
+            }
+        }
+    }
+}
+
+priv fn reader_fade_before(_s: DummyApp, mut v: ui.View<DummyMsg>) {
+    let fs = v.style(ui.Style { fade_exit: true })
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.text("gone", "Gone", fs)
+    }
+}
+
+priv fn reader_fade_after(_s: DummyApp, mut v: ui.View<DummyMsg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.text("fresh", "Fresh", ui.StyleId.none())
+    }
+}
+
+test "Android reader encodes semantics tags, focus-request stack, and live or click-label nodes" {
+    let (_s, _bytes, recs) = project_reader_fixture(reader_marks_draw)
+    let d = recs.view_of()
+    let root = ui.key("root")
+    let pane = root.child("pane")
+    let .Some(rp) = find_reader_node(d, pane) else { assert false; return }
+    assert (rp.tags & (1u32 << 14u32)) != 0u32
+    assert rp.focus_seq == 0u64
+    let .Some(rok) = find_reader_node(d, pane.child("ok")) else { assert false; return }
+    assert rok.focus_seq == 7u64
+    assert (rok.tags & (1u32 << 15u32)) != 0u32
+    assert rok.trav == 3u32
+
+    let nest = root.child("nest")
+    let .Some(rf) = find_reader_node(d, nest.child("first")) else { assert false; return }
+    let .Some(rs) = find_reader_node(d, nest.child("second")) else { assert false; return }
+    assert rf.focus_seq == 20u64
+    assert rs.focus_seq == 0u64
+
+    assert find_reader_node(d, root.child("live")) is .None
+    let .Some(rm) = find_reader_node(d, root.child("live").child("msg")) else {
+        assert false; return
+    }
+    let .Some(ra) = find_reader_node(d, root.child("after")) else { assert false; return }
+    let .Some(rv) = find_reader_node(d, root.child("val")) else { assert false; return }
+    let .Some(ri) = find_reader_node(d, root.child("icon_btn")) else { assert false; return }
+    assert (rm.flags & 256u32) != 0u32
+    assert (ra.flags & 256u32) == 0u32
+    assert (rv.flags & 256u32) != 0u32
+    assert (ri.tags & (1u32 << 10u32)) != 0u32
+
+    let .Some(rr) = find_reader_node(d, root.child("radio")) else { assert false; return }
+    let .Some(rimg) = find_reader_node(d, root.child("img")) else { assert false; return }
+    assert rr.role == ui.engine.Role.RadioButton.raw().to_u32()
+    assert rr.range_kind == 2u32
+    assert rimg.role == ui.engine.Role.Image.raw().to_u32()
+
+    let (_ns, nb, nrecs) = project_reader_fixture(reader_nested_scrim_draw)
+    assert std.bytes.load_u32_le(nb.view_of(), READER_DEPTH_OFFSET) == 1u32
+    assert find_reader_node(nrecs.view_of(), root.child("scrim").child("dismiss")) is .Some
+}
+
+test "Android reader_enabled syncs immediately while a fade_exit ghost is active" {
+    let s = ui.android.Surface.new<DummyMsg>(32u64, .Dark)
+    let app = DummyApp {}
+    let sh = ui.FakeShell {}
+    let rz = gesture_ev(ui.engine.EV_RESIZE, 300.0, 300.0, 10u64)
+    ui.android.route_with(mut s.inner.window, mut app, rz, reader_fade_before, dummy_app_on)
+    let _ = s.inner.window.step_with(app, mut sh, ui.OutlineText {}, reader_fade_before)
+    let root = ui.key("root")
+    assert !s.reader_enabled(ev(ui.android.EV_ACCESS, 0, 0, 20u64))
+    s.inner.window.invalidate()
+    let _ = s.inner.window.step_with(app, mut sh, ui.OutlineText {}, reader_fade_after)
+    assert s.inner.window.slab.shown.id.len() > s.inner.window.slab.shown.exiting_from.to_u64()
+    assert s.inner.window.a11y.node(root.child("fresh")) is .None
+    assert s.reader_enabled(ev(ui.android.EV_ACCESS, 1, 0, 30u64))
+    assert s.inner.window.a11y.node(root.child("fresh")) is .Some
+    assert s.inner.window.a11y.node(root.child("gone")) is .None
 }
 
 test "Android font sizes follow the platform curve between whole sp values" {

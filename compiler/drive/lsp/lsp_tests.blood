@@ -762,6 +762,72 @@ test "lsp_backend: derive stubs are excluded from physical spans, hover, and sym
     }
 }
 
+priv fn lt_doc_syms(
+    mut be: LspBackend,
+    uri: str,
+    ver: i64,
+    src: str,
+) -> Vec<blood.lsp.DocumentSymbol> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), ver, src.clone()) })
+    let id = blood.lsp.RpcId.Int { value: 1i64 }
+    let doc = lt_doc(uri.clone(), ver, src.clone())
+    match lsp_backend_handle(mut be, .DocumentSymbols { id, doc, token: 1u64 }) {
+        .DocumentSymbols { result, .. } => result
+        _ => { assert false; [] }
+    }
+}
+
+test "lsp_backend: documentSymbol maps last-good snapshot ranges across broken live edits" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-lsp-dsym")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let hdr = "namespace demo;\n// café\n"
+        let fns = "pub fn first() -> u64 {\n    1\n}\npub fn tail() -> u64 {\n    2\n}\n"
+        let src = "$hdr$fns"
+        lt_put("$root/src/a.blood", src)?
+        let uri = blood.lsp.path_to_uri("$root/src/a.blood")?
+        let be = lsp_backend_new(LspBackendConfig { root, identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1i64, src) })
+
+        // Insert broken lines sharing `pub fn ` prefix above `first`: both symbols shift down 2.
+        let s_ins = lt_doc_syms(mut be, uri, 2i64, "${hdr}pub fn broken( {\n// pad\n$fns")
+        assert s_ins.len() == 2u64 && s_ins[0].name == "first" && s_ins[1].name == "tail"
+        assert s_ins[0].range.start.line == 4u32 && s_ins[0].selection_range.start.line == 4u32
+        assert s_ins[1].range.start.line == 7u32 && s_ins[1].range.end.line == 9u32
+
+        // Edit inside `first`'s body (growing it by 1 line): `first` expands, `tail` shifts 1.
+        let body = "${hdr}pub fn first() -> u64 {\n    1 +\n\n}\npub fn tail() -> u64 {\n    2\n}\n"
+        let s_body = lt_doc_syms(mut be, uri, 3i64, body)
+        assert s_body.len() == 2u64 && s_body[0].range.start.line == 2u32
+        assert s_body[0].range.end.line == 5u32 && s_body[0].selection_range.start.line == 2u32
+        assert s_body[1].range.start.line == 6u32
+
+        // Delete trailing `tail` sharing `pub fn ` prefix or trailing `}`: no ghost `tail`.
+        let trunc = "${hdr}pub fn first() -> u64 {\n    1\n}\npub fn broken(\n"
+        let s_trunc = lt_doc_syms(mut be, uri, 4i64, trunc)
+        assert s_trunc.len() == 1u64 && lt_sym_has(s_trunc, "first") && !lt_sym_has(s_trunc, "tail")
+        assert s_trunc[0].range.end.line == 4u32
+        let s_br = lt_doc_syms(mut be, uri, 5i64, "${hdr}pub fn first() -> u64 {\n    1 +\n}\n")
+        assert s_br.len() == 1u64 && s_br[0].name == "first" && s_br[0].range.end.line <= 4u32
+        let s_utf8 = lt_doc_syms(mut be, uri, 6i64, "namespace demo;\n// cafê\nbroken(\n$fns")
+        assert s_utf8.len() == 2u64 && s_utf8[0].range.start.line == 3u32
+
+        // Partial truncation keeps intact name with `selection_range` inside `range` and EOF.
+        let s_part = lt_doc_syms(mut be, uri, 7i64, "${hdr}pub fn first(")
+        assert s_part.len() == 1u64 && s_part[0].range.end.line == 2u32
+        assert s_part[0].selection_range.end.character <= s_part[0].range.end.character
+
+        // Truncate to 1 broken line or empty buffer: no stale/out-of-bounds symbols.
+        assert lt_doc_syms(mut be, uri, 8i64, "broken(").len() == 0u64
+        assert lt_doc_syms(mut be, uri, 9i64, "").len() == 0u64
+    }
+}
+
 priv fn lt_k2_stub(loaded: bool, attached: Option<blood_core.DefId>, move def: blood.Def) -> K2Def {
     K2Def {
         id: blood_core.DefId { hi: 1u64, lo: 1u64 },

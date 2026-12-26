@@ -9,8 +9,11 @@
 /// (`k2_run_dir_state`, `cli_symlinked_store_refusal`).
 ///
 /// A `StageDir` must not outlive the `std.sys.Fs` layer it was opened under:
-/// `allow_native_child_mutations` is checked at open/adopt time, and `Pinned` locking re-checks
-/// `Fs.native_fd` before `Fs.lock` so host descriptors never cross into a virtual `Fs` namespace.
+/// `Fs.native_fd` and `allow_native_child_mutations` are checked at open/adopt time and
+/// re-checked on every `Pinned` operation except `close` (before `Fs.temp_seed` or
+/// `provide { std.os.Libc }`), failing closed with `.Unsupported` inside a nested `Fs` layer that
+/// hides `native_fd`, returns `false` from `allow_native_child_mutations`, or omits `..` (a
+/// `..`-forwarding wrapper otherwise inherits `allow_native_child_mutations`).
 namespace blood.host
 
 priv const STAGE_TEMP_ATTEMPTS: u64 = 64
@@ -181,11 +184,21 @@ priv fn allows_native_dir(dfd: std.os.DirFd) -> bool needs { std.sys.Fs } {
     allowed
 }
 
-/// Rejects empty, `.`, `..`, `/`, `\`, NUL, and `:` on Windows for both `Pinned` and `Virtual`.
+priv fn require_native_dir(dfd: std.os.DirFd, label: str) needs { std.sys.Fs } fails { FsError } {
+    if !allows_native_dir(dfd) { fail fs_err(.Unsupported, label) }
+}
+
+/// Whether `leaf` is a single component accepted by `StageDir` under `flavor`, matching its
+/// `FsError.Kind.InvalidLeaf` rule for both `Pinned` and `Virtual`: rejects empty, `.`, `..`, NUL,
+/// `/`, `\` (on both POSIX and Windows), and `:` on Windows.
+pub fn StageDir.is_valid_leaf_in(flavor: std.path.PathFlavor, leaf: str) -> bool {
+    let is_win = flavor is .Windows
+    (try std.os.validate_single_leaf_bytes_in(is_win, leaf)).is_ok()
+        && (is_win || std.text.find_byte_in(leaf, 0, leaf.len(), '\\') == leaf.len())
+}
+
 priv fn check_leaf(leaf: str, parent_label: str) fails { FsError } {
-    let is_win = std.os.windows()
-    let ok = (try std.os.validate_single_leaf_bytes_in(is_win, leaf)).is_ok()
-    if !ok || (!is_win && std.text.find_byte_in(leaf, 0, leaf.len(), '\\') < leaf.len()) {
+    if !StageDir.is_valid_leaf_in(std.path.host_flavor(), leaf) {
         fail fs_err(.InvalidLeaf, child_label(parent_label, leaf))
     }
 }
@@ -327,6 +340,7 @@ pub fn StageDir.open_child(dir: StageDir, leaf: str, options: StageDir.OpenOptio
     let label = child_label(dir.label, leaf)
     match dir.backing {
         .Pinned(dfd) => {
+            require_native_dir(dfd, label)?
             let child = provide { std.os.Libc } {
                 let d = try { open_child_pinned_once(dfd, leaf, label)? } catch {
                     err => {
@@ -387,7 +401,9 @@ pub fn StageDir.read_bounded(dir: StageDir, leaf: str, max_bytes: u64) -> Vec<u8
     check_leaf(leaf, dir.label)?
     let label = child_label(dir.label, leaf)
     match dir.backing {
-        .Pinned(dfd) => provide { std.os.Libc } {
+        .Pinned(dfd) => {
+            require_native_dir(dfd, label)?
+            provide { std.os.Libc } {
             let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
             let fd = try { dfd.open_at_bytes(leaf, flags, 0)? } catch { std.os.Errno { code } => fail map_errno(code, label) }
             defer std.os.close_quiet(move fd)
@@ -403,6 +419,7 @@ pub fn StageDir.read_bounded(dir: StageDir, leaf: str, max_bytes: u64) -> Vec<u8
             let after = try { std.sys.stat_meta(fd.borrow().fstat()?) } catch { std.os.Errno { code } => fail map_errno(code, label) }
             check_read_after(st.file_id(), after, buf.len(), max_bytes, label)?
             buf.into_vec()
+            }
         },
         .Virtual(base) => {
             let path = std.path.join_in(std.path.host_flavor(), base, leaf)
@@ -437,6 +454,7 @@ pub fn StageDir.write(dir: StageDir, leaf: str, bytes: [u8], options: StageDir.W
     let mode = options.mode & STAGE_PERM_MASK
     match dir.backing {
         .Pinned(dfd) => {
+            require_native_dir(dfd, label)?
             let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
             provide { std.os.Libc } {
             let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
@@ -493,12 +511,15 @@ pub fn StageDir.write(dir: StageDir, leaf: str, bytes: [u8], options: StageDir.W
 /// opening a fresh directory cursor so repeated calls stay repeatable.
 pub fn StageDir.list(dir: StageDir) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { FsError } {
     match dir.backing {
-        .Pinned(dfd) => provide { std.os.Libc } {
-            try {
-                let scan = dfd.open_dir_at_nofollow(".")?
-                defer std.os.DirFd.close_quiet(move scan)
-                scan.list_dir()?
-            } catch { std.os.Errno { code } => fail map_errno(code, dir.label) }
+        .Pinned(dfd) => {
+            require_native_dir(dfd, dir.label)?
+            provide { std.os.Libc } {
+                try {
+                    let scan = dfd.open_dir_at_nofollow(".")?
+                    defer std.os.DirFd.close_quiet(move scan)
+                    scan.list_dir()?
+                } catch { std.os.Errno { code } => fail map_errno(code, dir.label) }
+            }
         },
         .Virtual(base) => try { std.sys.Fs.list(base)? } catch { e => fail map_io_err(e, dir.label) },
     }
@@ -509,10 +530,13 @@ pub fn StageDir.remove_file(dir: StageDir, leaf: str) needs { std.sys.Fs } fails
     check_leaf(leaf, dir.label)?
     let label = child_label(dir.label, leaf)
     match dir.backing {
-        .Pinned(dfd) => provide { std.os.Libc } {
-            let cst = try { dfd.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { code } => fail map_errno(code, label) }
-            check_file_kind(std.sys.stat_meta(cst).kind, label)?
-            try { dfd.unlink_at(leaf, 0)? } catch { std.os.Errno { code } => fail map_errno(code, label) }
+        .Pinned(dfd) => {
+            require_native_dir(dfd, label)?
+            provide { std.os.Libc } {
+                let cst = try { dfd.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { code } => fail map_errno(code, label) }
+                check_file_kind(std.sys.stat_meta(cst).kind, label)?
+                try { dfd.unlink_at(leaf, 0)? } catch { std.os.Errno { code } => fail map_errno(code, label) }
+            }
         },
         .Virtual(base) => {
             let path = std.path.join_in(std.path.host_flavor(), base, leaf)
@@ -559,7 +583,7 @@ pub fn open_private_rw_at(
 }
 
 priv fn lock_once_pinned(dfd: std.os.DirFd, leaf: str, label: str, options: Lock.Options, blocking: bool) -> LockStep needs { std.sys.Fs } fails { FsError } {
-    if !allows_native_dir(dfd) { fail fs_err(.Unsupported, label) }
+    require_native_dir(dfd, label)?
     let (fd, fd_id) = provide { std.os.Libc } {
         let (fd, cst, meta) = open_rw_pinned(dfd, leaf, label, options)?
         let .Some(id) = meta.file_id() else { std.os.close_quiet(move fd); fail fs_err(.MissingFileId, label) }
@@ -714,5 +738,16 @@ pub fn Lock.release(move lock: Lock) needs { std.sys.Fs } {
     match move backing {
         .Host(fd) => close_host_fd(move fd),
         .Virtual(fd) => unlock_close_virtual(move fd),
+    }
+}
+
+/// Returns the non-owning host file descriptor of `lock` (valid only until [[Lock.release]]), or
+/// `.None` for a virtual `std.sys.Fs` lock. Never close or unlock it in the owning process; it
+/// exists so a `fork()`-without-`exec()` child (where `O_CLOEXEC` does not apply) can close the
+/// inherited descriptor before running user code.
+pub fn Lock.raw_fd(lock: Lock) -> Option<i32> {
+    match lock.backing {
+        .Host(fd) => .Some(fd.borrow().raw_fd()),
+        .Virtual(_) => .None,
     }
 }

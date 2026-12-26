@@ -116,7 +116,7 @@ pub fn extra() -> u64 {
 priv fn vals_link(src: str, entry: str) -> compiler.BirModule
     fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap, compiler.InvalidBir, blood.prove.OwnInvalid }
 {
-    let rt = "${FSP_RT}\npub fn arena_alloc(a: u64, b: u64, c: u64, d: bool, e: u64) -> u64 { 0u64 }\npub fn arena_release() {}\n"
+    let rt = "${FX_STD_RT}\npub fn arena_alloc(a: u64, b: u64, c: u64, d: bool, e: u64) -> u64 { 0u64 }\npub fn arena_release() {}\n"
     let m = check_k2_link([("core.blood", VALS_STD), ("rt.blood", rt)], src, entry)?
     for fe in m.functions {
         compiler.verify_fn(m, fe.function)?
@@ -260,4 +260,75 @@ test "intrinsic view peeling keeps Step.Deref on zero-path retag and skips non-C
     ]
     for (row, want, got, ret) in keeps { assert v_intrinsic_view_plan(env, mut s, row, want, got, .Whole, ret)? is .Keep }
     assert v_intrinsic_view_plan(env, mut s, .BufCopyBytes, .SliceText, vv_sl_u32, .Whole, u64_t)? is .Peel { depth: 2, .. }
+    let cell_rows: u64 = 0
+    for r in blood.intrinsics.ROWS {
+        for i in 0..r.types.len() {
+            if r.types[i] is .Cell {
+                assert i == 0
+                assert v_intrinsic_view_plan(env, mut s, r.id, .Cell, v_aff, .Whole, u64_t)? is .Reject { .. }
+                cell_rows += 1
+            }
+        }
+    }
+    assert cell_rows == 8
+}
+
+test "Want.Cell atomic intrinsics reject view Atomic operands uniformly" {
+    let hdr = """
+namespace std
+trait Discard {}
+trait Clone {}
+trait Copy {}
+enum Option<T> { None, Some { value: T } }
+namespace std.sync
+@derive(Copy) enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }
+@interior_mut struct Atomic<T> { priv cell: T }
+fn Atomic.load<T: std.Copy>(a: Atomic<T>, o: Ordering) -> T = @intrinsic("atomic_load")
+fn Atomic.store<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) = @intrinsic("atomic_store")
+fn Atomic.swap<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) -> T = @intrinsic("atomic_swap")
+fn Atomic.fetch_add<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) -> T = @intrinsic("atomic_fetch_add")
+fn Atomic.fetch_sub<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) -> T = @intrinsic("atomic_fetch_sub")
+fn Atomic.fetch_and<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) -> T = @intrinsic("atomic_fetch_and")
+fn Atomic.fetch_or<T: std.Copy>(a: Atomic<T>, v: T, o: Ordering) -> T = @intrinsic("atomic_fetch_or")
+fn Atomic.compare_exchange<T: std.Copy>(a: Atomic<T>, cur: T, next: T, ok: Ordering, err: Ordering) -> (T, bool) = @intrinsic("atomic_compare_exchange")
+struct Holder { a: Atomic<u64> }
+fn get_view(xs: [Atomic<u64>]) -> std.Option<view Atomic<u64>> from { xs } { std.Option.None }
+"""
+    let bad: Vec<str> = [
+        "fn f(a: view Atomic<u64>) -> u64 { a.load(.Relaxed) }",
+        "fn f(mut a: view Atomic<u64>) -> u64 { a.load(.Relaxed) }",
+        "fn f(a: view Atomic<u64>) { a.store(1, .Relaxed) }",
+        "fn f(a: view Atomic<u64>) -> u64 { a.swap(1, .AcqRel) }",
+        "fn f(a: view Atomic<u64>) -> u64 { a.fetch_add(1, .Relaxed) }",
+        "fn f(a: view Atomic<u64>) -> u64 { a.fetch_sub(1, .Relaxed) }",
+        "fn f(a: view Atomic<u64>) -> u64 { a.fetch_and(1, .Relaxed) }",
+        "fn f(a: view Atomic<u64>) -> u64 { a.fetch_or(1, .Relaxed) }",
+        "fn f(a: view Atomic<u64>) -> (u64, bool) { a.compare_exchange(0, 1, .AcqRel, .Acquire) }",
+        "fn f(a: view Atomic<u64>) -> u64 { Atomic.load<u64>(a, .Relaxed) }",
+        "fn f(a: view Atomic<u64>) { Atomic.store<u64>(a, 1, .Relaxed) }",
+        "fn f(a: view (view Atomic<u64>)) -> u64 { a.load(.Relaxed) }",
+        "fn f(xs: [view Atomic<u64>]) -> u64 { xs[0].load(.Relaxed) }",
+        "fn f(xs: [view Atomic<u64>]) { xs[0].store(1, .Relaxed) }",
+        "fn f(xs: buf<view Atomic<u64>>) -> u64 { xs[0].load(.Relaxed) }",
+        "fn f(xs: buf<view Atomic<u64>>) { xs[0].store(1, .Relaxed) }",
+        "fn f(xs: [Atomic<u64>]) -> u64 { if get_view(xs) is .Some(a) { a.load(.Relaxed) } else { 0 } }",
+        "fn f(xs: [Atomic<u64>]) { if get_view(xs) is .Some(a) { a.store(1, .Relaxed) } }",
+    ]
+    for body in bad {
+        let got: str = try { let _ = ct_check_program_at("${hdr}\n${body}", "std.sync.f", "std/sync/probe.blood")?; "ok" } catch {
+            blood.Rejected { diags } => if diags.len() > 0 && diags[0].code is .TypeMismatch && diags[0].args.len() == 3
+                && diags[0].args[0] is .Word { text }
+                && text.contains("atomic cell operations take the cell place directly")
+            { "rej:cell" } else if diags.len() > 0 { "rej:${blood.code_name(diags[0].code)}" } else { "rej:empty" }
+            _ => ?
+        }
+        assert "${body} => ${got}" == "${body} => rej:cell"
+    }
+    let _ = ct_check_program_at("${hdr}\nfn f(a: Atomic<u64>) -> u64 { a.store(1, .Relaxed); a.load(.Relaxed) }", "std.sync.f", "std/sync/probe.blood")?
+    let _ = ct_check_program_at("${hdr}\nfn f(h: Holder) -> u64 { h.a.store(1, .Relaxed); h.a.load(.Relaxed) }", "std.sync.f", "std/sync/probe.blood")?
+    // Re-borrowing `view Atomic<u64>` through a helper taking `Atomic<u64>` still verifies in BIR.
+    let reborrow = "namespace va\nfn rd(a: std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) }\nfn wr(a: std.sync.Atomic<u64>, v: u64) { a.store(v, .Relaxed) }\nfn via(a: view std.sync.Atomic<u64>) -> u64 { wr(a, 7u64); rd(a) }\npub fn entry() -> u64 { let x = std.sync.Atomic.new<u64>(1u64); let v: view std.sync.Atomic<u64> = x; via(v) }\n"
+    let _ = vals_link(reborrow, "va.entry")?
+    assert vals_code("namespace va\npub fn entry(a: view std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) }\n", "va.entry")? == "type_mismatch"
+    assert vals_code("namespace va\npub fn entry(a: view std.sync.Atomic<u64>) { a.store(1u64, .Relaxed) }\n", "va.entry")? == "type_mismatch"
 }

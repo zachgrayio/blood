@@ -285,16 +285,18 @@ test "K2 a clamped guided draw becomes a strict zero, never a drifted rerun" {
     let m = sim_t_taped_flipped()
     let ix = blood.eval.test_index(m)
     let budget = blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }
-    let cap = blood.eval.TraceCapture { tape: .Some(std.Tape.replaying([300u64])) }
+    let cap = blood.eval.TraceCapture { tape: .Some(std.Tape.replaying([300u64])), keep_frames: true }
     let fail_run = blood.eval.eval_test_case_sim(m, mut ix, 0, [0u64], 0, budget, .None, mut cap)
     assert fail_run is .Fail
     let proposed = fuzz_used_draws(cap.tape, [])
     assert proposed == [300u64]
     let o = TestObservation { engine: .Vm, stop: .Failed }
-    assert confirm_guided(mut o, t, m, mut ix, budget, fail_run, mut proposed)
+    let want_frames = fail_frame_sites(cap.frames)
+    let want_omitted = cap.frames_omitted
+    assert confirm_guided(mut o, t, m, mut ix, budget, fail_run, want_frames, want_omitted, mut proposed)
     assert o.confirmations == 2 && proposed == [0u64]
     let bad: Vec<u64> = [0, 0]
-    assert !confirm_guided(mut o, t, m, mut ix, budget, fail_run, mut bad)
+    assert !confirm_guided(mut o, t, m, mut ix, budget, fail_run, want_frames, want_omitted, mut bad)
 }
 
 test "K2 VM deadlines remain failures during search and strict replay" {
@@ -1199,7 +1201,7 @@ test "b2834: resolved policy guard and sanitizer reach rerun commands when test 
     let vm_ix = blood.eval.test_index(vm_m)
     let at: Option<(u32, Option<u32>)> = .None
     let vm_fail = TestObservation { engine: .Vm, stop: .Complete, ran: 1u64 }
-    observe_failure(mut vm_fail, vm_single, vm_p, vm_m, mut vm_ix, blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }, SimEnd.Errored { seed: 0u64, draws: [] }, at)
+    observe_failure(mut vm_fail, vm_single, vm_p, vm_m, mut vm_ix, blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }, SimEnd.Errored { seed: 0u64, draws: [] }, at, [])
     assert vm_fail.stop is .Failed && vm_fail.rerun == "blood test sim.case --engine vm"
     let vm_seed = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.seeded([], false)), TestPolicy { engine: .Vm })?
     vm_seed.limit_ms = 5000u64
@@ -1676,12 +1678,12 @@ test "observe_failure rerun uses reduced replay token, falls back to original, a
     let ix = blood.eval.test_index(m)
     let none_at: Option<(u32, Option<u32>)> = .None
     let err_obs = TestObservation { engine: .Vm, stop: .Complete, ran: 1u64 }
-    observe_failure(mut err_obs, t_shrink, p_shrink, m, mut ix, blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }, SimEnd.Errored { seed: shrink_seed, draws: [shrink_draw] }, none_at)
+    observe_failure(mut err_obs, t_shrink, p_shrink, m, mut ix, blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }, SimEnd.Errored { seed: shrink_seed, draws: [shrink_draw] }, none_at, [])
     assert err_obs.stop is .Failed && err_obs.probes == 0u64 && err_obs.reduced == ""
     assert err_obs.original == want_orig && err_obs.rerun == "blood test --replay $want_orig --engine vm"
 
     let err_trace_obs = TestObservation { engine: .Vm, stop: .Complete, ran: 1u64 }
-    observe_failure(mut err_trace_obs, t_trace, p_trace, m, mut ix, blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }, SimEnd.Errored { seed: shrink_seed, draws: [shrink_draw] }, none_at)
+    observe_failure(mut err_trace_obs, t_trace, p_trace, m, mut ix, blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }, SimEnd.Errored { seed: shrink_seed, draws: [shrink_draw] }, none_at, [])
     assert err_trace_obs.stop is .Failed && err_trace_obs.probes == 0u64 && err_trace_obs.reduced == ""
     assert err_trace_obs.original == want_orig && err_trace_obs.rerun == "blood test --replay $want_orig --engine vm --trace"
 
@@ -1689,7 +1691,7 @@ test "observe_failure rerun uses reduced replay token, falls back to original, a
     let p_single_trace = TestPolicy { engine: .Vm, trace: true }
     let t_single = resolve_selected_test("sim.case", id, single_link.request.target, single_link, p_single_trace, .Implicit)?
     let single_obs = TestObservation { engine: .Vm, stop: .Complete, ran: 1u64 }
-    observe_failure(mut single_obs, t_single, p_single_trace, m, mut ix, blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }, SimEnd.Errored { seed: 0u64, draws: [] }, none_at)
+    observe_failure(mut single_obs, t_single, p_single_trace, m, mut ix, blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }, SimEnd.Errored { seed: 0u64, draws: [] }, none_at, [])
     assert single_obs.stop is .Failed && single_obs.rerun == "blood test sim.case --engine vm --trace"
 
     // 8. Property test shrunk failure uses the reduced token.
@@ -2390,4 +2392,203 @@ test "TestObservation.append_guard_warnings retains deduplicated fallback lines 
     let kept = std.text.lines(capped.stderr)
     assert kept.len() == MAX_GUARD_WARNING_LINES
     assert kept[0] == "blood guard: 0" && kept[MAX_GUARD_WARNING_LINES - 1] == "blood guard: 7"
+}
+
+priv fn ste_shared_assert_module() -> compiler.BirModule {
+    let m = sim_t_taped_module("sim.range", [
+        blood.eval.interp_u(0, 1000),
+        compiler.BirOp.Call { dst: 1, callee: 2, args: [
+            compiler.BirCallArg.ByPlace { place: blood.eval.interp_root(1), convention: compiler.ParamConvention.Inout },
+            compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Read },
+        ] },
+        blood.eval.interp_u(2, 1),
+        compiler.BirOp.Binary { dst: 3, operand_ty: 0, op: compiler.BirBinOp.Ge, lhs: 1, rhs: 2 },
+        compiler.BirOp.Call { dst: 4, callee: 3, args: [
+            compiler.BirCallArg.ByValue { reg: 3, convention: compiler.ParamConvention.Read },
+        ] },
+        blood.eval.interp_u(5, 99),
+        compiler.BirOp.Binary { dst: 6, operand_ty: 0, op: compiler.BirBinOp.Le, lhs: 1, rhs: 5 },
+        compiler.BirOp.Call { dst: 7, callee: 3, args: [
+            compiler.BirCallArg.ByValue { reg: 6, convention: compiler.ParamConvention.Read },
+        ] },
+        compiler.BirOp.Const { dst: 8, value: compiler.BirLiteral.Unit },
+    ], 8, 9)
+    // Distinct caller origins for two calls into one shared assertion helper (like std.test.assert_eq).
+    m.functions[1].function.blocks[0].insts[4].origin = .Some(101)
+    m.functions[1].function.blocks[0].insts[7].origin = .Some(202)
+    m.functions[1].function.reg_types[3] = 1
+    m.functions[1].function.reg_types[6] = 1
+    let helper_block = blood.eval.interp_block(0, [
+        compiler.BirOp.LoadPlace { dst: 0, place: blood.eval.interp_root(0) },
+        blood.eval.interp_u(1, 9),
+        compiler.BirOp.TestCheck { site: 1, ok: 0 },
+        compiler.BirOp.Const { dst: 2, value: compiler.BirLiteral.Unit },
+    ], blood.eval.interp_ret(2))
+    let helper_params: Vec<compiler.BirParam> = [compiler.BirParam { name: "ok", slot: 0, ty: 1, convention: compiler.ParamConvention.Read }]
+    m.functions.push(blood.eval.interp_function(3, [helper_block], [1, 0, 0], [blood.eval.interp_slot(0, 1)], helper_params))
+    m.refs[3] = blood.eval.interp_callee("sim.assert_eq")
+    m
+}
+
+test "shrink_failure locks onto the caller call site of a shared assertion helper" {
+    let m = ste_shared_assert_module()
+    let seed = 0u64
+    let draw = 0u64
+    while seed < 256u64 {
+        let tp = std.tape.fresh(seed)
+        let d = tp.pick(1000u64)
+        if d > 100u64 {
+            draw = d
+            break
+        }
+        seed += 1u64
+    }
+    assert seed < 256u64 && draw > 100u64
+    let p = TestPolicy { engine: .Vm, trusted_tape: true, source: .Seeds(SimSpan { start: seed, count: 1u64 }), shrink_probes: 192u64 }
+    let o = pw_run_module(m, true, p)?
+    assert o.stop is .Failed && o.seed == .Some(seed)
+    assert o.original == std.tape.replay_token("sim.case", seed, [draw])
+    assert o.reduced == std.tape.replay_token("sim.case", seed, [100u64])
+
+    // confirm_guided also refuses a witness that traps at the other call site of the same helper.
+    let p_search = TestPolicy { engine: .Vm, trusted_tape: true, source: .Search(FuzzGuidedPlan { seed, runs: 1u64, secs: 0u64 }) }
+    let t_search = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.seeded([], true)), p_search)?
+    let ix = blood.eval.test_index(m)
+    let budget = blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }
+    let cap = blood.eval.TraceCapture { tape: .Some(std.Tape.replaying([draw])), keep_frames: true }
+    let hi_fail = blood.eval.eval_test_case_sim(m, mut ix, 0, [seed], seed, budget, .None, mut cap)
+    let hi_frames = fail_frame_sites(cap.frames)
+    let hi_omitted = cap.frames_omitted
+    let cg_obs = TestObservation { engine: .Vm, stop: .Failed }
+    let wrong_site: Vec<u64> = [0u64]
+    assert !confirm_guided(mut cg_obs, t_search, m, mut ix, budget, hi_fail, hi_frames, hi_omitted, mut wrong_site)
+    let same_site: Vec<u64> = [100u64]
+    assert !confirm_guided(mut cg_obs, t_search, m, mut ix, budget, hi_fail, hi_frames, hi_omitted + 1u64, mut same_site)
+    assert confirm_guided(mut cg_obs, t_search, m, mut ix, budget, hi_fail, hi_frames, hi_omitted, mut same_site)
+}
+
+@derive(Copy)
+priv enum SteRecKind { Alternating, Mutual }
+
+@derive(Copy)
+priv enum SteRecEntry { Single, SplitAt20 }
+
+priv fn ste_call_ret_block(id: u32, dst: u32, callee: u32, arg: u32, origin: u32) -> compiler.BirBlock {
+    let b = blood.eval.interp_block(id, [
+        compiler.BirOp.Call { dst, callee, args: [compiler.BirCallArg.ByValue { reg: arg, convention: compiler.ParamConvention.Read }] },
+    ], blood.eval.interp_ret(dst))
+    b.insts[0].origin = .Some(origin)
+    b
+}
+
+priv fn ste_rec_step_fn(def: u32, next_callee: u32) -> compiler.BirFunctionEntry {
+    let b0 = blood.eval.interp_block(0, [
+        compiler.BirOp.LoadPlace { dst: 0, place: blood.eval.interp_root(0) },
+        blood.eval.interp_u(1, 0),
+        compiler.BirOp.Binary { dst: 2, operand_ty: 0, op: compiler.BirBinOp.Eq, lhs: 0, rhs: 1 },
+    ], compiler.BirTerminator.Branch { cond: 2, then_bb: 1, else_bb: 2, weights: Option.None })
+    let b1 = blood.eval.interp_block(1, [
+        compiler.BirOp.Const { dst: 3, value: compiler.BirLiteral.Bool { value: false } },
+        blood.eval.interp_u(4, 9),
+        compiler.BirOp.TestCheck { site: 4, ok: 3 },
+        compiler.BirOp.Const { dst: 5, value: compiler.BirLiteral.Unit },
+    ], blood.eval.interp_ret(5))
+    let b2 = blood.eval.interp_block(2, [
+        blood.eval.interp_u(6, 1),
+        compiler.BirOp.Binary { dst: 7, operand_ty: 0, op: compiler.BirBinOp.IntSubChecked, lhs: 0, rhs: 6 },
+        compiler.BirOp.Binary { dst: 8, operand_ty: 0, op: compiler.BirBinOp.BitAnd, lhs: 0, rhs: 6 },
+        compiler.BirOp.Binary { dst: 9, operand_ty: 0, op: compiler.BirBinOp.Eq, lhs: 8, rhs: 1 },
+    ], compiler.BirTerminator.Branch { cond: 9, then_bb: 3, else_bb: 4, weights: Option.None })
+    let b3 = ste_call_ret_block(3, 10, next_callee, 7, 301)
+    let b4 = ste_call_ret_block(4, 11, next_callee, 7, 302)
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "n", slot: 0, ty: 0, convention: compiler.ParamConvention.Read }]
+    blood.eval.interp_function(def, [move b0, move b1, move b2, move b3, move b4], [0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0], [blood.eval.interp_slot(0, 0)], params)
+}
+
+priv fn ste_rec_module(kind: SteRecKind, entry: SteRecEntry) -> compiler.BirModule {
+    let pick_op = compiler.BirOp.Call { dst: 1, callee: 2, args: [
+        compiler.BirCallArg.ByPlace { place: blood.eval.interp_root(1), convention: compiler.ParamConvention.Inout },
+        compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Read },
+    ] }
+    let m = sim_t_taped_module("sim.rec_entry", [
+        blood.eval.interp_u(0, 32),
+        pick_op.clone(),
+        compiler.BirOp.Call { dst: 2, callee: 3, args: [compiler.BirCallArg.ByValue { reg: 1, convention: compiler.ParamConvention.Read }] },
+    ], 2, 3)
+    m.functions[1].function.blocks[0].insts[2].origin = .Some(101)
+    if entry is .SplitAt20 {
+        let e0 = blood.eval.interp_block(0, [
+            blood.eval.interp_u(0, 32),
+            move pick_op,
+            blood.eval.interp_u(2, 20),
+            compiler.BirOp.Binary { dst: 3, operand_ty: 0, op: compiler.BirBinOp.Lt, lhs: 1, rhs: 2 },
+        ], compiler.BirTerminator.Branch { cond: 3, then_bb: 1, else_bb: 2, weights: Option.None })
+        m.functions[1].function.blocks = [move e0, ste_call_ret_block(1, 4, 3, 2, 101), ste_call_ret_block(2, 5, 3, 1, 202)]
+        m.functions[1].function.reg_types = [0, 0, 0, 1, 0, 0]
+    }
+    match kind {
+        .Alternating => {
+            m.functions.push(ste_rec_step_fn(3, 3))
+            m.refs[3] = blood.eval.interp_callee("sim.alt")
+        }
+        .Mutual => {
+            m.functions.push(ste_rec_step_fn(3, 4))
+            m.functions.push(ste_rec_step_fn(4, 3))
+            m.refs[3] = blood.eval.interp_callee("sim.step_a")
+            m.refs[4] = blood.eval.interp_callee("sim.step_b")
+        }
+    }
+    m
+}
+
+priv fn ste_seed_with_parity(min_draw: u64, parity: u64) -> u64 {
+    for seed in 0u64..512u64 {
+        let tp = std.tape.fresh(seed)
+        let d = tp.pick(32u64)
+        if d >= min_draw && d % 2u64 == parity { return seed }
+    }
+    512u64
+}
+
+test "shrink_failure shrinks deep, alternating, and mutual recursion while keeping outer call sites distinct" {
+    let even_seed = ste_seed_with_parity(22u64, 0u64)
+    let odd_seed = ste_seed_with_parity(21u64, 1u64)
+    assert even_seed < 512u64 && odd_seed < 512u64
+
+    // Deep (> MAX_FAIL_FRAMES) alternating two-site self-recursion shrinks all the way to 0 (including 1 -> 0).
+    let alt = ste_rec_module(.Alternating, .Single)
+    let p_even = TestPolicy { engine: .Vm, trusted_tape: true, source: .Seeds(SimSpan { start: even_seed, count: 1u64 }), shrink_probes: 192u64 }
+    let o_alt = pw_run_module(alt, true, p_even)?
+    assert o_alt.stop is .Failed && o_alt.reduced == std.tape.replay_token("sim.case", even_seed, [0u64])
+
+    // confirm_guided stays strict on exact frames and frames_omitted even when the 16 innermost frames match.
+    let ix = blood.eval.test_index(alt)
+    let budget = blood.eval.Budget { max_steps: 4096, max_allocs: 4096 }
+    let cap22 = blood.eval.TraceCapture { tape: .Some(std.Tape.replaying([22u64])), keep_frames: true }
+    let fail22 = blood.eval.eval_test_case_sim(alt, mut ix, 0, [even_seed], even_seed, budget, .None, mut cap22)
+    let cap20 = blood.eval.TraceCapture { tape: .Some(std.Tape.replaying([20u64])), keep_frames: true }
+    let _ = blood.eval.eval_test_case_sim(alt, mut ix, 0, [even_seed], even_seed, budget, .None, mut cap20)
+    assert cap22.frames_omitted > 0u64 && cap22.frames_omitted != cap20.frames_omitted
+    assert fail_frame_sites(cap22.frames) == fail_frame_sites(cap20.frames)
+    let p_search = TestPolicy { engine: .Vm, trusted_tape: true, source: .Search(FuzzGuidedPlan { seed: even_seed, runs: 1u64, secs: 0u64 }) }
+    let t_search = pw_resolve(pw_link(.Pure, blood.query.TestCasePlan.seeded([], true)), p_search)?
+    let cg_obs = TestObservation { engine: .Vm, stop: .Failed }
+    let d20: Vec<u64> = [20u64]
+    let d22: Vec<u64> = [22u64]
+    let f22 = fail_frame_sites(cap22.frames)
+    assert !confirm_guided(mut cg_obs, t_search, alt, mut ix, budget, fail22, f22, cap22.frames_omitted, mut d20)
+    assert confirm_guided(mut cg_obs, t_search, alt, mut ix, budget, fail22, f22, cap22.frames_omitted, mut d22)
+
+    // Two distinct outer call sites past depth 16 do not collide: n < 20 calls alt(20) at origin 101.
+    let split = ste_rec_module(.Alternating, .SplitAt20)
+    let o_split = pw_run_module(split, true, p_even)?
+    assert o_split.stop is .Failed && o_split.reduced == std.tape.replay_token("sim.case", even_seed, [20u64])
+
+    // Mutual recursion shrinks even depth to 0 (trapping in step_a) and odd depth to 1 (trapping in step_b).
+    let mutual = ste_rec_module(.Mutual, .Single)
+    let o_me = pw_run_module(mutual, true, p_even)?
+    assert o_me.stop is .Failed && o_me.reduced == std.tape.replay_token("sim.case", even_seed, [0u64])
+    let p_odd = TestPolicy { engine: .Vm, trusted_tape: true, source: .Seeds(SimSpan { start: odd_seed, count: 1u64 }), shrink_probes: 192u64 }
+    let o_mo = pw_run_module(mutual, true, p_odd)?
+    assert o_mo.stop is .Failed && o_mo.reduced == std.tape.replay_token("sim.case", odd_seed, [1u64])
 }

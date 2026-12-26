@@ -274,7 +274,6 @@ priv fn budget_check(dir: str, n: u64, edit: u64, request: QueryRequest) -> Quer
     QuerySession.check(move owner, request)?
 }
 
-@derive(Copy)
 priv struct BudgetRun {
     priv clean: bool, priv cold: QueryStats, priv repeat: QueryStats, priv edit: QueryStats
     /// K2 pages a new session reads to open the store, and the node pairs a new session compares
@@ -308,14 +307,15 @@ priv fn budget_run(n: u64) -> BudgetRun needs { std.sys.Fs, std.sys.Process } fa
 test "a warm body edit costs the same at 16 and 128 functions, and a cold 128 runs the parallel frontier" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
-            let small = budget_run(16)?
-            let large = budget_run(128)?
-            for r in [small, large] {
+            let runs: Vec<BudgetRun> = [budget_run(16)?, budget_run(128)?]
+            for r in runs {
                 assert r.clean
                 // The same question again: the seal answers, nothing is produced or faulted in.
                 assert r.repeat.seal_hit && r.repeat.producers == 0 && r.repeat.work.blobs_read == 0
                 assert r.repeat.work.projected_units == 0 && r.repeat.work.staged_segment_bytes == 0
             }
+            let large = runs.pop() ?? fail NotFound {}
+            let small = runs.pop() ?? fail NotFound {}
             // Zero slope: one body edit does the same work beside 16 or 128 unrelated functions.
             assert large.edit.producers == small.edit.producers && large.edit.producers <= 12
             assert large.edit.work.blobs_read == small.edit.work.blobs_read
@@ -643,5 +643,79 @@ test "a cold Check waits on its own Contract instead of running a pass that only
             assert joined.checks == n && solo.checks == n
             assert solo.rerun[check] >= n && joined.rerun[check] + n <= solo.rerun[check]
         }
+    }
+}
+
+/// Open rank-gate states (`.Open`, `cut == 0`, `cut == u32.MAX`, and unranked `u32.MAX` fallback
+/// strata) must not latch `rank_floor` to `u32.MAX` when arrivals refill `bands` before advance.
+test "rank_floor does not latch open at u32.MAX across continuous frontier arrivals" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let req = cutoff_request()
+        let store = blood.store_v2.Store.new(7, "rank")
+        let c = engine_fresh(CacheStamp { snapshot: store.head(), fence: store.fence() }, req)
+        let w = Wave { domains: req.domains, parameters: Map.new(), ranked: true }
+        let _ = w.invalidated.insert(member_product(blood_core.DefId { hi: 99, lo: 0 }, .Access))
+        let f = ReadyFrontier {
+            bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64), solve_width: 1,
+        }
+        let max = std.u32.MAX
+        // `.Tried(4)` -> `.Open(4)` keeps `rank_floor` at 0; real loop order re-arms at `cut == 5`.
+        for (lo, rank) in [(1u64, 10u32), (2u64, 20u32)] {
+            let arrival = f.enqueue(member_product(blood_core.DefId { hi: 99, lo }, .Access), 1)
+            f.rank_wait.push(ReadyTask { rank, arrival })
+        }
+        for (want_cap, want_floor) in [(10u32, 10u32), (max, 0u32)] {
+            f.at[5] = f.bands[5].len()
+            w.cut = .Some(4)
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+            assert f.rank_cap == want_cap
+            assert f.rank_floor == want_floor
+        }
+        assert f.rank_fallback is .Open(p) && p == 4
+        f.at[5] = f.bands[5].len()
+        let _ = f.enqueue(member_product(blood_core.DefId { hi: 99, lo: 3 }, .Access), 1)
+        // Stay open at 4, re-arm at 5, and re-arm after transient `0` and all-settled `u32.MAX`.
+        for (cut, want_cap, want_floor) in [
+            (4u32, max, 0u32), (5u32, 5u32, 5u32),
+            (0u32, max, 5u32), (6u32, 6u32, 6u32),
+            (max, max, 6u32), (7u32, 7u32, 7u32),
+        ] {
+            w.cut = .Some(cut)
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+            assert f.rank_cap == want_cap
+            assert f.rank_floor == want_floor
+            if cut == 5 { assert f.rank_fallback is .Idle }
+        }
+        // Unranked `u32.MAX` stratum opens directly (no partial-drain bounce), then re-arms at 8.
+        for lo in [4u64, 5u64] {
+            let arrival = f.enqueue(member_product(blood_core.DefId { hi: 99, lo }, .Access), 1)
+            f.rank_wait.push(ReadyTask { rank: max, arrival })
+        }
+        f.at[5] = f.bands[5].len()
+        for (cut, want_cap, want_floor, step) in [
+            (7u32, max, 0u32, 1u64), (7u32, max, 0u32, 0u64), (8u32, 8u32, 8u32, 0u64),
+        ] {
+            w.cut = .Some(cut)
+            assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+            assert f.rank_cap == want_cap
+            assert f.rank_floor == want_floor
+            if step == 1 { assert f.rank_fallback is .Open(p) && p == 7 }
+            f.at[5] += step
+        }
+        assert f.rank_fallback is .Idle
+        // Finite `.Tried(8)` floor (20) clears once `cut` passes 8 across a non-empty burst.
+        let arrival6 = f.enqueue(member_product(blood_core.DefId { hi: 99, lo: 6 }, .Access), 1)
+        f.rank_wait.push(ReadyTask { rank: 20, arrival: arrival6 })
+        f.at[5] = f.bands[5].len()
+        assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+        assert f.rank_cap == 20
+        assert f.rank_floor == 20
+        f.at[5] = f.bands[5].len()
+        let _ = f.enqueue(member_product(blood_core.DefId { hi: 99, lo: 7 }, .Access), 1)
+        w.cut = .Some(9)
+        assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+        assert f.rank_cap == 9
+        assert f.rank_floor == 9
+        assert f.rank_fallback is .Idle
     }
 }

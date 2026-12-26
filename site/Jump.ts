@@ -42,7 +42,6 @@ export function jumps() {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp" || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
     const at = e.target instanceof HTMLElement || e.target instanceof SVGElement ? e.target : null
     if (at?.closest("input,textarea")) return
-    if (document.querySelector(".bs-tools-trigger[aria-expanded=true]")) return
     // Someone who tabbed to a control is steering it, except while the song is playing.
     if (tabbed && !groovePlaying() && at?.closest("[role=slider],[role=radio],[role=img],svg [role=button],canvas[role=button],.draggable-star")) return
     e.preventDefault()

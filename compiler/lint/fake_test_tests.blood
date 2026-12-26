@@ -695,3 +695,39 @@ test "landmine SleepInTest ignores unrelated functions and methods named sleep (
     let tasks_draft_rep = lint(snippet_draft_subject(tasks_src, 10)?, LintConfig.empty())
     assert LintReport.count_rule(tasks_draft_rep, RuleId.SleepInTest) == 1
 }
+test "landmine SleepInTest accepts canonical std.sim.SimClock and preserves shadowing (#6579)" {
+    let pre = "namespace std.time; pub service std.r#test.Asserts { fn check(site: u64, ok: bool); } pub struct Duration { ns: i64 } pub fn seconds(n: i64) -> Duration { Duration { ns: n } } pub fn sleep(_d: Duration) { () } namespace std.sys; pub service Clock { fn sleep(d: std.time.Duration); } pub layer Clock.Live: Clock { fn sleep(_d: std.time.Duration) { () } } namespace std.sim; pub service ClockCtrl { fn sleep(ns: u64); } pub layer SimClockStore(): ClockCtrl { fn sleep(_ns: u64) { () } } pub layer SimClock: std.sys.Clock needs { ClockCtrl } { fn sleep(_d: std.time.Duration) { () } } pub layer SimHost = { SimClock }\nnamespace std.tasks; pub fn sleep(_d: std.time.Duration) { () } namespace std.os; pub fn sleep(_secs: u64) { () } namespace app; pub layer SimClock: std.sys.Clock { fn sleep(_d: std.time.Duration) { () } } pub layer MyClock: std.sys.Clock { fn sleep(_d: std.time.Duration) { () } } "
+    let cfg = LintConfig.empty()
+
+    // Exact repro shape (ProvideItems with SimClockStore() and SimClock), sealed (no presentation) and draft (keeps open dot calls).
+    let repro = "${pre}namespace repro; test \"sim\" { provide { std.sim.SimClockStore(), std.sim.SimClock } { std.sys.Clock.sleep(std.time.seconds(3600)); std.time.sleep(std.time.seconds(1)); assert true } }"
+    let repro_sub = snippet_subject(repro, 14)?
+    assert LintReport.count_rule(lint(LintSubject { presentation: Option<blood.Presentation>.None, ..repro_sub }, cfg), RuleId.SleepInTest) == 0
+    assert LintReport.count_rule(lint(snippet_draft_subject(repro, 14)?, cfg), RuleId.SleepInTest) == 0
+
+    // Unqualified ProvideItems inside std.sim, explicit Service = Layer binding, header provide, and sealed bundle.
+    assert landmine_parsed_count("${pre}namespace std.sim; test \"bare\" { provide { SimClockStore, SimClock } { std.time.sleep(std.time.seconds(1)); assert true } }", 14, RuleId.SleepInTest)? == 0
+    assert landmine_parsed_count("${pre}namespace repro; test \"bound\" { provide { std.sim.SimClockStore(), std.sys.Clock = std.sim.SimClock } { std.time.sleep(std.time.seconds(1)); assert true } }", 14, RuleId.SleepInTest)? == 0
+    assert landmine_parsed_count("${pre}namespace repro; test \"hdr\" provide { std.sim.SimClockStore(), std.sim.SimClock } { std.time.sleep(std.time.seconds(1)); assert true }", 14, RuleId.SleepInTest)? == 0
+    let host_sub = snippet_subject("${pre}namespace repro; test \"host\" { provide { std.sim.SimClockStore(), std.sim.SimHost } { std.sys.Clock.sleep(std.time.seconds(2)); assert true } }", 14)?
+    assert LintReport.count_rule(lint(LintSubject { presentation: Option<blood.Presentation>.None, ..host_sub }, cfg), RuleId.SleepInTest) == 0
+
+    // Nested Clock.Live or custom Clock layer inside SimClock clears the exemption for the inner sleep only.
+    let live_sub = snippet_parsed_subject("${pre}namespace repro; test \"shadow live\" { provide { std.sim.SimClockStore(), std.sim.SimClock } { std.time.sleep(std.time.seconds(1)); provide { std.sys.Clock.Live } { std.time.sleep(std.time.seconds(2)) }; std.time.sleep(std.time.seconds(3)) }; assert true }", 14)?
+    let live_rep = lint(live_sub, cfg)
+    assert LintReport.count_rule(live_rep, RuleId.SleepInTest) == 1
+    assert ft_sleep_arg_num(live_sub, live_rep.findings[0].site) == .Some(2i64)
+
+    let custom_sub = snippet_subject("${pre}namespace repro; test \"shadow custom\" { provide { std.sim.SimClockStore(), std.sim.SimClock } { provide { app.MyClock } { std.sys.Clock.sleep(std.time.seconds(4)) } }; assert true }", 14)?
+    let custom_np = LintSubject { presentation: Option<blood.Presentation>.None, ..custom_sub }
+    assert LintReport.count_rule(lint(custom_np, cfg), RuleId.SleepInTest) == 1
+
+    // Outside-block sleep, SimClockStore alone, non-canonical app.SimClock, std.tasks.sleep, and std.os.sleep still warn.
+    assert landmine_parsed_count("${pre}namespace repro; test \"outside\" { provide { std.sim.SimClockStore(), std.sim.SimClock } { std.time.sleep(std.time.seconds(1)) }; std.time.sleep(std.time.seconds(5)); assert true }", 14, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}namespace repro; test \"store only\" { provide { std.sim.SimClockStore() } { std.time.sleep(std.time.seconds(1)) }; assert true }", 14, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}namespace repro; test \"app sim\" { provide { app.SimClock } { std.time.sleep(std.time.seconds(1)) }; assert true }", 14, RuleId.SleepInTest)? == 1
+    let app_sub = snippet_subject("${pre}namespace repro; test \"app sim sealed\" { provide { app.SimClock } { std.sys.Clock.sleep(std.time.seconds(1)); assert true } }", 14)?
+    assert LintReport.count_rule(lint(LintSubject { presentation: Option<blood.Presentation>.None, ..app_sub }, cfg), RuleId.SleepInTest) == 1
+    let other_sub = snippet_subject("${pre}namespace repro; test \"other sleeps\" { provide { std.sim.SimClockStore(), std.sim.SimClock } { std.tasks.sleep(std.time.seconds(1)); std.os.sleep(1u64); assert true } }", 14)?
+    assert LintReport.count_rule(lint(LintSubject { presentation: Option<blood.Presentation>.None, ..other_sub }, cfg), RuleId.SleepInTest) == 2
+}

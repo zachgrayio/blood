@@ -706,6 +706,9 @@ pub fn PkgNativeResolver.resolve(mut r: PkgNativeResolver, mut disk: Disk, entry
                 }
             }
         }
+        if os is .Windows && !takes_tests {
+            let _ = pkg_win_res_validate_icon(mut disk, r.found[home], r.clean, r.package_cache)?
+        }
         return cached
     }
     let out = LinkSpec {}
@@ -745,8 +748,57 @@ pub fn PkgNativeResolver.resolve(mut r: PkgNativeResolver, mut disk: Disk, entry
         }
         out.native_callbacks = lock_names_sorted(cb_raw)
     }
+    if os is .Windows && !takes_tests {
+        out.win_res = pkg_win_res_for_home(mut disk, r.found[home], r.clean, r.vouched, r.package_cache)?
+    }
     r.by_home.insert(move key, out.clone())
     out
+}
+
+/// Validate `f`'s optional `windows.icon` path against reserved `.blood`, symbolic links, and
+/// nested package directories, returning the resolved physical path (or `""` when unset).
+priv fn pkg_win_res_validate_icon(
+    mut disk: Disk, f: PkgFound, root: str, package_cache: Option<str>,
+) -> str needs { std.os.Libc } fails { WorkspaceFault } {
+    let .Some(win) = f.manifest.windows else { return "" }
+    if win.icon == "" { return "" }
+    let (phys_root, phys_dir) = pkg_physical_anchor(disk, root, f.dir, package_cache)?
+    pkg_link_nested_path(mut disk, f.dir, phys_root, phys_dir, win.icon)?
+    pkg_link_path(phys_root, phys_dir, win.icon)
+}
+
+/// Resolve Windows PE resource metadata for the entry package `f` alone (never inherited from
+/// dependencies). Vouched platform packages (`compiler`, `std`) without an explicit `windows`
+/// section return `.None` so the Blood compiler keeps `ProductName = "Blood"` and
+/// `BLOOD_VERSION_QUAD`.
+priv fn pkg_win_res_for_home(
+    mut disk: Disk, f: PkgFound, root: str, vouched: bool, package_cache: Option<str>,
+) -> Option<WinResMeta> needs { std.os.Libc } fails { WorkspaceFault } {
+    let trust = pkg_vouched_trust(pkg_src(f.dir, f.manifest.src), f.manifest.trust, vouched)
+    let is_platform = blood.is_platform(trust)
+    if is_platform && f.manifest.windows is .None { return .None }
+    let version = if is_platform {
+        ""
+    } else {
+        match (try WinVersionQuad.parse_semver(f.manifest.version)) {
+            .Ok(_) => f.manifest.version.clone()
+            .Err(err) => fail .Malformed { path: pkg_manifest_name(f.dir), at: err.message() }
+        }
+    }
+    let default_product = if is_platform { "" } else { f.manifest.name.clone() }
+    let .Some(win) = f.manifest.windows else {
+        return .Some(WinResMeta { version, product: default_product })
+    }
+    let icon = pkg_win_res_validate_icon(mut disk, f, root, package_cache)?
+    let product = if win.product != "" { win.product.clone() } else { default_product }
+    .Some(WinResMeta {
+        version,
+        icon,
+        product,
+        description: win.description.clone(),
+        company: win.company.clone(),
+        copyright: win.copyright.clone(),
+    })
 }
 
 /// Pure in-memory check for whether any FFI-reached package links native code on `os`.

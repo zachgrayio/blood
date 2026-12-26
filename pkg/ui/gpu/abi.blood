@@ -84,7 +84,8 @@ pub fn Color.over_srgb(bg: ui.Color, fg: ui.Color, alpha: f32) -> ui.Color {
 pub fn Color.mix_srgb(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
     let u: f32 = clamp01(t)
     let rgb = ui.Color.over_srgb(a, b, u)
-    ui.Color { r: rgb.r, g: rgb.g, b: rgb.b, a: a.a * (1.0 - u) + b.a * u }
+    let alpha = if u == 0.0 { a.a } else if u == 1.0 { b.a } else { a.a * (1.0 - u) + b.a * u }
+    ui.Color { r: rgb.r, g: rgb.g, b: rgb.b, a: alpha }
 }
 
 /// Returns `c` with its alpha replaced by `a`, preserving linear RGB channels.
@@ -98,7 +99,8 @@ pub fn Color.with_alpha(c: ui.Color, a: f32) -> ui.Color {
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn Color.scale_alpha(c: ui.Color, factor: f32) -> ui.Color {
-    ui.Color { a: c.a * clamp01(factor), ..c }
+    let f: f32 = clamp01(factor)
+    ui.Color { a: if f == 0.0 { 0.0 } else { c.a * f }, ..c }
 }
 
 namespace ui.engine
@@ -458,11 +460,17 @@ pub fn CornerRadii.from_array(a: [f32; 4]) -> ui.CornerRadii {
 @budget(max_heap_allocs: 0)
 pub fn CornerRadii.to_array(c: ui.CornerRadii) -> [f32; 4] { [c.tl, c.tr, c.br, c.bl] }
 
+/// Largest corner radius in `r` after `ui.nonneg_f32` (negative, `NaN`, and `+/-Inf` lanes become
+/// `0.0`, and finite values clamp to `ui.MAX_LAYOUT_F32`).
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn max_clip_radius(r: [f32; 4]) -> f32 {
-    let m0 = if r[0u64] > r[1u64] { r[0u64] } else { r[1u64] }
-    let m1 = if r[2u64] > r[3u64] { r[2u64] } else { r[3u64] }
+    let r0 = ui.nonneg_f32(r[0u64])
+    let r1 = ui.nonneg_f32(r[1u64])
+    let r2 = ui.nonneg_f32(r[2u64])
+    let r3 = ui.nonneg_f32(r[3u64])
+    let m0 = if r0 > r1 { r0 } else { r1 }
+    let m1 = if r2 > r3 { r2 } else { r3 }
     if m0 > m1 { m0 } else { m1 }
 }
 
@@ -823,11 +831,34 @@ priv fn half2(a: f32, b: f32) -> simd<f16, 2> {
     std.simd.f16x2.from_array([a.to_f16(), b.to_f16()])
 }
 
-/// `c` premultiplied by its alpha times `alpha_mul`.
+/// Multiplies a non-negative alpha or additive intensity lane by `alpha_mul`, returning `0.0` when
+/// either input is non-positive or `NaN` (avoiding `+/-Inf * 0.0 = NaN` and `(-a) * (-b) > 0`).
+@inline(always)
+priv fn mul_alpha(v: f32, alpha_mul: f32) -> f32 {
+    if !(v > 0.0) || !(alpha_mul > 0.0) { 0.0 } else { v * alpha_mul }
+}
+
+/// Like `mul_alpha`, mapping non-finite inputs to `0.0` (matching `half_border_w` / `half_signed`)
+/// and clamping finite-input products at `ui.PAINT_HALF_MAX` so shader coverage multiplies
+/// (`lane * cov`) never see `f16` `+Inf * 0.0 = NaN`.
+@inline(always)
+priv fn half_mul_alpha(v: f32, alpha_mul: f32) -> f32 {
+    if !std.f32.is_finite(v) || !std.f32.is_finite(alpha_mul) { return 0.0 }
+    let p = mul_alpha(v, alpha_mul)
+    if p > ui.PAINT_HALF_MAX { ui.PAINT_HALF_MAX } else { p }
+}
+
+/// `c` premultiplied by its alpha times `alpha_mul`. Non-positive or `NaN` alpha yields
+/// transparent zero (avoiding `+/-Inf * 0.0 = NaN`), and zero RGB lanes stay `0.0` when `a` is
+/// `+Inf` while preserving finite HDR (`> 1.0`) and `+/-Inf` products.
 @budget(max_heap_allocs: 0)
 priv fn premul(c: ui.Color, alpha_mul: f32) -> simd<f16, 4> {
-    let a: f32 = c.a * alpha_mul
-    half4(c.r * a, c.g * a, c.b * a, a)
+    let a: f32 = mul_alpha(c.a, alpha_mul)
+    if !(a > 0.0) { return half4(0.0, 0.0, 0.0, 0.0) }
+    let r = if c.r == 0.0 { 0.0 } else { c.r * a }
+    let g = if c.g == 0.0 { 0.0 } else { c.g * a }
+    let b = if c.b == 0.0 { 0.0 } else { c.b * a }
+    half4(r, g, b, a)
 }
 
 namespace ui
@@ -839,14 +870,24 @@ pub fn clamp01(x: f32) -> f32 { if !(x > 0.0) { 0.0 } else if x >= 1.0 { 1.0 } e
 
 namespace ui.engine
 
-/// Normalizes a border width for `f16` GPU encoding: negative, `NaN`, and `±Inf` become `0.0`
-/// (matching `inner_clip_box`), and large finite widths clamp at `ui.PAINT_HALF_MAX` instead of
-/// overflowing binary16 to `+Inf`.
+/// Normalizes a non-negative scalar (border width, corner radius, blur, or glow spread) for `f16`
+/// GPU encoding: negative, `NaN`, and `+/-Inf` become `0.0` (matching `inner_clip_box` and
+/// `clip_rect_rounded`), and large finite values clamp at `ui.PAINT_HALF_MAX`.
 @inline(always)
 @budget(max_heap_allocs: 0)
 fn half_border_w(w: f32) -> f32 {
     let v = ui.nonneg_f32(w)
     if v > ui.PAINT_HALF_MAX { ui.PAINT_HALF_MAX } else { v }
+}
+
+/// Normalizes a signed scalar (such as `shadow_dy` or rim weights) for `f16` GPU encoding:
+/// non-finite values and `-0.0` become `0.0`, and finite values clamp to `+/-ui.PAINT_HALF_MAX`.
+@inline(always)
+priv fn half_signed(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v == 0.0 { 0.0 }
+    else if v > ui.PAINT_HALF_MAX { ui.PAINT_HALF_MAX }
+    else if v < -ui.PAINT_HALF_MAX { -ui.PAINT_HALF_MAX }
+    else { v }
 }
 
 @budget(max_heap_allocs: 0)
@@ -864,16 +905,20 @@ pub fn quad(
     shadow_alpha: f32,
     alpha_mul: f32,
 ) -> ui.engine.QuadInst {
+    let r = half_border_w(radius)
     ui.engine.QuadInst {
         rect: rect4(rect)
         clip: rect4(clip)
         kind
         flags
-        radii: half4(radius, radius, radius, radius)
+        radii: half4(r, r, r, r)
         border: half4(half_border_w(border_w), 0.0, 0.0, 0.0)
         fill: premul(fill, alpha_mul)
         second_ink: premul(border_col, alpha_mul)
-        shadow: half4(shadow_blur, shadow_dy, 0.0, shadow_alpha * alpha_mul)
+        shadow: half4(
+            half_border_w(shadow_blur), half_signed(shadow_dy), 0.0,
+            ui.clamp01(half_mul_alpha(shadow_alpha, alpha_mul)),
+        )
     }
 }
 
@@ -883,16 +928,23 @@ pub fn quad(
 /// already-scaled `second_ink` and `glow` in the shader).
 @budget(max_heap_allocs: 0)
 pub fn glass_quad(rect: ui.Rect, clip: ui.Rect, kind: u32, flags: u32, radius: f32, fill: ui.Color, rim_ink: ui.Color, rim: ui.GlassRim, alpha_mul: f32) -> ui.engine.QuadInst {
+    let r = half_border_w(radius)
     ui.engine.QuadInst {
         rect: rect4(rect)
         clip: rect4(clip)
         kind
         flags
-        radii: half4(radius, radius, radius, radius)
-        border: half4(half_border_w(rim.width), rim.glow_spread, rim.glow * alpha_mul, rim.prism * alpha_mul)
+        radii: half4(r, r, r, r)
+        border: half4(
+            half_border_w(rim.width), half_border_w(rim.glow_spread),
+            half_mul_alpha(rim.glow, alpha_mul), half_mul_alpha(rim.prism, alpha_mul),
+        )
         fill: premul(fill, alpha_mul)
         second_ink: premul(rim_ink, alpha_mul)
-        shadow: half4(rim.sheen, rim.corner, rim.wash * alpha_mul, 0.0)
+        shadow: half4(
+            half_signed(rim.sheen), half_signed(rim.corner),
+            half_mul_alpha(rim.wash, alpha_mul), 0.0,
+        )
     }
 }
 
@@ -900,16 +952,20 @@ pub fn glass_quad(rect: ui.Rect, clip: ui.Rect, kind: u32, flags: u32, radius: f
 /// (or Y when `vertical` is true), with optional white inner rim (`border_w`, `rim_alpha`).
 @budget(max_heap_allocs: 0)
 pub fn gradient_quad(rect: ui.Rect, clip: ui.Rect, flags: u32, radius: f32, from: ui.Color, to: ui.Color, vertical: bool, border_w: f32, rim_alpha: f32, alpha_mul: f32) -> ui.engine.QuadInst {
+    let r = half_border_w(radius)
     ui.engine.QuadInst {
         rect: rect4(rect)
         clip: rect4(clip)
         kind: ui.engine.QUAD_GRADIENT
         flags
-        radii: half4(radius, radius, radius, radius)
+        radii: half4(r, r, r, r)
         border: half4(half_border_w(border_w), 0.0, 0.0, 0.0)
         fill: premul(from, alpha_mul)
         second_ink: premul(to, alpha_mul)
-        shadow: half4(if vertical { 1.0 } else { 0.0 }, rim_alpha * alpha_mul, 0.0, 0.0)
+        shadow: half4(
+            if vertical { 1.0 } else { 0.0 },
+            ui.clamp01(half_mul_alpha(rim_alpha, alpha_mul)), 0.0, 0.0,
+        )
     }
 }
 
@@ -931,7 +987,10 @@ pub fn frosted(q: ui.engine.QuadInst, frost: f32) -> ui.engine.QuadInst {
 /// Replaces `q.radii` with per-corner radii `[tl, tr, br, bl]` in points (`QUAD_FROST` blur uses `tl`).
 @budget(max_heap_allocs: 0)
 pub fn QuadInst.with_radii(q: ui.engine.QuadInst, tl: f32, tr: f32, br: f32, bl: f32) -> ui.engine.QuadInst {
-    ui.engine.QuadInst { radii: half4(tl, tr, br, bl), ..q }
+    let radii = half4(
+        half_border_w(tl), half_border_w(tr), half_border_w(br), half_border_w(bl),
+    )
+    ui.engine.QuadInst { radii, ..q }
 }
 
 /// Routes `q`'s clip through `FrameBuffers.clips[clip_ix]` (supporting rounded corners).
@@ -1051,18 +1110,6 @@ priv fn single_line_field_text_band(tr: ui.Rect, size_pt: f32, zoom: f32, zoom_y
     if !(max_h > 0.0) || !std.f32.is_finite(max_h) || tr.h <= max_h { return tr }
     ui.Rect { y: tr.y + (tr.h - max_h) * 0.5, h: max_h, ..tr }
 }
-
-namespace ui
-
-/// Same-package `namespace ui` forwarder so `layout_lint.blood` shares the private helper
-/// without adding a public `ui.engine` export.
-@inline(always)
-@budget(max_heap_allocs: 0)
-priv fn single_line_field_text_band(tr: ui.Rect, size_pt: f32, zoom: f32, zoom_y: f32) -> ui.Rect {
-    ui.engine.single_line_field_text_band(tr, size_pt, zoom, zoom_y)
-}
-
-namespace ui.engine
 
 @budget(max_heap_allocs: 0)
 pub fn text_run(rect: ui.Rect, clip: ui.Rect, byte_off: u32, byte_len: u32, size_pt: f32, face: u8, align: u8, r: u8, g: u8, b: u8, a: u8) -> ui.engine.TextRun {

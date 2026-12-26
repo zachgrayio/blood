@@ -4249,5 +4249,51 @@ else
   fi
 fi
 
+# Blobless --host-input-eres mode (runs without git or workspace-manifest.sh, matching CI scope).
+_ere_dir="$tmp/host-eres-isolated"
+mkdir -p "$_ere_dir/tools"
+cp "$script" "$_ere_dir/tools/ci-select-compiler-tests.sh"
+cat > "$_ere_dir/tools/ci-host-test-inputs.tsv" <<'EOF'
+# comment
+compiler/a_tests.blood	any	site/vendor/landing-base/src/highlight.ts,editors/**
+compiler/b_tests.blood	linux	std/**,compiler/**/*.blood
+compiler/c_tests.blood	macos	macos/only.txt
+EOF
+_ere_ok=1
+if ! (cd "$_ere_dir" && "$test_sh" tools/ci-select-compiler-tests.sh --os linux --host-input-eres) > "$_ere_dir/linux.ere" 2>"$_ere_dir/linux.err"; then
+  printf 'FAIL: --os linux --host-input-eres failed: %s\n' "$(cat "$_ere_dir/linux.err")" >&2
+  _ere_ok=0
+fi
+if [ "$_ere_ok" -eq 1 ]; then
+  printf 'site/vendor/landing-base/src/highlight.ts\0' > "$_ere_dir/m1.z"
+  printf 'compiler/sub/foo.blood\0' > "$_ere_dir/m2.z"
+  printf 'macos/only.txt\0' > "$_ere_dir/m3.z"
+  printf 'README.md\0' > "$_ere_dir/m4.z"
+  if ! LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m1.z" || \
+     ! LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m2.z" || \
+     LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m3.z" || \
+     LC_ALL=C grep -aqzE -f "$_ere_dir/linux.ere" -- "$_ere_dir/m4.z"; then
+    printf 'FAIL: --os linux --host-input-eres produced unexpected EREs:\n%s\n' "$(cat "$_ere_dir/linux.ere")" >&2
+    _ere_ok=0
+  fi
+fi
+if [ "$_ere_ok" -eq 1 ]; then
+  cat > "$_ere_dir/bad.tsv" <<'EOF'
+compiler/a_tests.blood	any	./relative/path.ts
+EOF
+  _bad_rc=0
+  (cd "$_ere_dir" && "$test_sh" tools/ci-select-compiler-tests.sh --os linux --host-input-eres "$_ere_dir/bad.tsv") >/dev/null 2>&1 || _bad_rc=$?
+  if [ "$_bad_rc" -ne 2 ]; then
+    printf 'FAIL: --host-input-eres expected exit 2 on bad_relpath, got %s\n' "$_bad_rc" >&2
+    _ere_ok=0
+  fi
+fi
+if [ "$_ere_ok" -eq 1 ]; then
+  printf 'ok   --host-input-eres blobless OS-filtered ERE emission and validation\n'
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+fi
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

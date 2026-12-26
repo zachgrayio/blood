@@ -815,6 +815,21 @@ restart:
         float qh = (float)entry->h / density_y;
         if (!rect4_finite(qx, qy, qw, qh)) continue;
 
+        // tr->rect height comes from the primary font's metrics, so fallback
+        // scripts (such as Arabic dots below final yeh) can overhang [ry, ry + rh].
+        // Expand only the run's own vertical clip to cover the rasterized quad
+        // while keeping [rx, rx + rw] and any parent clip intact.
+        if (fade_y == 0.0f) {
+            float cy0 = fminf(ry, qy);
+            float cy1 = fmaxf(ry + rh, qy + qh);
+            float ch = cy1 - cy0;
+            if ((cy0 < ry || cy1 > ry + rh) && isfinite(cy0) && isfinite(cy1)
+                && isfinite(ch) && ch > 0.0f) {
+                if (!resolve_run_clip(tr, clips, fb_cn, rx, cy0, rw, ch,
+                                      clip_box, clip_radii, &fade_y, fade_clip_y)) continue;
+            }
+        }
+
         float alpha_f = (float)tr->rgba[3] / 255.0f;
         bool is_ov = (tr->align & UI_RUN_OVERLAY) != 0u;
         float inv_height = 1.0f / (float)plane->height;

@@ -1320,7 +1320,7 @@ test "profile: parent_stage, unattributed_for wall union, and stage residual bre
     RunProfile.add_query(mut empty, QueryProfile {
         pool_ns: 5000000, accept_ns: 2000000, replay_ns: 1000000, lookup_ns: 1000000, proof_ns: 500000, producer_ns: 3500000
     })
-    assert profile_stage_residual_ns(empty, .Check) is Option.None
+    assert profile_stage_residual_ns(empty, .Check) == .Some(7000000)
     RunProfile.add_emit(mut empty, EmitProfile { probe_ns: 1000000, scan_ns: 2000000, ir_ns: 5000000, publish_ns: 3000000 })
     assert profile_stage_residual_ns(empty, .Emit) == Option<u64>.Some(4000000)
 
@@ -1329,8 +1329,8 @@ test "profile: parent_stage, unattributed_for wall union, and stage residual bre
     RunProfile.add_emit(mut sat, EmitProfile { probe_ns: std.u64.MAX, scan_ns: std.u64.MAX })
     assert profile_stage_residual_ns(sat, .Emit) == Option<u64>.Some(0)
     record_stage(mut sat, .Check, 10)
-    RunProfile.add_query(mut sat, QueryProfile { pool_ns: 100 })
-    assert profile_stage_residual_ns(sat, .Check) is Option.None
+    RunProfile.add_query(mut sat, QueryProfile { pool_ns: std.u64.MAX, accept_ns: std.u64.MAX })
+    assert profile_stage_residual_ns(sat, .Check) == .Some(0)
 
     let st = RunProfile.on(0)
     record_stage(mut st, .Stage, 10000000)
@@ -1373,7 +1373,7 @@ test "profile: parent_stage, unattributed_for wall union, and stage residual bre
     RunProfile.add_query(mut tel, QueryProfile {
         pool_ns: 5000000, accept_ns: 2000000, replay_ns: 1000000, lookup_ns: 1000000, proof_ns: 500000, producer_ns: 3500000
     })
-    assert profile_stage_residual_ns(tel, .Check) is Option.None
+    assert profile_stage_residual_ns(tel, .Check) == .Some(7000000)
     record_stage(mut tel, .Emit, 15000000)
     RunProfile.add_emit(mut tel, EmitProfile { probe_ns: 1000000, scan_ns: 2000000, ir_ns: 5000000, publish_ns: 3000000 })
     assert profile_stage_residual_ns(tel, .Emit) == Option<u64>.Some(4000000)
@@ -1465,4 +1465,87 @@ test "profile: select residual returns None when any Select span lacks a child b
     record_stage(mut zero_replay, .Select, 5_000_000)
     record_stage(mut zero_replay, .EvidenceReplay, 0)
     assert profile_stage_residual_ns(zero_replay, .Select) == .Some(5_000_000)
+}
+
+test "profile: check residual excludes leftover_ns and ignores marker-only add_query calls" {
+    let off = RunProfile.off()
+    RunProfile.add_query(mut off, QueryProfile { pool_ns: 100 })
+    assert off.query_breakdowns == 0
+    assert profile_stage_residual_ns(off, .Check) is .None
+
+    let markers = RunProfile.on(0)
+    record_stage(mut markers, .Check, 5_000_000)
+    RunProfile.add_query(mut markers, QueryProfile { fallback: .LayoutChanged })
+    RunProfile.add_query(mut markers, QueryProfile { seal_hits: 1 })
+    RunProfile.add_query(mut markers, QueryProfile { close_passes: 2, close_reads: 3 })
+    assert markers.query_breakdowns == 0
+    assert profile_stage_residual_ns(markers, .Check) is .None
+
+    let mixed = RunProfile.on(0)
+    record_stage(mut mixed, .Check, 10_000_000)
+    record_stage(mut mixed, .Check, 8_000_000)
+    RunProfile.add_query(mut mixed, QueryProfile { pool_ns: 4_000_000, leftover_ns: 6_000_000 })
+    assert profile_stage_residual_ns(mixed, .Check) is .None
+    RunProfile.add_query(mut mixed, QueryProfile { seal_hits: 1 })
+    assert profile_stage_residual_ns(mixed, .Check) is .None
+    RunProfile.add_query(mut mixed, QueryProfile { accept_ns: 3_000_000, leftover_ns: 5_000_000 })
+    assert profile_stage_residual_ns(mixed, .Check) == .Some(11_000_000)
+
+    let zero_miss = RunProfile.on(0)
+    record_stage(mut zero_miss, .Check, 0)
+    RunProfile.add_query(mut zero_miss, QueryProfile { seal_misses: 1 })
+    assert profile_stage_residual_ns(zero_miss, .Check) == .Some(0)
+
+    let timed_hit = RunProfile.on(0)
+    record_stage(mut timed_hit, .Check, 5_000_000)
+    RunProfile.add_query(mut timed_hit, QueryProfile { seal_hits: 1, leftover_ns: 5_000_000 })
+    assert profile_stage_residual_ns(timed_hit, .Check) == .Some(5_000_000)
+}
+
+test "RunProfile.add_query and add_emit saturate nanosecond totals at u64.MAX" {
+    let hi = std.u64.MAX - 5u64
+    let p = RunProfile.on(0)
+    record_stage(mut p, .Check, 100)
+    record_stage(mut p, .Check, 100)
+    RunProfile.add_query(mut p, QueryProfile {
+        pool_ns: hi, accept_ns: hi, leftover_ns: hi, replay_ns: hi,
+        lookup_ns: hi, proof_ns: hi, producer_ns: hi,
+    })
+    RunProfile.add_query(mut p, QueryProfile {
+        pool_ns: 10, accept_ns: 10, leftover_ns: 10, replay_ns: 10,
+        lookup_ns: 10, proof_ns: 10, producer_ns: 10,
+    })
+    let .Some(q) = p.query else { assert false; return }
+    assert q.pool_ns == std.u64.MAX
+    assert q.accept_ns == std.u64.MAX
+    assert q.leftover_ns == std.u64.MAX
+    assert q.replay_ns == std.u64.MAX
+    assert q.lookup_ns == std.u64.MAX
+    assert q.proof_ns == std.u64.MAX
+    assert q.producer_ns == std.u64.MAX
+    assert profile_stage_residual_ns(p, .Check) == .Some(0)
+
+    record_stage(mut p, .Emit, 100)
+    record_stage(mut p, .Emit, 100)
+    RunProfile.add_emit(mut p, EmitProfile {
+        probe_ns: hi, scan_ns: hi, plan_ns: hi, leaves_ns: hi, ask_ns: hi,
+        ir_ns: hi, glue_ns: hi, render_ns: hi, publish_ns: hi, fence_ns: hi,
+    })
+    RunProfile.add_emit(mut p, EmitProfile {
+        probe_ns: 10, scan_ns: 10, plan_ns: 10, leaves_ns: 10, ask_ns: 10,
+        ir_ns: 10, glue_ns: 10, render_ns: 10, publish_ns: 10, fence_ns: 10,
+    })
+    let .Some(e) = p.emit else { assert false; return }
+    assert e.probe_ns == std.u64.MAX
+    assert e.scan_ns == std.u64.MAX
+    assert e.plan_ns == std.u64.MAX
+    assert e.leaves_ns == std.u64.MAX
+    assert e.ask_ns == std.u64.MAX
+    assert e.ir_ns == std.u64.MAX
+    assert e.glue_ns == std.u64.MAX
+    assert e.render_ns == std.u64.MAX
+    assert e.publish_ns == std.u64.MAX
+    assert e.fence_ns == std.u64.MAX
+    assert p.emit_breakdowns == 2
+    assert profile_stage_residual_ns(p, .Emit) == .Some(0)
 }

@@ -204,3 +204,69 @@ test "lint --dead routes exit-1 reports to stdout and keeps errors and plain lin
         assert bad_flag.rendered.code == 2u8 && !bad_flag.to_stdout
     }
 }
+
+test "lint --dead --entry prefers package name over colliding definition and definition over namespace" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lint-dead-entry-collide")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        b2b_put(root, "workspace.blood", "Workspace { members: [\"whole\", \"part\", \"other\", \"empty\"] }\n")
+        b2b_put(root, "whole/package.blood", "Package { name: \"probe\", version: \"0.1.0\" }\n")
+        b2b_put(root, "whole/whole.blood", """
+namespace probe
+pub fn part() -> u32 { part_only() }
+priv fn part_only() -> u32 { 1 }
+pub fn sub() -> u32 { sub_only() }
+priv fn sub_only() -> u32 { 2 }
+""")
+        b2b_put(root, "whole/sub.blood", """
+namespace probe.sub
+@export("probe_sub_api") pub fn api() -> u32 { 3 }
+""")
+        b2b_put(root, "part/package.blood", "Package { name: \"probe.part\", version: \"0.1.0\" }\n")
+        b2b_put(root, "part/part.blood", """
+namespace probe.part
+@export("probe_start") pub fn start() -> u32 { start_help() }
+@export("probe_stop") pub fn stop() -> u32 { 4 }
+priv fn start_help() -> u32 { 5 }
+""")
+        b2b_put(root, "other/package.blood", "Package { name: \"other\", version: \"0.1.0\" }\n")
+        b2b_put(root, "other/other.blood", "namespace other\n@export(\"other_leaf\") pub fn leaf() -> u32 { 6 }\n")
+        b2b_put(root, "empty/package.blood", "Package { name: \"other.leaf\", version: \"0.1.0\" }\n")
+        b2b_put(root, "empty/empty.blood", "namespace other.leaf\npub fn idle() -> u32 { 0 }\n")
+
+        let db = "$dir/db"
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 8, c: 9, d: 42 }, "")?
+
+        // Package `probe.part` beats `probe.part` fn in both verbatim and raw-ident passes.
+        for entry in ["probe.part", "probe.r#part"] {
+            let got_json = dead_lint_json(root, db, [entry.clone()], id)
+            assert got_json.code == 1u8
+            assert got_json.text.contains("entry points (program roots: probe.part.start, probe.part.stop)")
+            let got_text = b2b_lint(root, b2b_inv(db, .Lint { targets: [], fix: .None, dead: true, entries: [entry.clone()] }), id)
+            assert got_text.code == 1u8
+            let parts = got_text.text.split("\ndead (")
+            assert parts.len() == 2
+            assert parts[1].contains("probe.part  ") && parts[1].contains("probe.part_only")
+            assert !parts[1].contains("probe.part.start_help")
+        }
+
+        // Empty package `other.leaf` fails closed instead of falling through to `other.leaf` fn.
+        for entry in ["other.leaf", "other.r#leaf"] {
+            let err = b2b_lint(root, b2b_inv(db, .Lint { targets: [], fix: .None, dead: true, entries: [entry.clone()] }), id)
+            assert err.code == 2u8
+            assert err.text.contains("error: not found: public @export functions in '$entry'")
+        }
+
+        // Without a colliding package, exact `probe.sub` still beats namespace `probe.sub`.
+        for entry in ["probe.sub", "probe.r#sub"] {
+            let sub_json = dead_lint_json(root, db, [entry.clone()], id)
+            assert sub_json.code == 1u8
+            assert sub_json.text.contains("entry points (program roots: probe.sub)")
+            let sub_text = b2b_lint(root, b2b_inv(db, .Lint { targets: [], fix: .None, dead: true, entries: [entry.clone()] }), id)
+            let parts = sub_text.text.split("\ndead (")
+            assert parts.len() == 2
+            assert !parts[1].contains("probe.sub_only")
+        }
+    }
+}

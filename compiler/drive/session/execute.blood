@@ -1338,9 +1338,12 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
     // A cold generation-0 scoped `check` commits an uncertified generation-1 staged head and a
     // disposable `staged-catalog` while keeping `k2-cache/HEAD` absent (like `load --stage-only`
     // and `blood test`), so repeat scoped checks and edits reuse `checkout_edit`. A scoped `check`
-    // that fell back with `LayoutChanged` against an existing staged-only head (never a
-    // `BranchGreen`-sealed or unmarked accepted head) advances that staged head the same way so
-    // later scoped checks stop repeating `FallbackFullStage`.
+    // that fell back to full staging (`LayoutChanged`, `NonFnEdit`, `PendingDecl`, or
+    // `CatalogMismatch`, which also covers untagged `checkout_edit` bailouts such as visibility
+    // flips, `@export` renames, and shared-namespace additions) against an existing staged-only
+    // head (never a `BranchGreen`-sealed or unmarked accepted head) advances that staged head the
+    // same way so later scoped checks stop repeating `FallbackFullStage`; an unchanged checkout
+    // with only a domain mismatch leaves `k2/HEAD` untouched because `staged_digest == held`.
     let seed_commit_ns: u64 = 0
     let seed_publish_ns: u64 = 0
     let seeded_staged = false
@@ -1349,24 +1352,25 @@ priv fn qv2_run_in_resident_body(mut daemon: Option<DaemonState>, raw_inv: CliIn
         request.mode is .Incremental && request.index is .BranchGreen &&
         cmd is .Check { names, .. } && names.len() != 0 &&
         sites.reuse is .None && request.cache_dir != cache_root
-    let layout_held: Option<blood_core.ContentDigest> =
-        if scoped_stage_ok && !cold_staged && fallback is .LayoutChanged {
+    let fallback_held: Option<blood_core.ContentDigest> =
+        if scoped_stage_ok && !cold_staged &&
+            (fallback is .LayoutChanged | .NonFnEdit | .PendingDecl | .CatalogMismatch) {
             staged_only_digest(db, pre_edit_pin)
         } else { .None }
-    let layout_staged = layout_held is .Some
-    if scoped_stage_ok && (cold_staged || layout_staged) &&
+    let fallback_staged = fallback_held is .Some
+    if scoped_stage_ok && (cold_staged || fallback_staged) &&
         policy.store_cap() is .Some(scap) && policy.write_cap() is .Some(wcap) &&
         qv2_root_matches_recorded(mut disk, db, branch, root) {
         let stage_pin = blood.query.CacheStamp.of(owner)
         if owner.owner() == pre_edit_pin.fence &&
-            (owner.owner() != stage_pin.fence || layout_staged) &&
+            (owner.owner() != stage_pin.fence || fallback_staged) &&
             checkout_content_digest(
                 lib.key, capture.delta, capture.digests, program,
             ) is .Some(staged_digest) {
             // A pure rename, split, or empty-file removal changes the checkout layout with zero
             // semantic edits. Stage an empty candidate so the new marker gets its own fence.
             // Best-effort, like `admit_commit_staged_checkout` below: keep checking on failure.
-            if layout_held is .Some(held) && owner.owner() == stage_pin.fence &&
+            if fallback_held is .Some(held) && owner.owner() == stage_pin.fence &&
                 staged_digest != held &&
                 (try prepare_empty_staged_candidate(mut owner)) is .Ok {
                 stage_pin = blood.query.CacheStamp.of(owner)

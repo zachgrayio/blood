@@ -703,8 +703,8 @@ priv fn spec_derive_out_assert_parity(c: Ctx, outputs: Vec<blood.DeriveOutSpec>,
     }
     assert !pair_dup_strict == want_strict
     assert !pair_dup_relaxed == want_relaxed
-    assert blood.derive_out_specs_ok(c.d, outputs, [], true) == want_strict
-    assert blood.derive_out_specs_ok(c.d, outputs, [], false) == want_relaxed
+    assert (blood.derive_out_specs_fault(c.d, outputs, [], .Check) is .None) == want_strict
+    assert (blood.derive_out_specs_fault(c.d, outputs, [], .Skip) is .None) == want_relaxed
 }
 
 priv fn spec_derive_out_padded(base: Vec<blood.DeriveOutSpec>, total: u64) -> Vec<blood.DeriveOutSpec> {
@@ -783,9 +783,42 @@ test "deriver_output_same and derive_out_specs_ok share collision rule across 12
         let d = spec_resolve(spec_deriver_impl_src(n, false), names)?.def
         let blood.DefKind.Trait { outputs, .. } = d.kind else { assert false; return }
         assert outputs.len() == n
-        assert blood.derive_out_specs_ok(d, outputs, [], true)
+        assert blood.derive_out_specs_fault(d, outputs, [], .Check) is .None
         let _ = blood.codec.encode(d)?
         assert spec_deriver_rejected(spec_deriver_impl_src(n, true), names)
+    }
+}
+
+test "derive_out_specs_fault reports first offending entry across linear and set paths" {
+    let d = blood.codec.empty_def()
+    for n in [11u64, 13] {
+        let outs: Vec<blood.DeriveOutSpec> = [.Named { kind: .Struct, pattern: "{T}S$i" } for i in 0..n]
+        let fwds: Vec<str> = ["{T}S$i" for i in 0..n]
+        assert blood.derive_out_specs_fault(d, outs, fwds, .Skip) is .None
+        let dup_out = outs.clone()
+        dup_out.push(.Named { kind: .Fn, pattern: "{T}S2" })
+        assert blood.derive_out_specs_fault(d, dup_out, fwds, .Skip) == .Some(.DuplicateOutput(n))
+        let dup_fwd = fwds.clone()
+        dup_fwd.push("{T}S1")
+        assert blood.derive_out_specs_fault(d, outs, dup_fwd, .Skip) == .Some(.DuplicateForward(n))
+        let bad_fwd = fwds.clone()
+        bad_fwd.push("{T}Missing")
+        assert blood.derive_out_specs_fault(d, outs, bad_fwd, .Skip) == .Some(.UnmatchedForward(n))
+    }
+    let names = spec_names(["t.gen"])
+    let base_outs = std.text.join(["\"struct {T}S$i\"" for i in 0..13], ", ")
+    let cases: [(str, str)] = [
+        ("outputs: [$base_outs, \"fn {T}S2\"]", "duplicate @deriver output `fn {T}S2`"),
+        ("outputs: [$base_outs], forward_derives: [\"{T}S0\", \"{T}S0\"]", "duplicate @deriver `forward_derives` entry `{T}S0`"),
+        ("outputs: [$base_outs], forward_derives: [\"{T}Nope\"]", "@deriver `forward_derives` entry `{T}Nope` must match a declared `struct` or `enum` output"),
+    ]
+    for (args, want) in cases {
+        let src = "namespace t; @deriver(gen, $args) trait P {}"
+        let got = try { let _ = spec_resolve(src, names)?; "accepted" } catch {
+            blood.Rejected { diags } => match diags[0].args[0] { .Word { text } => text.clone(), _ => "non-word" }
+            blood.Unsupported {} => "unsupported"
+        }
+        assert got == want
     }
 }
 

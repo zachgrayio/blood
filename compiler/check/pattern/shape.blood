@@ -545,35 +545,42 @@ priv fn pat_column_fields(env: Env, mut s: State, sig: blood.Sig, path: blood.Sl
     out
 }
 
-priv fn pat_coverage_report(dead: Vec<u64>, probe: u64, sites: Vec<blood.Site>, at: blood.Site, missing: Vec<blood.DiagArg>) fails { blood.Rejected } {
-    if !dead.contains(probe) { fail reject(at, blood.Code.NonExhaustiveMatch, missing) }
+priv fn pat_reject_dead_arms(dead: Vec<u64>, probe: u64, sites: Vec<blood.Site>, at: blood.Site, code: blood.Code) fails { blood.Rejected } {
     for i in dead {
         if i < probe {
             if i >= sites.len() { fail reject(at, blood.Code.InternalError, [blood.DiagArg.Num { n: i }]) }
-            fail reject(sites[i], blood.Code.UnreachableMatchArm, [])
+            fail reject(sites[i], code, [])
         }
     }
 }
 
-/// The one coverage verdict for a match or a catch: `unreachable_arms` over the column
-/// `pat_column` built, with a trailing wildcard probe standing for "is any value left".
-pub fn coverage(ty: ColTy, arms: Vec<Arm>, sites: Vec<blood.Site>, at: blood.Site) fails { blood.Rejected } {
-    coverage_naming(ty, arms, sites, at, [])?
+priv fn pat_coverage_report(dead: Vec<u64>, probe: u64, sites: Vec<blood.Site>, at: blood.Site, missing: Vec<blood.DiagArg>) fails { blood.Rejected } {
+    if !dead.contains(probe) { fail reject(at, blood.Code.NonExhaustiveMatch, missing) }
+    pat_reject_dead_arms(dead, probe, sites, at, blood.Code.UnreachableMatchArm)?
 }
 
-/// `coverage` whose refusal names the variants of the scrutinee's own enum (or the `bool`
-/// values) no arm reaches, from `names` (the enum's variant names in order; empty names none).
-pub fn coverage_naming(ty: ColTy, arms: Vec<Arm>, sites: Vec<blood.Site>, at: blood.Site, names: Vec<str>) fails { blood.Rejected } {
-    coverage_naming_owned(ty, move arms.clone(), sites, at, names)?
-}
-
-/// `coverage_naming` over arms it owns: the wildcard probe is appended in place, so the arms
-/// are not copied.
-pub fn coverage_naming_owned(ty: ColTy, move arms: Vec<Arm>, sites: Vec<blood.Site>, at: blood.Site, names: Vec<str>) fails { blood.Rejected } {
+/// Append a trailing wildcard probe to `arms`, compute `unreachable_arms`, and restore its length.
+priv fn pat_coverage_probe(ty: ColTy, mut arms: Vec<Arm>) -> (Vec<u64>, u64) {
     let probe = arms.len()
     arms.push(Arm { pattern: Pat.Wild, guarded: false })
     let dead = unreachable_arms(arms, ty)
     arms.truncate(probe)
+    (dead, probe)
+}
+
+/// Whether `arms` cover all of `ty`, rejecting any unreachable arm with `dead_code` even when
+/// `arms` are not yet exhaustive (such as a partial `catch` followed by `_ => ?`).
+priv fn coverage_partial(ty: ColTy, arms: Vec<Arm>, sites: Vec<blood.Site>, at: blood.Site, dead_code: blood.Code) -> bool fails { blood.Rejected } {
+    let probed = arms.clone()
+    let (dead, probe) = pat_coverage_probe(ty, mut probed)
+    pat_reject_dead_arms(dead, probe, sites, at, dead_code)?
+    dead.contains(probe)
+}
+
+/// The coverage verdict for a match over owned arms: appends a trailing wildcard probe in place
+/// (no copy) and names any unreached enum variants (or `bool` values) from `names`.
+priv fn coverage_naming_owned(ty: ColTy, move arms: Vec<Arm>, sites: Vec<blood.Site>, at: blood.Site, names: Vec<str>) fails { blood.Rejected } {
+    let (dead, probe) = pat_coverage_probe(ty, mut arms)
     let missing: Vec<blood.DiagArg> = if dead.len() > 0 && dead[dead.len() - 1] == probe { [] } else { pat_missing_arg(ty, pat_missing_ctors_owned(ty, move arms), names) }
     pat_coverage_report(dead, probe, sites, at, missing)?
 }

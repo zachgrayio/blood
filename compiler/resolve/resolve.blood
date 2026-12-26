@@ -58,6 +58,8 @@ pub enum RefSite.Kind { Editable, ObserveOnly }
 /// `target` is `None` with `self_ref: true` for self-references. `seg_count` counts the
 /// `.`-separated segments belonging to the resolved reference (excluding a trailing member when
 /// `is_member` is true), or `0` when a caller leaves segment counting to the span consumer.
+/// `pat_role` is populated on nominal pattern heads (including `catch` arm patterns, which resolve
+/// under `PatRole.Test`) and stays `.None` for expression and type sites.
 @derive(Copy)
 pub struct RefSite {
     target: Option<blood.Hash> = Option.None
@@ -67,6 +69,7 @@ pub struct RefSite {
     self_ref: bool = false
     is_member: bool = false
     pub kind: RefSite.Kind = .Editable
+    pub pat_role: Option<blood.PatRole> = .None
 }
 
 @inline
@@ -76,6 +79,11 @@ priv fn opt_hash_eq(a: Option<blood.Hash>, b: Option<blood.Hash>) -> bool {
         (.None, .None) => true
         _ => false
     }
+}
+
+@inline
+priv fn pat_role_tag(role: Option<blood.PatRole>) -> u8 {
+    match role { .None => 0u8, .Some(.Test) => 1u8, .Some(.Binder) => 2u8 }
 }
 
 impl std.Eq for RefSite {
@@ -92,6 +100,7 @@ impl std.Eq for RefSite {
             && a.is_member == b.is_member
             && a.seg_count == b.seg_count
             && a.kind == b.kind
+            && pat_role_tag(a.pat_role) == pat_role_tag(b.pat_role)
             && same_expr
     }
 }
@@ -104,7 +113,7 @@ priv const RESOLVE_SCRATCH_MAX_VEC: u64 = 4096u64
 priv const RESOLVE_SCRATCH_MAX_MAP: u64 = 1024u64
 priv const RESOLVE_SCRATCH_MAX_BYTES: u64 = 16384u64
 
-/// Dedup key matching `push_ref_site`'s six-field equality (excluding `expr_id` and `seg_count`).
+/// Dedup key matching `push_ref_site`'s seven-field equality (excluding `expr_id` and `seg_count`).
 @derive(Copy, Eq, std.Hash)
 priv struct RefSiteKey {
     priv lo: u32
@@ -114,15 +123,17 @@ priv struct RefSiteKey {
     priv self_ref: bool
     priv is_member: bool
     priv observe_only: bool
+    priv pat_role: u8
 }
 
-/// Build the six-field deduplication key used by `push_ref_site`.
+/// Build the seven-field deduplication key used by `push_ref_site`.
 @inline
-priv fn ref_site_key(target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, is_member: bool, kind: RefSite.Kind) -> RefSiteKey {
+priv fn ref_site_key(target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, is_member: bool, kind: RefSite.Kind, pat_role: Option<blood.PatRole>) -> RefSiteKey {
     let observe_only = kind is .ObserveOnly
+    let role = pat_role_tag(pat_role)
     match target {
-        .Some(h) => RefSiteKey { lo: at.lo, hi: at.hi, target: h, has_target: true, self_ref, is_member, observe_only }
-        .None => RefSiteKey { lo: at.lo, hi: at.hi, target: blood.zero_hash(), has_target: false, self_ref, is_member, observe_only }
+        .Some(h) => RefSiteKey { lo: at.lo, hi: at.hi, target: h, has_target: true, self_ref, is_member, observe_only, pat_role: role }
+        .None => RefSiteKey { lo: at.lo, hi: at.hi, target: blood.zero_hash(), has_target: false, self_ref, is_member, observe_only, pat_role: role }
     }
 }
 
@@ -560,13 +571,13 @@ priv fn sync_ref_site_index(mut c: Ctx, n: u64) {
     c.ref_site_index.reserve(n - c.ref_sites_indexed)
     for k in c.ref_sites_indexed..n {
         let prev = c.ref_sites[k]
-        let _ = c.ref_site_index.insert(ref_site_key(prev.target, prev.self_ref, prev.span, prev.is_member, prev.kind))
+        let _ = c.ref_site_index.insert(ref_site_key(prev.target, prev.self_ref, prev.span, prev.is_member, prev.kind, prev.pat_role))
     }
     c.ref_sites_indexed = n
 }
 
 /// Append one deduplicated `RefSite` when recording is active and `at` is non-empty.
-priv fn push_ref_site(mut c: Ctx, target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>) {
+priv fn push_ref_site(mut c: Ctx, target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>, pat_role: Option<blood.PatRole> = .None) {
     if !recording(c) || at.lo >= at.hi { return }
     let kind = c.ref_kind
     let n: u64 = c.ref_sites.len()
@@ -575,31 +586,32 @@ priv fn push_ref_site(mut c: Ctx, target: Option<blood.Hash>, self_ref: bool, at
         c.ref_sites_indexed = 0u64
     }
     if n <= RESOLVE_INDEX_SPILL {
+        let role = pat_role_tag(pat_role)
         let i = n
         while i > 0 {
             i -= 1
             let prev = c.ref_sites[i]
-            if prev.span.lo == at.lo && prev.span.hi == at.hi && prev.self_ref == self_ref && prev.is_member == is_member && prev.kind == kind && opt_hash_eq(prev.target, target) {
+            if prev.span.lo == at.lo && prev.span.hi == at.hi && prev.self_ref == self_ref && prev.is_member == is_member && prev.kind == kind && pat_role_tag(prev.pat_role) == role && opt_hash_eq(prev.target, target) {
                 return
             }
         }
     } else {
         sync_ref_site_index(mut c, n)
-        if !c.ref_site_index.insert(ref_site_key(target, self_ref, at, is_member, kind)) {
+        if !c.ref_site_index.insert(ref_site_key(target, self_ref, at, is_member, kind, pat_role)) {
             return
         }
         c.ref_sites_indexed = n + 1u64
     }
-    c.ref_sites.push(RefSite { target, span: at, expr_id, seg_count, self_ref, is_member, kind })
+    c.ref_sites.push(RefSite { target, span: at, expr_id, seg_count, self_ref, is_member, kind, pat_role })
 }
 
 /// Record a user-written reference site for `m` when `record_refs` is active and not suppressed.
-priv fn record_ref_at(mut c: Ctx, m: Meaning, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>) {
+priv fn record_ref_at(mut c: Ctx, m: Meaning, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>, pat_role: Option<blood.PatRole> = .None) {
     if !recording(c) || at.lo >= at.hi { return }
     match m {
-        Meaning.Def { target } => push_ref_site(mut c, .Some(target), false, at, seg_count, is_member, expr_id)
-        Meaning.SelfRef => push_ref_site(mut c, .None, true, at, seg_count, is_member, expr_id)
-        Meaning.Member { owner, self_owner, .. } => push_ref_site(mut c, if self_owner { .None } else { .Some(owner) }, self_owner, at, seg_count, true, expr_id)
+        Meaning.Def { target } => push_ref_site(mut c, .Some(target), false, at, seg_count, is_member, expr_id, pat_role)
+        Meaning.SelfRef => push_ref_site(mut c, .None, true, at, seg_count, is_member, expr_id, pat_role)
+        Meaning.Member { owner, self_owner, .. } => push_ref_site(mut c, if self_owner { .None } else { .Some(owner) }, self_owner, at, seg_count, true, expr_id, pat_role)
         Meaning.Param { .. } | Meaning.Local { .. } => ()
     }
 }
@@ -615,9 +627,9 @@ priv fn meaning_ref_synth(mut c: Ctx, m: Meaning, at: blood.TextSpan) -> std.met
 }
 
 /// Like `meaning_ref`, recording at `ref_at` with explicit segment count and optional expression id.
-priv fn meaning_ref_with(mut c: Ctx, m: Meaning, diag_at: blood.TextSpan, ref_at: blood.TextSpan, seg_count: u16, expr_id: Option<u32>) -> std.meta.Def fails { blood.Rejected } {
+priv fn meaning_ref_with(mut c: Ctx, m: Meaning, diag_at: blood.TextSpan, ref_at: blood.TextSpan, seg_count: u16, expr_id: Option<u32>, pat_role: Option<blood.PatRole> = .None) -> std.meta.Def fails { blood.Rejected } {
     let r = meaning_ref_synth(mut c, m, diag_at)?
-    if recording(c) { record_ref_at(mut c, m, ref_at, seg_count, m is Meaning.Member, expr_id) }
+    if recording(c) { record_ref_at(mut c, m, ref_at, seg_count, m is Meaning.Member, expr_id, pat_role) }
     r
 }
 

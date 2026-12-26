@@ -606,11 +606,28 @@ priv enum StepResult {
     Failed { err: std.sys.IoError },
 }
 
+/// Descriptors reserved beside 2 read-pipe ends per active child: 3 stdio, 1 poller, 1 Linux
+/// cancel-scope eventfd, 2 spawn write ends, 1 /dev/null stdin, and 2 fork-cwd error-pipe ends.
+priv const BATCH_FD_RESERVE: u64 = 10
+
+/// Clamps `width` (at least 1) to the active children that fit inside soft `RLIMIT_NOFILE`.
+priv fn batch_limit_for(width: u64, nofile: u64) -> u64 {
+    let want = if width < 1 { 1 } else { width }
+    let cap = if nofile > BATCH_FD_RESERVE + 1 { (nofile - BATCH_FD_RESERVE) / 2 } else { 1 }
+    if want < cap { want } else { cap }
+}
+
+/// Whether `err` reports per-process or system-wide descriptor exhaustion (`EMFILE`/`ENFILE`).
+priv fn is_fd_exhausted(err: std.sys.IoError) -> bool {
+    err.kind is .Other { code } && (code == std.os.EMFILE || code == std.os.ENFILE)
+}
+
 /// One turn of the bounded-width child window shared by `run_batch` and `run_batch_each`:
-/// refills up to `limit` children (unless `stop_launching`), each leading its own process group
+/// refills up to `limit` children (unless `stop_launching` or `fd_wait`), each in its own group
 /// with signal mask `mask`, polls and drains their pipes, reaps finished children into `results`,
 /// and appends newly reaped indices to `finished` — a command that could not start belongs there
 /// too, with an `Exit.Unknown` slot carrying its `spawn` error, so no window slot goes unreported.
+/// `EMFILE`/`ENFILE` while a child is active defers that slot until a pipe closes or child exits.
 /// A step that answered nothing sleeps, so a window whose children closed both pipes never spins
 /// `waitpid` at 100%: a millisecond while a stream is open or a budget is spent (the kill lands
 /// next step), and once every child closed both, a nap of `idle_us` that doubles up to
@@ -622,6 +639,7 @@ priv fn batch_step(
     launch: |std.sys.Command, std.sys.SigSet| -> Result<std.sys.Child, std.sys.IoError>,
     mask: std.sys.SigSet,
     stop_launching: bool,
+    mut fd_wait: bool,
     mut next: u64,
     mut idle_us: i32,
     mut active: Vec<std.sys.BatchSlot>,
@@ -638,9 +656,10 @@ priv fn batch_step(
     // next queued command launches: a fail-fast callback therefore never pays for a command it
     // asked not to start, which is the one launch order a caller can rely on. A window fault (a
     // poller registration, a descriptor) is the window's, and still abandons it.
+    if active.len() == 0 { fd_wait = false }
     let window_err: Option<std.sys.IoError> = provide { std.os.Libc, std.sys.ProcSys } {
         try {
-            while !stop_launching && active.len() < limit && next < cmds.len() {
+            while !stop_launching && !fd_wait && active.len() < limit && next < cmds.len() {
                 let attempt = launch(cmds[next], mask).clone();
                 match attempt {
                     Result.Ok(child) => {
@@ -655,6 +674,11 @@ priv fn batch_step(
                         ()
                     },
                     Result.Err(error) => {
+                        if is_fd_exhausted(error) && active.len() > 0 {
+                            // Defer until an active child closes a pipe or exits.
+                            fd_wait = true
+                            break
+                        }
                         // Nothing to reap, so the slot is finished here: the window reports it to
                         // `progress` and `on_done` like a reaped child (an `Exit.Unknown` that
                         // did not exit zero). The refill breaks at once, so `batch_window` consults
@@ -695,6 +719,7 @@ priv fn batch_step(
         Option.Some(ns) => ns == 0,
         Option.None => false,
     };
+    let open_before: u64 = open_streams(active)
     let moved: u64 = 0;
     let drain_err: Option<std.sys.IoError> = provide { std.os.Libc } {
         try {
@@ -720,6 +745,9 @@ priv fn batch_step(
         return StepResult.Failed { err: value }
     };
     let open: u64 = open_streams(active)
+    if reaped > 0 || open < open_before || active.len() == 0 {
+        fd_wait = false
+    }
     if moved == 0 && reaped == 0 && (spin || open == 0) {
         let nap_us: i32 = if spin || open > 0 { BATCH_NAP_MIN_US } else { idle_us }
         if !(std.os.target() is .Windows) {
@@ -800,7 +828,13 @@ priv fn batch_window(
     on_done: |std.sys.BatchProgress, std.sys.Output| -> bool,
     launch: |std.sys.Command, std.sys.SigSet| -> Result<std.sys.Child, std.sys.IoError>,
 ) -> Result<Vec<std.sys.BytesOutput>, std.sys.IoError> needs { std.sys.Process } {
-    let limit: u64 = if width < 1 { 1 } else { width };
+    let nofile: u64 = if std.os.target() is .Windows | .Wasm {
+        std.u64.MAX
+    } else {
+        provide { std.os.Libc } { std.os.nofile_soft_limit() }
+    }
+    let limit: u64 = batch_limit_for(width, nofile)
+    let fd_wait: bool = false
     progress.total = cmds.len();
     let blank: std.sys.BytesOutput = std.sys.BytesOutput { status: std.sys.Exit.Unknown, stdout: Vec.new(), stderr: Vec.new() };
     let results: Vec<std.sys.BytesOutput> = Vec.filled<std.sys.BytesOutput>(cmds.len(), blank);
@@ -816,7 +850,10 @@ priv fn batch_window(
                 break Option.Some(std.sys.io_of(std.os.EINTR, ""))
             };
             let finished: Vec<u64> = Vec.new();
-            let outcome: StepResult = batch_step(cmds, limit, launch, prior, progress.stopped_early, mut next, mut idle_us, mut active, mut poller, mut events, mut results, mut finished);
+            let outcome: StepResult = batch_step(
+                cmds, limit, launch, prior, progress.stopped_early, mut fd_wait, mut next,
+                mut idle_us, mut active, mut poller, mut events, mut results, mut finished,
+            )
             // Every index this step finished is reported before the step's own answer, so a batch
             // whose commands all failed to start still reaches `progress` and `on_done` before it
             // ends. `on_done`'s stop still stops the next step's launches.

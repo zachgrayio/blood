@@ -762,6 +762,168 @@ test "pkg_link_ok accepts strict -Wl,/DELAYLOAD:<name>.dll only in windows.ld_fl
     }
 }
 
+priv fn mt_windows_manifest_refused(src: str) -> bool fails { blood.Rejected, ManifestError } {
+    try {
+        let _ = pkg_decode(src)?
+        false
+    } catch {
+        ManifestError.ExpectedTag { .. } => true
+        ManifestError.UnknownField { .. } => true
+        ManifestError.UnsafeLink { .. } => true
+        ManifestError.WrongShape { .. } => true
+        _ => ?
+    }
+}
+
+test "pkg_decode parses optional Package.windows metadata without enabling ffi and confines icon paths" {
+    let plain = pkg_decode("Package { name: \"app\" }\n")?
+    assert plain.windows is .None
+    assert plain.ffi is .None
+
+    let empty_win = pkg_decode("Package { name: \"app\", windows: Windows {} }\n")?
+    assert empty_win.windows == .Some(WindowsSpec {})
+    assert empty_win.ffi is .None
+
+    let full_src = "Package {\n    name: \"demo\"\n    version: \"1.4.2-rc.1+build.9\"\n    windows: Windows {\n        icon: \"assets/win/App_2.ICO\"\n        product: \"Demo App\"\n        description: \"Demo utility\"\n        company: \"Example Co.\"\n        copyright: \"Copyright 2026 Example Co.\"\n    }\n}\n"
+    let full = pkg_decode(full_src)?
+    assert full.ffi is .None
+    assert full.windows == .Some(WindowsSpec {
+        icon: "assets/win/App_2.ICO",
+        product: "Demo App",
+        description: "Demo utility",
+        company: "Example Co.",
+        copyright: "Copyright 2026 Example Co.",
+    })
+
+    // Wrong constructor tag, unknown field, and icon inside ffi.windows Link are refused.
+    assert mt_windows_manifest_refused("Package { name: \"a\", windows: Link {} }\n")?
+    assert mt_windows_manifest_refused("Package { name: \"a\", windows: Windows { nope: \"x\" } }\n")?
+    assert mt_windows_manifest_refused("Package { name: \"a\", ffi: Ffi { windows: Link { icon: \"app.ico\" } } }\n")?
+
+    // Valid confined .ico paths.
+    for ok_icon in ["app.ico", "assets/app.ico", "a/b/c.Ico", "res/my-icon_1.ICO"] {
+        assert pkg_windows_icon_ok(ok_icon)
+    }
+
+    // Unsafe/escaping paths and non-.ico or reserved device names are refused.
+    for bad_icon in [
+        "",
+        ".ico",
+        "assets/.ico",
+        "../app.ico",
+        "assets/../app.ico",
+        "./app.ico",
+        "assets//app.ico",
+        "/app.ico",
+        "assets/app.ico/",
+        "C:/app.ico",
+        "C:app.ico",
+        "~app.ico",
+        "-app.ico",
+        "@app.ico",
+        "a,b.ico",
+        "my app.ico",
+        "app.png",
+        "app.rc",
+        "app.res",
+        "app.ico.bak",
+        "app",
+        "CON.ico",
+        "nul.ico",
+        "aux/app.ico",
+        "COM1.ico",
+        "dir./app.ico",
+    ] {
+        assert !pkg_windows_icon_ok(bad_icon)
+        let src = "Package { name: \"a\", windows: Windows { icon: \"${bad_icon}\" } }\n"
+        assert mt_windows_manifest_refused(src)?
+    }
+    for raw_bad in ["assets\\app.ico", "..\\app.ico", "app\t.ico", "app\n.ico", "app\x7f.ico", "app\0.ico", r"$app.ico"] {
+        assert !pkg_windows_icon_ok(raw_bad)
+    }
+    assert mt_windows_manifest_refused("Package { name: \"a\", windows: Windows { icon: \"assets\\\\app.ico\" } }\n")?
+    assert mt_windows_manifest_refused("Package { name: \"a\", windows: Windows { icon: \"app\\t.ico\" } }\n")?
+
+    // Empty strings, NUL bytes, and strings over 512 UTF-16 code units are refused up front.
+    let s512 = ""
+    for _ in 0..512 { s512.push("a") }
+    let s513 = "${s512}a"
+    let _ = pkg_decode("Package { name: \"a\", windows: Windows { product: \"${s512}\" } }\n")?
+    for field in ["product", "description", "company", "copyright"] {
+        assert mt_windows_manifest_refused("Package { name: \"a\", windows: Windows { ${field}: \"\" } }\n")?
+        assert mt_windows_manifest_refused("Package { name: \"a\", windows: Windows { ${field}: \"x\\0y\" } }\n")?
+        assert mt_windows_manifest_refused("Package { name: \"a\", windows: Windows { ${field}: \"${s513}\" } }\n")?
+    }
+    assert mt_windows_manifest_refused("Package { name: \"a\", windows: Windows { product_name: \"x\" } }\n")?
+}
+
+test "pkg_native_link resolves win_res for user Windows builds only and preserves compiler metadata" {
+    provide { std.os.Libc } {
+        let d = mem_files()
+        disk_replace(mut d, "ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"app\", \"lib\", \"compiler\"] }\n"))?
+        disk_replace(mut d, "ws/lib/package.blood", std.bytes.of_str("Package { name: \"lib\", version: \"9.9.9\", windows: Windows { icon: \"lib.ico\", product: \"Lib\" } }\n"))?
+        disk_replace(mut d, "ws/lib/lib.blood", std.bytes.of_str("namespace lib\npub fn x() -> u8 { 1 }\n"))?
+        disk_replace(mut d, "ws/app/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"2.3.4-alpha.1\", deps: [Dep { name: \"lib\" }], windows: Windows { icon: \"assets/app.ico\", company: \"Example Co.\" } }\n"))?
+        disk_replace(mut d, "ws/app/main.blood", std.bytes.of_str("namespace app\npub fn main() -> u8 { 0 }\n"))?
+        disk_replace(mut d, "ws/compiler/package.blood", std.bytes.of_str("Package { name: \"blood\", trust: .Compiler }\n"))?
+        disk_replace(mut d, "ws/compiler/main.blood", std.bytes.of_str("namespace blood.drive\npub fn main() -> u8 { 0 }\n"))?
+
+        let want = WinResMeta {
+            version: "2.3.4-alpha.1",
+            icon: "ws/app/assets/app.ico",
+            product: "app",
+            company: "Example Co.",
+        }
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "windows-x64")?.win_res == .Some(want.clone())
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "windows-arm64")?.win_res == .Some(want)
+        // Non-Windows targets and test links leave win_res unset.
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "linux-x64")?.win_res is .None
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "macos-arm64")?.win_res is .None
+        assert pkg_native_validated(mut d, "ws", "app/main.blood", "windows-x64", .None, true)?.win_res is .None
+        // Vouched compiler package keeps default Blood VERSIONINFO metadata.
+        assert pkg_native_link(mut d, "ws", "compiler/main.blood", "windows-x64")?.win_res is .None
+
+        // Default user package without a windows block still gets Package.name and Package.version.
+        let d_min = mem_files()
+        disk_replace(mut d_min, "repo/package.blood", std.bytes.of_str("Package { name: \"tool\" }\n"))?
+        disk_replace(mut d_min, "repo/main.blood", std.bytes.of_str("namespace tool\npub fn main() -> u8 { 0 }\n"))?
+        assert pkg_native_link(mut d_min, "repo", "main.blood", "windows-x64")?.win_res == .Some(WinResMeta {
+            version: "0.1.0",
+            product: "tool",
+        })
+
+        // Reserved .blood directory and nested package directory are refused for windows.icon.
+        let d_res = mem_files()
+        disk_replace(mut d_res, "repo/package.blood", std.bytes.of_str("Package { name: \"t\", windows: Windows { icon: \".blood/app.ico\" } }\n"))?
+        disk_replace(mut d_res, "repo/main.blood", std.bytes.of_str("namespace t\npub fn main() -> u8 { 0 }\n"))?
+        assert (try pkg_native_link(mut d_res, "repo", "main.blood", "windows-x64")) is .Err
+
+        let d_nest = mem_files()
+        disk_replace(mut d_nest, "repo/package.blood", std.bytes.of_str("Package { name: \"t\", windows: Windows { icon: \"sub/app.ico\" } }\n"))?
+        disk_replace(mut d_nest, "repo/sub/package.blood", std.bytes.of_str("Package { name: \"sub\" }\n"))?
+        disk_replace(mut d_nest, "repo/main.blood", std.bytes.of_str("namespace t\npub fn main() -> u8 { 0 }\n"))?
+        assert (try pkg_native_link(mut d_nest, "repo", "main.blood", "windows-x64")) is .Err
+
+        // Memoized resolver revalidates windows.icon if a nested package appears later.
+        let d_memo = mem_files()
+        disk_replace(mut d_memo, "repo/package.blood", std.bytes.of_str("Package { name: \"t\", windows: Windows { icon: \"sub/app.ico\" } }\n"))?
+        disk_replace(mut d_memo, "repo/main.blood", std.bytes.of_str("namespace t\npub fn main() -> u8 { 0 }\n"))?
+        let resolver = PkgNativeResolver.new("repo", .None)
+        assert resolver.resolve(mut d_memo, "main.blood", "windows-x64", false)?.win_res is .Some
+        disk_replace(mut d_memo, "repo/sub/package.blood", std.bytes.of_str("Package { name: \"sub\" }\n"))?
+        assert (try resolver.resolve(mut d_memo, "main.blood", "windows-x64", false)) is .Err
+
+        // Invalid or overflowing Package.version is refused on Windows builds.
+        for bad_ver in ["not-semver", "70000.0.0"] {
+            let d_ver = mem_files()
+            disk_replace(mut d_ver, "repo/package.blood", std.bytes.of_str("Package { name: \"t\", version: \"${bad_ver}\" }\n"))?
+            disk_replace(mut d_ver, "repo/main.blood", std.bytes.of_str("namespace t\npub fn main() -> u8 { 0 }\n"))?
+            assert (try pkg_native_link(mut d_ver, "repo", "main.blood", "windows-x64")) is .Err
+            assert (try pkg_native_link(mut d_ver, "repo", "main.blood", "linux-x64")) is .Ok
+        }
+    }
+}
+
 test "standalone user packages infer [.Test, .Leaf] batches when omitting batches and respect explicit .Test batches" {
     provide { std.os.Libc } {
         let d = mem_files()

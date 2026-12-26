@@ -468,7 +468,7 @@ priv fn hc_prune_configured(
     let xdg_base = validated_cache_base(ctx.env)
     let ws_cfg = ws_config_for(xdg_base, scope)
     if roots.len() == 0u64 && ws_cfg is .None { return HostCachePruneReport {} }
-    let excluded_hex64 = excluded_hex64_roots(ctx.env, scope)
+    let excluded_hex64 = excluded_hex64_roots(ctx.env, scope, hc_ctx_aliases(ctx))
     if dry_run {
         return hc_prune_roots_with_ctx(roots, excluded_hex64, .None, max_bytes, grace_ns, now_ns, true, .None, HC_FD_NONE, non_blocking_lock, 0i64, ws_cfg, mut ctx)?
     }
@@ -901,56 +901,88 @@ priv fn hc_collect_db_ancestor_ids(db_raw: i32) -> HcAncestorGuard needs { std.o
     hc_collect_db_ancestor_ids_with_limit(db_raw, 4096u64)
 }
 
-/// Whether open directory `raw` aliases or sits beneath the busy project store `ps`, failing
-/// closed when `proj_dir_id` is absent or the ancestor walk is incomplete.
+/// Outcome of checking whether an open directory aliases or sits beneath a busy project store.
+@derive(Copy, std.Eq)
+priv enum BusyProjectAlias {
+    Disjoint
+    Aliases
+    Unknown
+}
+
+/// Whether `guard` (the ancestor walk of an open directory) aliases or sits beneath the busy
+/// project store `ps`, returning `.Unknown` when `proj_dir_id` is absent, a `FileId` is missing, or
+/// the ancestor walk is incomplete.
+priv fn guard_aliases_busy_project(
+    guard: view HcAncestorGuard,
+    ps: HcProjectStore,
+    proj_dir_id: Option<std.sys.FileId>,
+) -> BusyProjectAlias needs { std.os.Libc } {
+    match (proj_dir_id, guard) {
+        (.Some(did), .Complete { ids }) => {
+            if ids.len() == 0 { return .Unknown }
+            if ws_id_list_contains(ids, did) { return .Aliases }
+            let hid = ids[0]
+            let saw_unknown = false
+            for pfd in ps.fds {
+                if pfd < 0i32 { continue }
+                match hc_dir_id_from_raw(pfd) {
+                    .None => saw_unknown = true
+                    .Some(pid) => if hc_win_file_id_eq(hid, pid) { return .Aliases }
+                }
+            }
+            if saw_unknown { .Unknown } else { .Disjoint }
+        }
+        _ => .Unknown
+    }
+}
+
+/// Whether open directory `raw` aliases or sits beneath the busy project store `ps`, returning
+/// `.Unknown` when `proj_dir_id` is absent, a `FileId` is missing, or the ancestor walk is
+/// incomplete.
 priv fn dir_aliases_busy_project(
     raw: i32,
     ps: HcProjectStore,
     proj_dir_id: Option<std.sys.FileId>,
-) -> bool needs { std.os.Libc } {
-    match (proj_dir_id, hc_collect_db_ancestor_ids(raw)) {
-        (.Some(did), .Complete { ids }) => {
-            if ids.len() == 0 { return true }
-            if ws_id_list_contains(ids, did) { return true }
-            let hid = ids[0]
-            for pfd in ps.fds {
-                if pfd < 0i32 { continue }
-                match hc_dir_id_from_raw(pfd) {
-                    .None => break true
-                    .Some(pid) => if hc_win_file_id_eq(hid, pid) { break true }
-                }
-            } else { false }
-        }
-        _ => true
-    }
+) -> BusyProjectAlias needs { std.os.Libc } {
+    let guard = hc_collect_db_ancestor_ids(raw)
+    guard_aliases_busy_project(guard, ps, proj_dir_id)
 }
 
 /// Closes and clears any open host-root slot (`0..hn`) that physically matches or lives inside a
-/// busy project store (failing closed when a `FileId` or ancestor walk is unavailable), returning
-/// the count of remaining open host roots.
+/// busy project store (failing closed when a `FileId` or ancestor walk is unavailable), recording
+/// each dropped root's own `FileId` in `ws.extra_tracked_ids` and its ancestor chain in
+/// `ws.extra_protected_ids`, and setting `ws.protect_all` when its identity or ancestor chain
+/// could not be proven. Returns the number of remaining open host-root slots.
 priv fn drop_busy_project_host_aliases(
     hn: u64,
     pinned_raw: i32,
     ps: HcProjectStore,
     proj_dir_id: Option<std.sys.FileId>,
     mut open_fds: Vec<i32>,
-    mut dropped_ids: Vec<std.sys.FileId>,
+    mut ws: WsPruneInput,
 ) -> u64 needs { std.os.Libc } {
     let remaining: u64 = 0
     for hi in 0u64..hn {
         let slot = open_fds[hi]
         let hraw = hc_slot_raw_fd(slot, pinned_raw)
         if hraw < 0i32 { continue }
-        if dir_aliases_busy_project(hraw, ps, proj_dir_id) {
-            if hc_dir_id_from_raw(hraw) is .Some(id) {
-                ws_push_unique_id(mut dropped_ids, id)
-            }
-            open_fds[hi] = HC_FD_NONE
-            if slot >= 0i32 {
-                std.os.DirFd.close_quiet(std.os.DirFd.from_raw(slot))
-            }
-        } else {
+        let guard = hc_collect_db_ancestor_ids(hraw)
+        let alias = guard_aliases_busy_project(guard, ps, proj_dir_id)
+        if alias is .Disjoint {
             remaining += 1
+            continue
+        }
+        if alias is .Unknown { ws.protect_all = true }
+        ws_merge_protected_root(guard, mut ws.extra_protected_ids, mut ws.extra_tracked_ids, mut ws.protect_all)
+        if !(guard is .Complete { ids } && ids.len() > 0) {
+            ws.protect_all = true
+            if hc_dir_id_from_raw(hraw) is .Some(id) {
+                ws_push_unique_id(mut ws.extra_tracked_ids, id)
+            }
+        }
+        open_fds[hi] = HC_FD_NONE
+        if slot >= 0i32 {
+            std.os.DirFd.close_quiet(std.os.DirFd.from_raw(slot))
         }
     }
     remaining
@@ -996,7 +1028,7 @@ priv fn hc_prune_with_project(
     for i in 0u64..pn { roots.push(hc_copy_spec(ps.specs[i])) }
     let open_fds: Vec<i32> = Vec.filled<i32>(total, HC_FD_NONE)
     defer hc_close_raw_dirs(mut open_fds)
-    let excluded_hex64 = excluded_hex64_roots(ctx.env, scope)
+    let excluded_hex64 = excluded_hex64_roots(ctx.env, scope, hc_ctx_aliases(ctx))
     if dry_run {
         let _ = hc_open_roots(host_roots, mut ctx, "", HC_FD_NONE, mut open_fds)?
         let ws = ws_input_open(ws_cfg, HC_FD_NONE, mut ctx)?
@@ -1129,9 +1161,9 @@ priv fn hc_prune_with_project(
         return HostCachePruneReport { skipped_busy: true }
     }
     if project_busy {
-        let remaining = drop_busy_project_host_aliases(hn, pinned_raw, ps, proj_dir_id, mut open_fds, mut ws.extra_tracked_ids)
+        let remaining = drop_busy_project_host_aliases(hn, pinned_raw, ps, proj_dir_id, mut open_fds, mut ws)
         let ws_aliases = for raw in [ws.base_raw, ws.v1_raw, ws.ws_raw] {
-            if raw >= 0 && dir_aliases_busy_project(raw, ps, proj_dir_id) { break true }
+            if raw >= 0 && !(dir_aliases_busy_project(raw, ps, proj_dir_id) is .Disjoint) { break true }
         } else { false }
         if ws_aliases {
             ws_input_close(mut ws)

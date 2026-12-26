@@ -139,7 +139,14 @@ test "rewrite bundled migrations probe layouts, sort SemVer, and fail closed on 
                     steps.push(move mig)
                 }
                 let zero = blood.drive_core.lock_semver("0.0.0")?
-                assert compose_release_migrations(steps.view_of(), zero, rows[rows.len() - 1].version_text) is .Ok
+                let seg_start: u64 = 0
+                for si in 0..steps.len() {
+                    let end_seg = si + 1 == steps.len() || steps[si].bridge || needs_replace(steps[si]) || needs_replace(steps[si + 1])
+                    if end_seg {
+                        assert compose_release_migrations(steps[seg_start..si + 1], zero, rows[si].version_text) is .Ok
+                        seg_start = si + 1
+                    }
+                }
             }
         }
     }
@@ -201,6 +208,15 @@ test "rewrite compose_release_migrations folds chains, cancels swaps, pulls back
         }
     """)?
     assert compose_release_migrations([bad], from23, "0.0.24") is .Err(msg) && msg.contains("conflicting")
+    // Canonical `std.test`/`std.testing` alias-only renames drop as identities; `.Replace` stays
+    // isolated to a single step and fails closed when composed with another step.
+    let alias_only = blood.rewrite.Migration.parse("Migration { to: \"0.0.24\", rules: [.Rename { from: \"std.testing.X\", to: \"std.test.X\", origin: .Std }] }")?
+    assert compose_release_migrations([alias_only], from23, "0.0.24") is .Ok((ac, _)) && ac.rules.len() == 0
+    let rep_step = blood.rewrite.Migration.parse(r##"Migration { to: "0.0.24", rules: [.Replace { pattern: r#"a.f($x)"#, to: r#"a.g($x)"# }] }"##)?
+    let tail_step = blood.rewrite.Migration.parse("Migration { to: \"0.0.25\", rules: [.Rename { from: \"a.g\", to: \"a.h\" }] }")?
+    assert compose_release_migrations([rep_step.clone()], from23, "0.0.24") is .Ok((rc, _)) && rc.rules.len() == 1 && rc.rules[0] is .Replace
+    assert compose_release_migrations([rep_step.clone(), tail_step.clone()], from23, "0.0.25") is .Err(rm) && rm.contains(".Replace")
+    assert compose_release_migrations([tail_step, rep_step], from23, "0.0.25") is .Err(rm2) && rm2.contains(".Replace")
 }
 
 test "rewrite --to previews, stops at bridge, bumps pin, enforces guards, and gates from_before" {
@@ -406,6 +422,22 @@ test "rewrite --to overlays retired external std symbols against a mounted newer
         let .Some(pf2) = rp2.files.get_cloned("src/a.blood") else { assert false; return }
         let edited2 = blood.rewrite.apply_span_edits(src, pf2.edits)?
         assert edited2.contains("std.new_api()") && edited2.contains("std.mid_gone()")
+
+        // Mixed `.Note`/`.Rename` + `.Replace` flags `retired_remaining` only while unreplaced
+        // retired symbols remain after `.Rename`.
+        let mig_rep = mig.clone()
+        mig_rep.rules.push(.Replace { pattern: r#"std.new_api()"#, to: "1u64" })
+        let .Ok(dr1) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        let .Ok(rpr1) = build_rewrite_plan_with_std(mut disk, ws, move dr1, lib, "m", mig_rep, .None, [], .Compact, .OverlayExternal { allow_absent_std_dest: false, probe: .CheckRemaining }) else { assert false; return }
+        assert rpr1.blocked.len() == 0 && rpr1.retired_remaining
+        let clean_tmp = std.r#test.TempDir.with_prefix("blood-rewrite-retired-clean")?
+        defer { let _ = try clean_tmp.close() }
+        let clean_ws = clean_tmp.path.clone()
+        b2b_put(clean_ws, "package.blood", "Package { name: \"app\" }\n")
+        b2b_put(clean_ws, "a.blood", "namespace app\npub fn f() -> u64 { std.old_api() }\n")
+        let .Ok(dr2) = discover_rewrite_program(mut disk, clean_ws) else { assert false; return }
+        let .Ok(rpr2) = build_rewrite_plan_with_std(mut disk, clean_ws, move dr2, lib, "m", mig_rep, .None, [], .Compact, .OverlayExternal { allow_absent_std_dest: false, probe: .CheckRemaining }) else { assert false; return }
+        assert rpr2.blocked.len() == 0 && !rpr2.retired_remaining
 
         // Unrelated `UnboundName` still fails closed.
         b2b_put(ws, "src/c.blood", "namespace app\npub fn h() -> u64 { std.totally_missing() }\n")

@@ -1020,13 +1020,14 @@ priv fn eval_x86_crypto(attrs: TargetCpuAttrs) -> TargetCryptoState {
         parse_cpu_modifiers(attrs.cpu).view_of(),
         parse_attr_features(attrs.features).view_of(),
     )
+    let ok = !st.simd.soft_float
     TargetCryptoState {
-        ssse3: st.simd.ssse3,
-        avx2: st.simd.avx2,
-        aes: st.simd.sse2 && st.aes,
-        clmul: st.simd.sse2 && !st.simd.pclmul_off && !st.simd.soft_float,
-        sha1: st.simd.sse41 && st.sha1,
-        sha256: st.simd.sse41 && st.sha256,
+        ssse3: ok && st.simd.ssse3,
+        avx2: ok && st.simd.avx2,
+        aes: ok && st.simd.sse2 && st.aes,
+        clmul: ok && st.simd.sse2 && !st.simd.pclmul_off,
+        sha1: ok && st.simd.sse41 && st.sha1,
+        sha256: ok && st.simd.sse41 && st.sha256,
     }
 }
 
@@ -1142,7 +1143,8 @@ pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 4] = [
 /// (the running CPU may be wider than the compile baseline). Only the three optional extension
 /// bits (`-avx512vnni`, `-avx512vbmi2`, `-avx512bitalg`) mask off individually. Disabling any v4
 /// baseline bit (`avx512f`, `avx512bw`, `avx512dq`, `avx512cd`, `avx512vl`), a prerequisite,
-/// `evex512`, or `general-regs-only` clears the whole mask (returns `0u16`). Later `+feat` tokens
+/// `evex512`, or `general-regs-only`, or enabling `+soft-float`, clears the whole mask (returns
+/// `0u16`). Later `+feat` tokens
 /// in attribute order only re-enable themselves and their downward prerequisites (per
 /// [[x86_apply_feature]]), never sibling or dependent features. `LlvmTarget.X86_64MacOs` returns
 /// `0u16` until a Darwin capability probe exists, because XNU enables AVX-512 lazily and the XCR0
@@ -1153,7 +1155,9 @@ pub fn x86_cpu_has_mask_allowed(target: LlvmTarget, attrs: TargetCpuAttrs, simd_
     if !(simd_isa is SimdIsa.X86Avx2 || simd_isa is SimdIsa.X86Avx512Bw) { return 0u16 }
     let st = x86_cpu_init_state("znver4")
     x86_apply_attr_features(mut st, attrs.features)
-    if !(st.avx512f && st.avx512bw && st.avx512dq && st.avx512cd && st.avx512vl && !st.evex512_off) {
+    if st.soft_float
+        || !(st.avx512f && st.avx512bw && st.avx512dq && st.avx512cd && st.avx512vl
+            && !st.evex512_off) {
         return 0u16
     }
     let mask = TARGET_FEATURE_AVX512_V4
@@ -1190,19 +1194,21 @@ pub fn x86_target_feature_llvm_str(mask: u16) -> str {
 }
 
 /// Whether the x86-64 target has AVX-512 VNNI active for a `width_bytes`-byte (`16|32|64`)
-/// `vpdpbusd` intrinsic. Requires `avx512vl` for 16/32 bytes and forbids `-evex512` for 64 bytes.
+/// `vpdpbusd` intrinsic. Requires `avx512vl` for 16/32 bytes; forbids `+soft-float` and (for 64
+/// bytes) `-evex512`.
 pub fn target_has_avx512_vnni(target: LlvmTarget, attrs: TargetCpuAttrs, width_bytes: u64) -> bool {
     if !is_x86_64_target(target) { return false }
     let st = x86_eval_attrs(attrs)
-    st.avx512f && st.avx512vnni && x86_width_ok(st, width_bytes)
+    !st.soft_float && st.avx512f && st.avx512vnni && x86_width_ok(st, width_bytes)
 }
 
 /// Whether the x86-64 target has AVX-512 VBMI2 active for a `width_bytes`-byte (`16|32|64`)
-/// `vpcompressb` intrinsic. Requires `avx512vl` for 16/32 bytes and forbids `-evex512` for 64 bytes.
+/// `vpcompressb` intrinsic. Requires `avx512vl` for 16/32 bytes; forbids `+soft-float` and (for 64
+/// bytes) `-evex512`.
 pub fn target_has_avx512_vbmi2(target: LlvmTarget, attrs: TargetCpuAttrs, width_bytes: u64) -> bool {
     if !is_x86_64_target(target) { return false }
     let st = x86_eval_attrs(attrs)
-    st.avx512f && st.avx512bw && st.avx512vbmi2 && x86_width_ok(st, width_bytes)
+    !st.soft_float && st.avx512f && st.avx512bw && st.avx512vbmi2 && x86_width_ok(st, width_bytes)
 }
 
 /// Concrete x86-64 LLVM `-target-cpu` names that statically enable `PCLMULQDQ` (unlike the

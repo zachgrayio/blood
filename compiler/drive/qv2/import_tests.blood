@@ -249,3 +249,103 @@ test "qv2_runtime and qv2_b2b_runtime accept only public PackageTrust.Std helper
         }
     }
 }
+
+test "k2_closed_cone rejects undecodable std runtime form under ScanAll" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/cone-rt", 14, "app", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/cone-rt")?
+            let app_pkg = blood.PkgMeta {
+                id: blood.PackageId.of_root("app"),
+                root: "app",
+                entry: "",
+                trust: .User,
+                allow_ffi: false,
+            }
+            let std_pkg = blood.PkgMeta {
+                id: blood.PackageId.of_root("std"),
+                root: "std",
+                entry: "",
+                trust: .Std,
+                allow_ffi: false,
+            }
+            let names = Map.new<blood.PackageId, str>()
+            names.insert(app_pkg.id, "app")
+            names.insert(std_pkg.id, "std")
+            let decls: Vec<V2Decl> = []
+            let sites = ImportSites {}
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [app_pkg, std_pkg],
+                ops: [
+                    .Upsert {
+                        unit: blood.ingest.SourceUnit {
+                            path: "app/leaf.blood",
+                            batch: "app",
+                            text: "namespace app\npub fn leaf() -> u32 { 1 }\n",
+                        },
+                    },
+                    .Upsert {
+                        unit: blood.ingest.SourceUnit {
+                            path: "std/rt.blood",
+                            batch: "std",
+                            text: "namespace std.rt\npub fn buf_flush() {}\npriv fn str_char() {}\n",
+                        },
+                    },
+                ],
+            }
+            let edits = import_query_edits(
+                mut owner, QueryStd {}, delta, .WhenClean, [], 1, names, mut decls, mut sites,
+            )?
+            let _ = blood.query.ingest_k2(mut owner, move edits)?
+
+            let leaf_name = blood_core.DefName { pkg: "app", ns: "app", label: "leaf" }
+            let rt_name = blood_core.DefName { pkg: "std", ns: "std.rt", label: "buf_flush" }
+            let priv_name = blood_core.DefName { pkg: "std", ns: "std.rt", label: "str_char" }
+            let leaf_id = qv2_id(mut owner, leaf_name)?
+            let rt_id = qv2_id(mut owner, rt_name)?
+            let priv_id = qv2_id(mut owner, priv_name)?
+            let missing_id = blood_core.DefId { hi: 99, lo: 999 }
+
+            assert is_trusted_std_runtime_form(mut owner, rt_name, rt_id) is .Ok(true)
+            assert is_trusted_std_runtime_form(mut owner, priv_name, priv_id) is .Ok(false)
+            assert is_trusted_std_runtime_form(mut owner, leaf_name, leaf_id) is .Ok(false)
+            assert is_trusted_std_runtime_form(mut owner, rt_name, missing_id) is .Err
+
+            let dummy_hash = blood_core.content_hash(blood_core.DefContent { form: [], slots: [] })
+            let entries: Vec<blood_core.DefEntry> = [
+                blood_core.DefEntry { id: leaf_id, content: dummy_hash, name: leaf_name.clone() },
+                blood_core.DefEntry { id: rt_id, content: dummy_hash, name: rt_name.clone() },
+                blood_core.DefEntry { id: priv_id, content: dummy_hash, name: priv_name.clone() },
+            ]
+            let q = lf_test_request()
+            q.parameters.insert(
+                blood.query.close_target_key(),
+                blood_core.packed(blood.query.CloseTarget { triple: "" }),
+            )
+            let ask = K2Targets {}
+            let _ = ask.named.insert(leaf_id)
+
+            // Positive control: valid std.rt.buf_flush produces a .Ready cone including the root.
+            let ok_cone = k2_closed_cone(mut owner, entries.view_of(), q, ask, .ScanAll, .Wide, .Allow)?
+            let .Ready(cone) = ok_cone else { assert false; return }
+            assert cone.target.runtime.len() == 1u64 && cone.target.runtime[0].id == rt_id
+
+            // Replace std.rt.buf_flush's inner form envelope with invalid bytes while keeping the
+            // outer DefContent slots readable so fetch_def_slots_into still succeeds.
+            let bad_edit = blood_core.EditOp.UpdateDef {
+                id: rt_id,
+                body: blood_core.DefDraft { form: [0xffu8], slots: [] },
+            }
+            let _ = blood.query.ingest_k2(mut owner, [bad_edit])?
+            let slot_buf: Vec<blood_core.DefId> = []
+            assert blood.query.fetch_def_slots_into(mut owner, owner.view().fence(), rt_id, mut slot_buf)
+            assert is_trusted_std_runtime_form(mut owner, rt_name, rt_id) is .Err
+            assert k2_closed_cone(mut owner, entries.view_of(), q, ask, .ScanAll, .Wide, .Allow)? is .Rejected
+
+            // Infallible qv2_runtime still omits the unreadable helper rather than trusting it.
+            let got = qv2_runtime(mut owner, decls, blood.query.CloseTarget { triple: "" })
+            assert got.runtime.len() == 0u64
+        }
+    }
+}

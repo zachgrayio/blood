@@ -90,8 +90,17 @@ priv struct WsPruneInput {
     priv unmanaged: WsUnmanagedMode = .Skip
     priv excluded_roots: Vec<str> = []
     /// Managed host-root identities dropped before scanning (for example, aliases of a busy
-    /// project store) so `ws_measure_unmanaged` still treats them as managed.
+    /// project store) so `ws_measure_unmanaged` still treats them as managed and
+    /// `ws_collect_scan_opts` keeps them and their subtrees protected.
     priv extra_tracked_ids: Vec<std.sys.FileId> = []
+    /// Ancestor identities of dropped host roots, merged into `ws_collect_scan_opts`'s
+    /// `protected_ids` only (never `subtree_ids` or `ws_measure_unmanaged`'s tracked set) so a
+    /// dropped root nested inside a `v1/ws/<key>/f<N>` slot keeps `f<N>` protected without
+    /// marking enclosing directories as managed or blocking sibling slots.
+    priv extra_protected_ids: Vec<std.sys.FileId> = []
+    /// Set when a dropped host root could not prove its identity or ancestor chain (for example,
+    /// `.Incomplete` while `project_busy`), so `ws_collect_scan_opts` protects every `v1/ws` slot.
+    priv protect_all: bool = false
 }
 
 priv struct WsChildRoot {
@@ -234,13 +243,10 @@ priv fn ws_input_open(
         ws.ws_raw = hc_open_project_child(ws.v1_raw, ws_leaf, ws_path)?
     }
     if ws.ws_raw >= 0 && (cfg.scope is .Auto) {
-        let excl = excluded_hex64_roots(ctx.env, cfg.scope)
-        for excl_p in move excl {
-            ws.excluded_roots.push(move excl_p)
-        }
         let aliases = hc_ctx_aliases(ctx)
-        if excluded_obj_override_root(ctx.env, cfg.scope, aliases) is .Some(obj_p) {
-            ws.excluded_roots.push(obj_p)
+        let excl = excluded_auto_roots(ctx.env, cfg.scope, aliases)
+        for (excl_p, _) in move excl {
+            ws.excluded_roots.push(move excl_p)
         }
     }
     ws
@@ -453,25 +459,32 @@ priv fn ws_collect_scan_opts(
     open_fds: view Vec<i32>,
     ldir_raw: i32,
     excluded_hex64_ids: view Vec<std.sys.FileId>,
-    excluded_roots: view Vec<str>,
+    ws: WsPruneInput,
     ancestor_guard: view HcAncestorGuard,
     grace_ns: i64,
     cutoff: i64,
-    scope: HostCacheRootScope,
 ) -> WsScanOpts needs { std.os.Libc } {
     let ids: Vec<std.sys.FileId> = []
     let subtree_ids: Vec<std.sys.FileId> = []
-    let protect_all = false
+    let protect_all = ws.protect_all
     ws_merge_protected_root(ancestor_guard, mut ids, mut subtree_ids, mut protect_all)
     for i in 0u64..excluded_hex64_ids.len() {
         let pid = excluded_hex64_ids[i]
         ws_push_unique_id(mut ids, pid)
         ws_push_unique_id(mut subtree_ids, pid)
     }
-    // Under `.Auto`, follow symlinks on excluded 64-hex and object-override roots (even when
-    // `k2-std` is absent) and protect both their ancestor chains and enclosed subtrees.
-    for i in 0u64..excluded_roots.len() {
-        let ep = excluded_roots[i]
+    for i in 0u64..ws.extra_tracked_ids.len() {
+        let tid = ws.extra_tracked_ids[i]
+        ws_push_unique_id(mut ids, tid)
+        ws_push_unique_id(mut subtree_ids, tid)
+    }
+    for i in 0u64..ws.extra_protected_ids.len() {
+        ws_push_unique_id(mut ids, ws.extra_protected_ids[i])
+    }
+    // Under `.Auto`, follow symlinks on all excluded `.Auto` roots (even when `k2-std` is absent)
+    // and protect both their ancestor chains and enclosed subtrees.
+    for i in 0u64..ws.excluded_roots.len() {
+        let ep = ws.excluded_roots[i]
         if ep == "" || hc_has_nul(ep) { continue }
         let opened = try std.os.DirFd.open_dir(ep)
         match move opened {
@@ -506,7 +519,7 @@ priv fn ws_collect_scan_opts(
         let g = hc_collect_db_ancestor_ids(raw)
         ws_merge_protected_root(g, mut ids, mut subtree_ids, mut protect_all)
     }
-    WsScanOpts { grace_ns, cutoff, scope, protected_ids: ids, subtree_ids, protect_all }
+    WsScanOpts { grace_ns, cutoff, scope: ws.scope, protected_ids: ids, subtree_ids, protect_all }
 }
 
 priv fn ws_rel_parts(prefix: str, full: str) -> Vec<str> {

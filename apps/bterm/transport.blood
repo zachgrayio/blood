@@ -600,20 +600,6 @@ priv const BT_AGENT_ENV_KEYS: [str; 15] = [
     "OPENCODE_TERMINAL",
 ]
 
-priv fn bt_env_key_eq(name: str, target: str, env_case: std.sys.EnvCase) -> bool {
-    match env_case {
-        .Exact => name == target,
-        .AsciiFold => std.text.eq_ignore_ascii_case(name, target),
-    }
-}
-
-priv fn bt_is_agent_env_key(name: str, env_case: std.sys.EnvCase) -> bool {
-    for exact in BT_AGENT_ENV_KEYS {
-        if bt_env_key_eq(name, exact, env_case) { return true }
-    }
-    false
-}
-
 /// Matches `env_val_is_truthy` in `compiler/drive/scalpel_cli.blood` (upstream-gap #6546):
 /// non-empty and not `0`, `false`, or `FALSE` (non-empty non-UTF-8 bytes are truthy).
 priv fn bt_env_val_is_truthy(raw: [u8]) -> bool {
@@ -627,53 +613,122 @@ priv fn bt_env_val_is_generic_agent(raw: [u8]) -> bool {
     v == "1" || v == "true" || v == "TRUE"
 }
 
-/// Collects inherited environment keys to unset for a fresh interactive shell, matching
-/// `compiler/drive/scalpel_cli.blood`'s value semantics (upstream-gap #6546):
+/// Environment overlay edits computed for a fresh interactive local shell.
+@derive(Eq, Show)
+priv struct BtEnvScrub {
+    /// Canonical uppercase keys to remove via `pty.EnvPolicy.Overlay.unset` (drops all duplicates).
+    unset: Vec<str>,
+    /// Kept first-wins `(key, value)` pairs re-emitted via `Overlay.set` when a later duplicate
+    /// exists under `.Exact` (POSIX), so `pkg/pty/pty.c` strips shadowed duplicates that last-wins
+    /// shells (`/bin/sh`, `bash`, `dash`) would otherwise promote. Windows ConPTY deduplicates
+    /// inherited `base` entries first-wins in `pkg/pty/win_conpty.blood`.
+    pin: Vec<(str, str)>,
+}
+
+/// Resolves one kept first-wins key under `.Exact` when `entries` holds a later duplicate: valid
+/// UTF-8 values are re-pinned via `Overlay.set` (always true for `BLOOD_AGENT` and
+/// `BT_AGENT_ENV_KEYS`, whose kept values are `""`, `"0"`, `"false"`, or `"FALSE"`). A non-UTF-8
+/// first `AGENT` cannot be encoded into `Overlay.set`, so it is unset only if a later duplicate is
+/// `1`, `true`, or `TRUE`.
+priv fn bt_resolve_shadowed_kept(
+    entries: [std.sys.EnvEntryBytes],
+    key: str,
+    first_val: [u8],
+    mut scrub: BtEnvScrub,
+) {
+    let seen_first: bool = false
+    let has_dup: bool = false
+    let has_truthy_agent_dup: bool = false
+    for entry in entries {
+        if !bt_bytes_eq_str(entry.key, key) { continue }
+        if !seen_first {
+            seen_first = true
+        } else {
+            has_dup = true
+            if key == "AGENT" && bt_env_val_is_generic_agent(entry.value.view_of()) {
+                has_truthy_agent_dup = true
+            }
+        }
+    }
+    if !has_dup { return }
+    try {
+        let text: str = std.text.from_utf8_slice(first_val)?
+        scrub.pin.push((key.clone(), move text))
+    } catch {
+        std.Malformed { .. } => {
+            if has_truthy_agent_dup {
+                scrub.unset.push(key.clone())
+            }
+        }
+    }
+}
+
+/// Computes inherited agent-environment edits for a fresh interactive shell, matching
+/// `std.sys.Env`'s first-wins duplicate-key lookup and `compiler/drive/scalpel_cli.blood`'s value
+/// semantics (upstream-gap #6546). `pkg/pty` drops every matching entry on `unset` (exact on POSIX,
+/// ASCII case-insensitive on Windows ConPTY).
 /// - `BT_AGENT_ENV_KEYS` are stripped only when truthy (non-empty and not `0`/`false`/`FALSE`).
-/// - `AGENT` is stripped only when `1`, `true`, or `TRUE` (non-boolean values are preserved).
+/// - `AGENT` is stripped only when `1`, `true`, or `TRUE` (non-boolean values are preserved, except
+///   a non-UTF-8 POSIX `AGENT` shadowing a later `1`/`true`/`TRUE` duplicate, which is unset
+///   without marking the session as an active agent).
 /// - Non-empty `BLOOD_AGENT` is authoritative for whether the session counts as an active agent:
 ///   truthy values are stripped, while explicit `0`/`false`/`FALSE` opt-outs are preserved and
-///   prevent stripping `NO_COLOR`.
-/// - `NO_COLOR` is stripped only when the inherited environment counts as an active agent, so an
-///   intentional `NO_COLOR=1 bterm` outside an agent session is preserved (and login shells still
-///   re-apply any `NO_COLOR` exported from the user's startup files).
-priv fn bt_scrubbed_shell_env_keys(entries: [std.sys.EnvEntryBytes], env_case: std.sys.EnvCase) -> Vec<str> {
-    let unset: Vec<str> = Vec.new<str>()
-    let no_color: Vec<str> = Vec.new<str>()
-    let blood_agent: Option<bool> = .None
+///   prevent stripping `NO_COLOR`; an empty first `BLOOD_AGENT` counts as unset and still shadows
+///   any later duplicate.
+/// - Under `.Exact` (POSIX), kept keys that have a later duplicate are re-pinned in `pin` so
+///   last-wins shells cannot promote a shadowed duplicate; under `.AsciiFold` (Windows),
+///   `win_merge_env_lines` deduplicates inherited entries first-wins.
+/// - `NO_COLOR` is stripped at most once, only when the inherited environment counts as an active
+///   agent, so an intentional `NO_COLOR=1 bterm` outside an agent session is preserved (and login
+///   shells still re-apply any `NO_COLOR` exported from the user's startup files).
+priv fn bt_scrub_shell_env(env: std.sys.EnvMap) -> BtEnvScrub {
+    let scrub: BtEnvScrub = BtEnvScrub { unset: Vec.new<str>(), pin: Vec.new<(str, str)>() }
+    let kept: Vec<(str, std.bytes.Bytes)> = Vec.new<(str, std.bytes.Bytes)>()
+    let blood_agent: Option<bool> = if env.get_bytes("BLOOD_AGENT") is .Some(val) {
+        if val.len() == 0u64 {
+            kept.push(("BLOOD_AGENT", move val))
+            .None
+        } else {
+            let on: bool = bt_env_val_is_truthy(val.view_of())
+            if on {
+                scrub.unset.push("BLOOD_AGENT")
+            } else {
+                kept.push(("BLOOD_AGENT", move val))
+            }
+            .Some(on)
+        }
+    } else {
+        .None
+    }
     let saw_agent: bool = false
-    for entry in entries {
-        let key: str = std.text.from_utf8_slice(entry.key.view_of()) ?? ""
-        if key.is_empty() || std.text.find_byte_in(key, 0u64, key.len(), '=') < key.len()
-            || std.text.find_byte_in(key, 0u64, key.len(), 0u8) < key.len()
-        {
-            continue
-        }
-        let val: [u8] = entry.value.view_of()
-        if bt_env_key_eq(key, "BLOOD_AGENT", env_case) {
-            if val.len() > 0u64 {
-                let on: bool = bt_env_val_is_truthy(val)
-                blood_agent = .Some(on)
-                if on { unset.push(move key) }
-            }
-        } else if bt_env_key_eq(key, "AGENT", env_case) {
-            if bt_env_val_is_generic_agent(val) {
-                saw_agent = true
-                unset.push(move key)
-            }
-        } else if bt_is_agent_env_key(key, env_case) {
-            if bt_env_val_is_truthy(val) {
-                saw_agent = true
-                unset.push(move key)
-            }
-        } else if bt_env_key_eq(key, "NO_COLOR", env_case) {
-            no_color.push(move key)
+    if env.get_bytes("AGENT") is .Some(val) {
+        if bt_env_val_is_generic_agent(val.view_of()) {
+            saw_agent = true
+            scrub.unset.push("AGENT")
+        } else {
+            kept.push(("AGENT", move val))
         }
     }
-    if blood_agent ?? saw_agent {
-        unset.append_move(move no_color)
+    for key in BT_AGENT_ENV_KEYS {
+        if env.get_bytes(key) is .Some(val) {
+            if bt_env_val_is_truthy(val.view_of()) {
+                saw_agent = true
+                scrub.unset.push(key.clone())
+            } else {
+                kept.push((key.clone(), move val))
+            }
+        }
     }
-    unset
+    if (env.case_mode() is .Exact) && !kept.is_empty() {
+        let entries: Vec<std.sys.EnvEntryBytes> = env.entries_bytes()
+        for pair in kept {
+            bt_resolve_shadowed_kept(entries.view_of(), pair.0, pair.1.view_of(), mut scrub)
+        }
+    }
+    if (blood_agent ?? saw_agent) && (env.get_bytes("NO_COLOR") is .Some(_)) {
+        scrub.unset.push("NO_COLOR")
+    }
+    scrub
 }
 
 /// Returns `HOME` as the default working directory for an unspecified POSIX interactive shell
@@ -729,8 +784,10 @@ priv fn dm_open_transport_in(
             }
             let interactive: bool = command.is_empty()
             let unset_env: Vec<str> = if interactive {
-                let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
-                bt_scrubbed_shell_env_keys(entries.view_of(), std.sys.EnvCase.host())
+                let env: std.sys.EnvMap = std.sys.Env.snapshot()
+                let scrub: BtEnvScrub = bt_scrub_shell_env(env)
+                extra_env.append_move(move scrub.pin)
+                move scrub.unset
             } else {
                 Vec.new<str>()
             }

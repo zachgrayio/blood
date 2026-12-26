@@ -690,9 +690,9 @@ fn dag_admit<S: blood_core.Stage<WaveRecorder> + std.Copy>(
                 }
             }
             let d = (try sched.backlog.swap_remove(k)).ok() ?? fail QueryFault.SchedulerFault
-            let t0 = std.rt.monotonic_ns()
+            let accept = accept_span_start(cache.stats, std.rt.monotonic_ns())
             dag_accept(mut f, mut cache, mut owner, mut wave, mut sched, mut state, stage, move d)?
-            cache.stats.accept_ns += std.rt.monotonic_ns() - t0
+            accept_span_finish(mut cache.stats, accept, std.rt.monotonic_ns())
         }
         Option.None
     } catch { fault => .Some(fault) }
@@ -1149,76 +1149,66 @@ fn dag_evict(mut sched: DagSched, mut state: DagState, facets: [blood_core.Facet
     }
 }
 
+/// DAG counterpart of `promote_def_map`: walk `src` from the tail (swap-remove keeps unvisited
+/// slots in place), drop `front` duplicates and `evicted` members, publish eligible rows via `put`
+/// up to `limit`, and clear an emptied table to drop tombstones.
+@inline
+priv fn promote_dag_def_map<S>(
+    mut front: Set<blood_core.DefId>, evicted: Set<blood_core.DefId>,
+    mut src: Map<blood_core.DefId, S>, limit: u64,
+    ready: S -> bool, put: (blood_core.DefId, move S) -> (),
+) {
+    if front.len() >= limit || src.len() == 0 { return }
+    let i = src.len()
+    while i > 0 {
+        i -= 1
+        let id = src.keys_view()[i]
+        if front.contains(id) || evicted.contains(id) { let _ = src.remove(id); continue }
+        if front.len() >= limit || !ready(src.values_view()[i]) { continue }
+        let .Some(hit) = src.remove(id) else { continue }
+        let _ = front.insert(id)
+        put(id, move hit)
+    }
+    if src.len() == 0 { src.clear() }
+}
+
 /// Move a lane's rows verified on its epoch into the epochs' shared front tables, up to each
 /// table's limit (`promote_shared_front`). A row already shared, or of a member settled again
 /// since, is dropped; a stale row or one past the limit stays in `memo`.
 fn dag_promote_front(mut sched: DagSched, mut state: DagState, mut memo: FrontMemo) {
     let ep = memo.epoch
-    if sched.front.signatures.len() < SHARED_SIG_LIMIT && memo.signatures.len() != 0 {
-        let i = memo.signatures.len()
-        while i > 0 {
-            i -= 1
-            let id = memo.signatures.keys_view()[i]
-            if sched.front.signatures.contains(id) || sched.evicted.contains(id) { let _ = memo.signatures.remove(id); continue }
-            if sched.front.signatures.len() >= SHARED_SIG_LIMIT || memo.signatures.values_view()[i].verified != ep { continue }
-            let .Some(hit) = memo.signatures.remove(id) else { continue }
-            let _ = sched.front.signatures.insert(id)
-            dag_sig_stage(mut sched, mut state, false, id, hit.row.row.sig)
-            state.signatures.put(id, (hit.read, move hit.row))
-        }
-        if memo.signatures.len() == 0 { memo.signatures.clear() }
+    let front = std.mem.replace(mut sched.front, DagFront {})
+    let evicted = std.mem.replace(mut sched.evicted, Set.new())
+    promote_dag_def_map(mut front.signatures, evicted, mut memo.signatures, SHARED_SIG_LIMIT,
+        { hit => hit.verified == ep }) { id, move hit =>
+        dag_sig_stage(mut sched, mut state, false, id, hit.row.row.sig)
+        state.signatures.put(id, (hit.read, move hit.row))
     }
-    if sched.front.fields.len() < SHARED_FIELDS_LIMIT && memo.fields.len() != 0 {
-        let i = memo.fields.len()
-        while i > 0 {
-            i -= 1
-            let id = memo.fields.keys_view()[i]
-            if sched.front.fields.contains(id) || sched.evicted.contains(id) { let _ = memo.fields.remove(id); continue }
-            if sched.front.fields.len() >= SHARED_FIELDS_LIMIT || memo.fields.values_view()[i].verified != ep { continue }
-            let .Some(hit) = memo.fields.remove(id) else { continue }
-            let _ = sched.front.fields.insert(id)
-            dag_sig_stage(mut sched, mut state, true, id, hit.row.sig)
-            state.fields.put(id, (hit.read, move hit.row))
-        }
-        if memo.fields.len() == 0 { memo.fields.clear() }
+    promote_dag_def_map(mut front.fields, evicted, mut memo.fields, SHARED_FIELDS_LIMIT,
+        { hit => hit.verified == ep }) { id, move hit =>
+        dag_sig_stage(mut sched, mut state, true, id, hit.row.sig)
+        state.fields.put(id, (hit.read, move hit.row))
     }
-    if sched.front.loans.len() < SHARED_LOANS_LIMIT && memo.loans.len() != 0 {
-        let i = memo.loans.len()
-        while i > 0 {
-            i -= 1
-            let id = memo.loans.keys_view()[i]
-            if sched.front.loans.contains(id) || sched.evicted.contains(id) { let _ = memo.loans.remove(id); continue }
-            if sched.front.loans.len() >= SHARED_LOANS_LIMIT || memo.loans.values_view()[i].verified != ep { continue }
-            let .Some(hit) = memo.loans.remove(id) else { continue }
-            let _ = sched.front.loans.insert(id)
-            state.loans.put(id, (hit.read, move hit.sig))
-        }
-        if memo.loans.len() == 0 { memo.loans.clear() }
+    promote_dag_def_map(mut front.loans, evicted, mut memo.loans, SHARED_LOANS_LIMIT,
+        { hit => hit.verified == ep }) { id, move hit =>
+        state.loans.put(id, (hit.read, move hit.sig))
     }
-    if sched.front.buckets.len() < SHARED_BUCKETS_LIMIT && memo.buckets.len() != 0 {
-        let local = std.mem.replace<Map<CandidateBucket, HotCandidates>>(mut memo.buckets, Map.new())
+    if front.buckets.len() < SHARED_BUCKETS_LIMIT && memo.buckets.len() != 0 {
+        let local = std.mem.take(mut memo.buckets)
         for e in move local.into_entries() {
             let (bucket, hit) = move e
-            if sched.front.buckets.contains(bucket) { continue }
-            if sched.front.buckets.len() < SHARED_BUCKETS_LIMIT {
+            if front.buckets.contains(bucket) { continue }
+            if front.buckets.len() < SHARED_BUCKETS_LIMIT {
                 state.buckets.put(bucket.clone(), move hit)
-                let _ = sched.front.buckets.insert(move bucket)
+                let _ = front.buckets.insert(move bucket)
             } else { memo.buckets.insert(move bucket, move hit) }
         }
     }
-    if sched.front.bindings.len() < SHARED_BINDINGS_LIMIT && memo.bindings.len() != 0 {
-        let i = memo.bindings.len()
-        while i > 0 {
-            i -= 1
-            let id = memo.bindings.keys_view()[i]
-            if sched.front.bindings.contains(id) { let _ = memo.bindings.remove(id); continue }
-            if sched.front.bindings.len() >= SHARED_BINDINGS_LIMIT { continue }
-            let .Some(hit) = memo.bindings.remove(id) else { continue }
-            let _ = sched.front.bindings.insert(id)
-            state.bindings.put(id, move hit)
-        }
-        if memo.bindings.len() == 0 { memo.bindings.clear() }
-    }
+    let no_evict = Set.new<blood_core.DefId>()
+    promote_dag_def_map(mut front.bindings, no_evict, mut memo.bindings, SHARED_BINDINGS_LIMIT,
+        { _ => true }) { id, move hit => state.bindings.put(id, move hit) }
+    sched.front = move front
+    sched.evicted = move evicted
 }
 
 /// Stage a copy of `sig`, the signature of the `signatures` row (or, `is_field`, the `fields`

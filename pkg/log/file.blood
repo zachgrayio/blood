@@ -7,11 +7,15 @@ namespace log;
 /// `win_open_ptr` passes `Option.None` (`NULL` `lpSecurityAttributes`, Win32's non-inheritable
 /// default). These `SystemFs` flags do not include `O_NOFOLLOW` or `O_NONBLOCK` for
 /// `std.sys.OpenHow.Append` or `std.sys.OpenHow.Truncate` (used during rotation when `keep == 0`),
-/// so both follow symlinks; after a write error, probing the trailing byte opens the path with
-/// `std.sys.OpenHow.ReadNonBlock` (`O_NONBLOCK`, no `O_NOFOLLOW`) and checks `Fs.stat_fd` identity
-/// against the open descriptor before reading. Custom `std.sys.Fs` providers determine their own
-/// behavior unless they forward to `SystemFs`, and `File` stays strictly on `std.sys.Fs` without
-/// FFI. Writes,
+/// so both follow symlinks; probing the trailing byte (on the first write to an existing
+/// non-empty regular file or after an open-time `Fs.stat_fd` error, after a write error, and at
+/// close after a write error while the descriptor is still open) opens the path with
+/// `std.sys.OpenHow.ReadNonBlock` (`O_NONBLOCK`, no `O_NOFOLLOW`) and checks `Fs.stat_fd`
+/// identity against the open descriptor before reading. When probed, write-only or unreadable
+/// files, files without `Stat.file_id()`, non-regular targets, and probe failures conservatively
+/// receive a terminating `'\n'`; empty regular files do not. Custom `std.sys.Fs` providers
+/// determine their own behavior unless they forward to `SystemFs`, and `File` stays strictly on
+/// `std.sys.Fs` without FFI. Writes,
 /// rotation, and `File.clear` are synchronized per `File` layer instance within a process only:
 /// use one shared `File` layer per path even within a single process, and coordinate with a
 /// single writer or an external lockfile across processes.
@@ -49,6 +53,7 @@ priv enum SpanLineTag {
 @derive(Copy, Eq)
 priv enum LineBoundary {
     Aligned,
+    NeedsTailCheck,
     AfterWriteError,
 }
 
@@ -56,8 +61,7 @@ priv enum LineBoundary {
 @derive(Copy, Eq)
 priv enum FlushStatus {
     Written,
-    Dropped,
-    DroppedAfterWriteError,
+    Dropped(LineBoundary),
 }
 
 /// Result returned by `flush_one` after attempting to write one leased line.
@@ -188,12 +192,20 @@ priv fn file_open(move config: File.Config) -> std.sync.Mutex<FileState> needs {
             },
         }
     } else { 0u64 }
+    let boundary: LineBoundary = if config.max_bytes == 0 || existing > 0 {
+        match (try std.sys.Fs.stat_fd(fd)) {
+            .Ok { value } => {
+                if (value.kind is .File) && value.len > 0 { .NeedsTailCheck } else { .Aligned }
+            },
+            .Err => .NeedsTailCheck,
+        }
+    } else { .Aligned }
     let raw = std.os.into_raw(move fd)
     let wall_ns: u64 = std.sys.Clock.wall().ns.to_u64()
     let mono_ns: u64 = std.sys.Clock.now()
     std.sync.Mutex.new<FileState>(FileState {
         fd: .Some(raw),
-        line_boundary: .Aligned,
+        line_boundary: boundary,
         closed: false,
         in_flight: false,
         clear_waiters: 0u64,
@@ -228,6 +240,20 @@ priv fn file_close(move m: std.sync.Mutex<FileState>) needs { std.sys.Fs } {
     }
     if st.fd is .Some(raw) {
         let h = std.os.from_raw(raw)
+        if !was_closed && !st.in_flight && st.line_boundary is .AfterWriteError {
+            let needs_nl: bool = match (try std.sys.Fs.size(h)) {
+                .Ok { value } => tail_needs_newline(h, std.path.OsPath.from_str(st.path), value),
+                .Err => true,
+            }
+            if needs_nl {
+                let _terminated: bool = try {
+                    std.sys.Fs.write_all(h, b"\n")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
         std.sys.close_quiet(move h)
     }
 }
@@ -260,7 +286,7 @@ priv fn make_lease(mut st: FileState, move line: std.bytes.Bytes, tag: SpanLineT
     let fd = st.fd
     st.fd = .None
     let needs_path = (fd is .None)
-        || (st.line_boundary is .AfterWriteError)
+        || !(st.line_boundary is .Aligned)
         || (st.max_bytes > 0
             && (st.keep > 0 || st.written > 0)
             && reaches_limit(st.written, line.len(), st.max_bytes))
@@ -410,8 +436,9 @@ priv fn write_lease_line(h: std.os.Fd, line: std.bytes.Bytes) -> bool needs { st
     try { std.sys.Fs.write_all(h, line.view_of())?; true } catch { std.sys.IoError { .. } => false }
 }
 
-/// Reports whether the non-empty file backing `h` at `os_path` may lack a trailing `'\n'`.
-/// Returns `true` unless `os_path` names the same regular file as `h` and ends with `'\n'`.
+/// Reports whether the file backing `h` at `os_path` may lack a trailing `'\n'`.
+/// Non-regular descriptors and failures answer `true`; empty regular files answer `false`;
+/// otherwise `true` unless `os_path` names the same regular file as `h` and ends with `'\n'`.
 priv fn tail_needs_newline(
     h: std.os.Fd,
     os_path: std.path.OsPath,
@@ -419,6 +446,7 @@ priv fn tail_needs_newline(
 ) -> bool needs { std.sys.Fs } {
     let .Ok { value: h_stat } = try std.sys.Fs.stat_fd(h) else { return true }
     if !(h_stat.kind is .File) { return true }
+    if size == 0 { return false }
     let .Some(h_id) = h_stat.file_id() else { return true }
     let rfd = match move (try std.sys.Fs.open_mode_os(os_path, .ReadNonBlock, 0)) {
         .Ok { value } => move value,
@@ -441,7 +469,7 @@ priv fn drop_after_write_error(move h: std.os.Fd) -> FlushOutcome {
     FlushOutcome {
         fd: .Some(std.os.into_raw(move h)),
         written: 0,
-        status: .DroppedAfterWriteError,
+        status: .Dropped(.AfterWriteError),
     }
 }
 
@@ -466,13 +494,8 @@ priv fn record_flush_outcome(mut st: FileState, out: FlushOutcome) -> bool {
             st.line_boundary = .Aligned
             false
         },
-        .Dropped => {
-            st.line_boundary = .Aligned
-            st.dropped += 1
-            true
-        },
-        .DroppedAfterWriteError => {
-            st.line_boundary = .AfterWriteError
+        .Dropped(boundary) => {
+            st.line_boundary = boundary
             st.dropped += 1
             true
         },
@@ -494,12 +517,9 @@ priv fn drop_pending_end(mut pending: std.VecDeque<PendingLine>, ctx: std.log.Sp
 }
 
 priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
-    let drop_status: FlushStatus = match lease.boundary {
-        .Aligned => .Dropped,
-        .AfterWriteError => .DroppedAfterWriteError,
-    }
+    let drop_status: FlushStatus = FlushStatus.Dropped(lease.boundary)
     let reopened = lease.fd is .None
-    let check_tail = lease.boundary is .AfterWriteError
+    let check_tail = !(lease.boundary is .Aligned)
     let h: std.os.Fd = match lease.fd {
         .Some(raw) => std.os.from_raw(raw),
         .None => {
@@ -524,7 +544,11 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
                         std.sys.close_quiet(move h)
                         return FlushOutcome { fd: .None, written: 0, status: drop_status }
                     }
-                    return drop_after_write_error(move h)
+                    return FlushOutcome {
+                        fd: .Some(std.os.into_raw(move h)),
+                        written: 0,
+                        status: drop_status,
+                    }
                 }
             },
         }
@@ -534,18 +558,25 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
     let truncate_now = trunc_before && written > 0 && reaches_limit(written, n, lease.max_bytes)
     if check_tail && !truncate_now {
         let needs_nl = match file_size {
-            .Some(0) => false,
             .Some(sz) => tail_needs_newline(h, std.path.OsPath.from_str(lease.path), sz),
             .None => true,
         }
         if needs_nl {
-            if trunc_before && reaches_limit(written.saturating_add(1), n, lease.max_bytes) {
+            if trunc_before && written > 0
+                && reaches_limit(written.saturating_add(1), n, lease.max_bytes)
+            {
                 truncate_now = true
             } else {
                 let ok = try { std.sys.Fs.write_all(h, b"\n")?; true } catch {
                     std.sys.IoError => false,
                 }
-                if !ok { return drop_after_write_error(move h) }
+                if !ok {
+                    return FlushOutcome {
+                        fd: .Some(std.os.into_raw(move h)),
+                        written: 0,
+                        status: drop_status,
+                    }
+                }
                 if lease.max_bytes > 0 { written = written.saturating_add(1) }
             }
         }
@@ -836,11 +867,15 @@ pub shareable service File.Control {
 /// `win_open_ptr` passes `Option.None` (`NULL` `lpSecurityAttributes`, Win32's non-inheritable
 /// default). These `SystemFs` flags do not include `O_NOFOLLOW` or `O_NONBLOCK` for
 /// `std.sys.OpenHow.Append` or `std.sys.OpenHow.Truncate` (used during rotation when `keep == 0`),
-/// so both follow symlinks; after a write error, probing the trailing byte opens the path with
-/// `std.sys.OpenHow.ReadNonBlock` (`O_NONBLOCK`, no `O_NOFOLLOW`) and checks `Fs.stat_fd` identity
-/// against the open descriptor before reading. Custom `std.sys.Fs` providers determine their own
-/// behavior unless they forward to `SystemFs`, and `File` stays strictly on `std.sys.Fs` without
-/// FFI. Writes,
+/// so both follow symlinks; probing the trailing byte (on the first write to an existing
+/// non-empty regular file or after an open-time `Fs.stat_fd` error, after a write error, and at
+/// close after a write error while the descriptor is still open) opens the path with
+/// `std.sys.OpenHow.ReadNonBlock` (`O_NONBLOCK`, no `O_NOFOLLOW`) and checks `Fs.stat_fd`
+/// identity against the open descriptor before reading. When probed, write-only or unreadable
+/// files, files without `Stat.file_id()`, non-regular targets, and probe failures conservatively
+/// receive a terminating `'\n'`; empty regular files do not. Custom `std.sys.Fs` providers
+/// determine their own behavior unless they forward to `SystemFs`, and `File` stays strictly on
+/// `std.sys.Fs` without FFI. Writes,
 /// rotation, and `File.clear` are synchronized per `File` layer instance within a process only:
 /// use one shared `File` layer per path even within a single process, and coordinate with a
 /// single writer or an external lockfile across processes.

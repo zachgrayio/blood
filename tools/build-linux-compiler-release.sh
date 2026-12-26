@@ -617,6 +617,11 @@ fi
 if [ "$compile" = 1 ]; then
   exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
 fi
+# Emit a deterministic NT_GNU_BUILD_ID on executables (overriding -Wl,--build-id=none) so
+# compiler image identity survives patchelf and strip without breaking B2 == B3 determinism.
+if [ "$shared" = 0 ]; then
+  set -- "$@" -Wl,--build-id=sha1
+fi
 if [ "${BLOOD_RELEASE_USE_LLD:-0}" = 1 ]; then
   n=$#; i=0
   while [ $i -lt $n ]; do
@@ -925,6 +930,15 @@ if ! "$strip_cmd" --strip-all "$stage/blood" > "$work/logs/strip.log" 2>&1; then
     cat "$work/logs/strip.log" >&2
     die "strip failed on the built compiler"
 fi
+if ! readelf -n "$stage/blood" > "$work/logs/blood-notes.log" 2>&1; then
+    cat "$work/logs/blood-notes.log" >&2
+    die "readelf -n failed on stripped compiler"
+fi
+build_id_count=$(awk '/Build ID:/ { n++ } END { print n + 0 }' "$work/logs/blood-notes.log")
+[ "$build_id_count" -eq 1 ] || die "stripped compiler expected 1 NT_GNU_BUILD_ID, found $build_id_count"
+build_id=$(awk '/Build ID:/ { print $3; exit }' "$work/logs/blood-notes.log")
+[ -n "$build_id" ] || die "stripped compiler is missing NT_GNU_BUILD_ID"
+printf '  build-id   %s\n' "$build_id"
 blood_bytes=$(wc -c < "$stage/blood" | tr -d ' ')
 readelf -SW "$stage/blood" > "$work/tmp/blood.sects" 2>/dev/null || :
 blood_text_hex=$(awk '{ for (i = 1; i <= NF; i++) if ($i == ".text") { print $(i + 4); exit } }' "$work/tmp/blood.sects")
@@ -999,6 +1013,14 @@ share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
     if [ -n "$host_bdev" ]; then
         share_bdev=$host_bdev
+    elif [ -n "$host_blood" ]; then
+        printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging'
+        if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR BLOOD_CC="$clang" "$host_blood" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-blood-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
+            tail -n 40 "$work/logs/host-bdev-build.log" >&2
+            die "host blood-dev build failed (log: $work/logs/host-bdev-build.log)"
+        fi
+        chmod 0755 "$work/bin/host-blood-dev"
+        share_bdev=$work/bin/host-blood-dev
     else
         share_bdev=$work/cc/run-bdev
         cat > "$share_bdev" <<'RUN_BDEV' || die "cannot write blood-dev qemu wrapper"

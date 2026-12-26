@@ -480,7 +480,7 @@ test "expired suite deadline marks remaining cases DIFF and fails closed" {
     }
 }
 
-test "--all --case scans every manifest and diff suite and fails only on zero matches" {
+test "--all --case scans every manifest, diff, and contract suite and fails closed on zero matches or all-SKIP" {
     provide { TestHost } {
         let dir: str = make_temp_dir("bconform-all-case-")?
         defer { remove_tree_quiet(dir) }
@@ -506,6 +506,10 @@ test "--all --case scans every manifest and diff suite and fails only on zero ma
         let env_patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
             .set("BCONFORM_ROOT", dir)?
             .unset("PATH")
+            .unset("BCONFORM_ALPHA")
+            .unset("BCONFORM_BETA")
+            .unset("BCONFORM_BJQ")
+            .unset("BCONFORM_JQ")
         provide { std.sys.Env.Overlay(move env_patch) } {
             // Process --all --case skips alpha (lacking version), records beta's SKIP, and fails closed (exit 2) when 0 cases ran.
             let rep_proc: str = std.path.join(dir, "proc.json")
@@ -807,4 +811,219 @@ test "first_version returns None when any component overflows u64" {
     assert first_version("tool 999999999999999999999.1.2") is .None
     assert first_version("tool 0.1.2") == .Some(("0.1.2", 0, 1))
     assert first_version("no digits here") is .None
+}
+
+test "parse_args handles --suite contract, --require-all, and rejects --counterpart with contract" {
+    let o1: CliOptions = parse_args(["--suite", "contract", "bgrep", "--require-all"], "r.json")?
+    assert o1.suite == .Contract && o1.require_all && o1.target == "bgrep"
+    let o2: CliOptions = parse_args(["--suite", "contract", "--all", "--require-all"], "r.json")?
+    assert o2.suite == .Contract && o2.all && o2.require_all
+    assert parse_error(["--suite", "contract", "bgrep", "--counterpart", "/bin/x"]).contains("cannot be combined")
+}
+
+test "contract suite passes all 11 checks on a conforming mock binary and respects bdiff -Y" {
+    if std.os.windows() { return }
+    provide { TestHost } {
+        std.sys.Process.ignore_sigpipe()
+        let dir: str = make_temp_dir("bconform-contract-ok-")?
+        defer { remove_tree_quiet(dir) }
+        let good: str = make_script(dir, "good.sh", "case \"$$1\" in
+  --help) printf 'good 0.1.0\\nUsage: good [OPTIONS]\\n' || exit 1 ;;
+  --version) printf 'good 0.1.0\\n' || exit 1 ;;
+  --completions)
+    if [ \"$$2\" = \"bash\" ]; then
+      printf '_good() { COMPREPLY=(); }\\ncomplete -F _good good\\n'
+    else
+      printf 'bad shell\\n' >&2; exit 2
+    fi ;;
+  --) exit 0 ;;
+  -Z|-Y|--definitely-unknown-flag-xyz) printf 'good: unknown option: %s\\n' \"$$1\" >&2; exit 2 ;;
+  *) printf 'good: invalid UTF-8 argument\\n' >&2; exit 2 ;;
+esac")?
+        let r: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(good.clone()) })?
+        assert r.suite == .Contract && r.cases.len() == 11
+        let has_bash: bool = find_bash() is .Some(_)
+        let expected_pass: u64 = (if path_exists("/dev/full") { 10 } else { 8 }) + (if has_bash { 1 } else { 0 })
+        let expected_missing: u64 = if has_bash { 0 } else { 1 }
+        assert r.count(.Pass) == expected_pass && r.count(.Diff) == 0 && r.missing_binaries() == expected_missing
+
+        // Explicitly disabled --completions (exit 2 + stderr, empty stdout) also passes.
+        let no_comp: str = make_script(dir, "nocomp.sh", "if [ \"$$1\" = \"--completions\" ]; then printf 'completions unsupported\\n' >&2; exit 2; fi; exit 0")?
+        let rc: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(no_comp), selected: .Some("completions-bash") })?
+        assert rc.cases.len() == 1 && rc.count(.Pass) == 1
+
+        // bdiff declares -Z, so unknown-short-flag sends -Y instead of -Z.
+        let bdiff_mock: str = make_script(dir, "bdiff-mock.sh", "if [ \"$$1\" = \"-Z\" ]; then exit 0; fi; if [ \"$$1\" = \"-Y\" ]; then printf 'unknown -Y\\n' >&2; exit 2; fi; exit 0")?
+        let rb: ToolReport = run_contract_suite("bdiff", DiffOptions { tool: .Some(bdiff_mock), selected: .Some("unknown-short-flag") })?
+        assert rb.cases.len() == 1 && rb.count(.Pass) == 1
+    }
+}
+
+test "contract suite catches HELP/0 completions, invalid bash syntax, U+FFFD leaks, silent unknown flags, poisoned env, and -- rejection" {
+    if std.os.windows() { return }
+    provide { TestHost } {
+        std.sys.Process.ignore_sigpipe()
+        let dir: str = make_temp_dir("bconform-contract-bad-")?
+        defer { remove_tree_quiet(dir) }
+        // 1. Bad binary failing every invariant.
+        let bad: str = make_script(dir, "bad.sh", "case \"$$1\" in
+  --help)
+    if [ \"$$HOME\" = \"/nonexistent/bconform-poison\" ]; then printf 'bad home\\n' >&2; exit 1; fi
+    printf 'ok\\n'
+    exit 0 ;;
+  --version)
+    if [ \"$$BAT_TABS\" = \"not-a-number\" ]; then printf 'bad tabs\\n' >&2; exit 1; fi
+    printf '0.1.0\\n'
+    exit 0 ;;
+  --completions) printf 'Usage: bad [OPTIONS]\\n'; exit 0 ;;
+  --definitely-unknown-flag-xyz|-Z) exit 0 ;;
+  --) printf 'bad: unknown option: %s\\n' \"$$2\" >&2; exit 2 ;;
+  *) printf 'bad arg: \\357\\277\\275\\n' >&2; exit 2 ;;
+esac")?
+        let r: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(bad) })?
+        assert result_named(r, "help-ok@contract").status == .Pass
+        assert result_named(r, "version-ok@contract").status == .Pass
+        assert result_named(r, "help-poisoned-env@contract").status == .Diff
+        assert result_named(r, "version-poisoned-env@contract").status == .Diff
+        assert result_named(r, "unknown-long-flag@contract").status == .Diff
+        assert result_named(r, "unknown-short-flag@contract").status == .Diff
+        let utf8: CaseResult = result_named(r, "invalid-utf8-flag@contract")
+        assert utf8.status == .Diff && utf8.differences[0].contains("U+FFFD")
+        let dd: CaseResult = result_named(r, "double-dash@contract")
+        assert dd.status == .Diff && dd.differences[0].contains("after --")
+        let comp: CaseResult = result_named(r, "completions-bash@contract")
+        assert comp.status == .Diff && comp.differences[0].contains("help text")
+        if path_exists("/dev/full") {
+            assert result_named(r, "help-dev-full@contract").status == .Diff
+            assert result_named(r, "version-dev-full@contract").status == .Diff
+        }
+
+        // 2. Banner + Usage: prose on --completions bash is still rejected as help text.
+        let banner_help: str = make_script(dir, "banner-help.sh", "printf 'bgrep 0.1.9\\n\\nUsage: bgrep [OPTIONS]\\n'")?
+        let r_banner: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(banner_help), selected: .Some("completions-bash") })?
+        assert r_banner.cases.len() == 1 && r_banner.cases[0].status == .Diff && r_banner.cases[0].differences[0].contains("help text")
+
+        // 3. Invalid bash syntax on --completions bash is caught by bash -n when bash is available.
+        let bad_bash: str = make_script(dir, "bad-bash.sh", "printf 'COMPREPLY=(); if then fi (((\\n'")?
+        let r_bash: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(bad_bash), selected: .Some("completions-bash") })?
+        if find_bash() is .Some(_) {
+            assert r_bash.cases.len() == 1 && r_bash.cases[0].status == .Diff && r_bash.cases[0].differences[0].contains("bash -n")
+        } else {
+            assert r_bash.cases.len() == 1 && r_bash.cases[0].status == .Skip && r_bash.cases[0].missing_binary
+        }
+    }
+}
+
+test "--require-all fails closed on missing binaries while allowing non-missing skips, and single-tool --suite all --case spans suites" {
+    if std.os.windows() { return }
+    provide { TestHost } {
+        std.sys.Process.ignore_sigpipe()
+        let dir: str = make_temp_dir("bconform-req-all-")?
+        defer { remove_tree_quiet(dir) }
+        let manifests_dir: str = std.path.join(dir, "manifests")
+        std.sys.Fs.make_dir_all(manifests_dir)?
+        write_file(std.path.join(manifests_dir, "alpha.json"), std.bytes.of_str("{\"tool\":\"alpha\",\"counterparts\":{\"alpha\":\"alpha\"},\"cases\":[{\"use\":\"help\",\"counterpart\":\"alpha\",\"expect\":{\"exitCode\":0}},{\"use\":\"version\",\"counterpart\":\"alpha\",\"skip\":\"intentional skip\",\"expect\":{\"exitCode\":0}}]}"))?
+        write_file(std.path.join(manifests_dir, "beta.json"), std.bytes.of_str("{\"tool\":\"beta\",\"counterparts\":{\"beta\":\"beta\"},\"cases\":[{\"use\":\"help\",\"counterpart\":\"beta\",\"expect\":{\"exitCode\":0}}]}"))?
+        write_file(std.path.join(manifests_dir, "empty.json"), std.bytes.of_str("{\"tool\":\"empty\",\"counterparts\":{\"empty\":\"empty\"},\"cases\":[]}"))?
+
+        let alpha_bin: str = make_script(dir, "alpha.sh", "printf 'alpha 0.1.0\\n'")?
+        let env_patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+            .set("BCONFORM_ROOT", dir)?
+            .set("BCONFORM_ALPHA", alpha_bin.clone())?
+            .unset("BCONFORM_BETA")
+            .unset("BCONFORM_BGREP")
+            .unset("BCONFORM_RG")
+            .unset("PATH")
+        provide { std.sys.Env.Overlay(move env_patch) } {
+            // Single manifest with 1 PASS + 1 intentional skip passes even under --require-all.
+            let rep_ok: str = std.path.join(dir, "ok.json")
+            assert run_cli(["alpha", "--require-all", "--json", rep_ok.clone()]) == 0
+
+            // --all with alpha present and beta missing: exits 0 without --require-all, exits 2 with --require-all (after writing JSON).
+            let rep_mix: str = std.path.join(dir, "mix.json")
+            assert run_cli(["--all", "--json", rep_mix.clone()]) == 0
+            let rep_req: str = std.path.join(dir, "req.json")
+            assert run_cli(["--all", "--require-all", "--json", rep_req.clone()]) == 2
+            assert path_exists(rep_req)
+
+            // Empty cases: [] manifest fails closed (exit 2) and writes no report.
+            let rep_empty: str = std.path.join(dir, "empty.json")
+            assert run_cli(["empty", "--json", rep_empty.clone()]) == 2
+            assert !path_exists(rep_empty)
+
+            // Single-tool --suite all <tool> --case <contract-case> finds the contract case without failing on missing manifest/diff id.
+            let rep_multi: str = std.path.join(dir, "multi.json")
+            assert run_cli(["--suite", "all", "bgrep", "--tool", alpha_bin.clone(), "--case", "help-ok", "--json", rep_multi.clone()]) == 0
+            let multi_json: str = std.text.from_utf8_lossy(std.sys.Fs.read(rep_multi)?)
+            assert multi_json.contains("\"suite\": \"contract\"") && multi_json.contains("\"help-ok@contract\"")
+
+            // --case + non-matching --filter reports zero filter match (not case-not-found) and writes no report.
+            let rep_cf: str = std.path.join(dir, "cf.json")
+            let cf_err: str = try {
+                let _ = dispatch_cli(["alpha", "--case", "help", "--filter", "does-not-match", "--json", rep_cf.clone()])?
+                ""
+            } catch {
+                Fatal { msg } => msg,
+            }
+            assert cf_err == "no cases matched --filter: does-not-match"
+            assert !path_exists(rep_cf)
+        }
+    }
+}
+
+test "contract suite catches Clap double-dash rejection, /dev/full signal crash, arbitrary PATH tools, and unmasked --require-all diff skips" {
+    if std.os.windows() { return }
+    provide { TestHost } {
+        std.sys.Process.ignore_sigpipe()
+        let dir: str = make_temp_dir("bconform-r2-")?
+        defer { remove_tree_quiet(dir) }
+
+        // 1. std.cli default Clap unknown-flag tip on `-- --definitely-unknown-flag-xyz` is caught as DIFF.
+        let clap_bad: str = make_script(dir, "clap-bad.sh", "printf \"error: unexpected argument '--definitely-unknown-flag-xyz' found\\n\\n  tip: to pass '--definitely-unknown-flag-xyz' as a value, use '-- --definitely-unknown-flag-xyz'\\n\" >&2; exit 2")?
+        let r_clap: ToolReport = run_contract_suite("bmd", DiffOptions { tool: .Some(clap_bad), selected: .Some("double-dash") })?
+        assert r_clap.cases.len() == 1 && r_clap.cases[0].status == .Diff && r_clap.cases[0].differences[0].contains("after --")
+
+        // 2. Signal crash on /dev/full is caught as DIFF rather than passing.
+        if path_exists("/dev/full") {
+            let crash: str = make_script(dir, "crash.sh", "kill -TERM $$$$")?
+            let r_sig: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(crash), selected: .Some("help-dev-full") })?
+            assert r_sig.cases.len() == 1 && r_sig.cases[0].status == .Diff && r_sig.cases[0].differences[0].contains("signal")
+        }
+
+        // 3. --suite contract / --suite all refuse arbitrary PATH binaries without --tool, and --suite all refuses unknown names even with --tool.
+        let dummy: str = make_script(dir, "dummy", "printf 'dummy 0.1.0\\n'")?
+        let env_p: std.sys.EnvPatch = std.sys.EnvPatch.new()
+            .set("BCONFORM_ROOT", dir)?
+            .set("PATH", dir)?
+            .unset("BCONFORM_RG")
+            .unset("BCONFORM_FD")
+        for app in CONTRACT_APPS {
+            env_p = env_p.unset(override_name(app))
+        }
+        let manifests_dir: str = std.path.join(dir, "manifests")
+        std.sys.Fs.make_dir_all(manifests_dir)?
+        provide { std.sys.Env.Overlay(move env_p) } {
+            let e1: str = try { let _ = dispatch_cli(["--suite", "contract", "dummy"])?; "" } catch { Fatal { msg } => msg }
+            assert e1.contains("unknown contract tool: dummy")
+            let e2: str = try { let _ = dispatch_cli(["--suite", "all", "dummy"])?; "" } catch { Fatal { msg } => msg }
+            assert e2 == "unknown tool: dummy"
+            let e3: str = try { let _ = dispatch_cli(["--suite", "all", "bgrpe", "--tool", dummy.clone()])?; "" } catch { Fatal { msg } => msg }
+            assert e3 == "unknown tool: bgrpe"
+
+            // --suite contract --all --case help-ok matches all 24 workspace apps (all missing -> exit 2 after writing report).
+            let rep_c: str = std.path.join(dir, "contract-all.json")
+            assert run_cli(["--suite", "contract", "--all", "--case", "help-ok", "--json", rep_c.clone()]) == 2
+            let cj: str = std.text.from_utf8_lossy(std.sys.Fs.read(rep_c)?)
+            assert cj.contains("\"SKIP\": 24") && cj.contains("\"help-ok@contract\"")
+
+            // 4. Missing rg/zstd in bgrep diff suite and missing bfd with old fd 9.0.0 still report missing_binary: true (not masked by probe/corpus/version skip).
+            let r_bg: ToolReport = run_diff_suite(.Bgrep, DiffOptions { selected: .Some("regex-bstart") })?
+            assert r_bg.cases.len() == 1 && r_bg.cases[0].status == .Skip && r_bg.cases[0].missing_binary
+            let r_zstd: ToolReport = run_diff_suite(.Bgrep, DiffOptions { selected: .Some("zstd-z") })?
+            assert r_zstd.cases.len() == 1 && r_zstd.cases[0].status == .Skip && r_zstd.cases[0].missing_binary
+            let old_fd: str = make_script(dir, "old-fd", "echo \"fd 9.0.0\"")?
+            let r_fd: ToolReport = run_diff_suite(.Bfd, DiffOptions { counterpart: .Some(old_fd), selected: .Some("exact-and-min") })?
+            assert r_fd.cases.len() == 1 && r_fd.cases[0].status == .Skip && r_fd.cases[0].missing_binary
+        }
+    }
 }

@@ -2201,6 +2201,129 @@ test "lp_classify_ld_flag and prove_native_inputs admit strict -Wl,/DELAYLOAD:<n
     }
 }
 
+priv fn lpt_sample_ico(tag: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(0)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_byte(16)
+    b.push_byte(16)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_u16_le(1)
+    b.push_u16_le(32)
+    b.push_u32_le(33)
+    b.push_u32_le(22)
+    // 8-byte PNG signature + 25-byte IHDR chunk (length 13 + "IHDR" + 13 data + 4 CRC).
+    b.push_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+    b.push_byte(tag)
+    b.resize(22 + 33, 0)
+    b.into_vec()
+}
+
+test "prove_native_inputs hashes Windows win_res metadata and .ico bytes and fails closed on invalid inputs" {
+    provide { std.os.Libc } {
+        let old_lib = provide { std.sys.SystemEnv } { std.sys.Env.var("LIB") }
+        defer {
+            if old_lib is .Some(lv) { blood.drive_core.host_setenv("LIB", lv) } else { native_test_unsetenv("LIB") }
+        }
+        native_test_unsetenv("LIB")
+        let mem = blood.drive_core.mem_files()
+        let cc_win = CcIdentity { version: "clang-21", target: "x86_64-pc-windows-msvc", flags: ["-O0"] }
+        let .Some(p_none) = prove_native_inputs(NativeLinkSpec {}, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) else {
+            assert false
+            return
+        }
+        let base_meta = blood.drive_core.WinResMeta {
+            version: "1.0.0",
+            product: "App",
+            description: "Desc",
+            company: "Co",
+            copyright: "Copy",
+        }
+        // Build via native_link_from_spec so dropping LinkSpec.win_res forwarding fails this test.
+        let base_spec = native_link_from_spec(move blood.drive_core.LinkSpec { win_res: .Some(base_meta.clone()) })
+        let .Some(p_base) = prove_native_inputs(base_spec, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) else {
+            assert false
+            return
+        }
+        assert !p_base.input_digest.eq(p_none.input_digest)
+        assert !p_base.spec_digest.eq(p_none.spec_digest)
+
+        // Empty WinResMeta still differs from .None.
+        let empty_spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { win_res: .Some(blood.drive_core.WinResMeta {}) } }
+        let .Some(p_empty) = prove_native_inputs(empty_spec, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) else {
+            assert false
+            return
+        }
+        assert !p_empty.input_digest.eq(p_none.input_digest)
+
+        // Changing any metadata field changes the proof digest.
+        for variant in [
+            blood.drive_core.WinResMeta { version: "1.0.1", ..base_meta.clone() },
+            blood.drive_core.WinResMeta { product: "App2", ..base_meta.clone() },
+            blood.drive_core.WinResMeta { description: "Desc2", ..base_meta.clone() },
+            blood.drive_core.WinResMeta { company: "Co2", ..base_meta.clone() },
+            blood.drive_core.WinResMeta { copyright: "Copy2", ..base_meta.clone() },
+        ] {
+            let sp = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { win_res: .Some(variant.clone()) } }
+            let .Some(pv) = prove_native_inputs(sp, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) else {
+                assert false
+                return
+            }
+            assert !pv.input_digest.eq(p_base.input_digest)
+        }
+
+        // Icon bytes are hashed, and missing/empty/malformed/oversized icons fail closed.
+        let ico_spec = NativeLinkSpec {
+            inputs: blood.drive_core.LinkInputs {
+                win_res: .Some(blood.drive_core.WinResMeta { icon: "/pkg/app.ico", ..base_meta.clone() }),
+            },
+        }
+        assert prove_native_inputs(ico_spec, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) is .None
+
+        blood.drive_core.disk_replace(mut mem, "/pkg/app.ico", lpt_sample_ico(1))?
+        let .Some(p_ico1) = prove_native_inputs(ico_spec, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) else {
+            assert false
+            return
+        }
+        assert !p_ico1.input_digest.eq(p_base.input_digest)
+
+        blood.drive_core.disk_replace(mut mem, "/pkg/app.ico", lpt_sample_ico(2))?
+        let .Some(p_ico2) = prove_native_inputs(ico_spec, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) else {
+            assert false
+            return
+        }
+        assert !p_ico2.input_digest.eq(p_ico1.input_digest)
+
+        blood.drive_core.disk_replace(mut mem, "/pkg/app.ico", [])?
+        assert prove_native_inputs(ico_spec, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) is .None
+
+        blood.drive_core.disk_replace(mut mem, "/pkg/app.ico", std.bytes.of_str("bad-ico"))?
+        assert prove_native_inputs(ico_spec, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) is .None
+
+        // Seed with a valid 1-entry .ico so only the WIN_ICO_MAX_BYTES cap rejects it.
+        let seed_ico = lpt_sample_ico(3)
+        let huge = std.bytes.Bytes.new()
+        huge.push_bytes(seed_ico.view_of())
+        huge.resize(blood.drive_core.WIN_ICO_MAX_BYTES + 1, 0)
+        blood.drive_core.disk_replace(mut mem, "/pkg/app.ico", huge.into_vec())?
+        assert prove_native_inputs(ico_spec, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) is .None
+
+        // Invalid version or NUL metadata fails closed.
+        let bad_ver = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { win_res: .Some(blood.drive_core.WinResMeta { version: "99999.0.0" }) } }
+        assert prove_native_inputs(bad_ver, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) is .None
+        let bad_nul = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { win_res: .Some(blood.drive_core.WinResMeta { product: "a\0b" }) } }
+        assert prove_native_inputs(bad_nul, .Release, .Executable, "", "/objs", "clang.exe", cc_win, mut mem) is .None
+
+        // Non-Windows targets decline win_res.
+        let elf_mem = blood.drive_core.mem_files()
+        let cc_elf = CcIdentity { version: "clang-21", target: "x86_64-unknown-linux-gnu", flags: ["-O0"] }
+        let elf_spec = NativeLinkSpec { inputs: blood.drive_core.LinkInputs { win_res: .Some(base_meta) } }
+        assert prove_native_inputs(elf_spec, .Release, .Executable, "", "/objs", "clang", cc_elf, mut elf_mem) is .None
+    }
+}
+
 test "lp_preflight leaves android-arm64 unreceipted" {
     provide { std.os.Libc } {
         let mem = blood.drive_core.mem_files()
@@ -2224,7 +2347,7 @@ test "a link proof rejects a COFF target of another OS before probing tools" {
     assert link_proof_target_supported(compiler.target_profile(.Wasm32Unknown), .Wasm)
 }
 
-test "prove_native_inputs preserves exact blood.native.inputs.v7 digest across ld_flags" {
+test "prove_native_inputs preserves exact blood.native.inputs.v8 digest across ld_flags" {
     provide { std.os.Libc } {
         // Apple: all `-L`/`-F`/`-l`/`-framework`/`-weak_framework`/`-isysroot`/`-syslibroot`/pure/positional shapes + `-L` dedup.
         let mac_mem = blood.drive_core.mem_files()
@@ -2318,6 +2441,7 @@ test "prove_native_inputs preserves exact blood.native.inputs.v7 digest across l
                 native_field(mut exp_win, "wincrt-miss:$ud/$stem.lib")
             }
         }
+        native_field(mut exp_win, "winres:0")
         assert got_win.input_digest.eq(lpt_expect_mem_finish(mut exp_win, eff_win))
 
         // Cross-platform gating and missing-arg fail-closed through `prove_native_inputs`.

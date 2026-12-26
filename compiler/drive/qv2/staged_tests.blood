@@ -2663,63 +2663,73 @@ test "dirty scoped check over verified workspace seal reuses it read-only and la
     }
 }
 
+/// Saves and clears the cache/profile knobs shared by the staged-only advance tests.
+priv fn staged_scoped_env() -> Vec<(str, Option<str>)> needs { std.os.Libc } {
+    let saved = bp_save_env([
+        "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE",
+        "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE",
+        "BLOOD_QUERY_PROFILE",
+    ])
+    for name in [
+        "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE",
+        "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT",
+    ] { bp_unsetenv(name) }
+    blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+    blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "0")
+    saved
+}
+
+/// Writes a two-package (`a`, `b`) workspace under `dir` and seeds staged-only generation 1 via a
+/// cold scoped `check a/`.
+priv fn staged_scoped_seed(
+    dir: str,
+    seed: u64,
+    b_files: [(str, str)],
+    mut lib: QueryStd,
+) -> (str, str, str, blood.emit.BinaryIdentity, CliInvocation, CliInvocation)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { std.os.Errno, std.sys.IoError, blood.emit.EmitFault, blood.store_v2.DiskFault }
+{
+    let root = "$dir/ws"
+    std.os.mkdir_all("$root/a/src")?
+    std.os.mkdir_all("$root/b/src")?
+    for (rel, src) in [
+        ("workspace.blood", "Workspace { members: [\"a\", \"b\"] }\n"),
+        ("a/package.blood", "Package { name: \"a\", version: \"0.1.0\" }\n"),
+        ("b/package.blood", "Package { name: \"b\", version: \"0.1.0\" }\n"),
+        ("a/src/lib.blood", "namespace a\npub fn one() -> u64 { 1 }\n"),
+    ] { std.sys.Fs.write("$root/$rel", std.bytes.of_str(src))? }
+    for (name, src) in b_files { std.sys.Fs.write("$root/b/src/$name", std.bytes.of_str(src))? }
+    let db = "$dir/db"
+    let cache = k2_cache_dir(db)
+    let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(seed), "")?
+    let chk_a = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check(["a/"]) }
+    let bare = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check([]) }
+    let prof = qv2_test_profile()
+    assert staged_qv2_run("staged scoped seed", chk_a, root, mut lib, id, mut prof).code == 0
+    qv2_check_coverage(mut prof)
+    let tip = blood.store_v2.recover_tip(k2_store_dir(db))?
+    assert tip.owner().generation.value == 1
+    assert k2_head_is_staged_only(db, blood.query.CacheStamp.of(tip))
+    assert std.sys.Fs.exists("$cache/selected/HEAD")?
+    assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
+    (root, db, cache, id, chk_a, bare)
+}
+
 test "scoped check advances staged-only head on LayoutChanged and stops repeating fallback" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let saved_env = bp_save_env([
-            "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE",
-            "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE",
-            "BLOOD_QUERY_PROFILE",
-        ])
+        let saved_env = staged_scoped_env()
         defer { bp_restore_env(saved_env) }
-        bp_unsetenv("BLOOD_QUERY_V2_COLD")
-        bp_unsetenv("BLOOD_VERIFY")
-        bp_unsetenv("BLOOD_RT_NOCACHE")
-        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
-        bp_unsetenv("BLOOD_STD_SNAPSHOT")
-        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
-        blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "0")
-
-        let raw_dir = std.os.temp_dir(sse_tmp(), "qv2-staged-layout-adv")?
-        let dir = std.sys.Fs.resolve(raw_dir)?
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "qv2-staged-layout-adv")?)?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
-        let root = "$dir/ws"
-        std.os.mkdir_all("$root/a/src")?
-        std.os.mkdir_all("$root/b/src")?
-        let ws_src = "Workspace { members: [\"a\", \"b\"] }\n"
-        let pkg_a = "Package { name: \"a\", version: \"0.1.0\" }\n"
-        let pkg_b = "Package { name: \"b\", version: \"0.1.0\" }\n"
-        let a_src = "namespace a\npub fn one() -> u64 { 1 }\n"
-        let b_src = "namespace b\npub fn b1() -> u64 { 1 }\n"
         let b_bad = "namespace b\npub fn bad() -> u64 { false }\n"
-        std.sys.Fs.write("$root/workspace.blood", std.bytes.of_str(ws_src))?
-        std.sys.Fs.write("$root/a/package.blood", std.bytes.of_str(pkg_a))?
-        std.sys.Fs.write("$root/b/package.blood", std.bytes.of_str(pkg_b))?
-        std.sys.Fs.write("$root/a/src/lib.blood", std.bytes.of_str(a_src))?
-        std.sys.Fs.write("$root/b/src/lib.blood", std.bytes.of_str(b_src))?
-
-        let db = "$dir/db"
-        let cache = k2_cache_dir(db)
-        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(131), "")?
         let lib = QueryStd {}
         let stage_ord = blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()
-        let chk_a = CliInvocation {
-            db: db.clone(), branch: "main", format: .Compact, cmd: .Check(["a/"]),
-        }
-        let bare = CliInvocation {
-            db: db.clone(), branch: "main", format: .Compact, cmd: .Check([]),
-        }
+        let (root, db, cache, id, chk_a, bare) = staged_scoped_seed(
+            dir, 131, [("lib.blood", "namespace b\npub fn b1() -> u64 { 1 }\n")], mut lib,
+        )?
 
-        // 1. Cold scoped check seeds staged-only generation 1; repeat avoids fallback.
-        let p1 = qv2_test_profile()
-        let r1 = qv2_run(chk_a, root, mut lib, id, mut p1)?
-        assert r1.code == 0
-        qv2_check_coverage(mut p1)
-        let o1 = blood.store_v2.recover_tip(k2_store_dir(db))?
-        assert o1.owner().generation.value == 1
-        assert k2_head_is_staged_only(db, blood.query.CacheStamp.of(o1))
-        assert std.sys.Fs.exists("$cache/selected/HEAD")?
-        assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
-
+        // 1. Repeat scoped check after seeding staged-only generation 1 avoids fallback.
         let p2 = qv2_test_profile()
         assert qv2_run(chk_a, root, mut lib, id, mut p2)?.code == 0
         assert p2.stats[stage_ord].calls == 0
@@ -2836,6 +2846,87 @@ test "scoped check advances staged-only head on LayoutChanged and stops repeatin
         assert qv2_run(chk_a, root, mut lib, id, mut p10)?.code == 0
         assert blood.store_v2.recover_tip(k2_store_dir(db))?.owner().generation.value == 4
         assert !(std.sys.Fs.exists(staged_checkout_path(db)) ?? true)
+    }
+}
+
+test "scoped check advances staged-only head on PendingDecl, NonFnEdit, and CatalogMismatch" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_env = staged_scoped_env()
+        defer { bp_restore_env(saved_env) }
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "qv2-staged-nonfn-adv")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        let b0 = "namespace b\npub enum Mode { A }\npub fn b1() -> u64 { 1 }\n@export(\"b_e1\") pub fn be() -> u64 { 2 }\n"
+        let lib = QueryStd {}
+        let stage_ord = blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()
+        let (root, db, cache, id, chk_a, bare) = staged_scoped_seed(
+            dir, 137, [("lib.blood", b0.clone()), ("sib.blood", "namespace b\npub fn sib() -> u64 { 0 }\n")], mut lib,
+        )?
+        let b_path = "$root/b/src/lib.blood"
+
+        // 1. PendingDecl (new struct), NonFnEdit (enum variant), and untagged `checkout_edit`
+        //    bailouts that inherit CatalogMismatch (visibility flip, @export rename, and adding a
+        //    fn in a shared multi-file namespace) each advance the staged-only head once so the
+        //    repeat scoped check skips full staging.
+        let steps: Vec<(str, blood.drive_core.QueryFallback)> = [
+            ("${b0}pub struct Added { x: u64 }\n", .PendingDecl),
+            ("namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\n@export(\"b_e1\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\n", .NonFnEdit),
+            ("namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e1\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\n", .CatalogMismatch),
+            ("namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\n", .CatalogMismatch),
+            ("namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\npub fn added_fn() -> u64 { 3 }\n", .CatalogMismatch),
+        ]
+        for i in 0..steps.len() {
+            let (src, want_fb) = steps[i]
+            let want_gen = i + 2
+            std.sys.Fs.write(b_path, std.bytes.of_str(src))?
+            let p_ed = qv2_test_profile()
+            assert qv2_run(chk_a, root, mut lib, id, mut p_ed)?.code == 0
+            assert p_ed.stats[stage_ord].calls == 1
+            let .Some(q_ed) = p_ed.query else { assert false; return }
+            if q_ed.fallback != want_fb { staged_report("staged fallback step", "i=$i") }
+            assert q_ed.fallback == want_fb
+            let tip = blood.store_v2.recover_tip(k2_store_dir(db))?
+            let pin = blood.query.CacheStamp.of(tip)
+            assert tip.owner().generation.value == want_gen
+            assert k2_head_is_staged_only(db, pin)
+            assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
+            let p_rep = qv2_test_profile()
+            assert qv2_run(chk_a, root, mut lib, id, mut p_rep)?.code == 0
+            assert p_rep.stats[stage_ord].calls == 0
+            assert blood.store_v2.recover_tip(k2_store_dir(db))?.owner().generation.value == want_gen
+        }
+
+        // 2. A genuine CatalogMismatch (new compiler identity) on an unchanged checkout does not
+        //    advance the staged-only head.
+        let id2 = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(139), "")?
+        let p_dom = qv2_test_profile()
+        assert qv2_run(chk_a, root, mut lib, id2, mut p_dom)?.code == 0
+        assert p_dom.stats[stage_ord].calls == 1
+        let .Some(q_dom) = p_dom.query else { assert false; return }
+        assert q_dom.fallback is .CatalogMismatch
+        assert blood.store_v2.recover_tip(k2_store_dir(db))?.owner().generation.value == 6
+        assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
+
+        // 3. Once bare check seals `BranchGreen`, none of those fallbacks moves `k2/HEAD`.
+        let p_seal = qv2_test_profile()
+        assert qv2_run(bare, root, mut lib, id, mut p_seal)?.code == 0
+        let sealed_gen = blood.store_v2.recover_tip(k2_store_dir(db))?.owner().generation.value
+        assert sealed_gen == 6
+        assert !(std.sys.Fs.exists(staged_checkout_path(db)) ?? true)
+        let sealed_head = std.sys.Fs.read("$cache/HEAD")?
+        let post_seal: Vec<str> = [
+            "namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\npub fn added_fn() -> u64 { 3 }\npub struct After { y: u64 }\n",
+            "namespace b\npub enum Mode { A, B, C }\npriv fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\npub fn added_fn() -> u64 { 3 }\n",
+            "namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\n@export(\"b_e2\") pub fn be() -> u64 { 2 }\npub struct Added { x: u64 }\npub fn added_fn() -> u64 { 3 }\n",
+        ]
+        for src in post_seal {
+            std.sys.Fs.write(b_path, std.bytes.of_str(src))?
+            let p_post = qv2_test_profile()
+            assert qv2_run(chk_a, root, mut lib, id, mut p_post)?.code == 0
+            assert p_post.stats[stage_ord].calls == 1
+            assert blood.store_v2.recover_tip(k2_store_dir(db))?.owner().generation.value == sealed_gen
+            assert std.sys.Fs.read("$cache/HEAD")? == sealed_head
+            assert !(std.sys.Fs.exists(staged_checkout_path(db)) ?? true)
+        }
     }
 }
 

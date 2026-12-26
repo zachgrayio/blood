@@ -6,14 +6,42 @@ namespace blood.print;
 /// whatever its case, exactly as the resolver's PatRole does on the way in. A Bare whose name would
 /// not re-read as a variant test keeps its dot through print, so the file means the same read
 /// back — the lowercase `.a` stays a variant test instead of a catch-all bind.
-/// Top-level `let` destructuring patterns: `let_path_pattern` reads a bare word as a variable
-/// binder (`let Only = e`) rather than a variant test, so top-level and `Or`-arm `PatNode.Bare`
-/// keep their leading `.` (`let .Empty = e else { ... }`, `let .Empty | .Other = e else { ... }`).
-priv fn print_let_pat(d: blood.Def, p: blood.Presentation, pat: std.meta.Pat, mut o: Out) fails { blood.Unsupported } {
-    if pat.id >= d.pats.len() { fail print_gap(blood.Construct.Malformed, blood.Site.Expr { id: pat.id.to_u32() }) }
+/// Top-level `let` destructuring patterns: `let_path_pattern` reads a bare word before `=` or `:`
+/// as a variable binder (`let Only = e`) rather than a pattern, so an unqualified top-level
+/// `PatNode.Const` keeps parentheses (`let (FLAG) = e else { ... }`), while top-level and `Or`-arm
+/// `PatNode.Bare` keep their leading `.` (`let .Empty = e else { ... }`). Inside `Or` (where `|`
+/// triggers `let_path_pattern`) and after `let assert`, `print_let_pat_arm` leaves `Const` bare.
+priv fn print_let_pat(
+    d: blood.Def, p: blood.Presentation, pat: std.meta.Pat, mut o: Out,
+) fails { blood.Unsupported } {
+    if pat.id >= d.pats.len() {
+        fail print_gap(blood.Construct.Malformed, blood.Site.Expr { id: pat.id.to_u32() })
+    }
+    if d.pats[pat.id] is std.meta.PatNode.Const { ty, .. } {
+        if o.depth >= MAX_PRINT_DEPTH || !bump_step(d, mut o) {
+            fail print_gap(blood.Construct.Malformed, blood.Site.Expr { id: pat.id.to_u32() })
+        }
+        let shown = const_pat_name(d, p, ty)?
+        let wrap = !shown.contains(".")
+        if wrap { put(mut o, punct_text(blood.Punct.LParen)) }
+        put(mut o, shown)
+        if wrap { put(mut o, punct_text(blood.Punct.RParen)) }
+        return
+    }
+    print_let_pat_arm(d, p, pat, mut o)?
+}
+
+priv fn print_let_pat_arm(
+    d: blood.Def, p: blood.Presentation, pat: std.meta.Pat, mut o: Out,
+) fails { blood.Unsupported } {
+    if pat.id >= d.pats.len() {
+        fail print_gap(blood.Construct.Malformed, blood.Site.Expr { id: pat.id.to_u32() })
+    }
     match d.pats[pat.id] {
         std.meta.PatNode.Bare { name } => {
-            if !bump_step(d, mut o) { fail print_gap(blood.Construct.Malformed, blood.Site.Expr { id: pat.id.to_u32() }) }
+            if !bump_step(d, mut o) {
+                fail print_gap(blood.Construct.Malformed, blood.Site.Expr { id: pat.id.to_u32() })
+            }
             put(mut o, punct_text(blood.Punct.Dot)); put(mut o, escape_ident(name))
         }
         std.meta.PatNode.Or { alts } => {
@@ -22,7 +50,10 @@ priv fn print_let_pat(d: blood.Def, p: blood.Presentation, pat: std.meta.Pat, mu
             }
             o.depth += 1
             defer { o.depth -= 1; let _ = o.pat_active.remove(pat.id) }
-            for i in 0..alts.len() { if i > 0 { put(mut o, " ${punct_text(blood.Punct.Pipe)} ") }; print_let_pat(d, p, alts[i], mut o)? }
+            for i in 0..alts.len() {
+                if i > 0 { put(mut o, " ${punct_text(blood.Punct.Pipe)} ") }
+                print_let_pat_arm(d, p, alts[i], mut o)?
+            }
         }
         _ => print_pat(d, p, pat, blood.PatRole.Test, mut o)?
     }
@@ -57,7 +88,7 @@ priv fn print_pat(d: blood.Def, p: blood.Presentation, pat: std.meta.Pat, role: 
             print_pat_fields(d, p, ty, "", fields, role, true, print_open_rest(o, pat), mut o)?
         },
         // A bare name: `ADD`, `proto.SUB` — no braces, which belong to a struct's fields.
-        std.meta.PatNode.Const { ty, .. } => put(mut o, ref_name(d, p, ty)?),
+        std.meta.PatNode.Const { ty, .. } => put(mut o, const_pat_name(d, p, ty)?),
         std.meta.PatNode.Tuple { items } => { put(mut o, punct_text(blood.Punct.LParen)); for i in 0..items.len() { item_comma(i, mut o); print_pat(d, p, items[i], role, mut o)? }; if items.len()==1 { put(mut o, punct_text(blood.Punct.Comma)) }; put(mut o, punct_text(blood.Punct.RParen)) },
         std.meta.PatNode.Or { alts } => { for i in 0..alts.len() { if i>0 { put(mut o, " ${punct_text(blood.Punct.Pipe)} ") }; print_pat(d, p, alts[i], role, mut o)? } },
         std.meta.PatNode.Slice { prefix, rest, suffix } => {
@@ -79,6 +110,21 @@ priv fn print_pat(d: blood.Def, p: blood.Presentation, pat: std.meta.Pat, role: 
         std.meta.PatNode.I64 { value } => put(mut o, "$value${scalar_text(std.meta.Scalar.I64)}"),
         std.meta.PatNode.Str { value } => put(mut o, quoted_item(value))
     }
+}
+
+/// Spelling for a `PatNode.Const`: an unqualified word only re-resolves as a `const` in a test
+/// pattern when `is_bare_pat_name` holds and it is not `r#Self` (which `pat_self_head` rewrites or
+/// rejects after stripping `r#`), so keep the full escaped slot path otherwise.
+priv fn const_pat_name(
+    d: blood.Def, p: blood.Presentation, ty: std.meta.Def,
+) -> str fails { blood.Unsupported } {
+    let shown = ref_name(d, p, ty)?
+    if !shown.contains(".") && (!is_bare_pat_name(shown) || shown == "r#Self") {
+        if d.refs[ty.id] is blood.DefRef.External { slot } {
+            return escape_path(p.slots[slot.to_u64()])
+        }
+    }
+    shown
 }
 
 /// Whether a written or `r#`-escaped single word re-reads as a bare variant test (`parse_word_name` strips `r#`).

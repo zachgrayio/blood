@@ -4553,3 +4553,104 @@ test "x64_env_bypass_clear matches VerifyMode, exact-one knobs, and non-empty LD
         assert !x64_env_bypass_clear([(name.clone(), "")])
     }
 }
+
+test "layer1_host_key, probe, and ensure reject an unverified compiler config before caching" {
+    if !std.os.linux() || !blood.dev_x64.supported() { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let names: Vec<str> = [
+            "BLOOD_CACHE_DIR", "BLOOD_DEV_CC", "BLOOD_CC", "BLOOD_CPU", "BLOOD_LD",
+            "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL", "BLOOD_VERIFY", "CLANG_NO_DEFAULT_CONFIG",
+            "CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR",
+            "COMPILER_PATH", "HOME", "PATH",
+        ]
+        let saved = dx_save_env(names)
+        defer { dx_restore_env(names, saved) }
+        for nm in names { native_test_unsetenv(nm) }
+
+        let tmp = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let root = std.os.temp_dir(tmp, "blood-l1-unverified")?
+        defer { std.os.remove_all(root) ?? () }
+        let bin_dir = "$root/bin"
+        let tc_cache = "$root/tc-cache"
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(tc_cache)?
+        std.sys.Fs.make_dir_all(home)?
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", tc_cache)
+        blood.drive_core.host_setenv("HOME", home)
+        blood.drive_core.host_setenv("PATH", bin_dir)
+        blood.drive_core.host_setenv("BLOOD_DEV_CC", "clang")
+
+        let fake_ld = dx_write_named_tool(bin_dir, "ld", [1u8])?
+        let cfg = "$root/clang.cfg"
+        let log_path = "$root/calls.log"
+        std.sys.Fs.write(cfg, std.bytes.of_str("@sub.cfg\n"))?
+        let script = std.text.join([
+            "#!/bin/sh",
+            "for a in \"$$@\"; do",
+            "  case \"$$a\" in",
+            "    --version)",
+            "      printf 'version\\n' >> '$log_path'",
+            "      printf 'clang version 21.0.0 (unv)\\n'",
+            "      exit 0 ;;",
+            "    -v)",
+            "      printf 'v\\n' >> '$log_path'",
+            "      printf 'Configuration file: %s\\n' '$cfg' >&2",
+            "      exit 0 ;;",
+            "    -print-prog-name=*)",
+            "      printf 'prog\\n' >> '$log_path'",
+            "      printf '%s\\n' '$fake_ld'",
+            "      exit 0 ;;",
+            "  esac",
+            "done",
+            "exit 1",
+        ], "\n")
+        let cc = dx_write_named_tool(bin_dir, "clang", std.bytes.of_str("$script\n"))?
+        assert dev_provider_cc(cc, DX_TARGET)?.trust is .Unverified
+
+        let std_key = blood_core.digest("dx.l1.unv.std", std.bytes.of_str("std"))
+        let emitter = compiler.unit_emitter_id(blood.Hash.def(dx_hash(91)), "")?
+        let _ = try std.os.unlink(log_path)
+        let key_rejected = try {
+            let _ = layer1_host_key(std_key, cc, DX_TARGET, emitter)?
+            false
+        } catch {
+            blood.dev.Fallback { reason } => reason == "unverified compiler default config"
+            err => fail err
+        }
+        assert key_rejected
+        let log_text = std.bytes.to_str(std.sys.Fs.read(log_path)?.view_of())?
+        let v_pos = std.text.find(log_text, "v\n") ?? return assert false
+        let after_v = log_text[(v_pos + 2u64)..log_text.len]
+        assert !after_v.contains("prog")
+
+        let cache_root = "$root/layer1-cache"
+        assert probe_dev_layer1_x64(std_key, cache_root, cc, DX_TARGET, emitter) is .None
+        assert !std.os.exists(cache_root)?
+
+        let prog = blood.query.ClosedBundle {
+            target: DX_TARGET,
+            entry: .Exports { exports: [] },
+            units: [],
+            unit_by_id: Map.new(),
+            unit_by_hash: Map.new(),
+            consts: [],
+            const_by_id: Map.new(),
+            nominals: Map.new(),
+            nominal_order: [],
+            runtime: [],
+            rt_by_name: Map.new(),
+            sigs: blood.Sigs { lineages: [], slot: [], defs: [], sigs: [], edges: [] },
+            def_rows: Map.new(),
+        }
+        let ensure_rejected = try {
+            let _ = ensure_dev_layer1_x64(move prog, std_key, cache_root, cc, emitter, 1u64)?
+            false
+        } catch {
+            blood.dev.Fallback { reason } => reason == "unverified compiler default config"
+            err => fail err
+        }
+        assert ensure_rejected
+        assert !std.os.exists(cache_root)?
+    }
+}

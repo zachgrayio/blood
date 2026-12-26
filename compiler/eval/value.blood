@@ -147,6 +147,13 @@ pub struct Heap {
     priv has_reserved_str: bool = false,
     /// Set once any `Cell.Enum` enters `h`, so clone paths walk boxed recursive-enum cells even with no reserved strings.
     priv has_enum_cell: bool = false,
+    /// Per-bank conservative flag set once any `.Arena` or `.Writable` `Prefix` references `banks[b]`.
+    /// Empty until the first aliased prefix is created, stays conservatively `true` across rollback
+    /// for surviving banks, and slides with `banks` during GC compaction.
+    priv aliased_banks: Vec<bool> = [],
+    /// Monotonic counter bumped on every `heap_rollback` and GC compaction (saturating at `u64.MAX`,
+    /// where callers stop trusting cached `(CellId, BufBank)` identities).
+    priv layout_epoch: u64 = 0,
     /// In-place mutation undo entries; [[heap_rollback]] unwinds everything past its mark.
     priv undo: Vec<HeapUndo> = [],
     /// Program-mode mark-compact GC and per-entry billing state (inactive outside program runs).
@@ -581,6 +588,11 @@ priv fn bank_copied_n(mut h: Heap, count: u64) {
     }
 }
 priv fn bank_aliased(kind: BankKind) -> bool { kind is .Arena | .Writable }
+@inline
+priv fn heap_bank_is_aliased(h: Heap, bank: BufBank) -> bool {
+    let bk = bank.raw.to_u64()
+    bk < h.aliased_banks.len() && h.aliased_banks[bk]
+}
 priv fn bank_view_len(h: Heap, bank: BufBank, kind: BankKind) -> u64 {
     match kind { .Fixed(len) => len, .Arena | .Writable => h.banks[bank.raw.to_u64()].len() }
 }
@@ -785,6 +797,7 @@ priv fn heap_rollback(mut h: Heap, mk: HeapMark) {
     if h.sealed.len() > mk.cells { h.sealed.truncate(mk.cells) }
     if h.exposed.len() > mk.cells { h.exposed.truncate(mk.cells) }
     if h.bank_locked_hint.len() > mk.banks { h.bank_locked_hint.truncate(mk.banks) }
+    if h.aliased_banks.len() > mk.banks { h.aliased_banks.truncate(mk.banks) }
     if cells_shrunk {
         for b in 0..h.bank_locked_hint.len() {
             if h.bank_locked_hint[b] is .Tracked { top, .. } && top.raw.to_u64() >= mk.cells {
@@ -806,11 +819,19 @@ priv fn heap_rollback(mut h: Heap, mk: HeapMark) {
     h.total_copies = mk.total_copies
     h.has_reserved_str = mk.has_reserved_str
     h.has_enum_cell = mk.has_enum_cell
+    h.layout_epoch = seq_cap_add(h.layout_epoch, 1)
 }
 
 /// Sole `h.cells.push` site in `compiler/eval/`; keeps `h.gc.cell_billed` aligned while active.
 priv fn heap_entry(mut h: Heap, move e: HeapEntry, billed: u64 = 0) -> Val {
     if !h.has_enum_cell && e is .Plain(.Enum) { h.has_enum_cell = true }
+    if e is .Prefix { bank, kind } && bank_aliased(kind) {
+        let bk = bank.raw.to_u64()
+        if bk < h.banks.len() {
+            compiler.grow_to(mut h.aliased_banks, bk + 1, false)
+            h.aliased_banks[bk] = true
+        }
+    }
     let id = CellId { raw: h.cells.len().to_u32() }
     let resolves = h.bank_locked_unknown && (e is .Prefix | .View | .Diff)
     h.cells.push(e)
@@ -968,6 +989,11 @@ pub fn heap_put(mut h: Heap, c: Cell) -> Val { heap_own_raw(mut h, move c.clone(
 /// Unbilled materializer for an owned cell: moves `c` onto `h` with no copy.
 pub fn heap_put_move(mut h: Heap, move c: Cell) -> Val { heap_own_raw(mut h, move c) }
 
+@inline
+priv fn heap_buf_spend(len: u64) -> Spend {
+    Spend { host_bytes: buf_host_bytes(len, seq_cap_mul(8, len)), native_allocs: if len > 0 { 1 } else { 0 } }
+}
+
 /// Reserves `c`'s cost and inserts it onto `h`. Plain cells bill host bytes only; empty buffers
 /// and byte banks bill `EMPTY_BUF_BYTES` with `0` native allocations (matching the billing of
 /// [[heap_reserve_empty_buf]] and [[heap_reserve_empty_bytes]]), while non-empty buffers, byte
@@ -978,7 +1004,7 @@ pub fn heap_own(mut h: Heap, move c: Cell, mut clk: EvalClock, f: EvalFrame) -> 
         .Record(fields) | .Enum { fields, .. } => Spend { host_bytes: heap_cell_bytes(fields.len()), native_allocs: 0 }
         .StackClosure { captures, .. } => Spend { host_bytes: heap_cell_bytes(captures.len()), native_allocs: 0 }
         .Closure { captures, .. } => Spend { host_bytes: heap_cell_bytes(captures.len()), native_allocs: if captures.len() > 0 { 1 } else { 0 } }
-        .Buf(items) => Spend { host_bytes: buf_host_bytes(items.len(), seq_cap_mul(8, items.len())), native_allocs: if items.len() > 0 { 1 } else { 0 } }
+        .Buf(items) => heap_buf_spend(items.len())
         .Bytes(bytes) => Spend { host_bytes: buf_host_bytes(bytes.len(), bytes.len()), native_allocs: if bytes.len() > 0 { 1 } else { 0 } }
     }
     let extra_str: u64 = match c {

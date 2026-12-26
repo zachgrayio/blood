@@ -401,3 +401,102 @@ test "load_toml_file defaults optional to false" {
         assert check_stamped(loaded, "port", "8080", config.Origin.file("/present-default.toml", "port", .None))
     }
 }
+
+test "later toml arrays replace earlier indexed entries without clobbering siblings" {
+    let cases: Vec<(str, str, Vec<(str, str)>, Vec<str>)> = [
+        (
+            "f = [\"A\", \"B\"]\nf2 = [\"keep\"]\n\"f.foo\" = \"sib\"\n\"f.\" = \"dot\"\n",
+            "f = [\"C\"]\n",
+            [("f.0", "C"), ("f2.0", "keep"), ("f.foo", "sib"), ("f.", "dot")],
+            ["f.1"],
+        ),
+        (
+            "f = [\"A\", \"B\"]\n\"f.0x\" = \"keep\"\n\"f.01\" = \"lead\"\n\"f.00\" = \"zz\"\n",
+            "f = []\n",
+            [("f.0x", "keep"), ("f.01", "lead"), ("f.00", "zz")],
+            ["f.0", "f.1"],
+        ),
+        (
+            "[[servers]]\nhost = \"a\"\nport = 1\n[[servers]]\nhost = \"b\"\n",
+            "[[servers]]\nhost = \"x\"\n",
+            [("servers.0.host", "x")],
+            ["servers.0.port", "servers.1.host"],
+        ),
+        (
+            "matrix = [[1, 2], [3]]\n",
+            "matrix = [[9]]\n",
+            [("matrix.0.0", "9")],
+            ["matrix.0.1", "matrix.1.0"],
+        ),
+    ]
+    for i in 0..cases.len() {
+        let (low_src, top_src, want, absent) = cases[i]
+        let s: config.Snapshot = config.Loader.new()
+            .with_toml_str(low_src, "low")
+            .with_toml_str(top_src, "top")
+            .finish()?
+        for j in 0..want.len() {
+            let (k, v) = want[j]
+            assert (s.get_str(k) ?? "<missing>") == v
+        }
+        for j in 0..absent.len() {
+            assert s.get_str(absent[j]) is .None
+        }
+    }
+
+    let empty_arr: config.Snapshot = config.parse_toml_config("f = []\n", "empty.toml")?
+    assert empty_arr.is_empty() && empty_arr != config.Snapshot.new()
+    let fwd: config.Snapshot = config.parse_toml_config("f = []\n\"f.0\" = []\n", "a.toml")?
+    let rev: config.Snapshot = config.parse_toml_config("\"f.0\" = []\nf = []\n", "a.toml")?
+    assert fwd == rev && fwd == empty_arr
+    let m_fwd: config.Snapshot = config.Snapshot.merge(
+        config.parse_toml_config("f = []\n", "a.toml")?,
+        config.parse_toml_config("\"f.0\" = []\n", "b.toml")?,
+    )
+    let m_rev: config.Snapshot = config.Snapshot.merge(
+        config.parse_toml_config("\"f.0\" = []\n", "b.toml")?,
+        config.parse_toml_config("f = []\n", "a.toml")?,
+    )
+    assert m_fwd == m_rev && m_fwd == empty_arr
+    assert config.parse_toml_config("f = [\"X\"]\n", "a.toml")?
+        != config.parse_toml_config("\"f.0\" = \"X\"\n", "a.toml")?
+
+    // Non-TOML single-key override replaces only its exact key.
+    let single: config.Snapshot = config.Loader.new()
+        .with_toml_str("f = [\"A\", \"B\"]\n", "low")
+        .with_snapshot(config.Snapshot.from_pairs([("f.0", "Z")], "pair"))
+        .finish()?
+    assert (single.get_str("f.0") ?? "") == "Z" && (single.get_str("f.1") ?? "") == "B"
+
+    // Snapshot.merge propagates array prefixes associatively, including empty arrays.
+    let low: config.Snapshot = config.parse_toml_config("f = [\"A\", \"B\"]\nk = 1\n", "low")?
+    let mid: config.Snapshot = config.parse_toml_config("f = [\"C\"]\n", "mid")?
+    let rhs: config.Snapshot = config.Snapshot.merge(move mid, move empty_arr)
+    let rhs_plus: config.Snapshot = config.Snapshot.merge(
+        move rhs,
+        config.parse_toml_config("g = 2\n", "top")?,
+    )
+    let merged: config.Snapshot = config.Snapshot.merge(move low, move rhs_plus)
+    assert merged.len() == 2u64 && merged.get_str("f.0") is .None && merged.get_str("f.1") is .None
+    assert (merged.get_str("k") ?? "") == "1" && (merged.get_str("g") ?? "") == "2"
+
+    // Many-dot quoted key stays linear without re-hashing prefixes at every `.<index>` boundary.
+    let kb: std.text.Builder = std.text.Builder.new()
+    for _ in 0..4000u64 { kb.push_str(".0") }
+    let deep_key: str = kb.finish()
+    let doc: str = "x = []\n\""
+    doc.push(deep_key)
+    doc.push("\" = []\n")
+    let deep_snap: config.Snapshot = config.parse_toml_config(doc, "deep.toml")?
+    assert deep_snap.is_empty() && deep_snap != config.Snapshot.new()
+    let kept: config.Snapshot = config.Snapshot.merge(
+        config.Snapshot.from_pairs([(deep_key.clone(), "v")], "p"),
+        config.parse_toml_config("x = []\n", "x.toml")?,
+    )
+    assert (kept.get_str(deep_key) ?? "") == "v"
+    let cleared: config.Snapshot = config.Snapshot.merge(
+        move kept,
+        config.parse_toml_config("\"\" = []\n", "root.toml")?,
+    )
+    assert cleared.is_empty() && cleared.get_str(deep_key) is .None
+}

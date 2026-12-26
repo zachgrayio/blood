@@ -168,15 +168,27 @@ priv fn pike_mark_cap(saves: buf<SaveNode>, mut mark: buf<u8>, root: u32) {
     }
 }
 
-/// Next `w.save_limit` after compacting down to `kept` live `SaveNode`s. Reserves one worst-case
-/// byte step (`nops + 1`) below `PIKE_CAP_NONE` while `kept < soft_max`, staying monotonic and
-/// strictly above `kept` for all `kept <= PIKE_CAP_NONE`.
+/// Max epsilon-closure generations between two `pike_finish_step` calls: the step itself
+/// plus the `byte_empty_wb` interior-byte probe. Each generation commits at most `nops + 1`
+/// `SaveNode`s (one per `Save` op visited once in `w.seen`, plus the seed slot).
+priv const PIKE_MAX_STEP_GENS: u64 = 2u64
+
+/// Worst-case `SaveNode` writes one `pike_finish_step` interval can emit.
+priv fn pike_step_save_reserve(nops: u64) -> u64
+    requires nops <= PIKE_RUNTIME_MAX_OPS
+{
+    PIKE_MAX_STEP_GENS * (nops + 1u64)
+}
+
+/// Next `w.save_limit` after compacting down to `kept` live `SaveNode`s. Reserves
+/// `pike_step_save_reserve(nops)` below `PIKE_CAP_NONE` while `kept < soft_max`, staying
+/// monotonic and strictly above `kept` for all `kept <= PIKE_CAP_NONE`.
 @inline
 priv fn pike_next_save_limit(kept: u64, nops: u64) -> u64
     requires kept <= PIKE_CAP_NONE.to_u64() && nops <= PIKE_RUNTIME_MAX_OPS
 {
     let cap_max: u64 = PIKE_CAP_NONE.to_u64()
-    let soft_max: u64 = cap_max - (nops + 1u64)
+    let soft_max: u64 = cap_max - pike_step_save_reserve(nops)
     if kept <= soft_max / 4u64 {
         std.num.max(PIKE_SAVE_INIT_LIMIT, kept * 4u64)
     } else if kept < soft_max {
@@ -1268,6 +1280,7 @@ priv fn pike_exec(
             // No scalar `Sym` can match at a continuation byte, and every offset in
             // `at + 1..at + step.width` sees identical `PIKE_CLS_NONE` context, so probe `at + 1`
             // once. Threads left in `raw_nxt_pc` started at `<= at` and stay live to beat it.
+            // Second w.seen generation in this step; keep PIKE_MAX_STEP_GENS in sync.
             let k = at + 1
             w.gen = pike_bump_gen(mut w.seen, mut w.gen)
             if pike_add_thread(

@@ -644,3 +644,49 @@ struct Pool { sets: buf<Atomic<u32>> }
     let view_load = "${hdr}\n${view_loop} { let _ = sets[0].load(.Acquire) } }"
     assert call_intrinsic_arg0_kind(view_load, .AtomicLoad)? == "site"
 }
+
+test "calling a struct or enum directly suggests braces or a variant without leaking private fields" {
+    let hdr = """
+namespace other
+pub struct Sealed { priv secret: u64 }
+pub struct SealedWrap<T> { priv secret: T }
+pub struct Open { pub x: u64 }
+pub enum Hidden { priv Secret(u64), Pub(u64) }
+pub enum Opaque { priv Secret(u64), priv Only }
+pub linear enum Token { Live(u64) }
+namespace repro
+pub struct Unit {}
+pub struct Id { pub raw: u64 }
+pub struct Point { pub x: u64, pub y: u64 }
+pub struct LocalSealed { priv secret: u64 }
+pub struct Wrap<T> { pub val: T }
+pub enum Boxed<T> { One(T), Empty }
+pub enum Choice { One(u64), Two }
+pub type Percent = u64 where self <= 100
+"""
+    let cases = [
+        ("fn f() -> Point { Point(0, 0) }", "struct `repro.Point` needs `{ ... }`: write `repro.Point { ... }`"),
+        ("fn f() -> Id { Id(1) }", "struct `repro.Id` needs `{ ... }`: write `repro.Id { ... }`"),
+        ("fn f() -> Unit { Unit() }", "struct `repro.Unit` needs `{}`: write `repro.Unit {}`"),
+        ("fn f() -> Wrap<u64> { Wrap<u64>(1u64) }", "struct `repro.Wrap` needs `{ ... }`: write `repro.Wrap { ... }`"),
+        ("fn f() -> Wrap<u64> { Wrap(1u64) }", "struct `repro.Wrap` needs `{ ... }`: write `repro.Wrap { ... }`"),
+        ("fn f() -> other.SealedWrap<u64> { other.SealedWrap(1u64) }", "struct `other.SealedWrap` cannot be called and cannot be built directly here: call a constructor"),
+        ("fn f() -> Boxed<u64> { Boxed(1u64) }", "enum `repro.Boxed` cannot be called directly: write a variant such as `repro.Boxed.<Variant>`"),
+        ("fn f() -> Boxed<u64> { Boxed<u64>(1u64) }", "enum `repro.Boxed` cannot be called directly: write a variant such as `repro.Boxed.<Variant>`"),
+        ("fn f() -> LocalSealed { LocalSealed(1) }", "struct `repro.LocalSealed` needs `{ ... }`: write `repro.LocalSealed { ... }`"),
+        ("fn f() -> other.Open { other.Open(1) }", "struct `other.Open` needs `{ ... }`: write `other.Open { ... }`"),
+        ("fn f() -> other.Sealed { other.Sealed(1) }", "struct `other.Sealed` cannot be called and cannot be built directly here: call a constructor"),
+        ("fn f() -> Choice { Choice(1) }", "enum `repro.Choice` cannot be called directly: write a variant such as `repro.Choice.<Variant>`"),
+        ("fn f() -> other.Hidden { other.Hidden(1) }", "enum `other.Hidden` cannot be called directly: write a variant such as `other.Hidden.<Variant>`"),
+        ("fn f() -> other.Opaque { other.Opaque(1) }", "enum `other.Opaque` cannot be called and cannot be built directly here: call a constructor"),
+        ("fn f() -> other.Token { other.Token(1) }", "enum `other.Token` cannot be called and cannot be built directly here: call a constructor"),
+        ("fn f() -> Percent { Percent(3) }", "ok"),
+        ("fn f() -> Choice { Choice.One(1) }", "ok"),
+        ("fn f() -> Point { Point { x: 0, y: 0 } }", "ok"),
+    ]
+    for (body, want) in cases {
+        let got = fs_bare_struct_diag("${hdr}\n${body}\n", "repro.f")
+        assert got == want
+        assert !got.contains("secret") && !got.contains("Secret") && !got.contains("Only")
+    }
+}

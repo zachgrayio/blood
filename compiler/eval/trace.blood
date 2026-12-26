@@ -45,9 +45,12 @@ pub struct TraceFrame { pub func: u32, pub origin: u32, pub slots: Vec<TraceSlot
 /// render strings as `str(len=...)` summaries; with `ring.on` on, `trace_keep` passes
 /// `TraceStrings.Preview` (quoted previews of up to 64 input bytes, truncated at a UTF-8 boundary
 /// at or before byte 61 when needed), even when `keep_frames` is also set.
+/// `shrink_sites`: innermost-first `func`-loop-erased `(func, origin)` key over the full live stack
+/// (before `MAX_FAIL_FRAMES` truncation), populated only on traps accepted by
+/// `trace_trap_keeps_frames` when `keep_frames` is set.
 /// `tape`: a `bt1_` replay's witness, which serves every `std.Tape.pick` the run makes (`tape_pick`) and
 /// is left as the run read it, past a trap too, for `std.tape.check_exact`.
-pub struct TraceCapture { pub ring: TraceRing = TraceRing {}, pub frames: Vec<TraceFrame> = [], pub frames_omitted: u64 = 0, pub keep_frames: bool = false, pub tape: Option<std.Tape> = .None }
+pub struct TraceCapture { pub ring: TraceRing = TraceRing {}, pub frames: Vec<TraceFrame> = [], pub frames_omitted: u64 = 0, pub shrink_sites: Vec<(u32, u32)> = [], pub keep_frames: bool = false, pub tape: Option<std.Tape> = .None }
 
 /// Detach the running fiber's origin cursor and install `next`, with no allocation or clone.
 priv fn trace_swap_cursor(mut r: TraceRing, move next: TraceCursor) -> TraceCursor {
@@ -276,12 +279,74 @@ priv fn trace_frames_in(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: 
     (out, omitted)
 }
 
+priv fn trace_frame_origin(m: compiler.BirModule, func: u32, pc: EvalPc) -> u32 {
+    match eval_entry_fn(m, func) {
+        .Some(.Func(index)) => trace_origin(m.functions[index].function, pc)
+        .Some(.Const(index)) => trace_origin(m.consts[index].init_fn, pc)
+        .None => TRACE_NO_ORIGIN
+    }
+}
+
+/// Push one `(func, origin)` frame onto an innermost-first `func`-loop-erased shrink key.
+/// When `func` is already at `pos`, pop back to `pos + 1` (removing popped `func`s from `pos_of`)
+/// so the innermost `(func, origin)` stays and the cycle is erased in amortized `O(1)` time.
+priv fn trace_push_shrink_site(mut out: Vec<(u32, u32)>, mut pos_of: Map<u32, u64>, func: u32, origin: u32) {
+    if pos_of.lookup(func) is .Some(pos) {
+        for i in (pos + 1)..out.len() {
+            let (dropped, _) = out[i]
+            let _ = pos_of.remove(dropped)
+        }
+        out.truncate(pos + 1)
+        return
+    }
+    pos_of.insert(func, out.len())
+    out.push((func, origin))
+}
+
+/// Innermost-first `func`-loop-erased `(func, origin)` key over the full live stack (`f` at `pc`,
+/// then every suspended caller in `stack`), computed before `MAX_FAIL_FRAMES` truncation.
+priv fn trace_shrink_sites(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>) -> Vec<(u32, u32)> {
+    let sn = stack.len()
+    let out: Vec<(u32, u32)> = []
+    let pos_of: Map<u32, u64> = Map.new()
+    trace_push_shrink_site(mut out, mut pos_of, f.func, trace_frame_origin(m, f.func, pc))
+    for k in 0..sn {
+        let top = sn - 1 - k
+        let caller = stack[top].caller.func
+        trace_push_shrink_site(mut out, mut pos_of, caller, trace_frame_origin(m, caller, stack[top].pc))
+    }
+    out
+}
+
+/// Prepend an inlined `vm_leaf` trapping frame ahead of an already-captured `shrink_sites` key.
+priv fn trace_prepend_shrink_site(mut sites: Vec<(u32, u32)>, func: u32, origin: u32) {
+    if sites.len() == 0 { return }
+    let next: Vec<(u32, u32)> = Vec.with_capacity(sites.len() + 1)
+    let pos_of: Map<u32, u64> = Map.new()
+    trace_push_shrink_site(mut next, mut pos_of, func, origin)
+    for (sf, so) in sites {
+        trace_push_shrink_site(mut next, mut pos_of, sf, so)
+    }
+    sites = next
+}
+
+/// Pin the innermost captured frame and shrink-key entry to the trap's explicit `site`.
+priv fn trace_set_top_origin(mut cap: TraceCapture, func: u32, site: Option<u32>) {
+    let .Some(value) = site else { return }
+    if cap.frames.len() > 0 && cap.frames[0].func == func { cap.frames[0].origin = value }
+    if cap.shrink_sites.len() > 0 {
+        let (top, _) = cap.shrink_sites[0]
+        if top == func { cap.shrink_sites[0] = (func, value) }
+    }
+}
+
 /// Keep `ring` and bounded live frames in `cap` past an unwind, when the ring is on.
 priv fn trace_keep(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, ring: TraceRing, mut cap: TraceCapture) {
     if ring.on {
         let (frames, omitted) = trace_frames_in(m, f, pc, stack, h, .Preview)
         cap.frames = frames
         cap.frames_omitted = omitted
+        cap.shrink_sites = []
         cap.ring = ring.clone()
     }
 }
@@ -314,11 +379,15 @@ priv fn trace_trap_keeps_frames(kind: compiler.BirTrapKind) -> bool {
 /// previews when `ring.on`, or safe bounded frames (`TraceStrings.Redacted`) when `cap.keep_frames`
 /// is set and `kind` passes `trace_trap_keeps_frames`.
 priv fn trace_keep_trap(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, ring: TraceRing, mut cap: TraceCapture, kind: compiler.BirTrapKind) {
+    let keep_shrink = cap.keep_frames && trace_trap_keeps_frames(kind)
     if ring.on {
         trace_keep(m, f, pc, stack, h, ring, mut cap)
-    } else if cap.keep_frames && trace_trap_keeps_frames(kind) {
+    } else if keep_shrink {
         let (frames, omitted) = trace_frames_in(m, f, pc, stack, h, .Redacted)
         cap.frames = frames
         cap.frames_omitted = omitted
+    }
+    if keep_shrink {
+        cap.shrink_sites = trace_shrink_sites(m, f, pc, stack)
     }
 }

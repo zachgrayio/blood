@@ -515,3 +515,63 @@ test "duplicate grants refusal explains keeping one merged Grant per target pack
     let dep_msg = pkg_error_plain(.DuplicateKey { at: blood.TextSpan { lo: 0, hi: 0 }, field: "deps", key: "x" })
     assert dep_msg == "'deps' names 'x' twice"
 }
+
+test "workspace relative-path checks match segment rules with zero heap allocations" {
+    let long_clean = "src/sub_00/nested/module_component_entry_0000.blood"
+    let long_dir = "src/sub_00/nested/module_component_entry_0000"
+    let clean_ok: Vec<str> = [
+        "a", ".a", "..a", "...", "a/b", "a/.b/..c/...", "a\\b", "a\0b", long_clean.clone(),
+    ]
+    let clean_bad: Vec<str> = [
+        "", "/", "/a", "a/", "a//b", ".", "./a", "a/./b", "a/.", "..", "../", "../a", "a/..",
+        "a/../b", "src/sub_00/nested/module_component_entry//x.blood",
+        "src/sub_00/nested/module_component_entry/./x.blood",
+        "src/sub_00/nested/module_component_entry/../x.blood",
+    ]
+    let nul_yes: Vec<str> = ["\0", "a\0b", "src/sub_00/nested/module_component_entry\0.blood"]
+    let nul_no: Vec<str> = ["", "a/b", long_clean.clone()]
+    let hidden_yes: Vec<str> = ["", "/", "/a", "a/", "a//b", ".", "..", ".a", "a/.", "a/.b", "a/..b"]
+    let hidden_no: Vec<str> = ["a", "a.b/c.d", long_clean.clone()]
+    let esc_yes: Vec<str> = [
+        "/", "/a", "a\\b", "C:a", "C:/a", "..", "../", "../a", "..//a", "a/..", "a//..",
+        "a/../b", "a//..//b", "src/sub_00/nested/module_component_entry/../x",
+    ]
+    let esc_no: Vec<str> = [
+        "", ".", "./a", "a//b", "a/", ".a", "..a", "a..", "...", "a/..b/c../...",
+        long_clean.clone(),
+    ]
+    let probe_ok: Vec<str> = ["", "a", ".a", "a\0b", long_clean.clone()]
+    let probe_bad: Vec<str> = [
+        "/", "/a", "a\\b", "C:a", "C:/a", ".", "./a", "a/.", "a/./b", "..", "../a", "a/..",
+        "a/../b", "a/", "a//b",
+    ]
+    let found: Vec<PkgFound> = [PkgFound { dir: "", manifest: pkg_decode("Package { name: \"app\" }\n")? }]
+    let empty_found: Vec<PkgFound> = []
+    assert pkg_home_of(found, "./..a") == .Some(0u64)
+    assert pkg_home_of(found, long_clean) == .Some(0u64)
+    let walk = Set.new<str>()
+    assert probe_add_walk_dir(mut walk, "") && walk.len() == 0
+    assert !probe_add_walk_dir(mut walk, "../a") && walk.len() == 0
+    assert probe_add_walk_dir(mut walk, long_dir) && walk.len() == 4
+    assert walk.contains("src") && walk.contains("src/sub_00")
+    assert walk.contains("src/sub_00/nested") && walk.contains(long_dir)
+
+    let before = std.perf.heap_allocs()
+    for p in clean_ok { assert pkg_clean_rel_segments(p) }
+    for p in clean_bad { assert !pkg_clean_rel_segments(p) }
+    for p in nul_yes { assert pkg_has_nul(p) }
+    for p in nul_no { assert !pkg_has_nul(p) }
+    for p in hidden_yes { assert pkg_rel_has_hidden_or_empty_seg(p) }
+    for p in hidden_no { assert !pkg_rel_has_hidden_or_empty_seg(p) }
+    for p in esc_yes { assert pkg_member_escapes(p) }
+    for p in esc_no { assert !pkg_member_escapes(p) }
+    for p in probe_ok { assert probe_rel_ok(p) }
+    for p in probe_bad { assert !probe_rel_ok(p) }
+    assert pkg_home_of(found, "./../a") is .None
+    assert pkg_home_of(found, ".//./..") is .None
+    assert pkg_home_of(found, "./C:a") is .None
+    assert pkg_home_of(empty_found, "./..a") is .None
+    assert pkg_home_of(empty_found, long_clean) is .None
+    assert probe_add_walk_dir(mut walk, long_dir) && walk.len() == 4
+    assert std.perf.heap_allocs() == before
+}

@@ -2231,3 +2231,147 @@ test "File terminates a partial line after a short write so the next record stay
         }
     }
 }
+
+priv layer OtherZeroFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        std.sys.Stat { kind: .Other, len: 0, ..st }
+    }
+    fn size(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0u64 }
+    ..
+}
+
+test "File terminates a zero-size non-regular descriptor without rotation reopen" {
+    provide { std.sim.SimDisk, std.sys.Clock.Fixed } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/other-tail")?
+            let tail_path = "/other-tail/a.jsonl"
+            let st = std.sync.Shared.new_mutex(SizeFaultState {
+                fail_size: false, fail_close: false, opens: 0, sizes: 0, closes: 0, opened_raw: -1, closed_raw: -2,
+            })
+            defer std.sync.Shared.release_mutex(move st)
+            provide { OtherZeroFs } {
+                provide { FailSizeFs(st.share()) } {
+                    provide { std.Log.Null, File(File.Config { path: tail_path.clone(), max_bytes: 1u64, keep: 0u8 }) } {
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 1 })
+                        std.Log.info("first", [])
+                        assert File.dropped() == 1
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                        std.Log.info("after", [])
+                        assert File.dropped() == 1
+                    }
+                }
+            }
+            let end = std.sync.Shared.with_mutex(st) { mut s => s }
+            assert end.opens == 1 && end.append_opens == 1 && end.closes == 1
+            let lines = split_jsonl_lines(std.sys.Fs.read(tail_path)?)
+            assert lines.len() == 2 && !is_valid_json_line(lines[0])
+            assert expect_json_str(std.json.decode_value_bytes(lines[1], 32)?.get("msg")?, "after")
+        }
+    }
+}
+
+test "File keeps a zero-size regular file aligned after a write error" {
+    provide { std.sim.SimDisk, std.sys.Clock.Fixed } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/empty-tail")?
+            let empty_path = "/empty-tail/a.jsonl"
+            let st = std.sync.Shared.new_mutex(SizeFaultState {
+                fail_size: false, fail_close: false, opens: 0, sizes: 0, closes: 0, opened_raw: -1, closed_raw: -2,
+            })
+            defer std.sync.Shared.release_mutex(move st)
+            provide { FailSizeFs(st.share()) } {
+                provide { std.Log.Null, File(File.Config { path: empty_path.clone() }) } {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+                    std.Log.info("dropped", [])
+                    assert File.dropped() == 1
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    std.Log.info("after", [])
+                    assert File.dropped() == 1
+                }
+            }
+            let end = std.sync.Shared.with_mutex(st) { mut s => s }
+            assert end.opens == 1 && end.append_opens == 1 && end.closes == 1
+            let lines = split_jsonl_lines(std.sys.Fs.read(empty_path)?)
+            assert lines.len() == 1
+            assert expect_json_str(std.json.decode_value_bytes(lines[0], 32)?.get("msg")?, "after")
+        }
+    }
+}
+
+test "File close terminates a partial line and reopen does not glue records" {
+    for clear_before_close in [true, false] {
+        provide { std.sim.SimDisk, std.sys.Clock.Fixed } {
+            provide { std.sys.SimFs } {
+                let dir = if clear_before_close { "/close-before" } else { "/close-after" }
+                std.sys.Fs.make_dir_all(dir)?
+                let close_path = "${dir}/a.jsonl"
+                let wf = std.sync.Shared.new_mutex<WriteFaultState>(WriteFaultState { writes: 0, fail_at: 0 })
+                defer std.sync.Shared.release_mutex<WriteFaultState>(move wf)
+                provide { WriteFaultFs(wf.share()) } {
+                    provide { std.Log.Null, File(File.Config { path: close_path.clone() }) } {
+                        std.Log.info("first", [])
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: 2 })
+                        std.Log.info("partial", [])
+                        assert File.dropped() == 1
+                        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                        if !clear_before_close { reset_write_fault(wf, 1) }
+                    }
+                    let mid = std.sys.Fs.read(close_path)?
+                    assert mid.len() > 0 && (mid[mid.len() - 1] == '\n') == clear_before_close
+                    if !clear_before_close {
+                        assert read_write_count(wf) == 1
+                        reset_write_fault(wf, 0)
+                    }
+                    provide { std.Log.Null, File(File.Config { path: close_path.clone() }) } {
+                        std.Log.info("second", [])
+                    }
+                }
+                let lines = split_jsonl_lines(std.sys.Fs.read(close_path)?)
+                assert lines.len() == 3
+                assert expect_json_str(std.json.decode_value_bytes(lines[0], 32)?.get("msg")?, "first")
+                assert !is_valid_json_line(lines[1])
+                assert expect_json_str(std.json.decode_value_bytes(lines[2], 32)?.get("msg")?, "second")
+            }
+        }
+    }
+}
+
+test "File open defers tail check without mutating on zero-write close" {
+    provide { std.sim.SimDisk, std.sys.Clock.Fixed } {
+        provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/seed-tail")?
+            let seed_path = "/seed-tail/bare.jsonl"
+            let before = byte_fill(12, 'x', 'y')
+            std.sys.Fs.write(seed_path, before)?
+            provide { std.Log.Null, File(File.Config { path: seed_path.clone() }) } { assert true }
+            assert std.bytes.eq(std.sys.Fs.read(seed_path)?, before)
+            provide { std.Log.Null, File(File.Config { path: seed_path.clone(), max_bytes: 4096u64 }) } {
+                std.Log.info("hi", [])
+            }
+            let seed_lines = split_jsonl_lines(std.sys.Fs.read(seed_path)?)
+            assert seed_lines.len() == 2
+            assert expect_json_str(std.json.decode_value_bytes(seed_lines[1], 32)?.get("msg")?, "hi")
+        }
+    }
+}
+
+test "File open probes tail after stat_fd error" {
+    for max_bytes in [0u64, 4096u64] {
+        provide { std.sim.SimDisk, std.sys.Clock.Fixed } {
+            provide { std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d")?
+                std.sys.Fs.write("/d/a.jsonl", byte_fill(12, 'x', 'y'))?
+                let meta_eio_at = if max_bytes == 0 { 3u64 } else { 4u64 }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at })
+                provide { std.Log.Null, File(File.Config { path: "/d/a.jsonl", max_bytes }) } {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    std.Log.info("next", [])
+                }
+                let lines = split_jsonl_lines(std.sys.Fs.read("/d/a.jsonl")?)
+                assert lines.len() == 2
+                assert expect_json_str(std.json.decode_value_bytes(lines[1], 32)?.get("msg")?, "next")
+            }
+        }
+    }
+}

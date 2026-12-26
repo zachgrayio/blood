@@ -187,87 +187,152 @@ priv enum ToolEmbeddedId {
     IoError
 }
 
+@derive(Copy)
+priv enum ToolNotePhdr {
+    Skip
+    Reject
+    Segment { off: u64, len: u64, align: u64 }
+}
+
+/// Validate a little-endian ELF64 header in `head` and return `(e_phoff, phnum)`.
+priv fn tool_elf64_phdr_span(file_len: u64, head: [u8]) -> Option<(u64, u64)> {
+    if file_len < 64u64 || head.len() < 64u64 { return .None }
+    if head[0] != 0x7fu8 || head[1] != 'E' || head[2] != 'L' || head[3] != 'F' { return .None }
+    if head[4] != binfmt.ELF_CLASS64 || head[5] != binfmt.ELF_DATA_2LSB || head[6] != binfmt.ELF_VERSION_CURRENT { return .None }
+    let e_version = binfmt.u32_le(head, 20u64)?
+    if e_version != 1u32 { return .None }
+    let e_phoff = binfmt.u64_le(head, 32u64)?
+    let e_phentsize = binfmt.u16_le(head, 54u64)?
+    let e_phnum = binfmt.u16_le(head, 56u64)?
+    if e_phoff < 64u64 || e_phentsize != 56u16 || e_phnum == 0u16 { return .None }
+    let phnum: u64 = e_phnum.to_u64()
+    if phnum > TOOL_ELF_MAX_PHDRS { return .None }
+    let ph_bytes: u64 = phnum * 56u64
+    if e_phoff > file_len || ph_bytes > file_len - e_phoff { return .None }
+    .Some((e_phoff, phnum))
+}
+
+/// Validate program header `idx` as a `PT_NOTE` segment, updating `total_note_bytes`.
+priv fn tool_elf64_note_phdr(ph: [u8], idx: u64, file_len: u64, mut total_note_bytes: u64) -> ToolNotePhdr {
+    let off: u64 = idx * 56u64
+    let .Some(p_type) = binfmt.u32_le(ph, off) else { return .Reject }
+    if p_type != binfmt.PT_NOTE { return .Skip }
+    let .Some(p_offset) = binfmt.u64_le(ph, off + 8u64) else { return .Reject }
+    let .Some(p_filesz) = binfmt.u64_le(ph, off + 32u64) else { return .Reject }
+    let .Some(p_align) = binfmt.u64_le(ph, off + 48u64) else { return .Reject }
+    if p_offset > file_len || p_filesz > file_len - p_offset { return .Reject }
+    if p_align != 0u64 && p_align != 1u64 && p_align != 4u64 && p_align != 8u64 { return .Reject }
+    if (p_align == 4u64 || p_align == 8u64) && (p_offset & (p_align - 1u64)) != 0u64 { return .Reject }
+    if p_filesz > TOOL_ELF_MAX_NOTE_BYTES || p_filesz > TOOL_ELF_MAX_TOTAL_NOTE_BYTES - total_note_bytes { return .Reject }
+    total_note_bytes += p_filesz
+    if p_filesz == 0u64 { return .Skip }
+    let align: u64 = if p_align == 8u64 { 8u64 } else { 4u64 }
+    .Segment { off: p_offset, len: p_filesz, align }
+}
+
+/// Scan one `PT_NOTE` payload for a unique non-zero GNU `NT_GNU_BUILD_ID` of length
+/// `min_len..=TOOL_ELF_MAX_BUILD_ID`. Returns `false` on any malformed, duplicate, zero,
+/// out-of-range or budget-exceeding note.
+priv fn tool_elf64_scan_notes(note: [u8], align: u64, min_len: u64, mut total_notes: u64, mut found: Option<Vec<u8>>) -> bool {
+    let p_filesz: u64 = note.len()
+    let pos: u64 = 0u64
+    while pos < p_filesz {
+        total_notes += 1u64
+        if total_notes > TOOL_ELF_MAX_NOTES { return false }
+        if p_filesz - pos < 12u64 { return false }
+        let .Some(namesz) = binfmt.u32_le(note, pos) else { return false }
+        let .Some(descsz) = binfmt.u32_le(note, pos + 4u64) else { return false }
+        let .Some(ntype) = binfmt.u32_le(note, pos + 8u64) else { return false }
+        let name_size: u64 = namesz.to_u64()
+        let desc_size: u64 = descsz.to_u64()
+        let name_off: u64 = pos + 12u64
+        if name_size > p_filesz - name_off { return false }
+        let .Some(name_end) = compiler.align_up(name_off + name_size, align) else { return false }
+        if name_end > p_filesz || desc_size > p_filesz - name_end { return false }
+        if ntype == TOOL_ELF_NT_GNU_BUILD_ID
+            && name_size == 4u64
+            && note[name_off] == 'G'
+            && note[name_off + 1u64] == 'N'
+            && note[name_off + 2u64] == 'U'
+            && note[name_off + 3u64] == 0u8
+        {
+            if desc_size < min_len || desc_size > TOOL_ELF_MAX_BUILD_ID { return false }
+            let desc: [u8] = note[name_end..name_end + desc_size]
+            if !tool_slice_has_nonzero(desc) { return false }
+            if found is .Some(_) { return false }
+            found = .Some(tool_copy_bytes(desc))
+        }
+        let desc_end: u64 = name_end + desc_size
+        if desc_end == p_filesz { break }
+        let .Some(next_pos) = compiler.align_up(desc_end, align) else { return false }
+        if next_pos > p_filesz { return false }
+        pos = next_pos
+    }
+    true
+}
+
+priv fn tool_elf64_build_id_digest(found: Option<Vec<u8>>) -> Option<blood.Hash> {
+    let id = found?
+    let digest = blood.digest(TOOL_ELF_BUILD_ID_DOMAIN, id.view_of())
+    if digest.eq(blood.zero_hash()) { return .None }
+    .Some(digest)
+}
+
+/// Pure in-memory counterpart of [[tool_elf64_build_id]] (ungated by `BLOOD_VERIFY`) requiring a
+/// build ID of at least `min_len` bytes.
+priv fn tool_elf64_build_id_bytes(bytes: [u8], min_len: u64) -> Option<blood.Hash> {
+    let (e_phoff, phnum) = tool_elf64_phdr_span(bytes.len(), bytes)?
+    let ph: [u8] = bytes[e_phoff..e_phoff + phnum * 56u64]
+    let found: Option<Vec<u8>> = .None
+    let total_note_bytes: u64 = 0u64
+    let total_notes: u64 = 0u64
+    for i: u64 in 0u64..phnum {
+        match tool_elf64_note_phdr(ph, i, bytes.len(), mut total_note_bytes) {
+            .Skip => (),
+            .Reject => return .None,
+            .Segment { off, len, align } => {
+                if !tool_elf64_scan_notes(bytes[off..off + len], align, min_len, mut total_notes, mut found) {
+                    return .None
+                }
+            },
+        }
+    }
+    tool_elf64_build_id_digest(found)
+}
+
 /// Extract the `NT_GNU_BUILD_ID` note descriptor from a little-endian ELF64 image. The phdrs and
 /// each `PT_NOTE` segment come from `head` when inside the first 4 KiB and otherwise from one
 /// exact `pread`. Any malformed, duplicate, zero, out-of-range, misaligned, oversized or
 /// budget-exceeding note answers `Absent` so the caller falls back to full BLAKE3; a failed
 /// exact `pread` answers `IoError` so the caller fails closed.
 priv fn tool_elf64_build_id(raw_fd: i32, file_len: u64, head: [u8]) -> ToolEmbeddedId needs { std.os.Libc } {
-    if file_len < 64u64 || head.len() < 64u64 { return ToolEmbeddedId.Absent }
-    if head[0] != 0x7fu8 || head[1] != 'E' || head[2] != 'L' || head[3] != 'F' { return ToolEmbeddedId.Absent }
-    if head[4] != binfmt.ELF_CLASS64 || head[5] != binfmt.ELF_DATA_2LSB || head[6] != binfmt.ELF_VERSION_CURRENT { return ToolEmbeddedId.Absent }
-    let Option.Some { value: e_version } = binfmt.u32_le(head, 20u64) else { return ToolEmbeddedId.Absent }
-    if e_version != 1u32 { return ToolEmbeddedId.Absent }
-    let Option.Some { value: e_phoff } = binfmt.u64_le(head, 32u64) else { return ToolEmbeddedId.Absent }
-    let Option.Some { value: e_phentsize } = binfmt.u16_le(head, 54u64) else { return ToolEmbeddedId.Absent }
-    let Option.Some { value: e_phnum } = binfmt.u16_le(head, 56u64) else { return ToolEmbeddedId.Absent }
-    if e_phoff < 64u64 || e_phentsize != 56u16 || e_phnum == 0u16 { return ToolEmbeddedId.Absent }
-    let phnum: u64 = e_phnum.to_u64()
-    if phnum > TOOL_ELF_MAX_PHDRS { return ToolEmbeddedId.Absent }
+    let .Some((e_phoff, phnum)) = tool_elf64_phdr_span(file_len, head) else { return ToolEmbeddedId.Absent }
     let ph_bytes: u64 = phnum * 56u64
-    if e_phoff > file_len || ph_bytes > file_len - e_phoff { return ToolEmbeddedId.Absent }
     let ph_in_head: bool = e_phoff <= head.len() && ph_bytes <= head.len() - e_phoff
     let ph_buf = std.bytes.Bytes.with_capacity(if ph_in_head { 0u64 } else { ph_bytes })
     if !ph_in_head && !tool_read_at_exact(raw_fd, e_phoff, ph_bytes, mut ph_buf) { return ToolEmbeddedId.IoError }
     let ph: [u8] = if ph_in_head { head[e_phoff..e_phoff + ph_bytes] } else { ph_buf.view_of() }
-    let found: Option<Vec<u8>> = Option.None
+    let found: Option<Vec<u8>> = .None
     let note_buf = std.bytes.Bytes.with_capacity(0u64)
     let total_note_bytes: u64 = 0u64
     let total_notes: u64 = 0u64
     for i: u64 in 0u64..phnum {
-        let off: u64 = i * 56u64
-        let Option.Some { value: p_type } = binfmt.u32_le(ph, off) else { return ToolEmbeddedId.Absent }
-        if p_type != binfmt.PT_NOTE { continue }
-        let Option.Some { value: p_offset } = binfmt.u64_le(ph, off + 8u64) else { return ToolEmbeddedId.Absent }
-        let Option.Some { value: p_filesz } = binfmt.u64_le(ph, off + 32u64) else { return ToolEmbeddedId.Absent }
-        let Option.Some { value: p_align } = binfmt.u64_le(ph, off + 48u64) else { return ToolEmbeddedId.Absent }
-        if p_offset > file_len || p_filesz > file_len - p_offset { return ToolEmbeddedId.Absent }
-        if p_align != 0u64 && p_align != 1u64 && p_align != 4u64 && p_align != 8u64 { return ToolEmbeddedId.Absent }
-        if (p_align == 4u64 || p_align == 8u64) && (p_offset & (p_align - 1u64)) != 0u64 { return ToolEmbeddedId.Absent }
-        if p_filesz > TOOL_ELF_MAX_NOTE_BYTES || p_filesz > TOOL_ELF_MAX_TOTAL_NOTE_BYTES - total_note_bytes { return ToolEmbeddedId.Absent }
-        total_note_bytes += p_filesz
-        if p_filesz == 0u64 { continue }
-        let align: u64 = if p_align == 8u64 { 8u64 } else { 4u64 }
-        let note_in_head: bool = p_offset <= head.len() && p_filesz <= head.len() - p_offset
-        if !note_in_head && !tool_read_at_exact(raw_fd, p_offset, p_filesz, mut note_buf) { return ToolEmbeddedId.IoError }
-        let note: [u8] = if note_in_head { head[p_offset..p_offset + p_filesz] } else { note_buf.view_of() }
-        let pos: u64 = 0u64
-        while pos < p_filesz {
-            total_notes += 1u64
-            if total_notes > TOOL_ELF_MAX_NOTES { return ToolEmbeddedId.Absent }
-            if p_filesz - pos < 12u64 { return ToolEmbeddedId.Absent }
-            let Option.Some { value: namesz } = binfmt.u32_le(note, pos) else { return ToolEmbeddedId.Absent }
-            let Option.Some { value: descsz } = binfmt.u32_le(note, pos + 4u64) else { return ToolEmbeddedId.Absent }
-            let Option.Some { value: ntype } = binfmt.u32_le(note, pos + 8u64) else { return ToolEmbeddedId.Absent }
-            let name_size: u64 = namesz.to_u64()
-            let desc_size: u64 = descsz.to_u64()
-            let name_off: u64 = pos + 12u64
-            if name_size > p_filesz - name_off { return ToolEmbeddedId.Absent }
-            let .Some(name_end) = compiler.align_up(name_off + name_size, align) else { return ToolEmbeddedId.Absent }
-            if name_end > p_filesz || desc_size > p_filesz - name_end { return ToolEmbeddedId.Absent }
-            if ntype == TOOL_ELF_NT_GNU_BUILD_ID
-                && name_size == 4u64
-                && note[name_off] == 'G'
-                && note[name_off + 1u64] == 'N'
-                && note[name_off + 2u64] == 'U'
-                && note[name_off + 3u64] == 0u8
-            {
-                if desc_size < TOOL_ELF_MIN_BUILD_ID || desc_size > TOOL_ELF_MAX_BUILD_ID { return ToolEmbeddedId.Absent }
-                let desc: [u8] = note[name_end..name_end + desc_size]
-                if !tool_slice_has_nonzero(desc) { return ToolEmbeddedId.Absent }
-                if found is .Some(_) { return ToolEmbeddedId.Absent }
-                found = Option.Some { value: tool_copy_bytes(desc) }
-            }
-            let desc_end: u64 = name_end + desc_size
-            if desc_end == p_filesz { break }
-            let .Some(next_pos) = compiler.align_up(desc_end, align) else { return ToolEmbeddedId.Absent }
-            if next_pos > p_filesz { return ToolEmbeddedId.Absent }
-            pos = next_pos
+        match tool_elf64_note_phdr(ph, i, file_len, mut total_note_bytes) {
+            .Skip => (),
+            .Reject => return ToolEmbeddedId.Absent,
+            .Segment { off: p_offset, len: p_filesz, align } => {
+                let note_in_head: bool = p_offset <= head.len() && p_filesz <= head.len() - p_offset
+                if !note_in_head && !tool_read_at_exact(raw_fd, p_offset, p_filesz, mut note_buf) { return ToolEmbeddedId.IoError }
+                let note: [u8] = if note_in_head { head[p_offset..p_offset + p_filesz] } else { note_buf.view_of() }
+                if !tool_elf64_scan_notes(note, align, TOOL_ELF_MIN_BUILD_ID, mut total_notes, mut found) {
+                    return ToolEmbeddedId.Absent
+                }
+            },
         }
     }
-    match found {
-        Option.Some { value: id } => ToolEmbeddedId.Found { digest: blood.digest(TOOL_ELF_BUILD_ID_DOMAIN, id.view_of()) },
-        Option.None => ToolEmbeddedId.Absent,
+    match tool_elf64_build_id_digest(found) {
+        .Some(digest) => ToolEmbeddedId.Found { digest },
+        .None => ToolEmbeddedId.Absent,
     }
 }
 
@@ -333,7 +398,8 @@ priv fn tool_embedded_binary_id(raw_fd: i32, file_len: u64) -> ToolEmbeddedId ne
 /// absent, unsupported or malformed. The embedded ID trusts the toolchain binary is not patched
 /// in place after link while preserving its ID; verifying such edits requires `BLOOD_VERIFY=1` /
 /// `full`. Under `Verify` (`1` / `full`), both embedded IDs and `ToolMemo` read/write are
-/// skipped, computing full-file unkeyed BLAKE3. Short `read_at` returns advance until complete;
+/// skipped, computing full-file unkeyed BLAKE3; `ToolMemo` read/write is also skipped when
+/// `store_dir` is empty. Short `read_at` returns advance until complete;
 /// premature EOF (an incomplete read), over-read, or concurrent mutation is a failed probe,
 /// never permission to fall back to an unverified version string. Every digest is re-checked
 /// against `fstat` `ToolGeneration` on the same open descriptor before it is returned or
@@ -344,8 +410,6 @@ priv fn tool_content(store_dir: str, path: str, lane: str) -> Option<blood.Hash>
     let st: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { .. } => return Option.None }
     let generation = tool_generation(st)
     if !(std.sys.stat_meta(st).kind is std.sys.FileKind.File) || generation.len == 0 { return Option.None }
-    let cache = "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$lane.blake3"
-    let reusable = tool_generation_reusable(generation)
     let allow_fast = tool_fast_identity_allowed()
     let raw_fd: i32 = fd.raw
     if allow_fast {
@@ -362,7 +426,13 @@ priv fn tool_content(store_dir: str, path: str, lane: str) -> Option<blood.Hash>
             }
         }
     }
-    if allow_fast && reusable && tool_cached<ToolMemo>(cache) is .Some(memo) && memo.generation == generation {
+    let allow_memo = allow_fast && store_dir != "" && tool_generation_reusable(generation)
+    let cache = if allow_memo {
+        "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$lane.blake3"
+    } else {
+        ""
+    }
+    if allow_memo && tool_cached<ToolMemo>(cache) is .Some(memo) && memo.generation == generation {
         return Option.Some { value: memo.content }
     }
     let content_opt: Option<blood.Hash> = if std.os.target() != std.os.Os.Wasm && generation.len >= TOOL_B3_PAR_MIN_BYTES {
@@ -374,7 +444,11 @@ priv fn tool_content(store_dir: str, path: str, lane: str) -> Option<blood.Hash>
     let Option.Some { value: content } = content_opt else { return Option.None }
     let after: std.sys.CStat = try { fd.fstat()? } catch { std.os.Errno { .. } => return Option.None }
     if !(generation == tool_generation(after)) { return Option.None }
-    if allow_fast && reusable { let _ = blood.drive_core.toolchain_cache_write<ToolMemo>(cache, ToolMemo { generation, content }) }
+    if allow_memo {
+        let _ = blood.drive_core.toolchain_cache_write<ToolMemo>(
+            cache, ToolMemo { generation, content },
+        )
+    }
     Option.Some { value: content }
 }
 
@@ -513,44 +587,32 @@ priv fn clang_config_slot_upsert(mut configs: Vec<ClangConfigSlot>, move slot: C
 }
 
 /// Return the cached Clang default-config state for `(cc_prog, content, target_flag)` without
-/// spawning when a live guard matches; on a miss, probe once and store the verified slot.
+/// spawning when a live guard matches; on a miss, probe once and store the verified slot. Always
+/// re-checks `tool_content` after probing (even when caching is bypassed under `BLOOD_VERIFY=1`
+/// or an empty `store_dir`), and fails closed to `.Unverified` on bare names or compiler drift.
 priv fn probe_cc_clang_config_cached(store_dir: str, cc_prog: str, content: blood.Hash, target_flag: str) -> blood.drive_core.ClangConfigState needs { std.os.Libc } {
     if blood.drive_core.clang_default_config_disabled() { return .Absent }
+    if !blood.drive_core.path_has_sep_or_drive(cc_prog) { return .Unverified }
     let allow_fast = store_dir != "" && tool_fast_identity_allowed()
-    let cache = if allow_fast { "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$CC_IDENTITY_CACHE" } else { "" }
-    let existing: Option<ClangProbeCache> = if allow_fast { tool_cached<ClangProbeCache>(cache) } else { .None }
-    if existing is .Some { value: hit } {
-        match clang_config_slot_lookup(hit.configs, cc_prog, content, target_flag) {
-            Option.Some { value: state } => return state
-            Option.None => ()
-        }
+    let mode: CcConfigCache = if allow_fast { .Use } else { .Bypass }
+    let cache = if allow_fast {
+        "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$CC_IDENTITY_CACHE"
+    } else {
+        ""
     }
-    let probed = blood.drive_core.clang_config_probe(cc_prog, target_flag)
-    if allow_fast && !(probed.state is .Unverified)
-        && blood.drive_core.path_has_sep_or_drive(cc_prog)
-    {
-        if !(tool_content(store_dir, cc_prog, "clang") is .Some(found) && found.eq(content)) {
-            return .Unverified
-        }
-        match move probed.guard {
-            Option.Some { value: guard } => {
-                let slot = ClangConfigSlot {
-                    path: cc_prog.clone(),
-                    content,
-                    target_flag: target_flag.clone(),
-                    guard,
-                }
-                let updated = match move existing {
-                    Option.Some { value: hit } => hit
-                    Option.None => ClangProbeCache { probe: .None }
-                }
-                clang_config_slot_upsert(mut updated.configs, move slot)
-                let _ = blood.drive_core.toolchain_cache_write<ClangProbeCache>(cache, updated)
-            }
-            Option.None => ()
-        }
+    let updated = if allow_fast {
+        tool_cached<ClangProbeCache>(cache) ?? ClangProbeCache { probe: .None }
+    } else {
+        ClangProbeCache { probe: .None }
     }
-    probed.state
+    let dirty = false
+    let state = cc_resolve_clang_config(
+        store_dir, cc_prog, content, target_flag, mode, mut updated.configs, mut dirty,
+    ) ?? return .Unverified
+    if allow_fast && dirty {
+        let _ = blood.drive_core.toolchain_cache_write<ClangProbeCache>(cache, updated)
+    }
+    state
 }
 
 /// Look up or probe the Clang default-config state for `(path, content, target_flag)`, updating

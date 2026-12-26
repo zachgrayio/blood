@@ -58,7 +58,7 @@ pub struct ElfLldRequest {
 /// - `.Absent`: POSIX only; hermetic `.WithProgram` returns `.None` (depends on
 ///   `CLANG_DEFAULT_LINKER`). Live `.WithHostProbe` applies the same unpinned gates as `.Lld` /
 ///   `.Versioned` (requiring empty `search_dirs`), runs one bounded, scrubbed
-///   `clang -### [--target=<triple>] -o /dev/null /dev/null` dry run via
+///   `clang -### -v [--target=<triple>] -o /dev/null /dev/null` dry run via
 ///   [[probe_default_elf_linker]] (rejecting active `Configuration file:` lines on stdout or
 ///   stderr and split or duplicate quoted job lines), requires exact agreement with any
 ///   `COMPILER_PATH` hit for the recovered plain lookup name (`ld` or `ld.*`, excluding
@@ -655,7 +655,8 @@ priv fn elf_cached_direct_lld_valid(
 /// [[probe_default_elf_linker]]. Unlike [[parse_clang_link_dry_run]], which must bucket every
 /// token for direct-linker replay without dropping flags, this caller needs only `tokens[0]`, so
 /// wrapper-injected linker flags between `-o <out>` and `probe_input` such as NixOS
-/// `-dynamic-linker=...`, `-rpath`, or `-z` are accepted. Returns `.None` for unclosed quotes,
+/// `-dynamic-linker=...`, `-rpath`, or `-z` are accepted. Returns `.None` for unclosed quotes
+/// or partially quoted tokens,
 /// fewer than five tokens, `-cc1` / `-cc1as` jobs, `--` before `-o`, a missing `-o`, an `-o` at
 /// index 1 or whose value is not `probe_input`, a missing positional `probe_input` (including
 /// when it appears only as the operand of `-rpath` or `-dynamic-linker`), and a dangling value
@@ -705,45 +706,19 @@ priv fn parse_default_elf_linker_line(line: str, probe_input: str) -> Option<str
     .Some(tokens[0].clone())
 }
 
-/// Query `cc_prog -### [target_flag] -o /dev/null /dev/null` under [[cc_scrubbed_env]] with
-/// bounded raw capture ([[run_probe_bytes]]) to discover the concrete default ELF linker Clang
-/// invokes (honoring `CLANG_DEFAULT_LINKER` and `COMPILER_PATH`). Rejects truncation, non-zero
-/// exit, invalid UTF-8, active `Configuration file:` lines on stdout or stderr, unparseable
-/// dry-run output, outputs without exactly one ` "`-prefixed quoted job line, unclosed quoted
-/// lines (`tokenize_clang_dry_run_line` / `parse_default_elf_linker_line`), embedded CR/LF/NUL,
-/// and paths without a directory separator for `style`.
+/// Query `cc_prog -### -v [target_flag] -o /dev/null /dev/null` via
+/// [[run_clang_linker_dry_run]] (`.RejectActive`) and [[single_clang_dry_run_job_line]] to
+/// discover the concrete default ELF linker Clang invokes (honoring `CLANG_DEFAULT_LINKER` and
+/// `COMPILER_PATH`). Rejects truncation, non-zero exit, invalid UTF-8, active
+/// `Configuration file:` lines, outputs without one ` "`-prefixed job line, unclosed or partially
+/// quoted tokens, embedded CR/LF/NUL, and paths without a directory separator for `style`.
 priv fn probe_default_elf_linker(
     cc_prog: str, target_flag: str, style: PathStyle,
 ) -> Option<str> needs { std.os.Libc } {
-    let cmd = std.sys.command(cc_prog)
-    cmd.env = .Some(cc_scrubbed_env())
-    cmd.timeout_ns = CLANG_PROBE_TIMEOUT_NS
-    std.sys.arg(mut cmd, "-###")
-    if target_flag != "" { std.sys.arg(mut cmd, target_flag) }
-    std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, DIRECT_LD_PROBE_INPUT)
-    std.sys.arg(mut cmd, DIRECT_LD_PROBE_INPUT)
-    let .Some(out) = run_probe_bytes(cmd) else { return .None }
-    let .Some(out_text) = (try std.bytes.to_str(out.stdout.view_of())).ok() else { return .None }
-    let .Some(err_text) = (try std.bytes.to_str(out.stderr.view_of())).ok() else { return .None }
-    if link_output_has_config_file(out_text) || link_output_has_config_file(err_text) {
-        return .None
-    }
-    // Require exactly one ` "`-prefixed quoted job line (Clang escapes literal `"` as `\"`
-    // inside quoted args) so embedded LFs in `LIBRARY_PATH`, `PATH`, or unquoted headers such
-    // as `InstalledDir:` cannot inject a spoofed linker line. `parse_default_elf_linker_line`
-    // rejects an unclosed double quote on the selected job line, and the loop below rejects any
-    // unclosed `"`-prefixed line.
-    let job_line: Option<str> = .None
-    for raw_line in "$out_text\n$err_text".split("\n") {
-        if raw_line.starts_with(" \"") {
-            if job_line is .Some { return .None }
-            job_line = .Some(raw_line.clone())
-        } else if raw_line.starts_with("\"") && tokenize_clang_dry_run_line(raw_line) is .None {
-            return .None
-        }
-    }
-    let .Some(line) = job_line else { return .None }
+    let .Ok { output } = run_clang_linker_dry_run(
+        cc_prog, target_flag, [], DIRECT_LD_PROBE_INPUT, .RejectActive,
+    ) else { return .None }
+    let .Some(line) = single_clang_dry_run_job_line(output) else { return .None }
     let .Some(found) = parse_default_elf_linker_line(line, DIRECT_LD_PROBE_INPUT) else {
         return .None
     }

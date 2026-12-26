@@ -176,6 +176,7 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     fn make_dir_all(path: str) fails { std.sys.IoError };
     /// Removes the file, link or whole directory tree at `path`, like `rm -r`, unlinking a
     /// symlink and never following it. A `path` that is already gone is done, not a failure.
+    /// When removing an entry inside a directory fails, `IoError.path` names that entry.
     fn remove_tree(path: str) fails { std.sys.IoError };
     /// Opens `path` as `how` asks (permission bits `0644` when it creates the file). The
     /// descriptor is close-on-exec, and `close` is the only way to give it back.
@@ -686,10 +687,16 @@ pub layer std.sys.SystemFs: std.sys.Fs {
     fn remove_tree(path: str) fails { std.sys.IoError } {
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
+        let failed_rel: Vec<Vec<u8>> = []
         try {
-            provide { std.os.Libc } { std.os.remove_all(path)? }
+            provide { std.os.Libc } { remove_all_tracking(path, mut failed_rel)? }
         } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, path),
+            std.os.Errno { code } => {
+                let shown = remove_tree_error_path_in(
+                    std.path.host_flavor(), path, failed_rel.view_of(),
+                )
+                fail std.sys.io_of(code, shown)
+            }
         }
     }
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
@@ -755,7 +762,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
                 std.rt.win_read_at_into(raw, at, len, mut into)?
             } else {
                 provide { std.os.Libc } {
-                    if len <= READ_STREAM_CHUNK {
+                    if len <= READ_STREAM_CHUNK || into.cap() - start >= len {
                         into.read_at(raw, at, len)?
                     } else {
                         let pre: u64 = regular_file_prealloc(fd);

@@ -39,13 +39,41 @@ pub struct FindDef {
     eol: str = "\n"
 }
 
-/// A complete pinned catalog and its display-name index.
+/// A pinned catalog (or partial subset via `Scope.with_catalog`) and its display-name index.
 pub struct Scope {
     defs: Vec<FindDef>
     by_id: Map<blood_core.DefId, u64> = Map.new()
     by_stem: Set<blood.Hash> = Set.new()
     static_owners: Set<blood_core.DefId> = Set.new()
+    priv display_by_id: Map<blood_core.DefId, str> = Map.new()
     names: NameSpace
+}
+
+/// Append `display` and any `Trait`/`Service`/`Impl` `member_op` entries for one definition
+/// to `entries`, and insert `id` into `static_owners` when `kind` is a static owner.
+pub fn push_def_names(
+    mut entries: Vec<NameEntry>,
+    mut static_owners: Set<blood_core.DefId>,
+    display: str,
+    id: blood_core.DefId,
+    stem: blood.Hash,
+    kind: blood.DefKind,
+) {
+    entries.push(NameEntry { display: display.clone(), id, stem })
+    if blood.check.is_static_owner_kind(kind) { let _ = static_owners.insert(id) }
+    match kind {
+        blood.DefKind.Trait { ops, .. } | blood.DefKind.Service { ops, .. } => {
+            for op in ops {
+                entries.push(NameEntry { display: "$display.${op.name}", id, stem, member_op: true })
+            }
+        }
+        blood.DefKind.Impl { ops, .. } => {
+            for op in ops {
+                entries.push(NameEntry { display: "$display.${op.name}", id, stem, member_op: true })
+            }
+        }
+        _ => ()
+    }
 }
 
 pub fn Scope.of(move defs: Vec<FindDef>) -> Scope {
@@ -55,25 +83,31 @@ pub fn Scope.of(move defs: Vec<FindDef>) -> Scope {
     let static_owners = Set.new<blood_core.DefId>()
     for i in 0..defs.len() {
         let d = defs[i]
-        entries.push(NameEntry { display: d.display.clone(), id: d.id, stem: d.stem })
-        if blood.check.is_static_owner_kind(d.def.kind) { let _ = static_owners.insert(d.id) }
-        match d.def.kind {
-            blood.DefKind.Trait { ops, .. } | blood.DefKind.Service { ops, .. } => {
-                for op in ops {
-                    entries.push(NameEntry { display: "${d.display}.${op.name}", id: d.id, stem: d.stem, member_op: true })
-                }
-            }
-            blood.DefKind.Impl { ops, .. } => {
-                for op in ops {
-                    entries.push(NameEntry { display: "${d.display}.${op.name}", id: d.id, stem: d.stem, member_op: true })
-                }
-            }
-            _ => ()
-        }
+        push_def_names(mut entries, mut static_owners, d.display, d.id, d.stem, d.def.kind)
         by_id.insert(d.id, i)
         let _ = by_stem.insert(d.stem)
     }
     Scope { defs, by_id, by_stem, static_owners, names: NameSpace.of(entries) }
+}
+
+/// Build a partial `Scope` whose `defs` are a subset of a pinned catalog, keeping the caller's
+/// `names`, `static_owners`, and catalog-wide `display_by_id` for out-of-subset `DefId` lookups
+/// without rebuilding `names`.
+pub fn Scope.with_catalog(
+    move defs: Vec<FindDef>,
+    move names: NameSpace,
+    move static_owners: Set<blood_core.DefId>,
+    move display_by_id: Map<blood_core.DefId, str>,
+) -> Scope {
+    let by_id = Map.with_capacity<blood_core.DefId, u64>(defs.len())
+    let by_stem = Set.new<blood.Hash>()
+    for i in 0..defs.len() {
+        let d = defs[i]
+        if blood.check.is_static_owner_kind(d.def.kind) { let _ = static_owners.insert(d.id) }
+        by_id.insert(d.id, i)
+        let _ = by_stem.insert(d.stem)
+    }
+    Scope { defs, by_id, by_stem, static_owners, display_by_id, names }
 }
 
 /// Compile one pattern against `scope`'s name table.
@@ -627,13 +661,16 @@ fn hits_mode(p: Pattern, s: Subject, mode: ScanMode) -> Vec<Hit> {
     out
 }
 
-/// Display name for `id` in `scope`, looked up via `scope.by_id` without cloning a catalog-wide
-/// name map. Falls back to a reverse scan of `scope.defs` (last-wins) when the index entry is
-/// absent, out of bounds, or points to a different `DefId` (such as unindexed/manual `Scope`
-/// literals or stale `by_id` maps).
+/// Display name for `id` in `scope`, looked up via `scope.by_id` and then `scope.display_by_id`
+/// (for partial `Scope.with_catalog` scopes) without cloning a catalog-wide name map. Falls back
+/// to a reverse scan of `scope.defs` (last-wins) when the index entry is absent, out of bounds,
+/// or points to a different `DefId` (such as manual `Scope` literals or stale `by_id` maps).
 priv fn scope_def_name(scope: Scope, id: blood_core.DefId) -> str {
     if scope.by_id.lookup(id) is .Some(row) && row < scope.defs.len() && scope.defs[row].id == id {
         return scope.defs[row].display.clone()
+    }
+    if scope.display_by_id.get_cloned(id) is .Some(name) {
+        return name
     }
     let n = scope.defs.len()
     for k in 0u64..n {

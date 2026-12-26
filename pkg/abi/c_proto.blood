@@ -591,10 +591,38 @@ priv fn variadic_scalar_ok(k: std.meta.Scalar, conv: std.meta.Convention) -> boo
     k is .I32 | .U32 | .I64 | .U64 | .F64
 }
 
+/// Base type of a non-generic `DefShape.Refined` definition, mirroring `foreign.blood`.
+priv fn refined_info_base(info: std.meta.DefInfo) -> Option<std.meta.Ty> {
+    if info.type_args.len() != 0 || info.generic_path != "" { return .None }
+    match info.shape { .Refined { refined } => .Some(refined.base), _ => .None }
+}
+
+priv fn refined_ty_base(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    let .Named { def, args } = std.meta.ty_node(s, ty) else { return .None }
+    if args.len() != 0 { return .None }
+    refined_info_base(std.meta.def_info(s, def))
+}
+
+/// Peel `p.refined` (if populated) and any stacked non-generic `DefShape.Refined` bases,
+/// bounded by `FOREIGN_DEPTH` from `depth`.
+priv fn peel_param_refined(
+    s: std.meta.Schema, p: std.meta.ParamSig, depth: u32,
+) -> std.meta.Ty fails { std.meta.Refused } {
+    let (cur, d) = match p.refined {
+        .Some(rf) => (rf.base, next_depth(depth, p.name)?)
+        .None => (p.ty, depth)
+    }
+    loop {
+        let .Some(base) = refined_ty_base(s, cur) else { return cur }
+        d = next_depth(d, p.name)?
+        cur = base
+    }
+}
+
 /// Whether an already-validated non-`@ptr` extern parameter is C-promoted for a variadic `...`
 /// tail, mirroring `foreign_promoted` and `c_param_variadic_ok`.
 priv fn variadic_param_ok(s: std.meta.Schema, p: std.meta.ParamSig) -> bool fails { std.meta.Refused } {
-    let ty = match p.refined { .Some(rf) => rf.base, .None => p.ty }
+    let ty = peel_param_refined(s, p, 0)?
     match std.meta.ty_node(s, ty) {
         .Bool => p.convention is .Inout
         .Scalar { kind } => variadic_scalar_ok(kind, p.convention)
@@ -630,20 +658,20 @@ priv fn spell_param_at(
     mut pre: Prelude, depth: u32, mut active: AbiWalk,
 ) -> (str, bool) fails { std.meta.Refused } {
     let emit_name = match names { .One(n) => n, .Slice { ptr, .. } => ptr }
-    let ty = match p.refined {
-        .Some(rf) => {
-            if !(kind is ProtoKind.Extern) {
-                fail refuse(p.name, "refined parameter `${p.name}` cannot cross from C on `@export` or callbacks")
-            }
-            if !(p.convention is std.meta.Convention.Read) {
-                fail refuse(p.name, "refined parameter `${p.name}` crosses only by view (not `mut` or `move`)")
-            }
-            if std.meta.ty_node(s, rf.base) is .Fn | .Closure {
-                fail refuse(p.name, "refined parameter `${p.name}` cannot be a C callback")
-            }
-            rf.base
+    let ty = if p.refined is .Some || refined_ty_base(s, p.ty) is .Some {
+        if !(kind is ProtoKind.Extern) {
+            fail refuse(p.name, "refined parameter `${p.name}` cannot cross from C on `@export` or callbacks")
         }
-        .None => p.ty
+        if !(p.convention is std.meta.Convention.Read) {
+            fail refuse(p.name, "refined parameter `${p.name}` crosses only by view (not `mut` or `move`)")
+        }
+        let base = peel_param_refined(s, p, depth)?
+        if std.meta.ty_node(s, base) is .Fn | .Closure {
+            fail refuse(p.name, "refined parameter `${p.name}` cannot be a C callback")
+        }
+        base
+    } else {
+        p.ty
     }
     let text = match std.meta.ty_node(s, ty) {
         std.meta.TyNode.Bool => spell_value_param("bool", p.name, emit_name, p.convention)?
@@ -741,14 +769,12 @@ priv fn spell_ret_decl(
         std.meta.TyNode.Simd => fail refuse("return", "a SIMD result needs a `@repr(C)` record")
         std.meta.TyNode.Named { def, args } => {
             let info = std.meta.def_info(s, def)
-            if args.len() == 0 && info.type_args.len() == 0 && info.generic_path == ""
-                && info.shape is .Refined { refined }
-            {
+            if args.len() == 0 && refined_info_base(info) is .Some(base) {
                 if kind is .Extern {
                     fail refuse("return", "refined return type `${info.name}` cannot cross from C")
                 }
                 let d = next_depth(depth, "return")?
-                return spell_ret_decl(s, refined.base, kind, decl, mut pre, d, mut active)?
+                return spell_ret_decl(s, base, kind, decl, mut pre, d, mut active)?
             }
             let p = info.path
             if args.len() == 0 && is_cstr_path(p) { return join_c_decl("const char *", decl.text) }
@@ -1185,11 +1211,8 @@ priv fn reaches_incomplete_dep_with(
             }
             .Named { def, args } if args.len() == 0 => {
                 let info = std.meta.def_info(s, def)
-                if pos is .BehindPtr && target is .Cfn
-                    && info.type_args.len() == 0 && info.generic_path == ""
-                    && info.shape is .Refined { refined }
-                {
-                    pending.push((refined.base, .BehindPtr))
+                if pos is .BehindPtr && target is .Cfn && refined_info_base(info) is .Some(base) {
+                    pending.push((base, .BehindPtr))
                     continue
                 }
                 let repr = std.meta.layout(s, def).repr
@@ -1339,7 +1362,8 @@ priv enum ParamNames {
 }
 
 priv fn raw_param_names(s: std.meta.Schema, p: std.meta.ParamSig, kind: ProtoKind) -> ParamNames {
-    let ty = match p.refined { .Some(rf) => rf.base, .None => p.ty }
+    // Fall back to `p.ty` when over-deep/cyclic so `spell_param_at` reports the canonical refusal.
+    let ty = (try peel_param_refined(s, p, 0)).ok() ?? p.ty
     match std.meta.ty_node(s, ty) {
         .View => .Slice { ptr: "${p.name}_ptr", len: "${p.name}_len" }
         .Slice { elem } => {

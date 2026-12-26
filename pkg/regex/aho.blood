@@ -93,11 +93,12 @@ priv enum AcFoldTwins {
 }
 
 /// Outcome of a wide Aho-Corasick search when Unicode fold twins may require PikeVM verification.
-/// `NeedsPike` carries the earliest byte offset not yet cleared of matches.
+/// `NeedsPike` carries the earliest byte offset not yet cleared of matches and a fold twin
+/// offset (`resume <= twin < d.len`) whose bounded PikeVM window must be checked.
 @derive(Copy)
 priv enum WideHit {
     Exact(Option<Span>),
-    NeedsPike(u64),
+    NeedsPike { resume: u64, twin: u64 },
 }
 
 /// Result of `extract_aho`: the automaton and its outer `\b` word-set index (or `WB_NONE`).
@@ -695,8 +696,8 @@ priv fn first_fold_twin(twins: AcFoldTwins, d: [u8], from: u64, to: u64) -> u64 
 
 /// Runs `a` from `start` in growing chunks so work stays proportional to the distance to the
 /// first ASCII match or Unicode fold twin (avoiding quadratic rescans under repeated `find_at`).
-/// Returns `.NeedsPike(resume)` with the earliest uncleared offset only when a twin can beat or
-/// precede any ASCII hit.
+/// Returns `.NeedsPike { resume, twin }` with the earliest uncleared offset and twin offset only
+/// when a twin can beat or precede any ASCII hit.
 priv fn ac_find_checked(a: AhoCorasick, m: Matcher, d: [u8], start: u64) -> WideHit {
     if a.fold_twins is .AsciiOnly {
         return .Exact(a.find_at_mode(m, d, start, m.longest))
@@ -724,7 +725,7 @@ priv fn ac_find_checked(a: AhoCorasick, m: Matcher, d: [u8], start: u64) -> Wide
                 }
                 resume = tp - a.max_twin_len + 1
             }
-            return .NeedsPike(resume)
+            return .NeedsPike { resume, twin: tp }
         }
         if end == n {
             return .Exact(a.find_at_mode(m, d, scan_from, m.longest))
@@ -744,6 +745,50 @@ priv fn ac_find_checked(a: AhoCorasick, m: Matcher, d: [u8], start: u64) -> Wide
         }
     }
     .Exact(.None)
+}
+
+/// Resumes the bounded-window PikeVM around a fold twin at `twin` and then returns to
+/// [[ac_find_checked]] past each cleared window, reusing `w` across calls (`resume <= twin`).
+priv fn ac_find_pike_resume(
+    ac: AhoCorasick, m: Matcher, d: [u8], resume: u64, twin: u64, mut w: PikeWork,
+) -> Option<Span> {
+    let n = d.len()
+    let overlap = std.u64.saturating_add(ac.max_twin_len, 4)
+    let r: u64 = resume
+    let tp: u64 = twin
+    while true {
+        let safe_lo: u64 = std.u64.saturating_add(tp, ac.max_twin_len)
+        let win_end: u64 = std.num.min<u64>(n, std.u64.saturating_add(safe_lo, overlap))
+        let hit: Option<Span> = pike_search_with(m, d[0..win_end], r, mut w)
+        if win_end == n { return hit }
+        if hit is .Some(sp) && sp.lo <= safe_lo { return .Some(sp) }
+        let next: u64 = std.u64.saturating_add(safe_lo, 1)
+        if next > n { return .None }
+        match ac_find_checked(ac, m, d, next) {
+            .Exact(sp) => return sp,
+            .NeedsPike { resume: nr, twin: nt } => {
+                r = nr
+                tp = nt
+            },
+        }
+    }
+    .None
+}
+
+/// Bounded-window PikeVM search for twin-bearing `ac`, allocating `PikeWork` only on a twin hit.
+priv fn ac_find_pike(ac: AhoCorasick, m: Matcher, d: [u8], start: u64) -> Option<Span> {
+    let w: PikeWork = pike_work_empty()
+    ac_find_pike_scratch(ac, m, d, start, mut w)
+}
+
+/// Like [[ac_find_pike]], reusing the caller's `w` across twin windows.
+priv fn ac_find_pike_scratch(
+    ac: AhoCorasick, m: Matcher, d: [u8], start: u64, mut w: PikeWork,
+) -> Option<Span> {
+    match ac_find_checked(ac, m, d, start) {
+        .Exact(sp) => sp,
+        .NeedsPike { resume, twin } => ac_find_pike_resume(ac, m, d, resume, twin, mut w),
+    }
 }
 
 /// Candidate byte offset in `from..to` (or `to` when none exists) for `Matcher.next_candidate`.

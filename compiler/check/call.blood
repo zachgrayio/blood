@@ -94,6 +94,55 @@ pub fn bare_struct_value_error(env: Env, path: blood.SlotPath, has_fields: bool,
     reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: msg }])
 }
 
+/// Calling a struct directly (`Point(0, 0)`) suggests braces, or a constructor when the struct
+/// cannot be built from this site, without exposing private field names.
+priv fn call_struct_error(env: Env, path: blood.SlotPath, fields: Vec<blood.SigField>, at: blood.Site) -> blood.Rejected fails { blood.Unsupported } {
+    if path.slots.len() != 0 {
+        let row = row_of(env, path, at)?
+        if agg_build_sealed(env, path, at)? && blood.resolve.privacy_sealed(env.sigs, row.to_u32(), .Build) is .Some {
+            let raw = sn_row_name(env.sigs, row)
+            let msg = if raw != "" {
+                "struct `$raw` cannot be called and cannot be built directly here: call a constructor"
+            } else {
+                "this struct cannot be called and cannot be built directly here: call a constructor"
+            }
+            return reject(at, .UnsupportedType, [.Word { text: msg }])
+        }
+    }
+    bare_struct_value_error(env, path, fields.len() != 0, "", at)?
+}
+
+/// Calling an enum directly (`E(1)`) points at variant syntax, or a constructor when no variant
+/// can be built from this site, without naming private variants.
+priv fn call_enum_error(env: Env, path: blood.SlotPath, at: blood.Site) -> blood.Rejected fails { blood.Unsupported } {
+    let raw = if path.slots.len() == 0 {
+        ""
+    } else {
+        let row = row_of(env, path, at)?
+        let name = sn_row_name(env.sigs, row)
+        if agg_build_sealed(env, path, at)? && env.sigs.sig_view(row).node is .Enum { variants, ownership, .. } {
+            let any_open = !ownership.is_linear() && for v in variants {
+                if !agg_variant_is_private(v) { break true }
+            } else { false }
+            if !any_open {
+                let msg = if name != "" {
+                    "enum `$name` cannot be called and cannot be built directly here: call a constructor"
+                } else {
+                    "this enum cannot be called and cannot be built directly here: call a constructor"
+                }
+                return reject(at, .UnsupportedType, [.Word { text: msg }])
+            }
+        }
+        name
+    }
+    let msg = if raw != "" {
+        "enum `$raw` cannot be called directly: write a variant such as `$raw.<Variant>`"
+    } else {
+        "an enum type cannot be called directly: write one of its variants"
+    }
+    reject(at, .UnsupportedType, [.Word { text: msg }])
+}
+
 pub fn call_with_default(env: Env, mut s: State, r: Request, default_hint: Option<blood.TyId>) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     match env.d.exprs[r.expr.id] {
@@ -199,10 +248,12 @@ pub fn call_with_default(env: Env, mut s: State, r: Request, default_hint: Optio
                 }
                 blood.SigNode.Impl => impl_call(env, mut s, r, t, member, type_args, args)?
                 blood.SigNode.Struct { .. } if has_member => type_op_call(env, mut s, r, t, member, type_args, args, at)?
+                .Struct { fields, .. } => fail call_struct_error(env, t.path, fields, at)?
                 blood.SigNode.Refined { base, .. } if has_member && member == "check" => refine_check(env, mut s, r, t, base, type_args, args)?
                 blood.SigNode.Refined { base, .. } if !has_member => refine_construct(env, mut s, r, t, base, type_args, args)?
                 blood.SigNode.Refined { .. } => fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "no member `$member` on a refined type: the derived member is `check` (`T.check(x)` answers Option<T>), or trap with `T(x)`" }])
                 blood.SigNode.Enum { variants } if has_member && leading is LeadingDot.None => if !(for v in variants { if v.name == member { break true } } else { false }) { type_op_call(env, mut s, r, t, member, type_args, args, at)? } else { variant_call(env, mut s, r, t, member, type_args, args, false)? }
+                .Enum if !has_member => fail call_enum_error(env, t.path, at)?
                 .Fn { params, ret, fails: row, forwards_fails, defaults, .. } => {
                     if dot_open is Option.None || !(leading is LeadingDot.None) { dot_check_derived_static(env, mut s, t.path, at)? }
                     if has_member && leading is LeadingDot.None {

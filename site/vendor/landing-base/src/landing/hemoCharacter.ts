@@ -179,9 +179,6 @@ const HEMO_PHRASE_CSS = `
   visibility: visible;
   transition: opacity 0.14s ease, visibility 0s;
 }
-@media (max-width: 720px) {
-  html:has(.bs-tools-panel) .hm-phrase[data-show] { opacity: 0; visibility: hidden; }
-}
 .hm-phrase::after {
   content: "";
   position: absolute;
@@ -1920,8 +1917,6 @@ function tapVoice(slot: HTMLElement, progress: HemoProgress, listen: (node: Anal
     const target = e.target
     if (!(target instanceof Element)) return
     if (target.closest(".bs-copy, [data-copy]")) noticeCopy(true)
-    // On a phone the drawer opens over her corner, so she keeps quiet instead of talking behind it.
-    if (target.closest(".bs-tools-trigger") && window.innerWidth > 720) reaction({ say: "ooh~ shopping for fast CLI tools?" })
   }
   function onCopy() {
     noticeCopy(false)

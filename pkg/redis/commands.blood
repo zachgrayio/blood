@@ -369,38 +369,46 @@ priv fn client_read_opt_bytes_fast(mut c: Client) -> Option<Vec<u8>> needs { std
 // ============================================================================
 
 /// Sends an arbitrary command encoded from `args`, returning the server's [[Value]] reply.
-/// Server error replies (`-` / `!`) fail with `Error.Server`.
+/// Server error replies (`-` / `!`) fail with `Error.Server`. Pub/Sub subscription commands
+/// (`SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE`, `UNSUBSCRIBE`, `PUNSUBSCRIBE`, `SUNSUBSCRIBE`,
+/// ASCII case-insensitive) read validated 3-element confirmations directly from the wire
+/// (including RESP3 `Push` frames) while parking unrelated interleaved pushes: 0-arg `*SUBSCRIBE`
+/// awaits its arity error, 1 target returns its confirmation frame, 2 or more targets return
+/// `Value.Array` of all confirmations, and 0-arg `*UNSUBSCRIBE` (plus named `SUNSUBSCRIBE`,
+/// matching requested target bytes and parking non-matching or earlier unsolicited evictions)
+/// drains behind a pipelined `PING` barrier. Multi-target and barrier-drained batches are bounded
+/// by `limits.max_aggregate_len` and `max_pipeline_rx_bytes`. Unexpected replies (such as `+QUEUED`
+/// in `MULTI`), mid-batch server errors, and `SUNSUBSCRIBE` errors after a confirmation (including
+/// `NOPERM` on the barrier `PING`) close the connection.
 pub fn Client.cmd(mut c: Client, args: [Arg]) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if args.len() == 0 { fail Error.Config("command cannot be empty") }
     client_ensure_open(c)?
     c.tx.clear()
     encode_cmd_args(mut c.tx, args)
-    client_flush_tx(mut c)?
-    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
-    client_read_reply_value(mut c, deadline_ns)?.check_error()?
+    client_finish_cmd_args(mut c, args, .Checked)?
 }
 
 /// Sends an arbitrary command encoded from `args`, returning the raw [[Value]] (including
 /// `SimpleError`, `BulkError`, and `Attributed` wrappers without converting errors into `fail`).
+/// Pub/Sub subscription commands follow [[Client.cmd]] while keeping raw wire wrappers and errors;
+/// mid-batch server errors and `SUNSUBSCRIBE` errors after a confirmation (including `NOPERM` on
+/// the barrier `PING`) still close the connection.
 pub fn Client.cmd_raw(mut c: Client, args: [Arg]) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if args.len() == 0 { fail Error.Config("command cannot be empty") }
     client_ensure_open(c)?
     c.tx.clear()
     encode_cmd_args(mut c.tx, args)
-    client_flush_tx(mut c)?
-    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
-    client_read_reply_value(mut c, deadline_ns)?
+    client_finish_cmd_args(mut c, args, .Raw)?
 }
 
 /// Sends an arbitrary command from string arguments, returning the server's [[Value]] reply.
+/// Follows the same error and Pub/Sub framing rules as [[Client.cmd]].
 pub fn Client.cmd_strs(mut c: Client, args: [str]) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if args.len() == 0 { fail Error.Config("command cannot be empty") }
     client_ensure_open(c)?
     c.tx.clear()
     encode_cmd_strs(mut c.tx, args)
-    client_flush_tx(mut c)?
-    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
-    client_read_reply_value(mut c, deadline_ns)?.check_error()?
+    client_finish_cmd_strs(mut c, args)?
 }
 
 // ============================================================================
@@ -1269,80 +1277,6 @@ pub fn Client.publish(mut c: Client, channel: str, message: str) -> i64 needs { 
     client_read_i64_fast(mut c)?
 }
 
-/// Reads one raw wire frame as an owned [[Value]] under `deadline_ns` (never consuming queued
-/// inbox pushes).
-priv fn client_read_wire_value(mut c: Client, deadline_ns: u64) -> Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    client_ensure_open(c)?
-    let root = client_read_frame_tape(mut c, deadline_ns)?
-    let inner = tape_unwrap_attr(c.tape, root)
-    client_tape_value(mut c, inner)?
-}
-
-/// Reads one raw Pub/Sub push/array frame straight from the wire (never consuming queued inbox
-/// pushes). Unexpected top-level reply types fail closed so unread confirmations cannot
-/// desynchronize later commands.
-priv fn client_read_wire_push(mut c: Client, deadline_ns: u64) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let val = client_read_wire_value(mut c, deadline_ns)?
-    match move val {
-        .Push(items) => items,
-        .Array(items) => items,
-        .SimpleError(e) => fail Error.Server(move e),
-        .BulkError(e) => fail Error.Server(move e),
-        other => {
-            c.closed = true
-            fail Error.TypeMismatch { expected: "push_or_array", got: other.type_name() }
-        }
-    }
-}
-
-/// True when `v` is a bulk or simple string whose bytes equal `expected`.
-priv fn value_bytes_eq(v: Value, expected: [u8]) -> bool {
-    match v {
-        .Bulk(bs) => std.bytes.eq(bs.view_of(), expected),
-        .SimpleString(s) => {
-            let bs: [u8] = s
-            std.bytes.eq(bs, expected)
-        }
-        _ => false,
-    }
-}
-
-/// True when `items` starts with a bulk/simple-string kind token equal to `expected`.
-priv fn push_kind_is(items: [Value], expected: [u8]) -> bool {
-    items.len() > 0 && value_bytes_eq(items[0], expected)
-}
-
-/// True when `items` is the RESP2 Pub/Sub `PING` reply `["pong", ""]`.
-priv fn is_ping_barrier_array(items: [Value]) -> bool {
-    items.len() == 2 && value_bytes_eq(items[0], "pong") && value_bytes_eq(items[1], "")
-}
-
-/// Reads wire frames until one carries the `expected` Pub/Sub confirmation kind, parking any
-/// unrelated interleaved pushes in the FIFO inbox for [[Client.next_push]].
-priv fn client_read_pubsub_confirm(mut c: Client, expected: [u8], deadline_ns: u64) -> Vec<Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    loop {
-        let items = client_read_wire_push(mut c, deadline_ns)?
-        if push_kind_is(items.view_of(), expected) { return items }
-        push_inbox_record(mut c, move items)
-    }
-}
-
-/// Completes an argumentless `UNSUBSCRIBE` once its pipelined `PING` reply barrier arrives.
-priv fn finish_unsub_barrier(mut c: Client, move out: Vec<Vec<Value>>, move unsub_err: Option<ServerError>) -> Vec<Vec<Value>> fails { Error } {
-    match move unsub_err {
-        .Some(err) => fail Error.Server(move err),
-        .None => {
-            if out.len() == 0 {
-                // Redis emits at least one "unsubscribe" confirmation (null channel when 0 active);
-                // a bare PONG before any confirmation indicates a protocol violation or stale reply.
-                c.closed = true
-                fail Error.TypeMismatch { expected: "unsubscribe_confirm", got: "pong" }
-            }
-            out
-        }
-    }
-}
-
 /// `SUBSCRIBE <channels...>` — sends the subscription request and reads one `"subscribe"`
 /// confirmation frame per channel straight from the wire (returned as push/array payloads),
 /// parking any interleaved non-confirmation frames in the FIFO push inbox (within
@@ -1354,13 +1288,8 @@ pub fn Client.subscribe(mut c: Client, channels: [str]) -> Vec<Vec<Value>> needs
     encode_array_header(mut c.tx, channels.len() + 1)
     encode_bulk_bytes(mut c.tx, "SUBSCRIBE")
     for i in 0..channels.len() { encode_bulk_str(mut c.tx, channels[i]) }
-    client_flush_tx(mut c)?
-    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
-    let out: Vec<Vec<Value>> = Vec.with_capacity(channels.len())
-    for _ in 0..channels.len() {
-        out.push(client_read_pubsub_confirm(mut c, "subscribe", deadline_ns)?)
-    }
-    out
+    let frame = client_flush_and_read_pubsub(mut c, .Subscribe, channels.len(), [], .Checked)?
+    pubsub_confirms_into_vecs(move frame)?
 }
 
 /// `UNSUBSCRIBE <channels...>` — sends the unsubscribe request and reads one `"unsubscribe"`
@@ -1377,76 +1306,8 @@ pub fn Client.unsubscribe(mut c: Client, channels: [str]) -> Vec<Vec<Value>> nee
     encode_array_header(mut c.tx, channels.len() + 1)
     encode_bulk_bytes(mut c.tx, "UNSUBSCRIBE")
     for i in 0..channels.len() { encode_bulk_str(mut c.tx, channels[i]) }
-    if channels.len() == 0 { c.tx.push_bytes("*1\r\n$4\r\nPING\r\n") }
-    client_flush_tx(mut c)?
-    let deadline_ns = compute_deadline_ns(c.read_timeout_ms)
-    let expect: u64 = if channels.len() == 0 { 1 } else { channels.len() }
-    let out: Vec<Vec<Value>> = Vec.with_capacity(expect)
-    if channels.len() > 0 {
-        for _ in 0..channels.len() {
-            out.push(client_read_pubsub_confirm(mut c, "unsubscribe", deadline_ns)?)
-        }
-        return out
-    }
-    let unsub_err: Option<ServerError> = .None
-    loop {
-        let val = client_read_wire_value(mut c, deadline_ns)?
-        match move val {
-            .SimpleString(s) => {
-                let bs: [u8] = s
-                if std.bytes.eq(bs, "PONG") {
-                    return finish_unsub_barrier(mut c, move out, move unsub_err)?
-                }
-                c.closed = true
-                fail Error.TypeMismatch { expected: "unsubscribe_or_pong", got: "simple_string" }
-            }
-            .Array(items) => {
-                if is_ping_barrier_array(items.view_of()) {
-                    return finish_unsub_barrier(mut c, move out, move unsub_err)?
-                }
-                if unsub_err is .None && push_kind_is(items.view_of(), "unsubscribe") {
-                    out.push(move items)
-                } else {
-                    push_inbox_record(mut c, move items)
-                }
-            }
-            .Push(items) => {
-                if unsub_err is .None && push_kind_is(items.view_of(), "unsubscribe") {
-                    out.push(move items)
-                } else {
-                    push_inbox_record(mut c, move items)
-                }
-            }
-            .SimpleError(e) => {
-                match move unsub_err {
-                    .Some(first) => fail Error.Server(move first),
-                    .None => {
-                        if out.len() > 0 {
-                            if e.kind() is .NoPerm { return out }
-                            fail Error.Server(move e)
-                        }
-                        unsub_err = .Some(move e)
-                    }
-                }
-            }
-            .BulkError(e) => {
-                match move unsub_err {
-                    .Some(first) => fail Error.Server(move first),
-                    .None => {
-                        if out.len() > 0 {
-                            if e.kind() is .NoPerm { return out }
-                            fail Error.Server(move e)
-                        }
-                        unsub_err = .Some(move e)
-                    }
-                }
-            }
-            other => {
-                c.closed = true
-                fail Error.TypeMismatch { expected: "unsubscribe_or_pong", got: other.type_name() }
-            }
-        }
-    }
+    let frame = client_flush_and_read_pubsub(mut c, .Unsubscribe, channels.len(), [], .Checked)?
+    pubsub_confirms_into_vecs(move frame)?
 }
 
 /// `MULTI`.

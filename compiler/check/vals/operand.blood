@@ -352,11 +352,48 @@ pub fn v_later_mutates(s: State, args: Vec<CArg>, after: u64, root: u32) -> bool
     v_code_mutates(s, CMark { block: args[after + 1].block, op: args[after + 1].mark }, root)
 }
 
+/// Whether `n` reads in place through a computed `view` temp (such as a returned `view Vec<T>`),
+/// crossing only non-copying view uses, projections, and `v_lent_get` buffer elements.
+priv fn v_view_temp_root(s: State, n: u32) -> bool {
+    loop (cur: u32 = n, steps: u64 = 0) {
+        if steps >= s.vals.len() || cur.to_u64() >= s.vals.len() { break false }
+        match s.vals[cur.to_u64()].shape {
+            .Temp => break steps > 0 && v_view_elem(s, v_ty(s, cur)) is .Some
+            .Project { base, .. } => continue(base, steps + 1)
+            .Use { place, access: .View, copy: false } => continue(place, steps + 1)
+            .Get => match v_lent_get(s, cur) { .Some(g) => continue(g.place, steps + 1), .None => break false }
+            _ => break false
+        }
+    }
+}
+
+/// Whether every operand after `idx` is already settled with no code or gap between `idx` and the
+/// consuming op (as in `v_intrinsic_now` for `buf_get`) and cannot mutate or move a lender.
+/// Comparing against `end` (captured on entry to `v_operands`, where `end.block >= 1` because
+/// `CfgBuilder.start` always pushes block 0) rejects the default `0, 0` `CArg` sentinel (such as
+/// `eq_call`) and any operand followed by emitted ops or blocks.
+priv fn v_later_immediate(s: State, args: Vec<CArg>, idx: u64, end: CMark) -> bool {
+    let head = args[idx]
+    if head.gap is .Some || head.block != end.block || head.mark != end.op { return false }
+    for j in (idx + 1)..args.len() {
+        let a = args[j]
+        if a.gap is .Some || a.mark != end.op || a.block != end.block { return false }
+        let v = a.value
+        if v.to_u64() >= s.vals.len() { return false }
+        if !(a.access is .View || (a.access is .Move && v_small(s, v))) { return false }
+        if !(s.vals[v.to_u64()].shape is .Temp || v_quiet(s, v)) { return false }
+    }
+    true
+}
+
 /// Whether operand `k` (argument `idx`) may be read where it stands: nothing after it writes a
 /// local it names, directly or through the element a `for x in mut xs` binder names. A value that
-/// names no place stays as it is when it is last.
-priv fn v_operand_stays(s: State, args: Vec<CArg>, idx: u64, k: u32) -> bool {
-    let Option.Some(local) = v_place_root(s, k) else { return idx + 1 >= args.len() }
+/// names no local stays as it is when it is last, or when it projects a computed `view` temp ahead
+/// of already-settled immediate operands (ownership checking still keeps the view's loan live).
+priv fn v_operand_stays(s: State, args: Vec<CArg>, idx: u64, k: u32, end: CMark) -> bool {
+    let Option.Some(local) = v_place_root(s, k) else {
+        return idx + 1 >= args.len() || (v_view_temp_root(s, k) && v_later_immediate(s, args, idx, end))
+    }
     if v_later_mutates(s, args, idx, local) { return false }
     !(v_alias_root(s, local) is Option.Some(at) && at != local && v_later_mutates(s, args, idx, at))
 }
@@ -404,6 +441,7 @@ pub fn v_operands(env: Env, mut s: State, args: Vec<CArg>, forming: VForming, fi
     let out: Vec<VArg> = Vec.with_capacity(args.len())
     let saved = s.b.at
     let span = s.b.span
+    let end = v_mark(s)
     let dead = false
     for idx in 0..args.len() {
         let a = args[idx]
@@ -411,7 +449,7 @@ pub fn v_operands(env: Env, mut s: State, args: Vec<CArg>, forming: VForming, fi
         let gap = a.gap
         if gap is Option.Some((entry, _)) { s.b.at = Option.Some(entry) } else { s.b.at = saved }
         v_at_val(mut s, k)
-        let can_read = forming is VForming.Read && a.access is blood.Binder.View && v_operand_stays(s, args, idx, k)
+        let can_read = forming is VForming.Read && a.access is blood.Binder.View && v_operand_stays(s, args, idx, k, end)
         let arg_forming = if can_read { VForming.Read } else { VForming.Hold }
         let lent: Option<u32> = if a.access is blood.Binder.Move { Option.None } else { v_lent(env, s, k) }
         let how = if a.access is blood.Binder.Mut { blood.cfg.Use.Mut } else { blood.cfg.Use.View }

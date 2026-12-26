@@ -187,7 +187,7 @@ pub struct Image {
 
 fn Image.origin(image: Image) -> u64 { if image.tail is .Some { image.base } else { 0 } }
 
-@derive(bind.Pack, Copy)
+@derive(bind.Pack)
 struct Leaf { number: u32, block: StoredBlock, start: u64, width: u64 }
 
 @derive(bind.Pack)
@@ -1032,28 +1032,6 @@ fn cache_load_span_out(mut cache: Cache, image: Image, span: Span) needs { std.s
     read_span_from_map_into(cache.maps.tail, span, image.base, mut cache.raw_buf, mut cache.zstd_scratch, mut cache.out_buf)?
 }
 
-priv fn read_span(dir: str, image: Image, span: Span) -> Vec<u8> needs { std.sys.Fs } fails { CacheFault } {
-    if span.at < image.base {
-        if !span.valid(image.base) { fail CacheFault.Damaged }
-        let map = PackMap {}
-        defer pack_map_close(mut map)
-        let raw = std.bytes.Bytes.new()
-        let scratch = std.compress.zstd.DecompressScratch.new()
-        return read_base(dir, image, span, mut map, mut raw, mut scratch)?
-    }
-    if image.tail is .None || !span.valid(image.length) { fail CacheFault.Damaged }
-    let map = pack_map_open(pack_path(dir, "memo", image.tail), memo_tail_expect(image))?
-    let raw = std.bytes.Bytes.new()
-    let scratch = std.compress.zstd.DecompressScratch.new()
-    try {
-        let out = read_span_from_map(map, span, image.base, mut raw, mut scratch)?
-        pack_map_close(mut map)
-        out
-    } catch {
-        fault => { pack_map_close(mut map); fail fault }
-    }
-}
-
 /// Frozen bytes only. A COW prefix keeps them in the pinned shared copy;
 /// every other span below `base` lives in the project's own frozen pack.
 fn read_base(dir: str, image: Image, span: Span, mut map: PackMap, mut raw: std.bytes.Bytes, mut scratch: std.compress.zstd.DecompressScratch) -> Vec<u8> needs { std.sys.Fs } fails { CacheFault } {
@@ -1066,7 +1044,7 @@ fn read_base(dir: str, image: Image, span: Span, mut map: PackMap, mut raw: std.
 
 fn apply_run(mut graph: Directory, move run: Run) {
     for leaf in run.leaves {
-        graph.leaves.insert(leaf.number, leaf)
+        graph.leaves.insert(leaf.number, leaf.clone())
         let _ = graph.rewinds.remove(leaf.number)
     }
     for (page, lo, hi) in run.inversions { graph.rewinds.push_entry(page, (lo, hi)) }
@@ -1823,7 +1801,9 @@ priv fn write_answers_with(
 /// `write_run` with `wave.computed` lent to the pack workers through one `Shared` handle, so cold
 /// answers are placed by length and packed on the pool. The rows return to `wave` on every path,
 /// a fault included, before the fault propagates.
-fn write_run_lent(fd: std.os.Fd, mut w: Writer, mut cache: Cache, mut wave: Wave, mut moved: Vec<Relocation>) -> Span needs { std.sys.Fs } fails { CacheFault } {
+priv fn write_run_lent(
+    fd: std.os.Fd, mut w: Writer, mut cache: Cache, mut wave: Wave, mut moved: Vec<Relocation>,
+) -> Span needs { std.sys.Fs } fails { CacheFault } {
     if w.dedup.len() == 0 && !(w.kind is .Base) {
         // Size `w.dedup` for the answers a wave can add without growing; a new base sizes it
         // after verbatim copies and the exact dedup filter are known.
@@ -1881,8 +1861,14 @@ priv struct RawSpan {
     priv plain: u64
     priv digest: blood_core.ContentDigest
 }
-@derive(Copy)
-priv struct VerbatimJob { id: u32, form: BlockForm, off: u64, len: u64, plain: u64, digest: blood_core.ContentDigest }
+priv struct VerbatimJob {
+    priv id: u32
+    priv form: BlockForm
+    priv off: u64
+    priv len: u64
+    priv plain: u64
+    priv digest: blood_core.ContentDigest
+}
 
 priv fn decode_leaf_item(
     job: RawSpan, raw: [u8],
@@ -2130,8 +2116,8 @@ priv fn prefetch_blocks(mut cache: Cache, ids: [u32]) needs { std.sys.Fs } fails
 /// Verify every job's raw bytes against its stored BLAKE3 digest in `slice`.
 priv fn verify_verbatim_slice(raw_all: [u8], jobs: [VerbatimJob], slice: WorkSlice) -> bool {
     for i in slice.lo..slice.hi {
-        let job = jobs[i]
-        if block_digest(raw_all[job.off..job.off + job.len]) != job.digest { return false }
+        let off = jobs[i].off
+        if block_digest(raw_all[off..off + jobs[i].len]) != jobs[i].digest { return false }
     }
     true
 }
@@ -2286,7 +2272,9 @@ priv fn copy_live_blocks_verbatim(fd: std.os.Fd, mut w: Writer, mut cache: Cache
     w.remap = move next_remap
 }
 
-fn write_run(fd: std.os.Fd, mut w: Writer, mut cache: Cache, mut moved: Vec<Relocation>) -> Span needs { std.sys.Fs } fails { CacheFault } {
+priv fn write_run(
+    fd: std.os.Fd, mut w: Writer, mut cache: Cache, mut moved: Vec<Relocation>,
+) -> Span needs { std.sys.Fs } fails { CacheFault } {
     defer w.close_frozen()
     let pages = cache.dirty.items()
     if !(w.kind is .Append) {
@@ -3203,7 +3191,10 @@ fn remap_memo(mut memo: Memo, base: u32, remap: [u32]) {
 /// Only the publisher takes a lock. Recheck the exact parent *under* it,
 /// including for a writer replacing a missing or incompatible base. Readers
 /// use the sealed prefix; after replacement every fault-in checks its digest.
-fn install_log(mut cache: Cache, request: QueryRequest, current: blood_core.PublishFence, mut wave: Wave, mut moved: Vec<Relocation>) needs { std.sys.Fs } fails { CacheFault } {
+priv fn install_log(
+    mut cache: Cache, request: QueryRequest, current: blood_core.PublishFence,
+    mut wave: Wave, mut moved: Vec<Relocation>,
+) needs { std.sys.Fs } fails { CacheFault } {
     if cache.pin.fence != current || cache.read_only || cache.mode is .Cold { fail CacheFault.Stale }
     if wave.pending.len() != 0 || wave.issues.len() != 0 || wave.gap is .Some(_) { fail CacheFault.Invariant }
     let lock = std.sys.Fs.open("${request.cache_dir}/cache.lock", .ReadWriteCreateNoFollow) ?? fail CacheFault.Storage

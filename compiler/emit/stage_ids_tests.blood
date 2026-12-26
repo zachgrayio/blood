@@ -173,7 +173,7 @@ test "stage_ids: the lint batch digest is sealed in the record and moves lint_st
 test "drive cli: a warm identity cache reads back the same hashes and another build's stamp misses" {
     provide { std.os.Libc } {
         let stamp = "bin-identity.v8 /tmp/blood 1 4242 0 4456448 1700000000123456789 1700000000 123456789"
-        let path = identity_cache_file(stamp)
+        let path = identity_cache_file(stamp, .ReadWrite)
         assert path != "" && path.ends_with(".cache") && path.contains(std.path.join_in(std.path.host_flavor(), "v1", "bin-id"))
         let image = blood.Hash { a: 0x11, b: 0x22, c: 0x33, d: 0x44 }
         let hs = BinHashes { image, stages: Option<StageCodeHashes>.None, emitter: blood.Hash { a: 0x55, b: 0x66, c: 0x77, d: 0x88 } }
@@ -184,7 +184,7 @@ test "drive cli: a warm identity cache reads back the same hashes and another bu
             Option.Some(got) => assert got.image.hex() == image.hex() && got.emitter.hex() == hs.emitter.hex()
             Option.None => assert false
         }
-        let other = identity_cache_file("bin-identity.v8 /tmp/blood 1 4243 0 4456448 1700000000123456789 1700000000 123456789")
+        let other = identity_cache_file("bin-identity.v8 /tmp/blood 1 4243 0 4456448 1700000000123456789 1700000000 123456789", .ReadWrite)
         assert other != path && cached_bin_hashes(other, stamp) is Option.None
         // A parseable but altered identity is still a miss.
         let corrupt = std.bytes.of_str(line)
@@ -297,7 +297,7 @@ test "stage_ids: O(1) embedded stage-id path builds BinaryIdentity without scann
 
     // The cached runtime resolver falls back cleanly on this test binary and matches direct hashing.
     provide { std.os.Libc } {
-        let cached = resolve_binary_identity_cached()?
+        let cached = resolve_binary_identity_cached(.ReadWrite)?
         let path = blood.drive_core.self_image_path() ?? fail EmitFault.BodyGap { item: "emitter", reason: "could not locate running executable" }
         let buf = std.bytes.Bytes.new()
         std.os.read_file(path, mut buf)?
@@ -526,6 +526,126 @@ priv fn sid_const_prog(c: blood.query.FinalConst, extra: blood.query.FinalConst,
     p.units.push(blood.query.FinalUnit { id: blood.link.unit_id_of(lu), content: uh, unit: lu })
     p.unit_by_hash.insert(uh, 0u64)
     p
+}
+
+test "stage_ids: ELF64 NT_GNU_BUILD_ID stabilizes image identity and fails closed to BLAKE3" {
+    let bid20: [u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14"
+    let want = blood.digest("b2.emit.tool-elf-build-id.v1", bid20)
+
+    // 4-byte ABI + build-id and 8-byte-aligned property note match a relocated PT_NOTE offset.
+    let orig = tool_test_elf_valid(bid20, b"/lib64/ld-linux-x86-64.so.2\x00")
+    let note20 = tool_test_build_id_note(4u64, bid20)
+    let relocated = tool_test_elf64_at(512u64, 4u64, note20.view_of(), b"/nix/store/abc/lib/ld-linux-x86-64.so.2\x00rpath")
+    assert identity_image_hash(orig.view_of()).eq(want)
+    assert identity_image_hash(relocated.view_of()).eq(want)
+
+    // BinaryIdentity.from_bytes uses the build-id image while keeping embedded per-stage IDs.
+    let sc = StageCodeHashes {
+        sig: sid_test_hash(11), check: sid_test_hash(12), access: sid_test_hash(13),
+        body: sid_test_hash(14), emit: sid_test_hash(15), query: sid_test_hash(16), lint: sid_test_hash(17),
+    }
+    let rec = pack_stage_ids_record(sc)
+    let with_rec = tool_test_elf_valid(bid20, rec.view_of())
+    let id = BinaryIdentity.from_bytes(move with_rec, "")?
+    assert id.image.eq(want)
+    assert id.query.eq(sc.query)
+
+    // Compiler identity requires 16..=64 bytes (15B falls back to full BLAKE3; 16B and 64B match).
+    let bid15 = tool_test_bytes(0x33u8, 15u64)
+    let e15 = tool_test_elf64_at(256u64, 4u64, tool_test_build_id_note(4u64, bid15.view_of()).view_of(), b"")
+    assert identity_image_hash(e15.view_of()).eq(blood.hash_from_bytes(std.hash.blake3(e15.view_of())))
+    let bid16 = tool_test_bytes(0x44u8, 16u64)
+    let e16 = tool_test_elf64_at(256u64, 4u64, tool_test_build_id_note(4u64, bid16.view_of()).view_of(), b"")
+    assert identity_image_hash(e16.view_of()).eq(blood.digest("b2.emit.tool-elf-build-id.v1", bid16.view_of()))
+    let bid64 = tool_test_bytes(0x55u8, 64u64)
+    let e64 = tool_test_elf64_at(256u64, 4u64, tool_test_build_id_note(4u64, bid64.view_of()).view_of(), b"")
+    assert identity_image_hash(e64.view_of()).eq(blood.digest("b2.emit.tool-elf-build-id.v1", bid64.view_of()))
+
+    // Shared validator rules: unpadded trailing 20B note in p_align=8 (36B) and p_align=0 pass;
+    // misaligned p_offset (260 % 8 == 4) and non-ELF fall back to full BLAKE3.
+    let unpadded8 = tool_test_elf64_at(256u64, 8u64, note20.view_of(), b"")
+    assert identity_image_hash(unpadded8.view_of()).eq(want)
+    let align0 = tool_test_elf64_at(256u64, 0u64, note20.view_of(), b"")
+    assert identity_image_hash(align0.view_of()).eq(want)
+    let misalign8 = tool_test_elf64_at(260u64, 8u64, note20.view_of(), b"")
+    assert identity_image_hash(misalign8.view_of()).eq(blood.hash_from_bytes(std.hash.blake3(misalign8.view_of())))
+    let raw: [u8] = b"not an elf"
+    assert identity_image_hash(raw).eq(blood.hash_from_bytes(std.hash.blake3(raw)))
+
+    // Cache seal domain bumped to blood.bin-identity.v9 (old b2.bin-identity.v8 does not match).
+    let hs = BinHashes { image: want, stages: .None, emitter: want }
+    let line = format_bin_hashes("stamp-1", hs)
+    let body = "stamp-1\nwhole-image\n${want.hex()}\n${want.hex()}\n"
+    let v9_seal = blood.digest("blood.bin-identity.v9", std.bytes.of_str(body).view_of())
+    let v8_seal = blood.digest("b2.bin-identity.v8", std.bytes.of_str(body).view_of())
+    assert line == "${body}${v9_seal.hex()}\n"
+    assert !v9_seal.eq(v8_seal)
+}
+
+test "stage_ids: ReadOnly identity cache skips mkdir and writes while reading warm hits" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let flavor = std.path.host_flavor()
+        let tmp = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-sid-ro")?
+        let prev_cache = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_CACHE_DIR") }
+        let cache_dir = std.path.join_in(flavor, tmp, "cache")
+        let bin_id_dir = identity_cache_dir_in(flavor, cache_dir)
+        defer {
+            match prev_cache {
+                .Some(v) => blood.drive_core.host_setenv("BLOOD_CACHE_DIR", v)
+                .None => blood.drive_core.host_unsetenv("BLOOD_CACHE_DIR")
+            }
+            if !std.os.windows() {
+                let opened = try std.os.DirFd.open_dir_nofollow(bin_id_dir)
+                match move opened {
+                    .Ok(fd) => {
+                        let _ = try std.os.fchmod(fd.raw_fd(), 0o700u32)
+                        std.os.DirFd.close_quiet(move fd)
+                    }
+                    .Err(_) => ()
+                }
+            }
+            let _ = try std.os.remove_all(tmp)
+        }
+        blood.drive_core.ensure_cache_dir(cache_dir)?
+        let cache_root = std.sys.Fs.resolve(cache_dir)?
+        let v1_dir = std.path.join_in(flavor, cache_root, IDENTITY_CACHE_SUBDIRS[0])
+        let bin_id_root = identity_cache_dir_in(flavor, cache_root)
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_root)
+        let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+        assert env.root() == .Some(cache_root.clone())
+        // Cold miss with missing v1/bin-id: neither resolver creates v1/ or writes a file.
+        assert identity_cache_file("missing-stamp", .ReadOnly) == ""
+        let ro_img = resolve_image_identity_cached(.ReadOnly)?
+        let ro_bin = resolve_binary_identity_cached(.ReadOnly)?
+        assert ro_img.image.eq(ro_bin.image) && !std.sys.Fs.exists(v1_dir)?
+        // Cold miss with an existing writable v1/bin-id: still writes no .cache file.
+        blood.drive_core.ensure_cache_dir(bin_id_root)?
+        let located = blood.drive_core.self_image_path() ?? fail EmitFault.BodyGap { item: "emitter", reason: "could not locate running executable" }
+        let self_path = std.sys.Fs.resolve(located)?
+        let .Some(stamp) = exe_stamp(self_path) else { assert false; return }
+        let entry = identity_cache_file(stamp, .ReadOnly)
+        assert entry != "" && !std.sys.Fs.exists(entry)?
+        let ro_miss = resolve_image_identity_cached(.ReadOnly)?
+        assert ro_miss.image.eq(ro_img.image) && !std.sys.Fs.exists(entry)?
+        // ReadWrite populates the entry at the same path.
+        let rw_img = resolve_image_identity_cached(.ReadWrite)?
+        assert rw_img.image.eq(ro_img.image) && std.sys.Fs.exists(entry)?
+        // Warm hit: store a distinct sealed record and verify ReadOnly reads it back
+        // (including when v1/bin-id is mode 0500 on POSIX) instead of re-hashing.
+        let sentinel = sid_test_hash(901u64)
+        assert !sentinel.eq(ro_img.image)
+        let sealed = format_bin_hashes(stamp, BinHashes { image: sentinel, stages: .None, emitter: sid_test_hash(902u64) })
+        let disk = blood.drive_core.system_disk()
+        blood.drive_core.disk_replace(mut disk, entry, std.bytes.of_str(sealed))?
+        if !std.os.windows() {
+            let fd = std.os.DirFd.open_dir_nofollow(bin_id_root)?
+            defer std.os.DirFd.close_quiet(move fd)
+            std.os.fchmod(fd.raw_fd(), 0o500u32)?
+        }
+        let warm_img = resolve_image_identity_cached(.ReadOnly)?
+        let warm_bin = resolve_binary_identity_cached(.ReadOnly)?
+        assert warm_img.image.eq(sentinel) && warm_bin.image.eq(sentinel)
+    }
 }
 
 /// `UnitConstSlice` omits composite `Array`, `Struct`, `Tuple` and `Enum` payloads (keeping only

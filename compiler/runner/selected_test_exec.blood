@@ -1566,11 +1566,17 @@ fn observe_trace_in(mut out: TestObservation, m: compiler.BirModule, cap: blood.
     }
 }
 
+/// Exact innermost-first `(func, origin)` pairs from a trapped VM snapshot, paired with
+/// `TraceCapture.frames_omitted` by `confirm_guided` so a guided witness matches the exact stack.
+priv fn fail_frame_sites(frames: Vec<blood.eval.TraceFrame>) -> Vec<(u32, u32)> {
+    [(frame.func, frame.origin) for frame in frames]
+}
+
 /// A mutation may exceed a dynamic body draw's width. Tape.replaying returns zero
 /// but retains the unbounded proposal. Before printing a strict token, confirm the
 /// *consumed* prefix against the exact failure and materialize each such zero. Never
 /// advertise a token on drift, or hide a failure just because it cannot be replayed.
-fn confirm_guided(mut out: TestObservation, t: SelectedTest, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, verdict: blood.eval.TestVerdict, mut draws: Vec<u64>) -> bool {
+fn confirm_guided(mut out: TestObservation, t: SelectedTest, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, verdict: blood.eval.TestVerdict, want_frames: Vec<(u32, u32)>, want_omitted: u64, mut draws: Vec<u64>) -> bool {
     let .SeedRing { widths, .. } = t.abi.kind else { return false }
     let is_prop = t.prop is .Some
     let seed = t.span.start
@@ -1582,7 +1588,7 @@ fn confirm_guided(mut out: TestObservation, t: SelectedTest, m: compiler.BirModu
     // explanatory work even when a guest requests a very long witness.
     while out.confirmations < 64 {
         let .Ok((args, tape)) = sim_case_words_of(seed, widths.view_of(), .Witness { draws: draws.clone() }, true) else { return false }
-        let cap = blood.eval.TraceCapture { tape }
+        let cap = blood.eval.TraceCapture { tape, keep_frames: true }
         out.confirmations += 1
         let run = blood.eval.eval_test_case_sim_timed(m, mut ix, 0, args, seed, budget, vm_target_os(t.target), mut cap, t.limit_ms)
         let .Finished { verdict: replay } = run else { return false }
@@ -1594,7 +1600,7 @@ fn confirm_guided(mut out: TestObservation, t: SelectedTest, m: compiler.BirModu
         }
         if std.tape.check_exact(used) is .Some || (!is_prop && used.rejected) { return false }
         if verdict is .Fail { kind, func, site, detail, .. } && replay is .Fail { kind: k, func: f, site: s, detail: nd, .. } {
-            return compiler.trap_code(k) == compiler.trap_code(kind) && f == func && s == site && extract_fail_tag(detail) == extract_fail_tag(nd)
+            return compiler.trap_code(k) == compiler.trap_code(kind) && f == func && s == site && extract_fail_tag(detail) == extract_fail_tag(nd) && cap.frames_omitted == want_omitted && fail_frame_sites(cap.frames) == want_frames
         }
         return verdict is .Errored && replay is .Errored
     }
@@ -1680,7 +1686,7 @@ pub fn extract_fail_tag(detail: str) -> Option<u64> {
 /// The cursor proposes; the test itself decides. Even the first replay must
 /// consume the exact tape. A smaller failure at a *different* assert is not a
 /// witness for this one. A returned error has no such site, so keep its original.
-fn shrink_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, draws: Vec<u64>, kind: compiler.BirTrapKind, at: Option<(u32, Option<u32>)>, detail: str, move spans: Vec<std.tape.Span>) {
+fn shrink_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, draws: Vec<u64>, kind: compiler.BirTrapKind, at: Option<(u32, Option<u32>)>, detail: str, want_sites: Vec<(u32, u32)>, move spans: Vec<std.tape.Span>) {
     let limit = if t.prop is .Some { p.prop_shrink_probes ?? p.shrink_probes } else { p.shrink_probes }
     if p.source is .Replay || p.trace || draws.len() == 0 || limit == 0 { return }
     let seed = out.seed ?? return
@@ -1698,10 +1704,10 @@ fn shrink_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: c
         out.probes += 1
         let words = sim_case_words_of(seed, widths.view_of(), .Witness { draws: candidate.draws.clone() }, t.abi.has_tape)
         if words is .Ok((args, tape)) {
-            let cap = blood.eval.TraceCapture { tape }
+            let cap = blood.eval.TraceCapture { tape, keep_frames: true }
             let run = blood.eval.eval_test_case_sim_timed(m, mut ix, 0, args, seed, budget, target_os, mut cap, t.limit_ms)
             if run is .Finished { verdict: .Fail { kind: next, func, site, detail: next_detail, .. } } && compiler.trap_code(kind) == compiler.trap_code(next) && sim_drift(cap.tape) is .None {
-                if func == f && site == .Some(s) && extract_fail_tag(next_detail) == want_tag {
+                if func == f && site == .Some(s) && extract_fail_tag(next_detail) == want_tag && cap.shrink_sites == want_sites {
                     let used = cap.tape ?? candidate
                     if t.prop is .Some || !used.rejected {
                         if t.prop is .Some { used.rejected = false }
@@ -1720,7 +1726,7 @@ fn shrink_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: c
     }
 }
 
-fn observe_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, end: SimEnd, at: Option<(u32, Option<u32>)>, move spans: Vec<std.tape.Span> = []) {
+fn observe_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget, end: SimEnd, at: Option<(u32, Option<u32>)>, want_sites: Vec<(u32, u32)>, move spans: Vec<std.tape.Span> = []) {
     let run = SimRun { ran: out.ran, steps: out.steps, end: end.clone() }
     let a = sim_answer_on("vm", t.name, run)
     out.detail = a.detail
@@ -1734,7 +1740,7 @@ fn observe_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: 
     }
     out.stop = .Failed
     observed_failure(mut out, t, a.seed ?? 0, GuardMode.Off, compiler.Sanitizer.None)
-    if end is .Failed { kind, draws, detail, .. } { shrink_failure(mut out, t, p, m, mut ix, budget, draws, kind, at, detail, move spans) }
+    if end is .Failed { kind, draws, detail, .. } { shrink_failure(mut out, t, p, m, mut ix, budget, draws, kind, at, detail, want_sites, move spans) }
     if !(t.abi.kind is .Single) {
         out.original = a.token
         let replay = if out.reduced != "" { sim_shell_arg(out.reduced) } else { sim_shell_arg(out.original) }
@@ -1942,7 +1948,8 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
         let spans: Vec<std.tape.Span> = if !confirm {
             if cap.tape is .Some(tp) { tp.spans.clone() } else { [] }
         } else { [] }
-        let exact = !confirm || confirm_guided(mut out, t, m, mut ix, budget, verdict, mut draws)
+        let want_sites = cap.shrink_sites.clone()
+        let exact = !confirm || confirm_guided(mut out, t, m, mut ix, budget, verdict, fail_frame_sites(cap.frames), cap.frames_omitted, mut draws)
         let end = fuzz_end_of(verdict, seed, move draws)
         let has_frames = cap.frames.len() > 0
         let attach: Option<blood.eval.TraceCapture> = if p.trace || has_frames { .Some(cap) } else { .None }
@@ -1952,7 +1959,7 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
             out.rerun = "blood test ${sim_shell_arg(t.name)} --fuzz ${out.ran} --engine vm"
             return attach
         }
-        observe_failure(mut out, t, p, m, mut ix, budget, end, at, move spans)
+        observe_failure(mut out, t, p, m, mut ix, budget, end, at, want_sites, move spans)
         return attach
     }
     if out.ran == 0 {

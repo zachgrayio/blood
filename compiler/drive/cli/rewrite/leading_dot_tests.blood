@@ -1,0 +1,195 @@
+/// Driver tests for `blood rewrite --pass leading-dot` and `.Pass { name: "leading-dot" }`.
+namespace blood.drive
+
+priv fn run_leading_dot_pass(
+    mut disk: blood.drive_core.Disk, ws: str, db: str, apply: Apply,
+    in_dirs: Vec<str> = [], fmt: blood.diag.RenderFormat = .Compact,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    run_rewrite_with(mut disk, fmt, RewriteOptions {
+        target: .Pass(.LeadingDot), apply, dirty: .AllowDirty, in_dirs: in_dirs.clone(),
+        root_override: .Some(ws.clone()), db: db.clone(), db_explicit: true, db_from_flag: true,
+    })
+}
+
+test "rewrite leading-dot verifies candidates, drops unannotated/ambiguous/trait-op sites, and composes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-leading-dot")?
+        defer { let _ = try tmp.close() }
+        let disk = blood.drive_core.system_disk()
+        let db = "${tmp.path}/absent_db"
+        let ws = "${tmp.path}/ws"
+
+        b2b_put(ws, "package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "src/lib.blood", """
+            namespace app
+            @derive(Copy)
+            pub enum Color { Red, Blue }
+            pub fn Color.log(c: Color) { let _ = c }
+            pub struct Holder { pub Red: Color }
+            priv enum Shade { Dim, Bright }
+            pub enum Wrap { One(Color), Empty }
+            pub enum Other { Make(u64) }
+            pub trait Maker { fn Make(x: u64) -> Other }
+            impl Maker for Color { fn Make(x: u64) -> Other { Other.Make(x + 1u64) } }
+            pub fn Color.New() -> Color { Color.Red }
+            pub enum E1 { Dup, Only }
+            pub enum E2 { Dup }
+            pub const DEF_COLOR: Color = Color.Red
+            pub struct Cfg { pub c: Color = Color.Blue }
+            pub fn pick(c: Color = Color.Red) -> Color {
+                let ann: Color = Color.Blue
+                let u1 = Color.Red
+                let u2 = Color.Blue
+                let nested = Wrap.One(Color.Red)
+                let sh: Shade = Shade.Dim
+                let comp: Color = Color.New()
+                let _ = (u1, u2, nested, sh, comp, c)
+                if ann is Color.Red { return Color.Blue }
+                match ann {
+                    Color.Red => Color.Blue
+                    Color.Blue => Color.Red
+                }
+            }
+            pub fn call_maker<T: Maker>(x: T) -> Other {
+                let _ = x
+                let c: Color = Color.Red
+                let _ = c
+                let _ = Color.Make(1u64)
+                Color.Make\x0c(1u64)
+            }
+            pub fn keep_errdefer(errdefer: Holder) -> u64 {
+                let _ = errdefer
+                errdefer Color.Red.log()
+                1u64
+            }
+            pub fn raise_one(flag: bool) -> u64 fails { E1, E2 } {
+                if flag { fail E1.Only }
+                try { fail E1.Only } catch { E1.Only => return 1u64, E1.Dup => return 2u64 }
+                fail E1.Dup
+            }
+            pub fn raise_rebind() -> u64 fails { E2 } {
+                try { fail E1.Dup } catch { E1.Dup => 1u64, E1.Only => 2u64 }
+            }
+            pub fn raise_defer() -> u64 fails { E2 } {
+                defer { fail E1.Dup }
+                fail E2.Dup
+            }
+            pub fn broken() -> u64 {
+                let c: Color = Color.Red
+                let _ = c
+                "not a u64"
+            }
+            """)
+        b2b_put(ws, "other/keep.blood", "namespace app\npub fn untouched() -> Color { Color.Red }\n")
+
+        // Dry-run and `--apply` with `--in src` never create an absent `--db` and skip `other/`.
+        let prev = run_leading_dot_pass(mut disk, ws, db, .DryRun, ["src"])
+        assert prev.code == 0 && !(std.sys.Fs.exists(db)?)
+        let app = run_leading_dot_pass(mut disk, ws, db, .Commit, ["src"])
+        assert app.code == 0 && !(std.sys.Fs.exists(db)?)
+        assert app.text.contains("app.broken") && app.text.contains("did not type-check")
+        assert !app.text.contains("app.pick") && !app.text.contains("app.call_maker")
+        assert !app.text.contains("app.Cfg") && !app.text.contains("app.raise_")
+        assert !app.text.contains("check rounds")
+
+        let got = b2b_read(ws, "src/lib.blood")
+        assert got.contains("pub const DEF_COLOR: Color = .Red")
+        assert got.contains("pub struct Cfg { pub c: Color = .Blue }")
+        assert got.contains("pub fn pick(c: Color = .Red) -> Color")
+        assert got.contains("let ann: Color = .Blue")
+        assert got.contains("let u1 = Color.Red") && got.contains("let u2 = Color.Blue")
+        assert got.contains("let nested = Wrap.One(.Red)")
+        assert got.contains("let sh: Shade = .Dim")
+        assert got.contains("let comp: Color = Color.New()")
+        assert got.contains("fn Make(x: u64) -> Other { .Make(x + 1u64) }")
+        assert got.contains("let c: Color = .Red\n    let _ = c\n    let _ = Color.Make(1u64)\n    Color.Make\x0c(1u64)")
+        assert got.contains("errdefer Color.Red.log()")
+        assert got.contains("if ann is .Red { return .Blue }")
+        assert got.contains(".Red => .Blue") && got.contains(".Blue => .Red")
+        assert got.contains("if flag { fail .Only }")
+        assert got.contains("try { fail E1.Only } catch { E1.Only => return 1u64, E1.Dup => return 2u64 }")
+        assert got.contains("try { fail E1.Dup } catch { E1.Dup => 1u64, E1.Only => 2u64 }")
+        assert got.contains("defer { fail E1.Dup }\n    fail .Dup")
+        assert got.contains("fail E1.Dup")
+        assert got.contains("pub fn broken() -> u64 {\n    let c: Color = Color.Red")
+        assert b2b_read(ws, "other/keep.blood").contains("Color.Red")
+
+        // Idempotent on second run.
+        let again = run_leading_dot_pass(mut disk, ws, db, .DryRun, ["src"], .Json)
+        assert again.code == 0 && again.text.contains("\"files\":[]")
+
+        // `prepare_rewrite_read` distinguishes overlay staging rejections from fatal capture errors
+        // (such as a deleted out-of-filter file) and carries pre-override digests on rejection.
+        let .Ok(pdisc) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        let popts = RewriteOptions {
+            target: .Pass(.LeadingDot), apply: .DryRun, dirty: .AllowDirty, in_dirs: ["src"],
+            root_override: .Some(ws.clone()), db: db.clone(), db_explicit: true, db_from_flag: true,
+        }
+        let .Ok((penv, please, pscratch)) = open_rewrite_check_env(mut disk, ws, popts, .Compact) else { assert false; return }
+        defer release_cli_store_lease(move please)
+        defer { if pscratch is .Some(dir) { std.os.remove_all(dir) ?? () } }
+        let bad_ov: Vec<Qv2Override> = [Qv2Override { path: "other/keep.blood", text: "namespace app\npub fn untouched() -> Color { missing_sym() }\n" }]
+        let rej = prepare_rewrite_read(mut penv, ws, pdisc.program.clone(), bad_ov, .Compact)
+        assert rej is .Err(.StageRejected { observed, .. }) && observed.contains("other/keep.blood")
+        std.sys.Fs.remove("$ws/other/keep.blood")?
+        let gone = prepare_rewrite_read(mut penv, ws, pdisc.program.clone(), [], .Compact)
+        assert gone is .Err(.Fatal(_))
+
+        // Composes `.Rename` + `.Replace` + `leading-dot` + `bare-match-variant` in one batch, and
+        // `from_before` skips `leading-dot` without resolving the workspace.
+        let cws = "${tmp.path}/cws"
+        b2b_put(cws, "package.blood", "Package { name: \"c\" }\n")
+        b2b_put(cws, "a.blood", "namespace c\npub enum Old { A, B }\npub fn id(x: Old) -> Old { x }\npub fn go(x: Old) -> u64 {\n    let y: Old = id(Old.A)\n    match y { Old.A {} => 1u64, Old.B { .. } => 2u64 }\n}\n")
+        let mig = "${tmp.path}/m.blood"
+        b2b_put(tmp.path, "m.blood", r##"Migration { rules: [
+            .Rename { from: "c.Old", to: "c.New" }
+            .Replace { pattern: r#"c.id($x)"#, to: r#"$x"# }
+            .Pass { name: "leading-dot" }
+            .Pass { name: "bare-match-variant" }
+        ] }"##)
+        let cres = run_replace_file(mut disk, cws, db, mig, .Commit)
+        assert cres.code == 0
+        let cgot = b2b_read(cws, "a.blood")
+        assert cgot.contains("let y: New = .A")
+        assert cgot.contains("match y { .A => 1u64, .B => 2u64 }")
+
+        let gws = "${tmp.path}/gws"
+        b2b_put(gws, "package.blood", "Package { name: \"g\" }\n")
+        b2b_put(gws, "a.blood", "namespace g;\npub fn f() -> u64 { missing_pkg.nope() }\n")
+        let gmig = "${tmp.path}/gm.blood"
+        b2b_put(tmp.path, "gm.blood", "Migration { rules: [.Pass { name: \"leading-dot\", from_before: \"0.0.24\" }, .Pass { name: \"namespace-semicolon\" }] }\n")
+        let gres = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .File { path: gmig, from: .Some("0.0.24") }, apply: .Commit, dirty: .AllowDirty, in_dirs: [],
+            root_override: .Some(gws.clone()), db: db.clone(), db_explicit: true, db_from_flag: true,
+        })
+        assert gres.code == 0 && b2b_read(gws, "a.blood").starts_with("namespace g\n")
+
+        // `RetiredProbe.CheckRemaining` flags remaining retired externals for `--to` `leading-dot`
+        // deferral even when the migration has no `.Replace` rule.
+        let std_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false,
+            root: "std", entry: "", name: "std",
+        }
+        let std_cand = blood.ingest.stage_projected(blood.ingest.IngestDelta {
+            pkgs: [std_pkg.clone()],
+            ops: [.Upsert { unit: blood.ingest.SourceUnit {
+                path: "std/core.blood", batch: "std", text: "namespace std\npub fn ok() -> u64 { 1 }\n",
+            } }],
+        }, .WhenClean, 1)?
+        let shipped: Set<str> = Set.new()
+        let _ = shipped.insert("std/core.blood")
+        let .Some(std_files) = k2_std_files(mut std_cand, shipped) else { assert false; return }
+        let slib = QueryStd { packages: [std_pkg], paths: ["std/core.blood"], files: .Some(std_files), k2: true }
+        let rws = "${tmp.path}/rws"
+        b2b_put(rws, "package.blood", "Package { name: \"r\" }\n")
+        b2b_put(rws, "a.blood", "namespace r\npub enum K { A }\npub fn f() -> K { let _ = std.gone_ld; K.A }\n")
+        let rmig = blood.rewrite.Migration.parse("Migration { to: \"0.0.24\", rules: [.Note { symbol: \"std.gone_ld\", message: \"removed\", origin: .Std }, .Pass { name: \"leading-dot\" }] }")?
+        let .Ok(rd0) = discover_rewrite_program(mut disk, rws) else { assert false; return }
+        let .Ok(rp0) = build_rewrite_plan_with_std(mut disk, rws, move rd0, slib, "m", rmig, .None, [], .Compact, .OverlayExternal { allow_absent_std_dest: false, probe: .Skip }) else { assert false; return }
+        assert rp0.blocked.len() == 0 && !rp0.retired_remaining
+        let .Ok(rd1) = discover_rewrite_program(mut disk, rws) else { assert false; return }
+        let .Ok(rp1) = build_rewrite_plan_with_std(mut disk, rws, move rd1, slib, "m", rmig, .None, [], .Compact, .OverlayExternal { allow_absent_std_dest: false, probe: .CheckRemaining }) else { assert false; return }
+        assert rp1.blocked.len() == 0 && rp1.retired_remaining
+    }
+}

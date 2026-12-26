@@ -31,14 +31,19 @@ priv struct ManifestPinPlan {
     priv rel: str
     priv base: str
     priv next: str
+    priv from: str
     priv target: str
 }
+
+@derive(Copy, Eq)
+priv enum ReleaseStop { Bridge, Replace }
 
 /// Metadata echoed in `blood rewrite --to` summaries (text and `--json`).
 priv struct ReleaseSummaryMeta {
     priv from: str
     priv to: str
     priv requested_to: Option<str>
+    priv stop_reason: Option<ReleaseStop> = .None
     priv migrations: Vec<str>
 }
 
@@ -278,7 +283,7 @@ priv fn collect_step_renames(
                     step_map.insert(key, (from.clone(), to.clone()))
                 }
             }
-            .Note | .Pass => ()
+            .Replace | .Note | .Pass => ()
         }
     }
     .Ok(step_map)
@@ -349,7 +354,10 @@ priv fn compose_migration_rules(steps: [blood.rewrite.Migration]) -> Result<Comp
 }
 
 /// Sequentially compose ascending release migrations `steps` (each simultaneous internally) into
-/// one `Migration` plus `from_before`-gated passes via `compose_migration_rules`.
+/// one `Migration` plus `from_before`-gated passes via `compose_migration_rules` (which drops
+/// canonical `std.test`/`std.testing` alias-only renames as identities). `.Replace` rules are
+/// isolated to a single step (`steps.len() == 1`); composing `.Replace` with any other step fails
+/// closed because `.Replace` cannot algebraically compose across release boundaries.
 priv fn compose_release_migrations(
     steps: [blood.rewrite.Migration],
     from_ver: blood.drive_core.LockSemver,
@@ -361,8 +369,12 @@ priv fn compose_release_migrations(
     }
     let passes: Vec<blood.rewrite.Pass> = []
     let from_opt: Option<blood.drive_core.LockSemver> = .Some(from_ver.clone())
-    for step in steps {
+    for si in 0..steps.len() {
+        let step = steps[si]
         let step_label = match step.to { .Some(v) => "to-$v.blood", .None => "migration" }
+        if steps.len() > 1 && needs_replace(step) {
+            return .Err("$step_label: `.Replace` rules cannot be composed with other migration steps; stop at the adjacent release first")
+        }
         if append_selected_passes(step, from_opt, step_label, mut passes) is .Err(msg) {
             return .Err(msg)
         }
@@ -421,6 +433,11 @@ priv fn compose_release_migrations(
             }
         }
     }
+    if steps.len() > 0 {
+        for rule in steps[steps.len() - 1].rules {
+            if rule is .Replace { rules.push(rule.clone()) }
+        }
+    }
     .Ok((blood.rewrite.Migration { schema_version: 1, to: .Some(to_text.clone()), rules }, passes))
 }
 
@@ -468,8 +485,13 @@ priv fn load_release_range_in(
     let leaves: Vec<str> = Vec.with_capacity(selected.len())
     let eff_to = req_to.clone()
     let eff_to_sv = req_to_sv.clone()
+    let prev_to = ""
+    let prev_to_sv = from_sv.clone()
     let requested_to: Option<str> = .None
+    let total = selected.len()
+    let seen: u64 = 0
     for row in move selected {
+        seen += 1
         let display = "$dir_label/${row.leaf}"
         let bytes = match (try dir.read_bounded(row.leaf, opts.max_file_bytes)) {
             .Ok(b) => b
@@ -495,21 +517,31 @@ priv fn load_release_range_in(
                 "$display: bundled migration is missing required field `to` (expected `$version_text`)",
             ))
         }
-        let is_bridge = mig.bridge && blood.drive_core.lock_later(req_to_sv, version)
+        if steps.len() > 0 && needs_replace(mig) {
+            eff_to = prev_to
+            eff_to_sv = prev_to_sv
+            requested_to = .Some(req_to.clone())
+            break
+        }
+        let stop_here = (mig.bridge && blood.drive_core.lock_later(req_to_sv, version))
+            || (needs_replace(mig) && seen < total)
         leaves.push(leaf)
         steps.push(move mig)
-        if is_bridge {
+        if stop_here {
             eff_to = version_text
             eff_to_sv = version
             requested_to = .Some(req_to.clone())
             break
         }
+        prev_to = version_text
+        prev_to_sv = version
     }
     .Ok((steps, leaves, eff_to, eff_to_sv, requested_to))
 }
 
 /// Resolve `from`, load and compose bundled `to-*.blood` files in `(from, req_to]` (stopping at
-/// the first `bridge: true` release below `req_to`), and preflight any `toolchain:` pin update.
+/// the first `bridge: true` release below `req_to`, and isolating any `.Replace` step), and
+/// preflight any `toolchain:` pin update.
 priv fn prepare_release_rewrite(
     mut disk: blood.drive_core.Disk,
     root: str,
@@ -583,6 +615,10 @@ priv fn prepare_release_rewrite(
         let no_req: Option<str> = .None
         (empty_steps, empty_leaves, req_to.clone(), req_to_sv.clone(), no_req)
     }
+    let stop_reason: Option<ReleaseStop> = match requested_to {
+        .Some(_) if steps.len() > 0 => if steps[steps.len() - 1].bridge { .Some(.Bridge) } else { .Some(.Replace) }
+        _ => .None
+    }
     let (migration, passes) = match compose_release_migrations(steps.view_of(), from_sv, eff_to) {
         .Ok(pair) => pair
         .Err(msg) => return .Err(("invalid_migration", msg, 2))
@@ -598,9 +634,10 @@ priv fn prepare_release_rewrite(
                 pin_skipped_for_in = .Some(pin.clone())
             } else {
                 if !blood.drive_core.pkg_toolchain_version_ok(eff_to) {
+                    let kind_label = if stop_reason is .Some(.Replace) { "prerelease `.Replace` stop" } else { "prerelease bridge" }
                     return .Err((
                         "invalid_migration",
-                        "cannot update `toolchain` pin in `$manifest_rel` to prerelease bridge version `$eff_to`",
+                        "cannot update `toolchain` pin in `$manifest_rel` to $kind_label version `$eff_to`",
                         2,
                     ))
                 }
@@ -623,7 +660,7 @@ priv fn prepare_release_rewrite(
                 }
                 if outcome.changed {
                     pin_plan = .Some(ManifestPinPlan {
-                        abs_root, rel: manifest_rel, base: manifest_text, next: outcome.text, target: eff_to.clone(),
+                        abs_root, rel: manifest_rel, base: manifest_text, next: outcome.text, from: pin.clone(), target: eff_to.clone(),
                     })
                 }
             }
@@ -632,7 +669,7 @@ priv fn prepare_release_rewrite(
     let allow_absent_std_dest = blood.drive_core.lock_later(cur_sv, eff_to_sv)
     let label = "$from_text -> $eff_to"
     .Ok(ReleaseRewritePlan {
-        meta: ReleaseSummaryMeta { from: from_text, to: eff_to, requested_to, migrations: leaves },
+        meta: ReleaseSummaryMeta { from: from_text, to: eff_to, requested_to, stop_reason, migrations: leaves },
         label,
         migration,
         passes,

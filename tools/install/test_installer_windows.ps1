@@ -3028,16 +3028,19 @@ function Remove-BloodFileNonRecursive {
     $migrationsV1 = Join-Path $extrasSrc "UPGRADE-v1.md"
     $skillV2 = Join-Path $extrasSrc "SKILL-v2.md"
     $migrationsV2 = Join-Path $extrasSrc "UPGRADE-v2.md"
+    $apiDiffV2 = Join-Path $extrasSrc "api-diff-v2.txt"
     [System.IO.File]::WriteAllText($skillV1, "skill-v1`n")
     [System.IO.File]::WriteAllText($skillRefV1, "std-ref-v1`n")
     [System.IO.File]::WriteAllText($migrationsV1, "migrations-v1`n")
     [System.IO.File]::WriteAllText($skillV2, "skill-v2`n")
     [System.IO.File]::WriteAllText($migrationsV2, "migrations-v2`n")
+    [System.IO.File]::WriteAllText($apiDiffV2, "api-diff-v2`n")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $skillV1 -EntryName "share/blood/skill/SKILL.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $skillRefV1 -EntryName "share/blood/skill/references/std.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip1 -ChecksumsPath $extrasSums1 -SourceFile $migrationsV1 -EntryName "share/blood/migrations/UPGRADE.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $skillV2 -EntryName "share/blood/skill/SKILL.md")
     [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $migrationsV2 -EntryName "share/blood/migrations/UPGRADE.md")
+    [void](Add-ExtraEntryToZipAndResign -ZipPath $extrasZip2 -ChecksumsPath $extrasSums2 -SourceFile $apiDiffV2 -EntryName "share/blood/migrations/api-diff.txt")
 
     $extrasRoot = Join-Path $WorkDir "install-share-blood-extras"
     $extrasInst1 = Invoke-PwshSubprocess -Arguments @(
@@ -3076,6 +3079,7 @@ function Remove-BloodFileNonRecursive {
     if ($extrasInst2.ExitCode -ne 0) { Write-Host "EXTRAS INSTALL 2 STDOUT: $($extrasInst2.Stdout)"; Write-Host "EXTRAS INSTALL 2 STDERR: $($extrasInst2.Stderr)" }
     Assert-True ($extrasInst2.ExitCode -eq 0) "Upgrade install over share\blood\{skill,migrations} exits 0"
     Assert-True (([System.IO.File]::ReadAllText($extrasSkillFile) -eq "skill-v2`n") -and ([System.IO.File]::ReadAllText($extrasMigFile) -eq "migrations-v2`n")) "Upgrade replaces share\blood\{skill,migrations} files with v2 content"
+    Assert-True ($extrasInst2.Stdout -match 'API diff:.*share\\blood\\migrations\\api-diff\.txt') "Upgrade prints bundled API diff path"
     Assert-True (-not (Test-Path -LiteralPath $extrasRefFile)) "Upgrade cleanly replaces share\blood\skill directory (stale references\std.md removed)"
     $extrasTombstones = @(Get-ChildItem -LiteralPath (Join-Path $extrasRoot "share\blood") -Force | Where-Object { $_.Name -match '^\.(skill|migrations)\.old-' })
     Assert-True ($extrasTombstones.Count -eq 0) "Upgrade leaves no .skill.old-* or .migrations.old-* tombstones"
@@ -3088,6 +3092,58 @@ function Remove-BloodFileNonRecursive {
     if ($extrasUn.ExitCode -ne 0) { Write-Host "EXTRAS UNINSTALL STDOUT: $($extrasUn.Stdout)"; Write-Host "EXTRAS UNINSTALL STDERR: $($extrasUn.Stderr)" }
     Assert-True ($extrasUn.ExitCode -eq 0) "Uninstall after share\blood\{skill,migrations} install exits 0"
     Assert-True (-not (Test-Path -LiteralPath $extrasRoot)) "Uninstall removed share\blood\{skill,migrations} and the install root"
+
+    # Release-doc summary prints only regular, non-reparse-point files (skipping Directory and ReparsePoint leaves).
+    $docGuardRoot = Join-Path $WorkDir "install-doc-guard"
+    $docGuardMig = Join-Path $docGuardRoot "share\blood\migrations"
+    $docGuardSkill = Join-Path $docGuardRoot "share\blood\skill"
+    $docGuardOutside = Join-Path $WorkDir "install-doc-guard-outside"
+    $docGuardOutsideFile = Join-Path $docGuardOutside "SKILL.md"
+    $docGuardApiDir = Join-Path $docGuardMig "api-diff.txt"
+    $docGuardSkillLink = Join-Path $docGuardSkill "SKILL.md"
+    New-Item -ItemType Directory -Force -Path $docGuardMig, $docGuardSkill, $docGuardOutside, $docGuardApiDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $docGuardMig "UPGRADE.md"), "unmanaged-upgrade`n")
+    [System.IO.File]::WriteAllText($docGuardOutsideFile, "outside-skill`n")
+    $docGuardHasSymlink = $false
+    try {
+        New-Item -ItemType SymbolicLink -Path $docGuardSkillLink -Target $docGuardOutsideFile -ErrorAction Stop | Out-Null
+        $docGuardHasSymlink = $true
+    } catch {
+        $inCi = ($env:CI -and $env:CI -ne "0" -and $env:CI -ne "false") -or ($env:GITHUB_ACTIONS -eq "true")
+        $ex = $_.Exception
+        $isPriv = ($ex -is [System.UnauthorizedAccessException]) -or
+            ($ex.HResult -eq -2147023582) -or
+            (($ex -is [System.ComponentModel.Win32Exception]) -and ($ex.NativeErrorCode -eq 1314))
+        if ($inCi -or -not $isPriv) { throw }
+        Write-Warning "[SKIP] SKILL.md file-symlink release-doc check skipped (symlink privilege unavailable outside CI): $($ex.Message)"
+    }
+    try {
+        if ($docGuardHasSymlink) {
+            $docGuardAttrs = [System.IO.File]::GetAttributes((ConvertTo-BloodExtendedPath -Path $docGuardSkillLink))
+            Assert-True ((($docGuardAttrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -and (($docGuardAttrs -band [System.IO.FileAttributes]::Directory) -eq 0)) "Test setup created SKILL.md file symlink (ReparsePoint without Directory)"
+        }
+        $docGuardInst = Invoke-PwshSubprocess -Arguments @(
+            "-File", $installScript,
+            "-ArchivePath", $pkg1.ArchivePath,
+            "-ChecksumsPath", $pkg1.ChecksumsPath,
+            "-InstallRoot", $docGuardRoot,
+            "-SkipDoctor",
+            "-EnvRegistrySubKey", $testRegSubKey,
+            "-NoPathUpdate"
+        )
+        if ($docGuardInst.ExitCode -ne 0) { Write-Host "DOC GUARD STDOUT: $($docGuardInst.Stdout)"; Write-Host "DOC GUARD STDERR: $($docGuardInst.Stderr)" }
+        Assert-True ($docGuardInst.ExitCode -eq 0) "Install over unmanaged share\blood doc leaves exits 0"
+        Assert-True ($docGuardInst.Stdout -match 'Upgrade guide:.*share\\blood\\migrations\\UPGRADE\.md') "Install prints regular unmanaged UPGRADE.md (positive control)"
+        Assert-True ($docGuardInst.Stdout -notmatch 'API diff:') "Install omits directory at share\blood\migrations\api-diff.txt"
+        if ($docGuardHasSymlink) {
+            Assert-True ($docGuardInst.Stdout -notmatch 'Agent skill:') "Install omits file-symlink reparse point at share\blood\skill\SKILL.md"
+        }
+    } finally {
+        $extLink = ConvertTo-BloodExtendedPath -Path $docGuardSkillLink
+        if ($null -ne (Get-BloodAttributesOrNull -Path $extLink)) {
+            try { [System.IO.File]::Delete($extLink) } catch {}
+        }
+    }
 
     # Regression (#3048): upgrading from an archive with share\blood\{skill,migrations} to one
     # lacking them retires orphaned owned_dirs and drops them from the manifest, while keeping

@@ -1407,10 +1407,21 @@ priv fn lint_k2_scoped_match(members: [LintMember], ws_path: str, rel_path: str,
 }
 
 priv fn lint_k2_symbol_match(members: [LintMember], query: str) -> Vec<u64> {
-    let pub_exact: Vec<u64> = [i for i in 0..members.len() if !members[i].derived && members[i].vis is .Public && members[i].full == query]
-    let priv_exact: Vec<u64> = [i for i in 0..members.len() if !members[i].derived && members[i].vis is .Private && members[i].full == query]
-    let pub_suffix: Vec<u64> = [i for i in 0..members.len() if !members[i].derived && members[i].vis is .Public && (members[i].full.ends_with(".$query") || members[i].name.label == query)]
-    let priv_suffix: Vec<u64> = [i for i in 0..members.len() if !members[i].derived && members[i].vis is .Private && (members[i].full.ends_with(".$query") || members[i].name.label == query)]
+    let pub_exact: Vec<u64> = []
+    let priv_exact: Vec<u64> = []
+    let pub_suffix: Vec<u64> = []
+    let priv_suffix: Vec<u64> = []
+    let dot_query = ".$query"
+    for i in 0..members.len() {
+        let m = members[i]
+        if m.derived { continue }
+        if m.full == query {
+            match m.vis { .Public => pub_exact.push(i), .Private => priv_exact.push(i) }
+        } else if pub_exact.len() == 0 && priv_exact.len() == 0
+            && (m.name.label == query || m.full.ends_with(dot_query)) {
+            match m.vis { .Public => pub_suffix.push(i), .Private => priv_suffix.push(i) }
+        }
+    }
     if pub_exact.len() != 0 { pub_exact } else if priv_exact.len() != 0 { priv_exact } else if pub_suffix.len() != 0 { pub_suffix } else { priv_suffix }
 }
 
@@ -1469,30 +1480,32 @@ priv fn lint_k2_symbol_finish_norm(members: [LintMember], raw: str, fmt: blood.d
 priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, observed: Map<str, blood_core.ContentDigest>, program: blood.drive_core.PkgProgram, fmt: blood.diag.RenderFormat) -> Result<LintSel, blood.diag.Rendered> {
     let seen = Set.new<str>()
     let wire_paths: Vec<str> = []
-    let any_symbol = false
     if targets.len() == 0 {
         for m in members {
             if !blood.drive_core.pkg_external_dir(m.path) { lint_k2_pick(m, mut seen) }
         }
+        return .Ok(LintSel { names: seen, wire_paths, any_symbol: false })
     }
+    let any_symbol = false
+    let wanted_files = Set.new<str>()
+    let seen_dirs = Set.new<str>()
+    let wanted_dirs: Vec<str> = []
     for raw in targets {
         match lint_k2_classify_target(raw, root, observed, program, fmt) {
             LintTargetClass.Manifest => ()
             LintTargetClass.File(file) => {
-                for m in members { if m.path == file { lint_k2_pick(m, mut seen) } }
+                let _ = wanted_files.insert(file.clone())
                 wire_paths.push(file)
             }
             LintTargetClass.Dir(dir) => {
-                for m in members { if lint_in_target_dir(m.path, dir) { lint_k2_pick(m, mut seen) } }
+                if seen_dirs.insert(dir.clone()) { wanted_dirs.push(dir.clone()) }
                 wire_paths.push(dir)
             }
             LintTargetClass.Package(files) => {
-                let wanted = Set.new<str>()
                 for f in files {
-                    let _ = wanted.insert(f.clone())
+                    let _ = wanted_files.insert(f.clone())
                     wire_paths.push(f.clone())
                 }
-                for m in members { if wanted.contains(m.path) { lint_k2_pick(m, mut seen) } }
             }
             LintTargetClass.Symbol { is_win_drive } => {
                 let verbatim = lint_k2_symbol_rows(members, root, raw)
@@ -1509,12 +1522,10 @@ priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, obse
                         if files.len() == 0 {
                             return .Err(blood.diag.render_store_error(.NotFound { what: raw.clone() }, fmt))
                         }
-                        let wanted = Set.new<str>()
                         for f in files {
-                            let _ = wanted.insert(f.clone())
+                            let _ = wanted_files.insert(f.clone())
                             wire_paths.push(f.clone())
                         }
-                        for m in members { if wanted.contains(m.path) { lint_k2_pick(m, mut seen) } }
                         continue
                     }
                 }
@@ -1524,6 +1535,28 @@ priv fn lint_k2_select(members: [LintMember], targets: Vec<str>, root: str, obse
                 }
             }
             LintTargetClass.Missing(err) => return Result<LintSel, blood.diag.Rendered>.Err(err)
+        }
+    }
+    // Resolve directory targets once per distinct member path via `lint_in_target_dir` so
+    // eligibility rules and its `lint_in_dir`-first short-circuit stay in one place.
+    let has_dirs = wanted_dirs.len() != 0
+    if !wanted_files.is_empty() || has_dirs {
+        let rejected_paths = Set.new<str>()
+        for m in members {
+            if m.derived { continue }
+            if wanted_files.contains(m.path) {
+                lint_k2_pick(m, mut seen)
+            } else if has_dirs && !rejected_paths.contains(m.path) {
+                for dir in wanted_dirs {
+                    if lint_in_target_dir(m.path, dir) {
+                        let _ = wanted_files.insert(m.path.clone())
+                        lint_k2_pick(m, mut seen)
+                        break
+                    }
+                } else {
+                    let _ = rejected_paths.insert(m.path.clone())
+                }
+            }
         }
     }
     Result<LintSel, blood.diag.Rendered>.Ok(LintSel { names: seen, wire_paths, any_symbol })

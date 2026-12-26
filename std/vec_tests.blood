@@ -2351,3 +2351,65 @@ test "copy_within, huge capacities, push_le, and spare byte writers trap cleanly
         })
     }
 }
+
+priv struct SliceWrap { priv v: Vec<u8> }
+priv fn slice_peek(w: SliceWrap) -> view SliceWrap from { w } { w }
+priv fn slice_wrap_clone<T: std.Clone>(v: Vec<T>, from: u64, to: u64) -> Vec<T> {
+    v.slice(from, to)
+}
+priv fn slice_run_cb(cb: () -> u64) -> u64 { cb() }
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn slice_borrowed_empty(w: SliceWrap, xs: [Vec<u8>]) -> (Vec<u8>, Vec<u8>) {
+    (slice_peek(w).v.slice(0, 0), xs[0..1][0].slice(0, 0))
+}
+@budget(max_heap_allocs: 1, max_buffer_copies: 0)
+priv fn slice_rval_empty(n: u64) -> Vec<u8> { Vec.filled(n, 1u8).slice(0, 0) }
+@budget(max_heap_allocs: 2, max_buffer_copies: 0)
+priv fn slice_rval_some(n: u64, sl: u64) -> Vec<u8> { Vec.filled(n, 1u8).slice(0, sl) }
+
+test "Vec.slice covers receivers, Clone generic, fn ptr, guards, and budgets" {
+    let w = SliceWrap { v: [10u8, 20, 30, 40, 50] }
+    let rv: view SliceWrap = w
+    assert w.v.slice(1, 4) == [20u8, 30, 40]
+    assert rv.v.slice(2, 5) == [30u8, 40, 50]
+    assert slice_wrap_clone(w.v, 1, 4) == [20u8, 30, 40]
+    assert slice_wrap_clone(w.v, 0, 3).len() == 3
+    let fp: fn([u8]) -> Vec<u8> = { xs => std.slice.to_vec<u8>(xs) }
+    assert fp(w.v.view_of()[1..4]) == [20u8, 30, 40]
+    assert fp(w.v.view_of()[2..2]).is_empty()
+    let rows: Vec<Vec<u8>> = [[1u8, 2, 3, 4], [5, 6]]
+    assert rows[0].slice(1, 3) == [2u8, 3]
+    let calls: u64 = 0
+    let from_cb = rows[0].slice(0, slice_run_cb() {
+        calls += 1
+        3
+    })
+    assert from_cb == [1u8, 2, 3]
+    assert calls == 1
+    let (peek_empty, sub_empty) = slice_borrowed_empty(w, rows.view_of())
+    assert peek_empty.is_empty()
+    assert sub_empty.is_empty()
+    assert slice_rval_empty(64).is_empty()
+    assert slice_rval_some(64, 5) == [1u8, 1, 1, 1, 1]
+    let opt: Option<Vec<u8>> = .Some([7u8, 8, 9])
+    let guarded = match opt {
+        .Some(v) if v.slice(0, 1).len() == 1 => v.slice(1, 3)[1]
+        .Some(_) | .None => 0u8
+    }
+    assert guarded == 9u8
+    let units: Vec<()> = [(), (), ()]
+    assert units.slice(1, 3).len() == 2
+    let strs: Vec<str> = ["a", "long-heap-string-past-sso-threshold-1", "b"]
+    assert slice_wrap_clone(strs, 1, 2) == ["long-heap-string-past-sso-threshold-1"]
+}
+
+test "Vec.slice traps bounds_check on reversed and out-of-range bounds" {
+    provide { std.r#test.TrapChild } {
+        for (lo, hi) in [(2u64, 1u64), (0u64, 4u64), (4u64, 5u64)] {
+            std.r#test.expect_trap_msg("bounds_check", { =>
+                let v: Vec<u8> = [1, 2, 3]
+                let _ = v.slice(lo, hi)
+            })
+        }
+    }
+}

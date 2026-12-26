@@ -462,6 +462,83 @@ test "eval-dx: blood --version and -V exit 0 with compact hash and touch no stor
     }
 }
 
+test "blood --version without embedded stage record skips image hashing and bin-id cache" {
+    // Test binaries link no stage-id record; calling `render_version` outside `std.os.Libc`
+    // confirms at compile time that it performs no executable read or cache write.
+    assert blood.emit.BinaryIdentity.embedded() is .None
+    let vintage = blood.drive_core.store_vintage()
+    let vintage_short = "store vintage ${blood.drive_core.short_hash(vintage)}"
+    let want_text = "blood ${blood.BLOOD_VERSION} ($vintage_short)\n"
+    let pure_text = render_version(.None, .Compact)
+    assert pure_text.code == 0u8 && pure_text.text == want_text && pure_text.doc is .None
+    let pure_json = render_version(.None, .Json)
+    assert pure_json.code == 0u8 && ct_valid_json(pure_json.text)
+    assert pure_json.text.contains("\"ok\":true") && pure_json.text.contains("\"version\":\"${blood.BLOOD_VERSION}\"")
+    assert pure_json.text.contains("\"compiler\":\"\"") && pure_json.text.contains("\"store_vintage\":\"${blood.Hash.hex(vintage)}\"")
+    let pure_tty = render_version(.None, .Tty)
+    assert pure_tty.code == 0u8 && pure_tty.text == want_text
+    let .Some(.Version { compiler: tty_compiler, .. }) = pure_tty.doc else { assert false; return }
+    assert tty_compiler == ""
+
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let flavor = std.path.host_flavor()
+        let tmp = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-ver-cache")?
+        let cache_dir = std.path.join_in(flavor, tmp, "cache")
+        blood.drive_core.ensure_cache_dir(cache_dir)?
+        let prev_cache = cliu_env_var("BLOOD_CACHE_DIR")
+        defer {
+            cliu_restore_var("BLOOD_CACHE_DIR", prev_cache)
+            let _ = try std.os.remove_all(tmp)
+        }
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_dir)
+        let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+        assert env.root() == .Some(cache_dir.clone())
+        assert blood.drive_core.is_cache_dir_usable(cache_dir, blood.emit.IDENTITY_CACHE_SUBDIRS, .ReadWrite)
+        let disk = blood.drive_core.mem_files()
+        for flag in ["--version", "-V", "version"] {
+            let out = drive_route_fmt(mut disk, [flag.clone()], "never_opened", .None, .Compact)
+            assert out.to_stdout && out.rendered.code == 0u8 && out.rendered.text == want_text
+        }
+        let routed_json = drive_route_fmt(mut disk, ["--version", "--json"], "never_opened", .None, .Compact)
+        assert routed_json.to_stdout && routed_json.rendered.code == 0u8 && ct_valid_json(routed_json.rendered.text)
+        assert routed_json.rendered.text.contains("\"compiler\":\"\"")
+        let routed_help = drive_route_fmt(mut disk, ["--help"], "never_opened", .None, .Compact)
+        assert routed_help.to_stdout && routed_help.rendered.code == 0u8
+        let v1_dir = std.path.join_in(flavor, cache_dir, blood.emit.IDENTITY_CACHE_SUBDIRS[0])
+        assert !std.sys.Fs.exists(v1_dir)?
+        assert disk.mem_len() == 0
+    }
+}
+
+test "drive cli: --read-only-store resolves identity without creating v1/bin-id" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let flavor = std.path.host_flavor()
+        let tmp = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-ro-bin-id")?
+        let prev_cache = cliu_env_var("BLOOD_CACHE_DIR")
+        defer {
+            cliu_restore_var("BLOOD_CACHE_DIR", prev_cache)
+            let _ = try std.os.remove_all(tmp)
+        }
+        let cache_dir = std.path.join_in(flavor, tmp, "cache")
+        blood.drive_core.ensure_cache_dir(cache_dir)?
+        let cache_root = std.sys.Fs.resolve(cache_dir)?
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_root)
+        let v1_dir = std.path.join_in(flavor, cache_root, blood.emit.IDENTITY_CACHE_SUBDIRS[0])
+        let bin_id_dir = std.path.join_in(flavor, v1_dir, blood.emit.IDENTITY_CACHE_SUBDIRS[1])
+        // `run app.main` takes `DriveRoute.NoStore` and resolves `.Image` identity before
+        // `run_workspace_with` refuses the in-memory disk, with telemetry disabled.
+        let disk = blood.drive_core.mem_files()
+        let ro = drive_route_fmt(mut disk, ["--read-only-store", "run", "app.main"], "never_opened", .None, .Compact)
+        assert ro.rendered.code == 2u8 && ro.rendered.text.contains("requires a real filesystem checkout")
+        assert !std.sys.Fs.exists(v1_dir)?
+        // Positive control: the same route without `--read-only-store` creates `v1/bin-id`.
+        let rw = drive_route_fmt(mut disk, ["run", "app.main"], "never_opened", .None, .Compact)
+        assert rw.rendered.code == 2u8 && rw.rendered.text.contains("requires a real filesystem checkout")
+        assert std.sys.Fs.exists(bin_id_dir)?
+        assert disk.mem_len() == 0
+    }
+}
+
 @derive(std.Json, std.Eq)
 priv struct GuideStdJsonProbe {
     name: str

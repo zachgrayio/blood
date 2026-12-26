@@ -144,3 +144,42 @@ test "checker catch refusal embeds the resolved error name" {
         _ => ?
     }
 }
+
+test "try into Option or sealed Result rejects view payloads with type_mismatch" {
+    let hdr = "namespace ce\nstruct E {}\nstruct E2 {}\ntype Pos = u64 where self > 0\ntype NonEmpty = str where self.len > 0\nfn fa(b: bool) fails { E } { if b { fail E {} } }\nfn fb(b: bool) fails { E2 } { if b { fail E2 {} } }\n"
+    for (sig, call, body) in [
+        ("v: view Pos", "let x: Pos = 1; bad(x)", "let o: Option<u64> = (try { fa(false)?; fb(false)?; v }).ok(); let _ = o; 0u64"),
+        ("v: view u64", "let x = 1u64; bad(x)", "let o: Option<u64> = try { fa(false)?; v }; let _ = o; 0u64"),
+        ("v: view str", "let x = \"a\"; bad(x)", "let o: Option<str> = try { fa(false)?; v }; let _ = o; 0u64"),
+        ("v: view Pos", "let x: Pos = 1; bad(x)", "let o: Option<u64> = try { fa(false)?; v }; let _ = o; 0u64"),
+        ("v: view NonEmpty", "let x: Option<NonEmpty> = .None; if x is .Some(n) { bad(n) } else { 0u64 }", "let o: Option<str> = try { fa(false)?; v }; let _ = o; 0u64"),
+        ("v: view Pos", "let x: Pos = 1; bad(x)", "let o: Option<Pos> = try { fa(false)?; v }; let _ = o; 0u64"),
+    ] {
+        assert ce_owned_status("${hdr}fn bad(${sig}) -> u64 { ${body} }\npub fn entry() -> u64 { ${call} }", 0) == "rejected type_mismatch in ce.bad"
+    }
+    // Matching view Option, diverging body, and owned multi-failure .ok() still compile and run.
+    let ok_src = "${hdr}fn keep(v: view u64) -> u64 { let o: Option<view u64> = try { fa(false)?; v }; if o is .Some(_) { 1u64 } else { 0u64 } }\npub fn entry() -> u64 { let x = 7u64; let p: Pos = 4; let d: Option<u64> = try { fail E {} }; let m: Option<u64> = (try { fa(false)?; fb(false)?; p }).ok(); keep(x) + (if d is .None { 2u64 } else { 0u64 }) + (if m is .Some(n) { n } else { 0u64 }) }"
+    assert ce_owned_status(ok_src, 0) == "ok 7"
+    // Sealed Result<T, E> (ResultTarget.Closed) rejects view ok payloads and view error slots.
+    let seal_hdr = "namespace std\nenum Result<T, E> { Ok { value: T }, Err { error: E } }\nstruct E {}\ntype Pos = u64 where self > 0\nfn fa() fails { E } { fail E {} }\n"
+    for item in [
+        "fn f(v: view u64) -> u64 { let r: std.Result<u64, E> = try { fa()?; v }; 0u64 }",
+        "fn f(v: view Pos) -> u64 { let r: std.Result<u64, E> = try { fa()?; v }; 0u64 }",
+        "fn f() -> u64 { let r: std.Result<u64, view E> = try { fa()?; 1u64 }; 0u64 }",
+    ] {
+        let env = blood.Sigs.empty()
+        let def = seal_draft_last("${seal_hdr}${item}", mut env)?.def
+        let patched = false
+        for i in 0..def.exprs.len() {
+            if def.exprs[i] is .Let { ty, value, .. } && def.exprs[value.id] is .FailValue { value: inner, on_fail: .Result } {
+                def.exprs[value.id] = .FailValue { value: inner, on_fail: .Result { result: ty } }
+                patched = true
+            }
+        }
+        assert patched
+        assert try { let _ = check(blood.Draft { def, open: [] }, env, [])?; false } catch {
+            blood.Rejected { diags } => diags.len() != 0 && diags[0].code is blood.Code.TypeMismatch
+            _ => ?
+        }
+    }
+}

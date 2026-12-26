@@ -142,9 +142,10 @@ final class BloodEditor extends EditText {
         setVisibility(GONE);
         setOnEditorActionListener((v, code, event) -> {
             if (holdIme) return true;
-            if (kind == 1 && event != null && event.isShiftPressed() && !event.isCtrlPressed()) return false;
-            if (action == 3 && (event == null || !event.isCtrlPressed())) return false;
-            if (event == null || event.getAction() == KeyEvent.ACTION_DOWN) submit();
+            boolean commandReturn = event != null && (event.isCtrlPressed() || event.isMetaPressed());
+            if (kind == 1 && event != null && event.isShiftPressed() && !commandReturn) return false;
+            if (action == 3 && !commandReturn) return false;
+            if (event == null || event.getAction() == KeyEvent.ACTION_DOWN) submit(commandReturn);
             return true;
         });
         ActionMode.Callback guardActionMode = new ActionMode.Callback() {
@@ -791,18 +792,19 @@ final class BloodEditor extends EditText {
         pending.addLast(action);
     }
 
-    private void submit() {
+    private void submit(boolean commandReturn) {
         if (holdIme) return;
         long id = field, version = revision;
         afterTyping(() -> {
-            if (isAttachedToWindow() && !holdIme && field == id && revision == version) submitCurrent();
+            if (isAttachedToWindow() && !holdIme && field == id && revision == version) submitCurrent(commandReturn);
         });
     }
 
-    private void submitCurrent() {
+    private void submitCurrent(boolean commandReturn) {
         if (holdIme) return;
         publish();
-        owner.editorEvent(261, action, 0, header(0).array());
+        int sentAction = commandReturn && action == 2 && forwardArrows ? 3 : action;
+        owner.editorEvent(261, sentAction, 0, header(0).array());
         if (action == 1) owner.tab(false);
         if (action == 0) ime.hideSoftInputFromWindow(getWindowToken(), 0);
     }
@@ -810,9 +812,10 @@ final class BloodEditor extends EditText {
     @Override public boolean onKeyDown(int code, KeyEvent event) {
         if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
             if (holdIme) return true;
-            boolean shiftNewline = kind == 1 && event.isShiftPressed() && !event.isCtrlPressed();
-            if (!shiftNewline && (action != 3 || event.isCtrlPressed())) {
-                if (event.getRepeatCount() == 0) submit();
+            boolean commandReturn = event.isCtrlPressed() || event.isMetaPressed();
+            boolean shiftNewline = kind == 1 && event.isShiftPressed() && !commandReturn;
+            if (!shiftNewline && (action != 3 || commandReturn)) {
+                if (event.getRepeatCount() == 0) submit(commandReturn);
                 return true;
             }
         }

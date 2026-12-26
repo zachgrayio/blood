@@ -782,10 +782,35 @@ priv fn lint_scope_export_roots(
     .Some(out)
 }
 
-/// Resolve one explicit `--entry` operand in `qv2_library_exports` order: verbatim exact name,
-/// verbatim package or namespace scope, then raw-identifier-normalized exact name and scope.
-/// Uses `qv2_target_package_by_name` (matching package names only, skipping member directories and
-/// `.`, since warm discovery drops `program.root`).
+/// Resolve `lookup` in one pass matching `qv2_library_exports_in`: package name, then exact
+/// definition, then namespace scope. `raw` is preserved for diagnostics.
+priv fn resolve_explicit_entry_in(
+    mut cs: blood.query.QuerySession,
+    nodes: [LintNode],
+    entries_list: [blood_core.DefEntry],
+    program: blood.drive_core.PkgProgram,
+    lookup: str,
+    raw: str,
+) -> Option<Result<LintEntryTarget, str>> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let pkg = qv2_target_package_by_name(program, lookup)
+    if pkg is .Some {
+        if lint_scope_export_roots(mut cs, nodes, entries_list, pkg, lookup)? is .Some(found) {
+            return .Some(if found.len() != 0 { .Ok(.Scope(found)) } else { .Err("public @export functions in '$raw'") })
+        }
+    }
+    if (for n in nodes { if n.full == lookup { break true } } else { false }) {
+        return .Some(.Ok(.Exact(lookup.clone())))
+    }
+    if lint_scope_export_roots(mut cs, nodes, entries_list, .None, lookup)? is .Some(found) {
+        return .Some(if found.len() != 0 { .Ok(.Scope(found)) } else { .Err("public @export functions in '$raw'") })
+    }
+    .None
+}
+
+/// Resolve one explicit `--entry` operand in `qv2_library_exports` order: verbatim package name,
+/// exact definition, and namespace scope, then raw-identifier-normalized package name, exact
+/// definition, and namespace scope. Uses `qv2_target_package_by_name` (matching package names only,
+/// skipping member directories and `.`, since warm discovery drops `program.root`).
 priv fn lint_resolve_explicit_entry(
     mut cs: blood.query.QuerySession,
     nodes: [LintNode],
@@ -793,19 +818,13 @@ priv fn lint_resolve_explicit_entry(
     program: blood.drive_core.PkgProgram,
     raw: str,
 ) -> Result<LintEntryTarget, str> needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    if (for n in nodes { if n.full == raw { break true } } else { false }) {
-        return .Ok(.Exact(raw.clone()))
-    }
-    if lint_scope_export_roots(mut cs, nodes, entries_list, qv2_target_package_by_name(program, raw), raw)? is .Some(found) {
-        return if found.len() != 0 { .Ok(.Scope(found)) } else { .Err("public @export functions in '$raw'") }
+    if resolve_explicit_entry_in(mut cs, nodes, entries_list, program, raw, raw)? is .Some(res) {
+        return res
     }
     let norm = normalize_raw_ident_path(raw)
     if norm != raw {
-        if (for n in nodes { if n.full == norm { break true } } else { false }) {
-            return .Ok(.Exact(norm))
-        }
-        if lint_scope_export_roots(mut cs, nodes, entries_list, qv2_target_package_by_name(program, norm), norm)? is .Some(found) {
-            return if found.len() != 0 { .Ok(.Scope(found)) } else { .Err("public @export functions in '$raw'") }
+        if resolve_explicit_entry_in(mut cs, nodes, entries_list, program, norm, raw)? is .Some(res) {
+            return res
         }
     }
     .Err(raw.clone())

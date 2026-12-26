@@ -2414,3 +2414,67 @@ ${defs}pub fn entry() -> u64 {
 """
     assert ix_e2e_status(live_vv) == "rejected live_view"
 }
+
+test "match and catch guards prove refined bounds on pattern-bound variables" {
+    let std_src = "namespace std;\npub enum Option<T> { None, Some { value: T } }\n"
+    let hdr = """
+namespace app;
+struct E { code: u64 }
+struct S { v: u64 }
+enum Pair { A { v: u64 }, B { v: u64 } }
+type Pos = u64 where self > 0
+type Band = u64 where self > 0 && self <= 10
+type Ge5 = u64 where self >= 5
+fn fail_e() -> u64 fails { E } { fail E { code: 3 } }
+fn zero(mut n: u64) { n = 0 }
+"""
+    let cases = [
+        ("ident", "fn f(x: u64) -> Pos { match x { n if n > 0 => n, _ => 1 } }", "ok"),
+        ("option", "fn f(o: Option<u64>) -> Pos { match o { .Some(v) if v > 0 => v, _ => 1 } }", "ok"),
+        ("struct", "fn f(s: S) -> Pos { match s { S { v } if v > 0 => v, _ => 1 } }", "ok"),
+        ("catch", "fn f() -> Pos { try { let _ = fail_e()?; 1 } catch { E { code } if code > 0 => code, E => 1 } }", "ok"),
+        ("and", "fn f(x: u64) -> Band { match x { n if n > 0 && n <= 10 => n, _ => 1 } }", "ok"),
+        ("flip", "fn f(x: u64) -> Pos { match x { n if 0 < n => n, _ => 1 } }", "ok"),
+        ("not_eq", "fn f(x: u64) -> Pos { match x { n if !(n == 0) => n, _ => 1 } }", "ok"),
+        ("tuple", "fn f(a: u64, b: u64) -> Pos { match (a, b) { (n, _) if n > 0 => n, _ => 1 } }", "ok"),
+        ("nested", "fn f(o: Option<u64>, b: bool) -> Pos { match o { .Some(v) if v > 0 => match b { true => v, false => 1 }, _ => 1 } }", "ok"),
+        ("outer_mut", "fn f(mut x: u64) -> Pos { match x { n if n > 0 => { x = 0; n }, _ => 1 } }", "ok"),
+        ("scrut_lit", "fn f() -> Pos { match 5u64 { n if n < 10 => n, _ => 1 } }", "ok"),
+        ("scrut_if", "fn f(x: u64) -> Pos { if x > 0 { match x { n if n < 10 => n, _ => 1 } } else { 1 } }", "ok"),
+        ("scrut_arm", "fn f(x: u64) -> Pos { match x { 0 => 1, n if n < 10 => n, _ => 1 } }", "ok"),
+        ("scrut_empty", "fn f(x: u64) -> Ge5 { if x >= 5 { match x { n if n < 3 => n, _ => 5 } } else { 5 } }", "ok"),
+        ("or_guard", "fn f(x: u64, b: bool) -> Pos { match x { n if n > 0 || b => n, _ => 1 } }", "rej:type_mismatch"),
+        ("or_pat_or", "fn f(p: Pair, b: bool) -> Pos { match p { .A(v) | .B(v) if v > 0 || b => v, _ => 1 } }", "rej:type_mismatch"),
+        ("mut_assign", "fn f(x: u64) -> Pos { match x { n if n > 0 => { n = 0; n }, _ => 1 } }", "rej:type_mismatch"),
+        ("mut_call", "fn f(x: u64) -> Pos { match x { n if n > 0 => { zero(mut n); n }, _ => 1 } }", "rej:type_mismatch"),
+        ("catch_mut", "fn f() -> Pos { try { let _ = fail_e()?; 1 } catch { E { code } if code > 0 => { code = 0; code }, E => 1 } }", "rej:type_mismatch"),
+        ("unproved", "fn f(x: u64) -> Band { match x { n if n <= 200 => n, _ => 1 } }", "rej:type_mismatch"),
+        ("disjoint", "fn f(x: u64) -> Pos { match x { n if n == 0 => n, _ => 1 } }", "rej:contract_violation_static"),
+        ("sibling", "fn f(x: u64) -> Pos { match x { n if n > 0 => n, n => n } }", "rej:type_mismatch"),
+    ]
+    let bad = ""
+    for (label, src, want) in cases {
+        let got = rf_named_outcome(std_src, "$hdr$src\n")
+        if got != want { bad.push("$label=$got(want $want) ") }
+    }
+    assert bad == ""
+    let e2e = """
+struct E { code: u64 }
+struct S { v: u64 }
+type Pos = u64 where self > 0
+fn fail_e(c: u64) -> u64 fails { E } { fail E { code: c } }
+fn m_id(x: u64) -> Pos { match x { n if n > 0 => n, _ => 1 } }
+fn m_opt(o: Option<u64>) -> Pos { match o { .Some(v) if v > 0 => v, _ => 1 } }
+fn m_st(s: S) -> Pos { match s { S { v } if v > 0 => v, _ => 1 } }
+fn c_err(c: u64) -> Pos { try { let _ = fail_e(c)?; 1 } catch { E { code } if code > 0 => code, E => 1 } }
+fn entry() -> u64 {
+    let a: u64 = m_id(2)
+    let b: u64 = m_opt(.Some(4))
+    let c: u64 = m_st(S { v: 6 })
+    let d: u64 = c_err(8)
+    let e: u64 = c_err(0)
+    a + b + c + d + e
+}
+"""
+    assert ix_e2e_status(e2e) == "ok 21"
+}

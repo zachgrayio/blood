@@ -80,10 +80,9 @@ priv fn prelocate_capture_one(m: Matcher, hay: str, start: u64, direct_win: bool
         if from > hay.len() { return .None }
         let s0 = if m.prog.byte_mode { from } else { align_utf8_ceil(hay, from) }
         if hay.len() - s0 < m.prog.min_bytes { return .None }
-        return match ac_find_checked(ac, m, hay, s0) {
-            .Exact(.Some(sp)) => pike_captures_exact_at(m.prog, m.alphabet, mut w, hay, sp.lo),
-            .Exact(.None) => .None,
-            .NeedsPike(resume) => pike_captures_bytes(m.prog, m.alphabet, mut w, hay, resume),
+        return match ac_find_pike_scratch(ac, m, hay, s0, mut w) {
+            .Some(sp) => pike_captures_exact_at(m.prog, m.alphabet, mut w, hay, sp.lo),
+            .None => .None,
         }
     }
     match search_at(m, hay, from, false) {
@@ -403,7 +402,8 @@ pub fn Matcher.is_match_bytes_at(m: Matcher, hay: [u8], from: u64) -> bool {
 }
 
 /// Like [[Matcher.is_match_bytes_at]], reusing `scratch` and stopping at the first match
-/// without recording capture slots (including on leftmost-longest PikeVM matchers).
+/// without recording capture groups (including on leftmost-longest PikeVM matchers). Twin-bearing
+/// wide matchers still record the two whole-match slots inside each bounded fold-twin window.
 pub fn Matcher.is_match_bytes_at_scratch(m: Matcher, hay: [u8], from: u64, mut scratch: Scratch) -> bool {
     if needs_unicode_pike(m, hay) || (m.use_pike && (!has_match_dfa(m) || lazy_skip_anc_dfa(m, hay.len())) && m.prog.run is .None && (m.anchored || m.wide is .None)) {
         return regex_scratch_is_match(m, hay, from, mut scratch)
@@ -414,9 +414,9 @@ pub fn Matcher.is_match_bytes_at_scratch(m: Matcher, hay: [u8], from: u64, mut s
         if from > hay.len() { return false }
         let start = if m.prog.byte_mode { from } else { align_utf8_ceil(hay, from) }
         if hay.len() - start < m.prog.min_bytes { return false }
-        return match ac_find_checked(ac, m, hay, start) {
-            .Exact(sp) => sp is .Some,
-            .NeedsPike(resume) => regex_scratch_is_match(m, hay, resume, mut scratch),
+        return match ac_find_pike_scratch(ac, m, hay, start, mut scratch.pike) {
+            .Some(_) => true,
+            .None => false,
         }
     }
     m.is_match_bytes_at(hay, from)
@@ -447,10 +447,7 @@ pub fn Matcher.find_bytes_at_scratch(m: Matcher, hay: [u8], from: u64, mut scrat
         if from > hay.len() { return .None }
         let start = if m.prog.byte_mode { from } else { align_utf8_ceil(hay, from) }
         if hay.len() - start < m.prog.min_bytes { return .None }
-        return match ac_find_checked(ac, m, hay, start) {
-            .Exact(sp) => sp,
-            .NeedsPike(resume) => regex_scratch_find(m, hay, resume, mut scratch),
-        }
+        return ac_find_pike_scratch(ac, m, hay, start, mut scratch.pike)
     }
     search_at(m, hay, from, false)
 }
@@ -485,10 +482,12 @@ pub fn Matcher.find_all_bytes_into(m: Matcher, hay: [u8], mut out: buf<Span>) {
 /// Like [[Matcher.find_all_bytes_into]], reusing `scratch` when `m` executes via the PikeVM
 /// (lazy, multiline, mixed-anchor, runtime fallback, or Unicode `\B` on non-ASCII bytes).
 pub fn Matcher.find_all_bytes_into_scratch(m: Matcher, hay: [u8], mut scratch: Scratch, mut out: buf<Span>) {
-    if !m.anchored && m.wide is .Some(ac)
-        && ac_first_fold_twin(ac, hay, 0, hay.len()) == hay.len()
-    {
-        find_all_wide_into(m, ac, hay, false, mut out)
+    if !m.anchored && m.wide is .Some(ac) {
+        if ac_first_fold_twin(ac, hay, 0, hay.len()) == hay.len() {
+            find_all_wide_into(m, ac, hay, false, mut out)
+        } else {
+            find_all_wide_twins_into(m, ac, hay, false, mut scratch.pike, mut out)
+        }
         return
     }
     if m.use_pike || needs_unicode_pike(m, hay) {
@@ -531,12 +530,31 @@ priv fn find_all_wide_into(m: Matcher, ac: AhoCorasick, d: [u8], byte_step: bool
     }
 }
 
+/// Twin-bearing wide `find_all`: scan bounded twin windows with PikeVM, AC between them.
+priv fn find_all_wide_twins_into(
+    m: Matcher, ac: AhoCorasick, d: [u8], byte_step: bool, mut w: PikeWork, mut out: buf<Span>,
+) {
+    let at: u64 = 0
+    while at < d.len {
+        match ac_find_pike_scratch(ac, m, d, at, mut w) {
+            .Some(sp) => {
+                out.push(sp)
+                at = if sp.hi > at { sp.hi } else if byte_step { at + 1 } else { align_utf8_ceil(d, at + 1) }
+            },
+            .None => break,
+        }
+    }
+}
+
 /// `find_all` into `out` for both haystack kinds: `byte_step` true addresses `d` in bytes, false in scalars.
 priv fn find_all_mode_into(m: Matcher, d: [u8], byte_step: bool, mut out: buf<Span>) {
-    if !m.anchored && m.wide is .Some(ac)
-        && ac_first_fold_twin(ac, d, 0, d.len()) == d.len()
-    {
-        find_all_wide_into(m, ac, d, byte_step, mut out)
+    if !m.anchored && m.wide is .Some(ac) {
+        if ac_first_fold_twin(ac, d, 0, d.len()) == d.len() {
+            find_all_wide_into(m, ac, d, byte_step, mut out)
+        } else {
+            let w: PikeWork = pike_work_empty()
+            find_all_wide_twins_into(m, ac, d, byte_step, mut w, mut out)
+        }
         return
     }
     if m.use_pike || needs_unicode_pike(m, d) {

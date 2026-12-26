@@ -354,3 +354,42 @@ test "profile_bin_standalone follows symlinks, keeps argv0, and checks aliases" 
     assert is_dir.text.contains("invalid_request")
     assert is_dir.text.contains("is not a regular file")
 }
+
+test "profile_bin_standalone allows bare --save tag in a manifest project without .blood" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-pbt-save")?
+        defer {
+            let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } }
+            std.os.remove_all(dir) ?? ()
+        }
+        let true_bin = if std.os.target_os() == 1u8 { "/usr/bin/true" } else { "/bin/true" }
+        let req = ProfileRequest { entry: "", bin: .Some(true_bin), runs: 1, warmup: 0, no_checksum: true, save: .Some("base") }
+        let empty = "$dir/empty"
+        let dir_only = "$dir/dir-only"
+        std.sys.Fs.make_dir_all(empty)?
+        std.sys.Fs.make_dir_all("$dir_only/package.blood")?
+        for bad in [empty, dir_only] {
+            provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(bad)? }
+            let res = profile_bin_standalone(req, "deadbeef", .Json)
+            assert res.code != 0 && res.text.contains("invalid_request")
+            assert res.text.contains("package.blood or workspace.blood")
+            assert !(std.sys.Fs.exists("$bad/.blood") ?? true)
+        }
+
+        let pkg = "$dir/pkg"
+        let ws = "$dir/ws"
+        std.sys.Fs.make_dir_all(pkg)?
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.write("$pkg/package.blood", std.bytes.of_str("Package { name: \"dotp\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$ws/workspace.blood", std.bytes.of_str("Workspace { members: [] }\n"))?
+        for good in [pkg, ws] {
+            provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(good)? }
+            let res = profile_bin_standalone(req, "deadbeef", .Json)
+            assert res.code == 0
+            assert std.sys.Fs.exists("$good/.blood/profile/base.jsonl") ?? false
+            assert dot_blood_warning_text(good, .Compact) is .None
+        }
+    }
+}

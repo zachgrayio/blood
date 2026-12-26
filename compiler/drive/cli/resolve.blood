@@ -385,9 +385,27 @@ priv fn render_workspace_store_error(
     }
 }
 
+/// Whether `dot_blood` is a non-directory entry (such as a symlink) or holds an old default
+/// workspace store (`store` or `store-main`) according to `lstat`, without opening or following it.
+/// Saved baselines under `.blood/bench/` and `.blood/profile/` do not trigger the store warning.
+priv fn has_ignored_dot_blood_store(dot_blood: str) -> bool needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(dot_blood, mut st) != 0 { return false }
+    if !(std.sys.stat_meta(st).kind is .Dir) { return true }
+    let flavor = std.path.host_flavor()
+    for leaf in ["store", "store-main"] {
+        let sub = std.sys.zero_stat()
+        if std.os.lstat_code(std.path.join_in(flavor, dot_blood, leaf), mut sub) == 0 {
+            return true
+        }
+    }
+    false
+}
+
 priv fn dot_blood_warning_text(root: str, fmt: blood.diag.RenderFormat) -> Option<str> needs { std.os.Libc } {
     if fmt is .Json || !blood.drive_core.has_dot_blood_entry(root) { return .None }
     let dot_blood = std.path.join_in(std.path.host_flavor(), root, ".blood")
+    if !has_ignored_dot_blood_store(dot_blood) { return .None }
     .Some("warning: ignoring ${std.text.fmt_quoted(dot_blood)} for the workspace store; default stores live in the user cache")
 }
 
@@ -494,7 +512,7 @@ priv fn guarded_host_obj_cache_dir(checkout_root: Option<str>) -> Option<str> {
                 .Some(root) => .Some(root)
                 .None => if scope is .GitWorktree { blood.drive_core.pkg_nearest_git_root(mut disk, cwd) } else { .None }
             }
-            if boundary is .Some(root) && !obj_cache_outside_boundary(dir, root, scope, label) { return .None }
+            if boundary is .Some(root) && !(checkout_root is .Some(cr) && cr == root) && !obj_cache_outside_boundary(dir, root, scope, label) { return .None }
         }
         .Some(dir)
     }
@@ -658,7 +676,9 @@ priv fn cli_resolve_invocation_db_with(
             if cli_symlinked_store_refusal(disk, inv.db, inv.format) is .Some(refusal) {
                 return .Err(refusal)
             }
-            if query_v2_marker_root(mut disk, inv.db, inv.branch, project_root) is .Some(recorded) {
+            if query_v2_marker_root(mut disk, inv.db, inv.branch, project_root) is .Some(recorded)
+                && !(boundary_root is .Some(br) && br == recorded)
+                && !(extra_project_root is .Some(ep) && ep == recorded) {
                 if cli_check_explicit_db_boundary(inv.db, db_from_env, recorded, inv.format) is .Some(refusal) {
                     return .Err(refusal)
                 }

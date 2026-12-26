@@ -915,6 +915,16 @@ test "baseline ISA scan fails closed on undecodable bytes and SSE4a EXTRQ" {
     assert !extrq_report.passed
     assert failed_tag(extrq_report, .Isa)
     assert failed_detail(extrq_report, .Isa).contains("LegacyExt")
+
+    // Combined 66+F2/F3 on SSSE3 and SSE4.1 opcodes must fail closed as LegacyExt (not allowed).
+    let bad_ssse3 = elf_asset(false, "GLIBC_2.34", false, [0x66, 0xF2, 0x0F, 0x38, 0x00, 0xC1, 0xC3])
+    put64(mut bad_ssse3, 0x460, 7)
+    let bad_ssse3_rep = check_release_asset("bgrep", bad_ssse3.view_of(), .None, .Some("linux-x86_64-baseline"), false, RELEASE_GLIBC_CEILING)
+    assert !bad_ssse3_rep.passed && failed_detail(bad_ssse3_rep, .Isa).contains("LegacyExt")
+    let bad_sse41 = elf_asset(false, "GLIBC_2.34", false, [0x66, 0xF3, 0x0F, 0x3A, 0x08, 0xC1, 0x00, 0xC3])
+    put64(mut bad_sse41, 0x460, 8)
+    let bad_sse41_rep = check_release_asset("bgrep", bad_sse41.view_of(), .None, .Some("linux-x86_64-baseline"), false, RELEASE_GLIBC_CEILING)
+    assert !bad_sse41_rep.passed && failed_detail(bad_sse41_rep, .Isa).contains("LegacyExt")
 }
 
 test "doc leak scan allows public compiler verbs, catches mixed-case unreleased tool, and scans LICENSE and NOTICE" {
@@ -2011,6 +2021,22 @@ test "release-check fails closed on malformed PT_INTERP, PT_DYNAMIC, property no
     assert !passed_tag(dyn_rep, .Relr)
     assert failed_tag(dyn_rep, .Deps) && !passed_tag(dyn_rep, .Deps)
 
+    // Unreadable PT_DYNAMIC without PT_INTERP (retyped to PT_NULL at phdr 1 offset 120) and
+    // without .gnu.version_r must fail [glibc] rather than emitting a contradictory Pass.
+    let bad_dyn_nointerp: Vec<u8> = without_verneed(bad_dyn.clone())
+    put32(mut bad_dyn_nointerp, 120u64, 0u64)
+    let dyn_nointerp_rep: AssetReport = check_release_asset("bgrep", bad_dyn_nointerp.view_of(), .None, .Some("linux-x86_64-baseline"), true, RELEASE_GLIBC_CEILING)
+    assert !dyn_nointerp_rep.passed && failed_tag(dyn_nointerp_rep, .Glibc) && !passed_tag(dyn_nointerp_rep, .Glibc)
+    assert failed_tag(dyn_nointerp_rep, .Relr) && !passed_tag(dyn_nointerp_rep, .Relr)
+
+    // Unreadable .gnu.version_r (shdr at 0x4C0, sh_offset at +24 = 0x4D8) must fail both
+    // [relr] and [glibc] without emitting a contradictory [relr] Pass.
+    let bad_ver: Vec<u8> = ok_elf.clone()
+    put64(mut bad_ver, 0x4D8u64, 0x9000u64)
+    let ver_rep: AssetReport = check_release_asset("bgrep", bad_ver.view_of(), .None, .Some("linux-x86_64-baseline"), true, RELEASE_GLIBC_CEILING)
+    assert !ver_rep.passed && failed_tag(ver_rep, .Relr) && !passed_tag(ver_rep, .Relr)
+    assert failed_tag(ver_rep, .Glibc) && !passed_tag(ver_rep, .Glibc)
+
     // Malformed .note.gnu.property (pr_datasz at 0x2D4 exceeds descsz) fails [isa] on baseline and v3.
     let bad_note: Vec<u8> = ok_elf.clone()
     put32(mut bad_note, 0x2D4u64, 0x40u64)
@@ -2067,9 +2093,13 @@ test "release-check fails closed on malformed PT_INTERP, PT_DYNAMIC, property no
 
 test "release-check handles Windows leaf_name, 512 MiB cap, empty tar dir, and missing std-store root dir" {
     assert RELEASE_MAX_EXPANDED == 536_870_912u64
-    assert leaf_name("C:\\dist\\blood-0.0.23-windows-x86_64.zip") == "blood-0.0.23-windows-x86_64.zip"
-    assert leaf_name("C:\\dist\\sub\\") == "sub"
-    assert leaf_name("/tmp/dist/bgrep-0.1.0-linux-x86_64.tar.gz") == "bgrep-0.1.0-linux-x86_64.tar.gz"
+    assert leaf_name_in(std.path.PathFlavor.Windows, "C:\\dist\\blood-0.0.23-windows-x86_64.zip") == "blood-0.0.23-windows-x86_64.zip"
+    assert leaf_name_in(std.path.PathFlavor.Windows, "C:\\dist\\sub\\") == "sub"
+    assert leaf_name_in(std.path.PathFlavor.Windows, "C:blood-0.0.23-windows-x86_64.zip") == "blood-0.0.23-windows-x86_64.zip"
+    assert leaf_name_in(std.path.PathFlavor.Windows, "C:\\") == ""
+    assert leaf_name_in(std.path.PathFlavor.Posix, "/tmp/dist/bgrep-0.1.0-linux-x86_64.tar.gz") == "bgrep-0.1.0-linux-x86_64.tar.gz"
+    assert leaf_name_in(std.path.PathFlavor.Posix, "/tmp/dist/a\\b.tar.gz") == "a\\b.tar.gz"
+    assert archive_leaf_name("dir/sub/blood") == "blood"
 
     // std-store/std.seg without an explicit std-store/ directory entry fails [store].
     let no_root: Vec<TestMember> = compiler_members()
@@ -2179,7 +2209,16 @@ test "Windows compiler PE baseline ISA scan allows CPUID-guarded crypto and reje
 
     // CLI tool PE binaries stay x86-64-v3 (no baseline ISA scan when name != "blood").
     let tool_rep: AssetReport = check_release_asset("bgrep.exe", vex_pe.view_of(), .None, .Some("windows-x86_64"), true, RELEASE_GLIBC_CEILING)
-    assert tool_rep.passed && !failed_tag(tool_rep, CheckTag.Isa) && !passed_tag(tool_rep, CheckTag.Isa)
+    assert tool_rep.passed && tool_rep.name == "bgrep" && !failed_tag(tool_rep, CheckTag.Isa) && !passed_tag(tool_rep, CheckTag.Isa)
+
+    // Bare blood.exe / blood.EXE / blood-0.0.23-windows-x86_64.exe without --name still run [isa].
+    for bare in ["blood.exe", "blood.EXE", "blood-0.0.23-windows-x86_64.exe"] {
+        let bare_rep: AssetReport = check_release_asset(bare, vex_pe.view_of(), .None, .Some("windows-x86_64"), true, RELEASE_GLIBC_CEILING)
+        assert !bare_rep.passed && bare_rep.name == "blood" && failed_detail(bare_rep, CheckTag.Isa).contains("Vex")
+    }
+    let bare_ok: AssetReport = check_release_asset("blood.exe", ok_pe.view_of(), .None, .Some("windows-x86_64"), true, RELEASE_GLIBC_CEILING)
+    assert bare_ok.passed && bare_ok.name == "blood" && passed_tag(bare_ok, CheckTag.Isa)
+    assert stem_of(".exe") == ".exe"
 
     // ADX (adcx/adox), SSE4.2 (crc32), and SSE4a (LegacyExt) stay rejected on Windows compiler PE.
     let adcx_pe: Vec<u8> = pe_with_text(b"\x66\x0f\x38\xf6\xc1\xc3")
@@ -2194,6 +2233,17 @@ test "Windows compiler PE baseline ISA scan allows CPUID-guarded crypto and reje
     let extrq_pe: Vec<u8> = pe_with_text(b"\x66\x0f\x78\xc0\x04\x02\xc3")
     let extrq_rep: AssetReport = check_release_asset("blood.exe", extrq_pe.view_of(), .Some("blood"), .Some("windows-x86_64"), true, RELEASE_GLIBC_CEILING)
     assert !extrq_rep.passed && failed_detail(extrq_rep, CheckTag.Isa).contains("LegacyExt")
+    let bad_codes: [[u8]; 4] = [
+        b"\x66\xf2\x0f\x38\x00\xc1\xc3",
+        b"\x66\xf3\x0f\x38\x17\xc1\xc3",
+        b"\x66\xf2\x0f\x3a\x0f\xc1\x00\xc3",
+        b"\x66\xf3\x0f\x3a\x08\xc1\x00\xc3",
+    ]
+    for bad_code in bad_codes {
+        let bad_pe: Vec<u8> = pe_with_text(bad_code)
+        let bad_rep: AssetReport = check_release_asset("blood.exe", bad_pe.view_of(), .Some("blood"), .Some("windows-x86_64"), true, RELEASE_GLIBC_CEILING)
+        assert !bad_rep.passed && failed_detail(bad_rep, CheckTag.Isa).contains("LegacyExt")
+    }
 
     // Missing executable .text, raw-empty executable section, truncated raw span, and overlap fail closed.
     let no_exec: Vec<u8> = pe_with_text(b"\xc3")
@@ -2303,4 +2353,64 @@ test "Linux compiler tarball gates bundled std-store shared libraries" {
     assert !junk_rep.passed && failed_tag(junk_rep, CheckTag.Manifest)
     assert !has_elf_check(junk_rep)
     assert !passed_tag(junk_rep, CheckTag.Arch) && !failed_tag(junk_rep, CheckTag.Arch)
+}
+
+test "release-check fails closed on overlapping/unsorted PE32+ sections and non-numeric GLIBC_PRIVATE without contradictory Pass" {
+    // 1. Overlapping PE32+ sections (straddling and aligned-boundary) and unsorted sections must fail [dll].
+    let pe: Vec<u8> = pe_asset("KERNEL32.dll")
+    let parsed: binfmt.PeFile = match binfmt.parse_pe(pe.view_of()) {
+        .Some(f) => f,
+        .None => { assert false; return },
+    }
+    let pe_off: u64 = (binfmt.u32_le(pe.view_of(), 0x3Cu64) ?? 0u32).to_u64()
+    let sh_off: u64 = pe_off + 24u64 + parsed.header.size_of_optional_header.to_u64()
+    assert parsed.sections.len() >= 2u64
+    // A. Unsorted sections: swap section 0 and section 1 headers.
+    let unsorted_pe: Vec<u8> = pe.clone()
+    for b in 0u64..40u64 {
+        let a: u8 = pe[sh_off + b]
+        let c: u8 = pe[sh_off + 40u64 + b]
+        unsorted_pe[sh_off + b] = c
+        unsorted_pe[sh_off + 40u64 + b] = a
+    }
+    let rep_unsorted: AssetReport = check_release_asset("bgrep.exe", unsorted_pe.view_of(), .None, .Some("windows-x86_64"), false, RELEASE_GLIBC_CEILING)
+    assert !rep_unsorted.passed && failed_tag(rep_unsorted, .Dll) && !passed_tag(rep_unsorted, .Dll)
+    assert failed_detail(rep_unsorted, .Dll).contains("unsorted")
+
+    // B. Raw-backed sorted section overlap: move section 0 to VA=0x1F00 with VirtualSize=0x200
+    //    (SizeOfRawData=0x200, PointerToRawData=0x200, all-zero raw bytes at 0x300) so import_rva
+    //    0x2000 lands on a valid 20-byte zero terminator in section 0 and shadows .idata's forbidden
+    //    libgcc_s_seh-1.dll import unless overlap rejection fires.
+    let overlap_raw: Vec<u8> = pe_asset("libgcc_s_seh-1.dll")
+    put32(mut overlap_raw, sh_off + 8u64, 0x200u64)
+    put32(mut overlap_raw, sh_off + 12u64, 0x1F00u64)
+    let rep_overlap: AssetReport = check_release_asset("bgrep.exe", overlap_raw.view_of(), .None, .Some("windows-x86_64"), false, RELEASE_GLIBC_CEILING)
+    assert !rep_overlap.passed && failed_tag(rep_overlap, .Dll) && !passed_tag(rep_overlap, .Dll)
+    assert failed_detail(rep_overlap, .Dll).contains("overlap")
+
+    // C. Header overlap: section 0 at VA=0x100 overlaps both SizeOfHeaders (0x200) and the parsed
+    //    section table (ending at 0x198), even when SizeOfHeaders is forged to 0.
+    let hdr_overlap: Vec<u8> = pe.clone()
+    put32(mut hdr_overlap, sh_off + 12u64, 0x100u64)
+    let rep_hdr: AssetReport = check_release_asset("bgrep.exe", hdr_overlap.view_of(), .None, .Some("windows-x86_64"), false, RELEASE_GLIBC_CEILING)
+    assert !rep_hdr.passed && failed_tag(rep_hdr, .Dll) && !passed_tag(rep_hdr, .Dll)
+    assert failed_detail(rep_hdr, .Dll).contains("overlaps image headers")
+
+    let hdr_zero_sz: Vec<u8> = hdr_overlap.clone()
+    put32(mut hdr_zero_sz, pe_off + 24u64 + 60u64, 0u64)
+    let rep_hdr0: AssetReport = check_release_asset("bgrep.exe", hdr_zero_sz.view_of(), .None, .Some("windows-x86_64"), false, RELEASE_GLIBC_CEILING)
+    assert !rep_hdr0.passed && failed_tag(rep_hdr0, .Dll) && !passed_tag(rep_hdr0, .Dll)
+    assert failed_detail(rep_hdr0, .Dll).contains("overlaps image headers")
+
+    // 2. Non-numeric GLIBC_PRIVATE alongside a clean numeric GLIBC_2.27 must fail [glibc] without
+    //    also emitting a contradictory [glibc] Pass line.
+    let odd_elf: Vec<u8> = parity_elf("GLIBC_2.27")
+    put_text(mut odd_elf, 0x220u64, "GLIBC_PRIVATE\0")
+    put16(mut odd_elf, 0x282u64, 2u64)
+    put32(mut odd_elf, 0x29Cu64, 16u64)
+    put16(mut odd_elf, 0x2A6u64, 3u64)
+    put32(mut odd_elf, 0x2A8u64, 0x20u64)
+    put32(mut odd_elf, 0x2ACu64, 0u64)
+    let odd_rep: AssetReport = elf_report(odd_elf.view_of(), "2.34")
+    assert !odd_rep.passed && failed_tag(odd_rep, .Glibc) && !passed_tag(odd_rep, .Glibc)
 }

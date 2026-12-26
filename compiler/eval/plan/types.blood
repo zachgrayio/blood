@@ -257,11 +257,50 @@ priv fn plan_check_ty_idx(t: std.meta.Ty, limit: u64, owner: u64) fails { Gap } 
     }
 }
 
+/// Validates a deriver-supplied name against the codec's `NameRole` before encoding, without
+/// echoing oversized (`> IDENT_MAX`) strings into the diagnostic.
+priv fn check_plan_name(name: str, role: blood.codec.NameRole, what: str) fails { Gap } {
+    if blood.codec.name_ok(name, role) { return }
+    if name.len() > blood.codec.IDENT_MAX {
+        fail Gap { what: "invalid ${what} (length ${name.len()} exceeds ${blood.codec.IDENT_MAX})" }
+    }
+    fail Gap { what: "invalid ${what} `${name}`" }
+}
+
+priv fn check_from_steps_names(steps: Vec<std.meta.FromStep>, depth: u64, owner: u64) fails { Gap } {
+    for step in steps {
+        match step {
+            .Field { name } => check_plan_name(name, .Ident, "from-clause field name")?
+            .Repeat { steps: inner } => {
+                if depth >= blood.codec.MAX_FROM_DEPTH {
+                    fail Gap { what: "plan type ${owner}: from clause nesting exceeds ${blood.codec.MAX_FROM_DEPTH}" }
+                }
+                if inner.len() != 0 { check_from_steps_names(inner, depth + 1, owner)? }
+            }
+            .Position | .Element | .Rest => ()
+        }
+    }
+}
+
+priv fn check_from_clause_names(clause: std.meta.FromClause, owner: u64) fails { Gap } {
+    for row in clause.rows {
+        for origin in row.origins {
+            check_from_steps_names(origin.steps, 0, owner)?
+        }
+    }
+}
+
 priv fn plan_check_ty_node_bounds(n: std.meta.TyNode, limit: u64, idx: u64) fails { Gap } {
     loop (c: u64 = 0) {
         let .Some(child) = plan_ty_child(n, c) else { break }
         plan_check_ty_idx(child, limit, idx)?
         continue(c + 1)
+    }
+    match n {
+        .Variant { variant, .. } => check_plan_name(variant, .Member, "variant type name")?
+        .Fn { ty } => check_from_clause_names(ty.from, idx)?
+        .ClosureFrom { from, .. } => check_from_clause_names(from, idx)?
+        _ => ()
     }
 }
 

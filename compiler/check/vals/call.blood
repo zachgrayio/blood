@@ -263,7 +263,7 @@ pub fn v_intrinsic(env: Env, mut s: State, op: str, args: Vec<CArg>, type_args: 
         if args.len() == 1 && pending.len() == 1 { v_check_atomic_addr(mut s, args[0].value, pending[0])? }
         return v_intrinsic_emit(mut s, row, pending, type_args, ty, origin)?
     }
-    if row is .RegionSliceNew | .RtStrParts { v_check_intrinsic_view(env, mut s, row, args, ty)? }
+    v_check_intrinsic_view(env, mut s, row, args, ty)?
     v_intrinsic_args(env, mut s, row, args, type_args, ty, origin)?
 }
 
@@ -348,11 +348,12 @@ priv fn v_closed_view_ty(mut s: State, k: u32) -> Option<blood.TyId> fails { blo
     .Some(got)
 }
 
-/// Action for a closed `view` operand `got` in a `Binder.View` by-value intrinsic slot.
+/// Action for a closed `view` operand `got` in a `Binder.View` intrinsic slot.
 /// Peels plain values, slice descriptors (not `view str`), and `SimdSplat`/`RegionSliceNew`
 /// elements whenever `view_unview_allowed` holds (which includes `str` and `[T]`). Rejects
-/// `RtStrParts` on `view str` (never copies into a temp) and `RegionSliceNew` on elements that
-/// cannot be unviewed; leaves other text, buffer, borrow, and `Lend` slots untouched.
+/// `RtStrParts` on `view str` (never copies into a temp), `Want.Cell` atomic receivers on any
+/// `view`, and `RegionSliceNew` on elements that cannot be unviewed; leaves other text, buffer,
+/// borrow, and `Lend` slots untouched.
 priv fn v_intrinsic_view_plan(
     env: Env,
     mut s: State,
@@ -399,7 +400,12 @@ priv fn v_intrinsic_view_plan(
                 .None => .None
             }
         }
-        .Bytes | .ByteBuf | .Buf | .SlicePair | .Cell | .Lent
+        .Cell => {
+            let .Some((inner, depth)) = ty_peel_views(s.b.g.types, got, at)? else { return .Keep }
+            if depth != 0 { return .Reject { want: inner, got } }
+            return .Keep
+        }
+        .Bytes | .ByteBuf | .Buf | .SlicePair | .Lent
         | .Wrapper | .WrapperOrText | .Inner | .Placed | .CellValue
         | .Coordinator | .ResultUnitT => .None
     }
@@ -410,7 +416,8 @@ priv fn v_intrinsic_view_plan(
     .Peel { depth, dst }
 }
 
-/// Rejects `view` operands that `RegionSliceNew` or `RtStrParts` cannot peel or lower.
+/// Rejects `view` operands that `RegionSliceNew`, `RtStrParts`, or `Want.Cell` atomic intrinsics
+/// cannot peel or lower directly.
 priv fn v_check_intrinsic_view(
     env: Env,
     mut s: State,
@@ -418,11 +425,7 @@ priv fn v_check_intrinsic_view(
     args: Vec<CArg>,
     ret_ty: blood.TyId,
 ) fails { blood.Rejected, blood.Unsupported } {
-    let (idx, want, msg): (u64, blood.intrinsics.Want, str) = match row {
-        .RegionSliceNew => (1, .Elem, "slice initializer takes the base type, not a `view` of a non-`Copy` type; pass `.to_owned()` or make the element type a `view`")
-        .RtStrParts => (0, .Text, "`rt_str_parts` requires an owned `str`, not a `view str`")
-        _ => return
-    }
+    let idx: u64 = if row is .RegionSliceNew { 1 } else { 0 }
     if idx >= args.len() { return }
     for j in 0..idx {
         if args[j].value.to_u64() < s.vals.len() && v_is_dead(s, args[j].value) { return }
@@ -430,6 +433,17 @@ priv fn v_check_intrinsic_view(
     let a = args[idx]
     if !(a.access is .View) { return }
     let .Some(got) = v_closed_view_ty(mut s, a.value)? else { return }
+    let (want, msg): (blood.intrinsics.Want, str) = match row {
+        .RegionSliceNew => (.Elem, "slice initializer takes the base type, not a `view` of a non-`Copy` type; pass `.to_owned()` or make the element type a `view`")
+        .RtStrParts => (.Text, "`rt_str_parts` requires an owned `str`, not a `view str`")
+        _ => {
+            // Read `row_at` only once `args[0]` is a closed `view` so non-view calls skip it while
+            // `Want.Cell` stays owned by `blood.intrinsics`.
+            let types = blood.intrinsics.row_at(row).types
+            if types.len() == 0 || !(types[0] is .Cell) { return }
+            (.Cell, "atomic cell operations take the cell place directly, not a `view`: pass the underlying place, or re-borrow through a helper taking the base type")
+        }
+    }
     let at = site(v_origin(s, a.value))
     if v_intrinsic_view_plan(env, mut s, row, want, got, at, ret_ty)? is .Reject { want: expected, got: found } {
         fail reject(at, .TypeMismatch, [

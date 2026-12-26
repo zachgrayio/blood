@@ -298,10 +298,13 @@ pub struct RunProfile {
     intervals: Vec<WallInterval> = []
     asks: Option<AskCounts> = Option<AskCounts>.None
     query: Option<QueryProfile> = Option<QueryProfile>.None
+    /// Number of `RunProfile.add_query` breakdown calls folded into `query`, excluding zero-time
+    /// marker-only calls (`fallback`, standalone `seal_hits`, and close counters).
+    priv query_breakdowns: u64 = 0
     emit: Option<EmitProfile> = Option<EmitProfile>.None
     /// Number of `RunProfile.add_emit` breakdown calls folded into `emit`, excluding zero-time
     /// `artifact_hit` markers (which record a cache hit outside any `ProfileStage.Emit` span).
-    emit_breakdowns: u64 = 0
+    priv emit_breakdowns: u64 = 0
     alloc: Option<MainThreadAlloc> = Option<MainThreadAlloc>.None
     total_alloc: Option<MainThreadAlloc> = Option<MainThreadAlloc>.None
     /// Profile-observer allocations on this thread excluded from `alloc` and `total_alloc` (not merged from shards).
@@ -352,17 +355,31 @@ pub fn test_phase_trace(label: str, started: u64) needs { std.os.Libc } {
     let _ = (try std.os.eprint(profile_phase_line(label, started, std.rt.monotonic_ns()))).ok()
 }
 
+/// Saturating sum of the six disjoint measured `*_ns` wall-time fields inside `q` (excluding
+/// `leftover_ns`, which is itself the caller-computed wave residual).
+priv fn query_breakdown_ns(q: QueryProfile) -> u64 {
+    let a = std.u64.saturating_add(std.u64.saturating_add(q.pool_ns, q.accept_ns), q.replay_ns)
+    let b = std.u64.saturating_add(std.u64.saturating_add(q.lookup_ns, q.proof_ns), q.producer_ns)
+    std.u64.saturating_add(a, b)
+}
+
+/// Fold one query breakdown or counter marker into `p`. No-op when off. Increments
+/// `query_breakdowns` when `q` carries measured or leftover time or a `seal_misses` count,
+/// skipping zero-time marker-only calls (`fallback`, standalone `seal_hits`, and close counters).
 pub fn RunProfile.add_query(mut p: RunProfile, q: QueryProfile) {
     if !is_on(p) { return }
+    if query_breakdown_ns(q) > 0u64 || q.leftover_ns > 0u64 || q.seal_misses > 0u64 {
+        p.query_breakdowns = std.u64.saturating_add(p.query_breakdowns, 1u64)
+    }
     let sum = q
     if p.query is .Some(prior) {
-        sum.pool_ns += prior.pool_ns
-        sum.accept_ns += prior.accept_ns
-        sum.leftover_ns += prior.leftover_ns
-        sum.replay_ns += prior.replay_ns
-        sum.lookup_ns += prior.lookup_ns
-        sum.proof_ns += prior.proof_ns
-        sum.producer_ns += prior.producer_ns
+        sum.pool_ns = std.u64.saturating_add(sum.pool_ns, prior.pool_ns)
+        sum.accept_ns = std.u64.saturating_add(sum.accept_ns, prior.accept_ns)
+        sum.leftover_ns = std.u64.saturating_add(sum.leftover_ns, prior.leftover_ns)
+        sum.replay_ns = std.u64.saturating_add(sum.replay_ns, prior.replay_ns)
+        sum.lookup_ns = std.u64.saturating_add(sum.lookup_ns, prior.lookup_ns)
+        sum.proof_ns = std.u64.saturating_add(sum.proof_ns, prior.proof_ns)
+        sum.producer_ns = std.u64.saturating_add(sum.producer_ns, prior.producer_ns)
         sum.blocks += prior.blocks
         sum.pages += prior.pages
         sum.filter_reads += prior.filter_reads
@@ -391,15 +408,13 @@ pub fn RunProfile.add_query(mut p: RunProfile, q: QueryProfile) {
 
 /// Saturating sum of the ten disjoint `*_ns` wall-time fields inside `e`.
 priv fn emit_breakdown_ns(e: EmitProfile) -> u64 {
-    let a = profile_sat_add(
-        profile_sat_add(profile_sat_add(e.probe_ns, e.scan_ns), profile_sat_add(e.plan_ns, e.leaves_ns)),
-        e.ask_ns,
-    )
-    let b = profile_sat_add(
-        profile_sat_add(profile_sat_add(e.ir_ns, e.glue_ns), profile_sat_add(e.render_ns, e.publish_ns)),
-        e.fence_ns,
-    )
-    profile_sat_add(a, b)
+    let a0 = std.u64.saturating_add(e.probe_ns, e.scan_ns)
+    let a1 = std.u64.saturating_add(e.plan_ns, e.leaves_ns)
+    let a = std.u64.saturating_add(std.u64.saturating_add(a0, a1), e.ask_ns)
+    let b0 = std.u64.saturating_add(e.ir_ns, e.glue_ns)
+    let b1 = std.u64.saturating_add(e.render_ns, e.publish_ns)
+    let b = std.u64.saturating_add(std.u64.saturating_add(b0, b1), e.fence_ns)
+    std.u64.saturating_add(a, b)
 }
 
 /// Fold one emit's breakdown into `p`. No-op when off. Also increments `p.emit_breakdowns` for
@@ -408,20 +423,20 @@ priv fn emit_breakdown_ns(e: EmitProfile) -> u64 {
 pub fn RunProfile.add_emit(mut p: RunProfile, e: EmitProfile) {
     if !is_on(p) { return }
     if !e.artifact_hit || emit_breakdown_ns(e) > 0u64 {
-        p.emit_breakdowns = profile_sat_add(p.emit_breakdowns, 1u64)
+        p.emit_breakdowns = std.u64.saturating_add(p.emit_breakdowns, 1u64)
     }
     let sum = e
     if p.emit is .Some(prior) {
-        sum.probe_ns += prior.probe_ns
-        sum.scan_ns += prior.scan_ns
-        sum.plan_ns += prior.plan_ns
-        sum.leaves_ns += prior.leaves_ns
-        sum.ask_ns += prior.ask_ns
-        sum.ir_ns += prior.ir_ns
-        sum.glue_ns += prior.glue_ns
-        sum.render_ns += prior.render_ns
-        sum.publish_ns += prior.publish_ns
-        sum.fence_ns += prior.fence_ns
+        sum.probe_ns = std.u64.saturating_add(sum.probe_ns, prior.probe_ns)
+        sum.scan_ns = std.u64.saturating_add(sum.scan_ns, prior.scan_ns)
+        sum.plan_ns = std.u64.saturating_add(sum.plan_ns, prior.plan_ns)
+        sum.leaves_ns = std.u64.saturating_add(sum.leaves_ns, prior.leaves_ns)
+        sum.ask_ns = std.u64.saturating_add(sum.ask_ns, prior.ask_ns)
+        sum.ir_ns = std.u64.saturating_add(sum.ir_ns, prior.ir_ns)
+        sum.glue_ns = std.u64.saturating_add(sum.glue_ns, prior.glue_ns)
+        sum.render_ns = std.u64.saturating_add(sum.render_ns, prior.render_ns)
+        sum.publish_ns = std.u64.saturating_add(sum.publish_ns, prior.publish_ns)
+        sum.fence_ns = std.u64.saturating_add(sum.fence_ns, prior.fence_ns)
         sum.scan_hits += prior.scan_hits
         sum.scan_misses += prior.scan_misses
         sum.miss_edited += prior.miss_edited
@@ -467,8 +482,8 @@ pub fn RunProfile.set_main_thread_allocs(mut p: RunProfile, allocs: u64, bytes: 
 pub fn RunProfile.set_total_allocs(mut p: RunProfile, allocs: u64, bytes: u64) {
     if !is_on(p) { return }
     p.total_alloc = Option<MainThreadAlloc>.Some { value: MainThreadAlloc {
-        allocs: profile_sat_sub(allocs, p.observer_alloc.allocs),
-        bytes: profile_sat_sub(bytes, p.observer_alloc.bytes),
+        allocs: std.u64.saturating_sub(allocs, p.observer_alloc.allocs),
+        bytes: std.u64.saturating_sub(bytes, p.observer_alloc.bytes),
     } }
 }
 
@@ -690,10 +705,6 @@ priv fn span_with_heap(p: RunProfile, span: ProfileSpan) -> ProfileSpan {
     }
 }
 
-priv fn profile_sat_sub(a: u64, b: u64) -> u64 { if a >= b { a - b } else { 0u64 } }
-
-priv fn profile_sat_add(a: u64, b: u64) -> u64 { if std.u64.MAX - a < b { std.u64.MAX } else { a + b } }
-
 /// Charges `span`'s stage the heap allocations since it opened, net of observer allocations.
 /// Reads the counters first so the close's own bookkeeping is not charged. No-op unless the span
 /// sampled on entry.
@@ -701,11 +712,15 @@ priv fn record_span_heap(mut p: RunProfile, span: ProfileSpan) {
     if span is ProfileSpan.Running { stage, heap: Option.Some(enter), .. } {
         let a1 = std.perf.heap_allocs()
         let b1 = std.perf.heap_bytes()
-        let da = profile_sat_sub(profile_sat_sub(a1, enter.raw.allocs), profile_sat_sub(p.observer_alloc.allocs, enter.observer.allocs))
-        let db = profile_sat_sub(profile_sat_sub(b1, enter.raw.bytes), profile_sat_sub(p.observer_alloc.bytes, enter.observer.bytes))
+        let raw_a = std.u64.saturating_sub(a1, enter.raw.allocs)
+        let obs_a = std.u64.saturating_sub(p.observer_alloc.allocs, enter.observer.allocs)
+        let raw_b = std.u64.saturating_sub(b1, enter.raw.bytes)
+        let obs_b = std.u64.saturating_sub(p.observer_alloc.bytes, enter.observer.bytes)
+        let da = std.u64.saturating_sub(raw_a, obs_a)
+        let db = std.u64.saturating_sub(raw_b, obs_b)
         let i = stage.wire_ordinal()
-        p.stats[i].allocs = profile_sat_add(p.stats[i].allocs, da)
-        p.stats[i].alloc_bytes = profile_sat_add(p.stats[i].alloc_bytes, db)
+        p.stats[i].allocs = std.u64.saturating_add(p.stats[i].allocs, da)
+        p.stats[i].alloc_bytes = std.u64.saturating_add(p.stats[i].alloc_bytes, db)
     }
 }
 
@@ -1009,14 +1024,16 @@ pub fn profile_unattributed_ns_for(p: RunProfile, wall_ns: u64) -> u64 {
     gap
 }
 
-/// Nanoseconds inside `stage` not accounted for by its disjoint sub-breakdown (`EmitProfile` for
-/// `Emit`, and unambiguous nested `parent_stage` children for `Stage`, `CheckoutPublish`, and
-/// `Select` when `RunProfile.record_sub_stages(p)` is true, which holds for all enabled sinks
-/// including `ProfileSink.Telemetry`, so `Stage`, `CheckoutPublish`, and `Select` residuals are
-/// emitted without `--self-profile` while per-file `CaptureStat`/`CaptureReadHash` remain
-/// excluded). `Check` is deferred until
-/// `QueryProfile.accept_ns` excludes nested `replay_ns`/`lookup_ns`.
+/// Nanoseconds inside `stage` not accounted for by its disjoint sub-breakdown (`QueryProfile` for
+/// `Check`, `EmitProfile` for `Emit`, and unambiguous nested `parent_stage` children for `Stage`,
+/// `CheckoutPublish`, and `Select` when `RunProfile.record_sub_stages(p)` is true, which holds for
+/// all enabled sinks including `ProfileSink.Telemetry`, so `Stage`, `CheckoutPublish`, and `Select`
+/// residuals are emitted without `--self-profile` while per-file `CaptureStat`/`CaptureReadHash`
+/// remain excluded).
 /// Returns `None` when `p` is off, `stage` did not run, or no breakdown is active for `stage`.
+/// For `Check`, also returns `None` when `p.stats[Check].calls` exceeds `p.query_breakdowns`, so
+/// uncovered `Check` spans or zero-time marker-only `add_query` calls cannot inflate the residual
+/// (a zero-nanosecond `seal_hit` wave is conservatively treated like a standalone marker).
 /// For `Emit`, also returns `None` when `p.stats[Emit].calls` exceeds `p.emit_breakdowns`, so
 /// uncovered `Emit` spans mixed with an `add_emit` call (or paired only with a zero-time
 /// `artifact_hit` record) cannot inflate the residual. For `Select`, also returns `None` when
@@ -1029,13 +1046,11 @@ pub fn profile_stage_residual_ns(p: RunProfile, stage: ProfileStage) -> Option<u
     if ord >= p.stats.len() || p.stats[ord].calls == 0 { return .None }
     let total = p.stats[ord].total_ns
     match stage {
-        .Check => .None,
-        // Deferred: `QueryProfile.accept_ns` currently wraps nested `replay_ns` (`frontier_wait` ->
-        // `frontier_facet` in `compiler/query/wave.blood`) and `lookup_ns` (`readers` ->
-        // `foreign_readers` in `compiler/query/graph.blood`), while `replay_ns` can also run outside
-        // `accept_ns` (e.g. warm replay with `accept_ns == 0`). Subtracting them would double-count
-        // and understate `residual_ms.check`, masking `stage_unexplained` alarms; defer until
-        // admission timing excludes nested charges.
+        .Check => {
+            let .Some(q) = p.query else { return .None }
+            if p.query_breakdowns < p.stats[ord].calls { return .None }
+            .Some(profile_since_ns(query_breakdown_ns(q), total))
+        }
         .Emit => {
             let .Some(e) = p.emit else { return .None }
             if p.emit_breakdowns < p.stats[ord].calls { return .None }
@@ -1049,8 +1064,8 @@ pub fn profile_stage_residual_ns(p: RunProfile, stage: ProfileStage) -> Option<u
             let child_calls: u64 = 0
             for i in 0..limit {
                 if all[i].parent_stage() is .Some(parent) && parent == stage {
-                    acc = profile_sat_add(acc, p.stats[i].total_ns)
-                    child_calls = profile_sat_add(child_calls, p.stats[i].calls)
+                    acc = std.u64.saturating_add(acc, p.stats[i].total_ns)
+                    child_calls = std.u64.saturating_add(child_calls, p.stats[i].calls)
                 }
             }
             if stage is .Select && child_calls < p.stats[ord].calls { return .None }

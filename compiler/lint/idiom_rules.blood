@@ -136,11 +136,12 @@ priv struct DiscardContext {
 priv const DISCARD_USED: DiscardContext = DiscardContext { value: false, loop_exit: false }
 priv const DISCARD_STMT: DiscardContext = DiscardContext { value: true, loop_exit: false }
 
-/// Rule-specific differences in discard propagation shared by `silent_try_discard` and
-/// `unused_pure_result`: `let _ = ...` counts as a discard only for `SilentTry`, while
-/// `defer`/`errdefer` cleanup actions are skipped for `SilentTry` and discarded for `PureResult`.
+/// Rule-specific differences in discard propagation shared by `silent_try_discard`,
+/// `unused_pure_result`, and `discarded_allocating_call`: `let _ = ...` counts as a discard for
+/// `SilentTry` and `AllocatingCall`; `defer`/`errdefer` cleanup actions are skipped only for
+/// `SilentTry`; and `FailValue`/`Propagate` operands keep `ctx` only for `AllocatingCall`.
 @derive(Copy)
-priv enum DiscardPolicy { SilentTry, PureResult }
+priv enum DiscardPolicy { SilentTry, PureResult, AllocatingCall }
 
 priv fn push_discard_id(mut stack: Vec<(u32, DiscardContext)>, e: std.meta.Expr, ctx: DiscardContext) {
     if e.id <= std.u32.MAX.to_u64() { stack.push((e.id.to_u32(), ctx)) }
@@ -164,12 +165,17 @@ priv fn push_discard_children(
             if on_fail is std.meta.OnFail.Default { fallback } {
                 push_discard_id(mut stack, fallback, ctx)
             }
-            push_discard_id(mut stack, value, used)
+            let val_ctx = if policy is DiscardPolicy.AllocatingCall { ctx } else { used }
+            push_discard_id(mut stack, value, val_ctx)
+        }
+        std.meta.ExprNode.Propagate { value } => {
+            let val_ctx = if policy is DiscardPolicy.AllocatingCall { ctx } else { used }
+            push_discard_id(mut stack, value, val_ctx)
         }
         std.meta.ExprNode.Defer { action, body } | std.meta.ExprNode.Errdefer { action, body } => {
             push_discard_id(mut stack, body, ctx)
             // Cleanup blocks cannot fail, so `defer { let _ = try close() }` is intentional.
-            if policy is DiscardPolicy.PureResult {
+            if !(policy is DiscardPolicy.SilentTry) {
                 push_discard_id(mut stack, action, DISCARD_STMT)
             }
         }
@@ -182,7 +188,7 @@ priv fn push_discard_children(
             }
         }
         std.meta.ExprNode.Destructure { value, else_body, pattern, body, .. } => {
-            let val_discard = policy is DiscardPolicy.SilentTry
+            let val_discard = !(policy is DiscardPolicy.PureResult)
                 && pattern.id < def.pats.len()
                 && def.pats[pattern.id] is std.meta.PatNode.Wildcard
             push_discard_id(mut stack, body, ctx)
@@ -374,14 +380,17 @@ priv struct PerfIdiomCtx {
     priv scan_stack: Vec<u64> = []
 }
 
-priv fn id_dot_member_eq(subject: LintSubject, eid: u32, has_member: bool, member: str, want: str) -> bool {
-    if has_member && member != "" { return member == want }
-    for o in subject.open {
-        if o is blood.Open.DotCall { expr, member: word } && expr == eid && word != "" {
-            return word == want
-        }
+priv fn ensure_idiom_open_dot(subject: LintSubject, mut ctx: PerfIdiomCtx) {
+    if ctx.perf_idx is .None && ctx.dot_members is .None {
+        ctx.dot_members = .Some(perf_build_open_dot(subject.open))
     }
-    false
+}
+
+priv fn id_dot_member_eq(subject: LintSubject, mut ctx: PerfIdiomCtx, eid: u32, want: str) -> bool {
+    if subject.open.len() == 0u64 { return false }
+    ensure_idiom_open_dot(subject, mut ctx)
+    if ctx.perf_idx is .Some(idx) { return idx.open_dot.get_view(eid) is .Some(w) && w == want }
+    ctx.dot_members is .Some(dots) && dots.get_view(eid) is .Some(w) && w == want
 }
 
 priv fn id_env_slot_leaf_eq(subject: LintSubject, slot: u16, want: str) -> bool {
@@ -580,7 +589,7 @@ priv fn id_is_clear_call(
 ) -> bool {
     let maybe = if has_member && member != "" {
         member == "clear"
-    } else if id_dot_member_eq(subject, eid, false, "", "clear") {
+    } else if id_dot_member_eq(subject, mut ctx, eid, "clear") {
         true
     } else if !(recv_conv is std.meta.Convention.Inout) || callee.id >= subject.def.refs.len() {
         false
@@ -622,13 +631,12 @@ priv fn id_clear_target(subject: LintSubject, mut ctx: PerfIdiomCtx, next: std.m
     }
 }
 
-priv fn id_clone_receiver(subject: LintSubject, expr_id: u64, has_member: bool, member: str) -> Option<std.meta.Expr> {
-    if expr_id > std.u32.MAX.to_u64() { return Option<std.meta.Expr>.None }
+priv fn id_clone_receiver(subject: LintSubject, mut ctx: PerfIdiomCtx, expr_id: u64, member: str) -> Option<std.meta.Expr> {
+    if expr_id > std.u32.MAX.to_u64() { return .None }
     let eid = expr_id.to_u32()
-    if !id_dot_member_eq(subject, eid, has_member, member, "clone") {
-        return Option<std.meta.Expr>.None
-    }
-    copy_builtin_receiver(subject, eid)
+    let .Some((recv, is_open)) = copy_builtin_receiver_head(subject, eid) else { return .None }
+    let is_clone = if is_open { id_dot_member_eq(subject, mut ctx, eid, "clone") } else { member == "clone" }
+    if is_clone { .Some(recv) } else { .None }
 }
 
 /// Return the single non-synthetic `<target>.clone()` expr id in straight-line `start` when
@@ -639,19 +647,19 @@ priv fn id_find_lone_clone(
     target: std.meta.Expr,
     has_synthetic: bool,
     synthetic: Set<u32>,
-    mut stack: Vec<u64>,
+    mut ctx: PerfIdiomCtx,
     mut budget: u64,
 ) -> u64 {
     let exprs = subject.def.exprs
     let en = exprs.len()
-    stack.clear()
-    stack.push(start.id)
+    ctx.scan_stack.clear()
+    ctx.scan_stack.push(start.id)
     let clone_eid = std.u64.MAX
     let clone_count: u64 = 0u64
     let uses: u64 = 0u64
     let kids: Vec<u32> = []
     loop {
-        let cur_raw = stack.pop() ?? break ()
+        let cur_raw = ctx.scan_stack.pop() ?? break ()
         if budget == 0u64 { return std.u64.MAX }
         budget -= 1u64
         let cur = id_peel_block_move(exprs, std.meta.Expr { id: cur_raw })
@@ -671,16 +679,16 @@ priv fn id_find_lone_clone(
                         if uses > 1u64 { return std.u64.MAX }
                     }
                 } else {
-                    stack.push(base.id)
+                    ctx.scan_stack.push(base.id)
                 }
             }
             std.meta.ExprNode.Binary { op, lhs, rhs } => {
                 if op is std.meta.BinOp.And | std.meta.BinOp.Or { return std.u64.MAX }
-                stack.push(lhs.id)
-                stack.push(rhs.id)
+                ctx.scan_stack.push(lhs.id)
+                ctx.scan_stack.push(rhs.id)
             }
-            std.meta.ExprNode.Call { has_member, member, args, .. } => {
-                if args.len() == 1u64 && id_clone_receiver(subject, cur_id, has_member, member) is Option.Some(recv)
+            std.meta.ExprNode.Call { member, args, .. } => {
+                if args.len() == 1u64 && id_clone_receiver(subject, mut ctx, cur_id, member) is Option.Some(recv)
                     && id_same_place(exprs, recv, target) {
                     if cur_id > std.u32.MAX.to_u64() { return std.u64.MAX }
                     if has_synthetic && synthetic.contains(cur_id.to_u32()) { return std.u64.MAX }
@@ -689,7 +697,7 @@ priv fn id_find_lone_clone(
                     clone_eid = cur_id
                     if clone_count > 1u64 || uses > 1u64 { return std.u64.MAX }
                 } else {
-                    for a in args { stack.push(a.value.id) }
+                    for a in args { ctx.scan_stack.push(a.value.id) }
                 }
             }
             std.meta.ExprNode.CallClosure { closure, args } => {
@@ -697,7 +705,7 @@ priv fn id_find_lone_clone(
                     uses += 1u64
                     if uses > 1u64 { return std.u64.MAX }
                 }
-                for a in args { stack.push(a.value.id) }
+                for a in args { ctx.scan_stack.push(a.value.id) }
             }
             std.meta.ExprNode.Lit | std.meta.ExprNode.Def | std.meta.ExprNode.Hole | std.meta.ExprNode.Unit
             | std.meta.ExprNode.Bool | std.meta.ExprNode.Int | std.meta.ExprNode.Uint | std.meta.ExprNode.LitU64
@@ -707,7 +715,7 @@ priv fn id_find_lone_clone(
             | std.meta.ExprNode.List { clause: Option.None, .. } => {
                 kids.clear()
                 push_expr_children(exprs[cur_id], mut kids)
-                for k in kids { stack.push(k.to_u64()) }
+                for k in kids { ctx.scan_stack.push(k.to_u64()) }
             }
             _ => return std.u64.MAX,
         }
@@ -720,7 +728,7 @@ priv fn id_ty_is_std_vec(subject: LintSubject, types: blood.Types, ty: blood.TyI
     if ki >= types.nodes.len() { return false }
     match types.nodes[ki] {
         blood.TyNode.Named { slot, .. } => {
-            if slot.slots.len() == 1 && perf_env_slot_name(subject, slot.slots[0]) == "std.Vec" { return true }
+            if slot.slots.len() == 1 && perf_env_slot_name_view(subject, slot.slots[0]) == "std.Vec" { return true }
             blood.row_at(subject.env, slot) is Option.Some(row) && row.to_u64() < subject.env.names.len() && subject.env.names[row.to_u64()] == "std.Vec"
         }
         _ => false,
@@ -765,7 +773,7 @@ priv fn id_check_clone_clear_pair(
 ) {
     let has_syn = ctx.has_synthetic
     let Option.Some(cleared) = id_clear_target(subject, mut ctx, next, has_syn, synthetic) else { return }
-    let clone_eid = id_find_lone_clone(subject, prev, cleared.place, has_syn, synthetic, mut ctx.scan_stack, mut budget)
+    let clone_eid = id_find_lone_clone(subject, prev, cleared.place, has_syn, synthetic, mut ctx, mut budget)
     if clone_eid == std.u64.MAX || clone_eid > std.u32.MAX.to_u64() { return }
     if !cleared.preserves_cap && !id_clone_is_owned_vec(subject, clone_eid.to_u32()) { return }
     let shown = id_place_display(subject, mut ctx, cleared.place)
@@ -787,12 +795,9 @@ priv fn id_check_clone_clear_pair(
 priv fn id_call_dot_leaf(subject: LintSubject, mut ctx: PerfIdiomCtx, eid: u32, has_member: bool, member: str) -> Option<str> {
     if has_member && member != "" { return .Some(member.clone()) }
     if subject.open.len() == 0u64 { return .None }
+    ensure_idiom_open_dot(subject, mut ctx)
     if ctx.perf_idx is .Some(idx) { return idx.open_dot.get_cloned(eid) }
-    if ctx.dot_members is .Some(dots) { return dots.get_cloned(eid) }
-    let dots = perf_build_open_dot(subject.open)
-    let found = dots.get_cloned(eid)
-    ctx.dot_members = .Some(move dots)
-    found
+    if ctx.dot_members is .Some(dots) { dots.get_cloned(eid) } else { .None }
 }
 priv fn id_is_vec_readonly_leaf(w: str) -> bool {
     w == "len" || w == "len_linear" || w == "is_empty" || w == "cap" || w == "view_of"
@@ -912,12 +917,15 @@ priv fn id_expr_is_pure_bound(exprs: Vec<std.meta.ExprNode>, start: std.meta.Exp
     }
 }
 priv fn id_expr_mentions_overlap(subject: LintSubject, start: std.meta.Expr, target: std.meta.Expr, mut budget: u64) -> bool {
-    let exprs = subject.def.exprs; let en = exprs.len()
-    let stack: Vec<u32> = []; push_expr_id(start, mut stack); let kids: Vec<u32> = []
+    if budget == 0u64 || start.id > std.u32.MAX.to_u64() { return true }
+    budget -= 1u64
+    let exprs = subject.def.exprs
+    let en = exprs.len()
+    let stack: Vec<u32> = [start.id.to_u32()]
     loop {
         let eid = stack.pop() ?? break false
-        if budget == 0u64 { return true }; budget -= 1u64
-        let idx = eid.to_u64(); if idx >= en { continue }
+        let idx = eid.to_u64()
+        if idx >= en { continue }
         let e = std.meta.Expr { id: idx }
         if id_place_depth(exprs, e) is Option.Some { if id_places_overlap(exprs, e, target) { return true } else { continue } }
         match exprs[idx] {
@@ -926,8 +934,7 @@ priv fn id_expr_mentions_overlap(subject: LintSubject, start: std.meta.Expr, tar
             std.meta.ExprNode.Destructure { pattern, .. } if id_pat_shadows(subject, pattern, target) => return true
             _ => ()
         }
-        kids.clear(); push_expr_children(exprs[idx], mut kids)
-        for k in kids { stack.push(k) }
+        if !push_expr_children_budgeted(exprs[idx], mut budget, mut stack) { return true }
     }
 }
 priv fn id_single_while_stmt(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<std.meta.Expr> {

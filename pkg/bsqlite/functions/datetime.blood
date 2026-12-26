@@ -194,6 +194,10 @@ priv fn dt_eq_ci(a: [u8], b: str) -> bool {
     std.bytes.eq_ignore_ascii_case(a, 0, a.len, b)
 }
 
+priv fn dt_is_subsec(s: [u8]) -> bool {
+    dt_eq_ci(s, "subsec") || dt_eq_ci(s, "subsecond")
+}
+
 priv fn dt_digit(b: [u8], i: u64) -> i64 {
     if i < b.len && is_digit(b[i]) { return (b[i] - '0').to_i64() }
     -1
@@ -288,6 +292,7 @@ priv fn dt_parse_iso_bytes(b0: [u8], now_ms: i64) -> Option<DtState> {
     let b: [u8] = b0
     if b.len == 0 { return .None }
     if dt_eq_ci(b, "now") { return .Some(DtState { ms: now_ms, zone: .Utc }) }
+    if dt_is_subsec(b) { return .Some(DtState { ms: now_ms, subsec: true, zone: .Utc }) }
     let pos: u64 = 0
     let year: i64 = 0
     let month: i64 = 0
@@ -447,7 +452,7 @@ priv fn dt_apply_modifier(st: DtState, zone_offset_s: i64, mod: str) -> Option<D
     if dt_try_shift_hms(st.ms, s) is .Some(next) {
         return .Some(st.advance(next, 0))
     }
-    if dt_eq_ci(s, "subsec") {
+    if dt_is_subsec(s) {
         let next = st
         next.subsec = true
         return .Some(next)
@@ -610,7 +615,8 @@ priv fn dt_parse_input(v: Val, buf: Buf, now_ms: i64, mode: DateInput) -> Option
 
 priv fn dt_is_now_val(v: Val, buf: Buf) -> bool {
     if v is .Null || is_num(v) { return false }
-    dt_eq_ci(until_nul(val_bytes(v, buf)), "now")
+    let s = until_nul(val_bytes(v, buf))
+    dt_eq_ci(s, "now") || dt_is_subsec(s)
 }
 
 priv fn nondeterministic_modifier(s: [u8]) -> bool {
@@ -846,7 +852,9 @@ priv fn dt_push_year_2(mut out: std.bytes.Bytes, y: i64) {
     dt_push_uint(mut out, v, 2)
 }
 
-priv fn dt_strftime(ms: i64, fmt: [u8], mut out: std.bytes.Bytes) -> bool fails { Error } {
+priv fn dt_strftime(
+    ms: i64, subsec: bool, fmt: [u8], mut out: std.bytes.Bytes,
+) -> bool fails { Error } {
     let p: DtParts = dt_parts(ms)
     let days: i64 = dt_div_floor(ms, DT_MS_DAY)
     let jan1: i64 = dt_days_from_civil(p.year, 1, 1)
@@ -886,7 +894,17 @@ priv fn dt_strftime(ms: i64, fmt: [u8], mut out: std.bytes.Bytes) -> bool fails 
         else if s == 'u' { dt_push_uint(mut out, wd_mon0 + 1, 1) }
         else if s == 'W' { dt_push_uint(mut out, (doy + 6 - wd_mon0) / 7, 2) }
         else if s == 'U' { dt_push_uint(mut out, (doy + 6 - wd_sun) / 7, 2) }
-        else if s == 's' { dt_push_uint(mut out, dt_div_floor(ms, 1000), 1) }
+        else if s == 's' {
+            if subsec {
+                if ms < 0 { out.push_byte('-') }
+                let mag: u64 = ms.unsigned_abs()
+                dt_push_uint(mut out, (mag / 1000).to_i64(), 1)
+                out.push_byte('.')
+                dt_push_uint(mut out, (mag % 1000).to_i64(), 3)
+            } else {
+                dt_push_uint(mut out, dt_div_floor(ms, 1000), 1)
+            }
+        }
         else if s == 'J' {
             let jd = dt_ms_to_jd(ms)
             if jd < 0.0 { out.push_byte('-') }
@@ -1070,9 +1088,9 @@ priv fn eval_date(q: Query, row: RowView, f: DateFn, args: [ExprId], mut tmp: st
         } else {
             dt_parse_args(q, row, args, 1, mut tmp, now_ms, row.sql.zone_offset_s)?
         }
-        let .Some((ms, _)) = parsed else { return .Null }
+        let .Some((ms, sub)) = parsed else { return .Null }
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        if !dt_strftime(ms, fmt, mut out)? { return .Null }
+        if !dt_strftime(ms, sub, fmt, mut out)? { return .Null }
         return computed(out.view_of(), true, mut tmp)?
     }
     let parsed: Option<(i64, bool)> = if args.len() == 0 {

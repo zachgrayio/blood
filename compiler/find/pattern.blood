@@ -79,11 +79,24 @@ pub struct Pattern { nodes: Vec<Pat>, root: PatId, pub types: Vec<Pat.TypeArg> =
 /// One declaration the pattern may name: display name, K2 id, and definition stem.
 pub struct NameEntry { display: str, id: blood_core.DefId, stem: blood.Hash, member_op: bool = false }
 
+/// How `Pattern.parse_with` resolves explicit paths against a `NameSpace`.
+@derive(Copy, Eq)
+pub enum NameSpace.BindMode {
+    /// Match exact display names first, then `.<name>` suffixes.
+    Suffix
+    /// Match exact display names only; never fall back to suffixes or treat an unbound dotted
+    /// call `a.b(...)` as a receiver call. Non-path receiver calls (`$x.m(...)`) still match `m`
+    /// by leaf name.
+    Exact
+}
+
 /// The complete name table a pattern compiles against. It is built once from the pinned catalog.
 pub struct NameSpace {
     entries: Vec<NameEntry>
     exact: Map<str, Vec<u64>> = Map.new()
     by_leaf: Map<str, Vec<u64>> = Map.new()
+    priv bind: NameSpace.BindMode = .Suffix
+    priv allow_unbound: bool = false
 }
 
 fn leaf_of(name: str) -> str {
@@ -91,11 +104,29 @@ fn leaf_of(name: str) -> str {
     catch { NotFound {} => name.clone() }
 }
 
-pub fn NameSpace.of(entries: Vec<NameEntry>) -> NameSpace {
-    let ns = NameSpace { entries: entries.clone() }
+/// Index `entries` for pattern binding under `bind`, adding `blood.testing_alias` exact keys in a
+/// second pass whenever the alias is not already a real exact key.
+pub fn NameSpace.of(entries: Vec<NameEntry>, bind: NameSpace.BindMode = .Suffix) -> NameSpace {
+    let ns = NameSpace { entries: entries.clone(), bind }
+    let aliases: Vec<(str, u64)> = []
     for i in 0..entries.len() {
-        ns.exact.push_entry<str, u64>(entries[i].display.clone(), i)
-        ns.by_leaf.push_entry<str, u64>(leaf_of(entries[i].display.clone()), i)
+        let disp = entries[i].display
+        ns.exact.push_entry<str, u64>(disp.clone(), i)
+        ns.by_leaf.push_entry<str, u64>(leaf_of(disp), i)
+        if blood.testing_alias(disp) is .Some(alt) {
+            aliases.push((alt, i))
+        }
+    }
+    if aliases.len() > 0 {
+        let real_keys = Set.new<str>()
+        for (alt, _) in aliases {
+            if ns.exact.contains(alt) { let _ = real_keys.insert(alt.clone()) }
+        }
+        for (alt, i) in move aliases {
+            if !real_keys.contains(alt) {
+                ns.exact.push_entry<str, u64>(alt, i)
+            }
+        }
     }
     ns
 }
@@ -146,6 +177,19 @@ pub fn Pattern.parse_with(text: str, ns: NameSpace) -> Pattern fails { PatFault 
         push(mut p, Pat.Run { stmts: run })
     }
     p
+}
+
+/// Check `pattern` and replacement template `to` for `Syntax`, `Shape`, and `Unfilled` faults
+/// without a bound catalog (`Unbound` is intentionally skipped; an empty, whitespace-only, or
+/// comment-only `pattern` fails `PatWhy.Shape`, or `PatWhy.Syntax` when `parse_stmts` rejects an
+/// empty body).
+pub fn Pattern.check_rule(pattern: str, to: str) fails { PatFault } {
+    let ns = NameSpace { entries: [], bind: .Exact, allow_unbound: true }
+    let p = Pattern.parse_with(pattern, ns)?
+    if p.nodes[p.root.raw.to_u64()] is .Run { stmts } && stmts.len() == 0 {
+        fail shape(0u32)
+    }
+    let _ = Template.parse(to, p)?
 }
 
 fn syntax(diags: Vec<blood.Diag>) -> PatFault { PatFault { why: PatWhy.Syntax { at: if diags.len() > 0 { blood.parse_offset(diags[0]) } else { 0u32 } } } }
@@ -246,7 +290,10 @@ priv fn push_unique_name(mut out: Vec<str>, mut seen: Set<str>, name: str) {
     out.push(name.clone())
 }
 
-fn bound_targets_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarget> {
+priv fn bound_targets_in(ns: NameSpace, name: str, allow_ops: bool, allow_suffix: bool) -> Vec<RefTarget> {
+    if ns.allow_unbound {
+        return [RefTarget { id: blood_core.DefId { hi: 0u64, lo: 0u64 }, stem: blood.zero_hash() }]
+    }
     let out: Vec<RefTarget> = []
     let seen = Set.new<TargetKey>()
     if ns.exact.index_of_str_opt(name) is Option.Some(ei) {
@@ -258,6 +305,7 @@ fn bound_targets_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarge
         }
         if out.len() > 0 { return out }
     }
+    if !allow_suffix { return out }
     let leaf = leaf_of(name)
     if ns.by_leaf.index_of_str_opt(leaf) is Option.Some(bi) {
         let tail = ".$name"
@@ -273,10 +321,18 @@ fn bound_targets_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarge
     out
 }
 
-fn bound_some_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarget> fails { PatFault } {
-    let got = bound_targets_mode(ns, name, allow_ops)
+fn bound_targets_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarget> {
+    bound_targets_in(ns, name, allow_ops, ns.bind is .Suffix)
+}
+
+priv fn bound_some_in(ns: NameSpace, name: str, allow_ops: bool, allow_suffix: bool) -> Vec<RefTarget> fails { PatFault } {
+    let got = bound_targets_in(ns, name, allow_ops, allow_suffix)
     if got.len() == 0 { fail PatFault { why: PatWhy.Unbound { name: name.clone() } } }
     got
+}
+
+fn bound_some_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarget> fails { PatFault } {
+    bound_some_in(ns, name, allow_ops, ns.bind is .Suffix)?
 }
 
 /// Builtin `Pat.TypeArg` for `name` when it matches the resolver's `builtin_type` rule
@@ -428,7 +484,13 @@ priv fn lower_field(mut p: Pattern, s: blood.Surface, e: blood.SurfaceExprId, ns
                 end = end - segs[k - 1u64].len - 1u64
                 k = k - 1u64
             }
-            if targets.len() == 0 { targets = bound_some_mode(ns, segs[0], false)? }
+            if targets.len() == 0 {
+                targets = bound_targets_mode(ns, segs[0], false)
+                if targets.len() == 0 {
+                    let missing = if ns.bind is .Exact { full } else { segs[0].clone() }
+                    fail PatFault { why: .Unbound { name: missing } }
+                }
+            }
             if start == n {
                 Pat.Ref { targets }
             } else {
@@ -478,15 +540,18 @@ priv fn lower_inner(mut p: Pattern, s: blood.Surface, e: blood.SurfaceExprId, ns
             .Call { targets, member: leaf, args: lower_args(mut p, s, args, ns, depth + 1u64)?, recv_dot: false, type_args: targs }
         }
         blood.SurfaceExprKind.DotCall { recv, member, type_args, args, .. } => {
-            let stat: Vec<RefTarget> = match dotted(s, recv) { Option.Some(value) => bound_targets_mode(ns, "$value.$member", true), Option.None => [] }
+            let recv_path = dotted(s, recv)
+            let stat: Vec<RefTarget> = match recv_path { .Some(value) => bound_targets_mode(ns, "$value.$member", true), .None => [] }
             if stat.len() > 0 {
                 let targs = lower_type_args(mut p, s, type_args, ns, depth + 1)?
                 .Call { targets: stat, member: member.clone(), args: lower_args(mut p, s, args, ns, depth + 1u64)?, recv_dot: false, type_args: targs }
+            } else if ns.bind is .Exact && recv_path is .Some(value) {
+                fail PatFault { why: .Unbound { name: "$value.$member" } }
             } else if blood.builtin_copy_member(member) && args.len() == 0 {
                 if type_args.len() > 0 { fail shape(at) }
                 Pat.Copy { operand: lower(mut p, s, recv, ns, depth + 1u64)? }
             } else {
-                let targets = bound_some_mode(ns, member, true)?
+                let targets = bound_some_in(ns, member, true, true)?
                 let targs = lower_type_args(mut p, s, type_args, ns, depth + 1)?
                 let all: Vec<PatArg> = [PatArg { access: Option<std.meta.Convention>.None, pat: lower(mut p, s, recv, ns, depth + 1u64)? }]
                 for a in lower_args(mut p, s, args, ns, depth + 1u64)? { all.push(a) }

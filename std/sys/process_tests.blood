@@ -4626,3 +4626,140 @@ test "Process.run with timeout_ns wakes promptly on fast exit, zero timeout, and
         assert grandchild > 1
     }
 }
+
+test "batch_limit_for clamps width to RLIMIT_NOFILE without overflow" {
+    let r = BATCH_FD_RESERVE
+    let cases: [(u64, u64, u64); 11] = [
+        (0, 0, 1), (0, 1024, 1), (1, 1024, 1), (16, 0, 1),
+        (16, r, 1), (16, r + 1, 1), (16, r + 2, 1), (16, r + 6, 3),
+        (2, r + 6, 2), (std.u64.MAX, r + 6, 3), (std.u64.MAX, std.u64.MAX, (std.u64.MAX - r) / 2),
+    ]
+    for (width, nofile, want) in cases { assert batch_limit_for(width, nofile) == want }
+}
+
+priv fn launch_masked(
+    cmd: std.sys.Command, mask: std.sys.SigSet,
+) -> Result<std.sys.Child, std.sys.IoError> {
+    provide { std.os.Libc, std.sys.ProcSys } { try started_child_in(cmd, .Masked { mask }) }
+}
+
+test "batch defers EMFILE and ENFILE while a child is active" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let fds_before = io_test_fd_count()?
+    provide { std.sys.SystemProcess } {
+        for code in [std.os.EMFILE, std.os.ENFILE] {
+            let tries: u64 = 0
+            let outs = std.sys.run_prepared_batch([sh("printf ok0"), sh("printf ok1")], 2) {
+                cmd, mask =>
+                if cmd.args[1] == "printf ok1" {
+                    tries += 1
+                    if tries == 1 { return .Err(std.sys.io_of(code, "defer")) }
+                }
+                launch_masked(cmd, mask)
+            }?
+            assert tries == 2
+            for i in 0..2 {
+                assert outs[i].spawn is .None
+                assert outs[i].status is .Code { code: 0 }
+                assert std.text.from_utf8_lossy(outs[i].stdout.view_of()) == "ok$i"
+            }
+        }
+        // With no active child, EMFILE fails slot 0 immediately without hanging.
+        let solo = std.sys.run_prepared_batch([sh("true")], 2) { _c, _m =>
+            .Err(std.sys.io_of(std.os.EMFILE, "solo"))
+        }?
+        assert solo[0].status is .Unknown
+        assert solo[0].spawn == .Some(std.sys.io_of(std.os.EMFILE, "solo"))
+        // Non-exhaustion errors while a child is active fail immediately without retry.
+        let missing_tries: u64 = 0
+        let mixed = std.sys.run_prepared_batch([sh("printf ok"), std.sys.command("nope")], 2) {
+            cmd, mask =>
+            if cmd.program == "nope" {
+                missing_tries += 1
+                return .Err(std.sys.io_of(std.os.ENOENT, "nope"))
+            }
+            launch_masked(cmd, mask)
+        }?
+        assert missing_tries == 1
+        assert mixed[0].status is .Code { code: 0 }
+        assert mixed[1].spawn == .Some(std.sys.io_of(std.os.ENOENT, "nope"))
+    }
+    // Partial pipe reads keep fd_wait set until a stream closes or a child is reaped.
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Poll.Live } {
+        let gate = std.sys.PipeEnds { read: .Closed, write: .Closed }
+        let active: Vec<std.sys.BatchSlot> = []
+        let poller = std.sys.Poll.open()?
+        defer {
+            close_read(mut gate)
+            close_write(mut gate)
+            abandon_window(mut active)
+            let _ = try std.sys.Poll.close(mut poller)
+        }
+        pipe_into(mut gate, "gate")?
+        let cmds: Vec<std.sys.Command> = [sh("printf a; read _x"), sh("printf b")]
+        active.push(std.sys.BatchSlot { index: 0, child: fresh_test_child(), out: [], err: [] })
+        spawn_child(mut active[0].child, cmds[0], .Pipe { raw: raw_of(gate.read) }, .OwnGroup)?
+        close_read(mut gate)
+        let _ = register_child(mut poller, 0, active[0].child)?
+        let events: Vec<std.sys.PollEvent> = []
+        let results = Vec.filled(2, blank_bytes_output(move .None))
+        let (next, tries): (u64, u64) = (1, 0)
+        let (fd_wait, idle_us, released) = (false, BATCH_NAP_MIN_US, false)
+        for _ in 0..200 {
+            let fin: Vec<u64> = []
+            let step = batch_step(cmds, 2, { _c, _m =>
+                tries += 1
+                .Err(std.sys.io_of(std.os.EMFILE, "c1"))
+            }, std.sys.SigSet { words: [0; 16] }, false, mut fd_wait, mut next, mut idle_us,
+                mut active, mut poller, mut events, mut results, mut fin)
+            assert step is .Continue
+            if !released {
+                assert fin.len() == 0
+                assert fd_wait
+                if active[0].out.len() > 0 {
+                    close_write(mut gate)
+                    released = true
+                }
+            } else if !fd_wait { break }
+        }
+        assert released
+        assert !fd_wait
+        assert tries == 1
+        assert next == 1
+    }
+    assert io_test_fd_count()? == fds_before
+}
+
+priv fn batch_nofile_child() -> i32 {
+    if std.os.target() is .Windows | .Wasm { return 0 }
+    let _ = provide { TreeProbeSys } { TreeProbeSys.alarm(15) }
+    // Fill 0..=slots[10] with 11 slots >= 3, cap RLIMIT_NOFILE there, then release them.
+    let slots: Vec<i32> = Vec.with_capacity(11)
+    while slots.len() < 11 {
+        let raw = open_devnull_raw()
+        if raw < 0 { return 10 }
+        if raw >= 3 { slots.push(raw) }
+    }
+    if !set_nofile_soft_limit((slots[10] + 1).to_u64()) { return 11 }
+    provide { std.os.Libc } { for fd in slots { std.sys.close_raw(fd) } }
+    let cmds = [raw_cmd(["/bin/sh", "-c", "printf $i"]) for i in 0..6]
+    let .Ok(outs) = provide { std.sys.SystemProcess } { try std.sys.run_bytes_batch(cmds, 16) }
+        else { return 12 }
+    if outs.len() != 6 { return 13 }
+    for i in 0..6 {
+        if outs[i].spawn is .Some { return 20 + i.to_i32() }
+        if !(outs[i].status is .Code { code: 0 }) { return 30 + i.to_i32() }
+        if std.text.from_utf8_lossy(outs[i].stdout.view_of()) != "$i" { return 40 + i.to_i32() }
+    }
+    0
+}
+
+test "run_bytes_batch finishes all commands under tight RLIMIT_NOFILE" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let pid = provide { TreeProbeSys } { TreeProbeSys.fork() }
+    assert pid >= 0
+    if pid == 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(batch_nofile_child()) } }
+    let (reaped, raw_status) = provide { std.sys.ProcSys } { wait_proc_child(pid)? }
+    assert reaped == pid
+    assert raw_status == 0
+}

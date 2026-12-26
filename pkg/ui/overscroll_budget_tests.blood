@@ -701,3 +701,83 @@ test "Ephemera stretch helpers and slot management perform zero heap allocations
     assert bounded.scroll.cap() == bounded_capacity
     assert ephemera.scroll.cap() == ephemera_capacity
 }
+
+priv fn budget_stretch_draw(_s: u64, mut v: ui.View<u64>) {
+    let st = v.style(ui.Style { overscroll: .Stretch })
+    v.scroll("list", ui.Box { style: st, w: .Fixed(100.0), h: .Fixed(100.0) }) { mut v =>
+        v.col("body", ui.Box { w: .Fixed(100.0), h: .Fixed(300.0) }) { mut _v => }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_fling_absorb_zero_alloc(mut w: ui.Scene<u64>, mut e: Ephemera, id: ui.Id) {
+    let t0 = 10_000_000u64
+    let idle = EdgeStretch {}
+    assert stretch_fling_distance_px(0.0, 1000.0) == 0.0
+    assert stretch_fling_distance_px(2.0, 200.0) > 0.0
+    let mid = stretch_fling_distance_px(2.0, 1500.0)
+    assert mid > 200.0 && mid < 400.0
+
+    // Zero-distance outward absorb launch: active, busy, advances, and catches back to idle.
+    let launch = idle.absorb(1000.0, 200.0, t0)
+    assert launch.distance == 0.0 && launch.is_active() && launch.is_busy()
+    assert launch.step(t0 + 16_000_000u64).distance > 0.0
+    assert launch.pull_distance(0.0, 200.0, t0) == (idle, 0.0)
+
+    // Negative zero normalizes to +0.0, and distance > 1.0 clamps in step and absorb_to_relax.
+    let neg_zero = EdgeStretch {
+        phase: .Recede, distance: -0.0, velocity: 100.0, height_px: 200.0, last_ns: t0,
+    }
+    assert active_distance(neg_zero).to_bits() == 0u32
+    assert neg_zero.absorb(100.0, 200.0, t0).distance.to_bits() == 0u32
+    let over = EdgeStretch {
+        phase: .Recede, distance: 2.0, velocity: -100.0, height_px: 2.0, last_ns: t0,
+    }
+    let over_step = over.step(t0 + STRETCH_MIN_DT_NS)
+    assert over_step.phase is .Recede && (over_step.distance - 0.9).abs() < 0.001
+
+    // Underflowing disp / h with inward velocity settles to .Idle instead of a dead .Recede.
+    let tiny = EdgeStretch {
+        phase: .Recede, distance: 2.0e-38, velocity: -201.0, height_px: 3.0e38, last_ns: 0u64,
+    }
+    let (saw_recede, saw_idle) = (false, false)
+    for dt in 98_617_000u64..98_617_800u64 {
+        let out = tiny.step(dt)
+        if out.phase is .Recede { assert out.is_active(); saw_recede = true }
+        else { assert out == idle; saw_idle = true }
+    }
+    assert saw_recede && saw_idle
+
+    // Id.none() is rejected across stretch reads and writes without consuming a scroll slot.
+    let none = ui.Id.none()
+    assert !e.stretch_pull(none, -20.0, 100.0, t0)
+    assert !e.stretch_x_pull(none, -20.0, 100.0, t0)
+    assert !e.stretch_absorb(none, -2000.0, 100.0, t0)
+    assert !e.stretch_x_absorb(none, -2000.0, 100.0, t0)
+    assert !e.stretch_active(none)
+    assert e.scroll.len() == 0u64
+
+    // Ephemera and Scene fling absorption stay allocation-free and clamp distance > 1.0.
+    e.pixel_scale = 2.0
+    assert e.stretch_absorb(id, -3000.0, 100.0, t0)
+    assert e.stretch_absorb_to_relax(id, 200.0, 100.0, t0 + 16_000_000u64)
+    let over_pull = EdgeStretch { phase: .Pull, distance: 2.0, height_px: 200.0, last_ns: t0 }
+    assert stretch_set_axis(mut e, id, StretchPair { top: over_pull }, false, t0)
+    assert !e.stretch_absorb_to_relax(id, 1500.0, 100.0, t0)
+    assert !w.absorb_fling(20.0, 20.0, 3500.0, false)
+    assert w.absorb_fling(20.0, 20.0, -3500.0, false)
+    w.now_ns = t0 + 16_000_000u64
+    assert w.absorb_fling(20.0, 20.0, 200.0, true)
+}
+
+test "Fling absorption and edge-stretch guards perform zero heap allocations" {
+    let w = ui.Scene.open<u64>(16, 200.0, 200.0)
+    let sh = ui.FakeShell {}
+    w.set_pixel_scale(2.0)
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, budget_stretch_draw)
+    w.now_ns = 10_000_000u64
+    let e = Ephemera.new()
+    let cap = e.scroll.cap()
+    exercise_fling_absorb_zero_alloc(mut w, mut e, ui.key("overscroll-absorb"))
+    assert e.scroll.cap() == cap
+}

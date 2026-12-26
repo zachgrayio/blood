@@ -649,19 +649,61 @@ test "dev_lock_bounded times out on contention, closes fd, and acquires after re
     }
 }
 
+priv fn index_test_clang_cfg_bytes(tag: str, triple: str, cfg_path: str, ld_path: str) -> Vec<u8> {
+    let cfg_line = "      if [ -f '$cfg_path' ]; then"
+    let cfg_emit = "        printf 'Configuration file: %s\\n' '$cfg_path' >&2"
+    let s = std.text.join([
+        "#!/bin/sh",
+        "# $tag",
+        "for a in \"$$@\"; do",
+        "  case \"$$a\" in",
+        "    --version) printf 'clang version 21.0.0 (%s)\\n' '$tag'; exit 0 ;;",
+        "    -dumpmachine) printf '%s\\n' '$triple'; exit 0 ;;",
+        "    -v)",
+        "      printf 'clang version 21.0.0 (%s)\\n' '$tag'",
+        cfg_line,
+        cfg_emit,
+        "      fi",
+        "      exit 0 ;;",
+        "    -print-prog-name=*) printf '%s\\n' '$ld_path'; exit 0 ;;",
+        "  esac",
+        "done",
+        "exit 1",
+    ], "\n")
+    std.bytes.of_str("$s\n")
+}
+
 test "dev_hot_seal_decline round-trips in .k2.receipt and invalidates cleanly" {
     if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
     provide { std.os.Libc, std.sys.Host } {
-        let env_names: Vec<str> = ["BLOOD_DEV_STRICT"]
+        let env_names: Vec<str> = [
+            "BLOOD_DEV_STRICT", "BLOOD_CACHE_DIR", "BLOOD_DEV_CC", "BLOOD_CC",
+            "BLOOD_CPU", "BLOOD_LD", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL",
+            "BLOOD_VERIFY", "CLANG_NO_DEFAULT_CONFIG", "CLANG_CONFIG_FILE_USER_DIR",
+            "CLANG_CONFIG_FILE_SYSTEM_DIR", "MACOSX_DEPLOYMENT_TARGET", "HOME",
+        ]
         let saved_env = dx_save_env(env_names)
         defer { dx_restore_env(env_names, saved_env) }
-        native_test_unsetenv("BLOOD_DEV_STRICT")
+        for nm in env_names { native_test_unsetenv(nm) }
         let root = index_test_temp_dir("blood-dev-decline-rc")?
         defer { std.os.remove_all(root) ?? () }
+        let tc_cache = "$root/tc-cache"
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(tc_cache)?
+        std.sys.Fs.make_dir_all(home)?
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", tc_cache)
+        blood.drive_core.host_setenv("HOME", home)
+        blood.drive_core.host_setenv("BLOOD_DEV_CC", "clang")
         let emitter = compiler.unit_emitter_id(blood.Hash.def(index_test_hash(71)), "")?
-        let tool1 = dx_write_named_tool(root, "clang1", [1u8, 2u8])?
-        let tool2 = dx_write_named_tool(root, "clang2", [3u8, 4u8])?
         let target = "aarch64-apple-darwin"
+        let cfg1 = "$root/clang1.cfg"
+        std.sys.Fs.write(cfg1, std.bytes.of_str("-DONE=1\n"))?
+        let tool1 = dx_write_named_tool(
+            root, "clang1", index_test_clang_cfg_bytes("c1", target, cfg1, ""),
+        )?
+        let tool2 = dx_write_named_tool(
+            root, "clang2", index_test_clang_cfg_bytes("c2", DX_TARGET, "", ""),
+        )?
         let stream = DevStream {
             base: "$root/s", testing: true, path: "$root/s.bin", request: index_test_hash(72),
         }
@@ -719,10 +761,16 @@ test "dev_hot_seal_decline round-trips in .k2.receipt and invalidates cleanly" {
             tool: tool1.clone(), generation: g0, provider: tool1.clone(), runtime: g0,
             hot: index_test_hash(2), rows: 0, direct: 0,
         }
-        let v4 = blood_core.packed((legacy, dev_digest("b2.dev.seal.v4", legacy)))
+        let v4 = blood_core.packed((legacy.clone(), dev_digest("b2.dev.seal.v4", legacy)))
         std.sys.Fs.write("$root/s.k2.receipt", v4)?
         assert dev_hot_read_receipt(stream) is .None
         assert dev_hot_open(stream) is .None
+        let v5_receipt = DevHotReceipt.Ready(legacy)
+        let v5_bytes = blood.codec.pack(0u8)
+        bind.Pack.pack(v5_receipt, mut v5_bytes.items)
+        let v5_check = blood.digest("blood.dev.seal.v5", v5_bytes.view_of())
+        std.sys.Fs.write("$root/s.k2.receipt", blood_core.packed((v5_receipt, v5_check)))?
+        assert dev_hot_read_receipt(stream) is .None
 
         // arm64 fault classification: only LayoutOverflow is cacheable.
         assert selection_arm64_fault_decline(.Io("disk")).kind is .Transient
@@ -738,14 +786,17 @@ test "dev_hot_seal_decline round-trips in .k2.receipt and invalidates cleanly" {
         }))
         std.sys.Fs.write("$root/s.k2.receipt", ready_bytes)?
         let pin1 = dev_capture_provider_tool(false, tool1, target) ?? return assert false
+        let cc1 = dev_provider_cc(tool1, target)?
+        assert cc1.trust is .Verified
+        let cc_pin1 = DevDeclineCc { tool: pin1, cc_digest: cc_identity_digest(cc1) }
         assert !selection_record_decline(
             .Some(stream.clone()), contract, rows, sources,
-            .Transient, "I/O: busy", SelectionDeclinePin { tool: .Some(pin1.clone()) },
+            .Transient, "I/O: busy", SelectionDeclinePin { cc: .Some(cc_pin1.clone()) },
         )
         assert !selection_record_decline(
             .Some(stream.clone()), contract, rows, sources,
             .Partition, "no direct functions",
-            SelectionDeclinePin { tool: .Some(pin1.clone()), layer1_ref: true },
+            SelectionDeclinePin { cc: .Some(cc_pin1.clone()), layer1_ref: true },
         )
         assert !selection_record_decline(
             .Some(stream.clone()), contract, rows, sources,
@@ -753,44 +804,72 @@ test "dev_hot_seal_decline round-trips in .k2.receipt and invalidates cleanly" {
         )
         assert std.sys.Fs.read("$root/s.k2.receipt")? == ready_bytes
 
-        // cc-bound Layout decline refuses strict standalone replay and invalidates on tool drift.
+        // cc-bound Layout decline refuses strict standalone replay and invalidates on config or
+        // tool drift, including when the default config becomes unverified.
         assert selection_record_decline(
             .Some(stream.clone()), contract, rows, sources,
-            .Layout, "layout overflow: text", SelectionDeclinePin { tool: .Some(pin1.clone()) },
+            .Layout, "layout overflow: text", SelectionDeclinePin { cc: .Some(cc_pin1.clone()) },
         )
         assert selection_cached_decline(contract, rows, sources, sa_stream, false)
             == .Some("layout overflow: text")
         assert selection_cached_decline(contract, rows, sources, sa_stream, true) is .None
         let other_cc = DevContract { clang: tool2.clone(), ..contract.clone() }
         assert selection_cached_decline(other_cc, rows, sources, stream, false) is .None
-        let _ = dx_write_named_tool(root, "clang1", [1u8, 2u8, 3u8, 4u8, 5u8])?
+        std.sys.Fs.write(cfg1, std.bytes.of_str("-DTWO=222\n"))?
+        assert selection_cached_decline(contract, rows, sources, stream, false) is .None
+        std.sys.Fs.write(cfg1, std.bytes.of_str("@sub.cfg\n"))?
+        assert dev_provider_cc(tool1, target)?.trust is .Unverified
+        assert selection_cached_decline(contract, rows, sources, stream, false) is .None
+        std.sys.Fs.write(cfg1, std.bytes.of_str("-DONE=1\n"))?
+        assert selection_cached_decline(contract, rows, sources, stream, false)
+            == .Some("layout overflow: text")
+        let _ = dx_write_named_tool(
+            root, "clang1", index_test_clang_cfg_bytes("c1-drifted", target, cfg1, ""),
+        )?
         assert selection_cached_decline(contract, rows, sources, stream, false) is .None
         let before_drift = std.sys.Fs.read("$root/s.k2.receipt")?
         assert !selection_record_decline(
             .Some(stream.clone()), contract, rows, sources,
-            .Layout, "layout overflow: stale", SelectionDeclinePin { tool: .Some(pin1) },
+            .Layout, "layout overflow: stale", SelectionDeclinePin { cc: .Some(cc_pin1) },
         )
         assert std.sys.Fs.read("$root/s.k2.receipt")? == before_drift
 
-        // x64 cc-bound decline re-checks sealed linker generation without spawning clang.
+        // x64 cc-bound decline re-checks sealed linker generation and live CcIdentity.
         let ld_file = "$root/ld"
         std.sys.Fs.write(ld_file, [7u8])?
         let t2_res = dev_tool_file(tool2) ?? return assert false
         let t2_gen = dev_generation(t2_res) ?? return assert false
         let ld_gen = dev_generation(ld_file) ?? return assert false
+        let cc2 = dev_provider_cc(tool2, DX_TARGET)?
+        assert cc2.trust is .Verified
+        let x64_tools = DevX64Toolchain {
+            linker_tag: "ld", linker: .Some((ld_file.clone(), ld_gen)),
+            in_process: false, libllvm: .None,
+        }
         let x64_dec = DevDecline {
             request: stream.request,
             key: DevDeclineKey {
                 provider: contract.provider, fence: contract.fence, units: index_test_hash(8),
             },
-            cc_bound: true, tool: t2_res, generation: t2_gen,
-            x64_tools: .Some(DevX64Toolchain {
-                linker_tag: "ld", linker: .Some((ld_file.clone(), ld_gen)),
-                in_process: false, libllvm: .None,
-            }),
+            cc_digest: .Some(cc_identity_digest(cc2)), tool: t2_res, generation: t2_gen,
+            x64_tools: .Some(x64_tools.clone()),
             reason: "no direct functions",
         }
         assert dev_hot_decline_current(stream, x64_dec, true, tool2, DX_TARGET)
+        let self_path = std.os.self_path() ?? return assert false
+        let self_gen = dev_generation(self_path) ?? return assert false
+        let bad_closure = DevDecline {
+            request: stream.request,
+            key: DevDeclineKey {
+                provider: contract.provider, fence: contract.fence,
+                units: selection_decline_units_digest(rows, sources),
+            },
+            cc_digest: .None, tool: self_path, generation: self_gen,
+            x64_tools: .Some(x64_tools),
+            reason: "bad closure",
+        }
+        std.sys.Fs.write("$root/s.k2.receipt", dev_hot_pack_receipt(.Declined(bad_closure)))?
+        assert selection_cached_decline(contract, rows, sources, stream, false) is .None
         std.sys.Fs.write(ld_file, [7u8, 8u8, 9u8])?
         assert !dev_hot_decline_current(stream, x64_dec, true, tool2, DX_TARGET)
     }
@@ -815,6 +894,8 @@ test "dev_selection_image caches deterministic cold declines and honors FRESH an
             "BLOOD_DEV_CC", "BLOOD_CC", "BLOOD_CPU", "BLOOD_LD",
             "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL", "COMPILER_PATH",
             "BLOOD_DEV_STATS", "BLOOD_DEV_CAPTURE_PID",
+            "BLOOD_CACHE_DIR", "BLOOD_VERIFY", "CLANG_NO_DEFAULT_CONFIG",
+            "CLANG_CONFIG_FILE_USER_DIR", "CLANG_CONFIG_FILE_SYSTEM_DIR", "HOME",
         ]
         let saved = dx_save_env(names)
         defer { dx_restore_env(names, saved) }
@@ -825,9 +906,15 @@ test "dev_selection_image caches deterministic cold declines and honors FRESH an
         defer { std.os.remove_all(root) ?? () }
         let store_dir = "$root/store"
         let cache_dir = "$root/cache"
+        let tc_cache = "$root/tc-cache"
+        let home = "$root/home"
         let objs_dir = "$root/objs"
         let stats_path = "$root/stats"
         std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(tc_cache)?
+        std.sys.Fs.make_dir_all(home)?
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", tc_cache)
+        blood.drive_core.host_setenv("HOME", home)
         blood.drive_core.host_setenv("BLOOD_DEV_STATS", stats_path)
 
         let cuts = blood.store_v2.Cuts {}
@@ -934,5 +1021,28 @@ test "dev_selection_image caches deterministic cold declines and honors FRESH an
         let link3 = cs3.selected_link(prod)?
         let r5 = index_test_select_image(mut cs3, prod, link3, opts, identity, out, slot)?
         assert r5 is .None && dx_probe_count(slot) == 3u64
+
+        // 6. An unverified compiler config declines transiently without writing or overwriting
+        // `.k2.receipt`, even when the program would otherwise produce a cacheable decline.
+        let unv_cfg = "$root/unverified.cfg"
+        std.sys.Fs.write(unv_cfg, std.bytes.of_str("@sub.cfg\n"))?
+        let unv_cc = dx_write_named_tool(
+            root, "clang-unverified",
+            index_test_clang_cfg_bytes("unv", DX_TARGET, unv_cfg, fake_ld),
+        )?
+        assert dev_provider_cc(unv_cc, DX_TARGET)?.trust is .Unverified
+        let unv_opts = ConductBuildOptions { cc_path: unv_cc, ..opts.clone() }
+        let receipt_path = "${stream.base}.k2.receipt"
+        let prior_receipt = std.sys.Fs.read(receipt_path)?
+        let _ = try std.os.unlink(stats_path)
+        let r6 = index_test_select_image(mut cs3, prod, link3, unv_opts, identity, out, slot)?
+        assert r6 is .None
+        assert std.sys.Fs.read(receipt_path)? == prior_receipt
+        let stats6 = std.bytes.to_str(std.sys.Fs.read(stats_path)?.view_of())?
+        assert stats6.contains("unverified compiler default config")
+        std.os.unlink(receipt_path)?
+        let r7 = index_test_select_image(mut cs3, prod, link3, unv_opts, identity, out, slot)?
+        assert r7 is .None
+        assert !std.os.exists(receipt_path)?
     }
 }

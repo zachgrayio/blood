@@ -15,7 +15,7 @@ priv fn lcs_count(src: str, target: u32, env: bool) -> u64 fails { blood.Rejecte
 priv fn lcs_bytes(src: str, target: u32, env: bool) -> Option<u64> fails { blood.Rejected, blood.Unsupported } {
     let subject = snippet_subject_as(src, target, SnippetForm.Header { env })?
     match subject.sig {
-        .Some(sig) => struct_layout_bytes(sig, subject.env),
+        .Some(sig) => nominal_layout_bytes(sig, subject.env),
         .None => Option<u64>.None,
     }
 }
@@ -91,4 +91,47 @@ test "lint LargeCopyStruct: skips generic declarations, avoids contradicting unm
     assert RuleId.from_code("large_copy_struct") is Option.Some(r) && r.eq(RuleId.LargeCopyStruct)
     let silenced = lcs_report("namespace demo; @derive(Copy) struct Big { a: [u64; 9] }", 0u32, true, LintConfig.with_allowed([RuleId.LargeCopyStruct]))?
     assert LintReport.count_rule(silenced, RuleId.LargeCopyStruct) == 0
+}
+
+test "lint UnmarkedCopy: respects the 64-byte layout boundary on concrete enums" {
+    let empty_cfg = LintConfig.empty()
+    // Exact 64-byte boundary (1-byte tag + 63 bytes; 8-byte aligned tag + 56 bytes) stays flagged.
+    let e_b64 = "namespace demo; enum Bytes64 { Empty, Full { a: [u8; 63] } }"
+    assert lcs_bytes(e_b64, 0u32, true)? is Option.Some(64u64)
+    assert LintReport.count_rule(lcs_report(e_b64, 0u32, true, empty_cfg)?, RuleId.UnmarkedCopy) == 1
+
+    let e_w64 = "namespace demo; enum Words64 { Empty, Full { a: [u64; 7] } }"
+    assert lcs_bytes(e_w64, 0u32, true)? is Option.Some(64u64)
+    assert LintReport.count_rule(lcs_report(e_w64, 0u32, true, empty_cfg)?, RuleId.UnmarkedCopy) == 1
+
+    // Over 64 bytes (65 B, 72 B, and @align(128) fieldless) is skipped.
+    let e_b65 = "namespace demo; enum Bytes65 { Empty, Full { a: [u8; 64] } }"
+    assert lcs_bytes(e_b65, 0u32, true)? is Option.Some(65u64)
+    assert LintReport.count_rule(lcs_report(e_b65, 0u32, true, empty_cfg)?, RuleId.UnmarkedCopy) == 0
+
+    let e_w72 = "namespace demo; enum Words72 { Empty, Full { a: [u64; 8] } }"
+    assert lcs_bytes(e_w72, 0u32, true)? is Option.Some(72u64)
+    assert LintReport.count_rule(lcs_report(e_w72, 0u32, true, empty_cfg)?, RuleId.UnmarkedCopy) == 0
+
+    let e_aligned = "namespace demo; @align(128) enum AlignedTag { A, B }"
+    assert lcs_bytes(e_aligned, 0u32, true)? is Option.Some(128u64)
+    assert LintReport.count_rule(lcs_report(e_aligned, 0u32, true, empty_cfg)?, RuleId.UnmarkedCopy) == 0
+
+    // Niche-packed enums use compiler.type_layout directly (bool niche packs to 1 B, not 2 B).
+    let e_niche = "namespace demo; enum MaybeBool { Empty, Val { b: bool } }"
+    assert lcs_bytes(e_niche, 0u32, true)? is Option.Some(1u64)
+    assert LintReport.count_rule(lcs_report(e_niche, 0u32, true, empty_cfg)?, RuleId.UnmarkedCopy) == 1
+
+    // Nested 64-byte Copy struct pushes the wrapping enum to 72 B; missing env returns None silently.
+    let nested = "namespace demo;\n@derive(Copy) struct Slot64 { a: [u64; 8] }\nenum Wrap { Empty, Full { s: Slot64 } }\n"
+    assert lcs_bytes(nested, 1u32, true)? is Option.Some(72u64)
+    assert LintReport.count_rule(lcs_report(nested, 1u32, true, empty_cfg)?, RuleId.UnmarkedCopy) == 0
+    assert lcs_bytes(nested, 1u32, false)? is Option.None
+    assert LintReport.count_rule(lcs_report(nested, 1u32, false, empty_cfg)?, RuleId.UnmarkedCopy) == 0
+
+    // Generic enums and non-nominal signatures return None without guessing.
+    assert lcs_bytes("namespace demo; enum Gen<T> { Empty, Full { v: T, pad: [u64; 9] } }", 0u32, true)? is Option.None
+    let fn_sub = snippet_subject_as("namespace demo; fn f() {}", 0u32, SnippetForm.Header { env: true })?
+    let .Some(fn_sig) = fn_sub.sig else { assert false; return }
+    assert blood.link.lower_synthetic_nominal_module(fn_sub.env, fn_sig, [], fn_sig.hash, "b2.lint.copy_size.v1", "lint.copy_size") is Option.None
 }

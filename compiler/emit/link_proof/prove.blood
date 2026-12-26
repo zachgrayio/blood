@@ -198,6 +198,7 @@ priv fn lp_preflight(
         return .None
     }
     if !apple && eff_spec.inputs.frameworks.len() > 0 { return .None }
+    if !windows && eff_spec.inputs.win_res is .Some { return .None }
     let lib_os: NativeLibOs = match parsed_target.obj_format() {
         .MachO => .Apple
         .Coff => .Windows
@@ -834,6 +835,38 @@ priv fn lp_hash_win_crt_libs(
     true
 }
 
+/// Fold optional Windows PE resource metadata and validated `.ico` bytes into `m`, writing an
+/// explicit `"winres:0"` tag when `pf.ins.win_res` is `.None`. Fails closed on invalid metadata or
+/// a missing, symlinked, oversized, or malformed `.ico`.
+priv fn lp_hash_win_res(
+    pf: LpPreflight, mut disk: blood.drive_core.Disk, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    let .Some(meta) = pf.ins.win_res else {
+        native_field(mut m, "winres:0")
+        return true
+    }
+    let probe = blood.drive_core.WinResSpec.for_link("app.exe", .Executable, .Default)
+    if (try blood.drive_core.WinResSpec.with_meta(move probe, meta, .None)) is .Err {
+        return false
+    }
+    lp_hash_win_res_meta(mut m, meta)
+    if meta.icon == "" { return true }
+    let max_bytes = blood.drive_core.WIN_ICO_MAX_BYTES
+    let raw = if disk.is_system() {
+        let .Some(bytes) = obj_receipt_read_bounded(meta.icon, max_bytes) else { return false }
+        bytes
+    } else {
+        try { np_disk_read_regular_bounded(mut disk, meta.icon, max_bytes)? } catch {
+            NotFound { .. } => return false
+            blood.drive_core.IoFailed { .. } => return false
+        }
+    }
+    if (try blood.drive_core.WinIcon.decode(raw.view_of())) is .Err { return false }
+    let digest = lp_file_digest_vec(raw)
+    native_field(mut m, "wr_icon_hash:${digest.hex()}")
+    true
+}
+
 /// Implicit ELF link-time library stems passed by `link_platform_args` (`-lm`, `-ldl`,
 /// `-lpthread`) and Clang's Linux driver (`-lc`, `-lgcc`, `-lgcc_s`, `-lgcc_eh`, plus `-lunwind`
 /// and `-latomic` for `libunwind` / `compiler-rt` defaults).
@@ -985,6 +1018,9 @@ pub fn prove_native_inputs(
     let dirs = lp_resolve_search_dirs(pf, tc.win_tc_lib_dirs, ld.user_ldirs, is_system)
     if !lp_hash_libraries(pf, dirs.ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) { return .None }
     if pf.windows && !lp_hash_win_crt_libs(pf, dirs.win_sys_ldirs, ld.user_ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) {
+        return .None
+    }
+    if pf.windows && !lp_hash_win_res(pf, mut disk, mut m) {
         return .None
     }
     if (pf.elf || pf.apple) && !lp_hash_posix_implicit_libs(pf, ld.user_ldirs, ld.extra_ld_libs, mut disk, ist, mut m) {
