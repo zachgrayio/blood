@@ -410,6 +410,32 @@ pub fn std.sys.SpawnOptions.piped() -> std.sys.SpawnOptions {
 /// `options.reset_sigpipe` is `true`). Fails `IoKind.Denied` when the active
 /// [[std.sys.Process]] layer does not authorize native spawning.
 pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io_with(cmd, options, false)?
+}
+
+/// Like [[std.sys.spawn_io]], but the separately captured stderr is a Unix
+/// stream socket. The parent can send private control bytes on this socket
+/// independently of stdin and stdout. The child owns the other end on fd 2.
+/// Fails on Windows and Wasm or if stderr is not separately captured.
+pub fn std.sys.spawn_io_controlled(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    if !is_capture(options.stderr) { fail std.sys.io(std.sys.IoKind.Invalid, cmd.program) }
+    if !(std.os.target() is .Linux | .MacOs) { fail std.sys.io_of(std.os.ENOSYS, cmd.program) }
+    std.sys.spawn_io_with(cmd, options, true)?
+}
+
+/// Send on the control socket of [[std.sys.spawn_io_controlled]]. A single
+/// nonblocking write; read replies with [[std.sys.IoChild.read_stderr_some]].
+pub fn std.sys.IoChild.send_control(c: std.sys.IoChild, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+    let fd = raw_of(c.child.err.read)
+    if fd < 0 { fail std.sys.io(std.sys.IoKind.BrokenPipe, c.program) }
+    provide { std.os.Libc } {
+        try { std.os.send_vectored2(wrap_borrowed_fd_raw(fd), bytes, b"")? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, c.program)
+        }
+    }
+}
+
+priv fn std.sys.spawn_io_with(cmd: std.sys.Command, options: std.sys.SpawnOptions, control: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     if !std.sys.allows_native_spawn() {
         fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
     }
@@ -453,7 +479,7 @@ pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> 
     let scratch: buf<u8> = std.buf.new<u8>()
     let sigpipe: std.Option<std.sys.SigpipeGuard> = provide { std.os.Libc, std.sys.ProcSys } {
         io_spawn_posix_setup(
-            launched, options, mut child, mut stdin, mut poller, mut events, mut scratch,
+            launched, options, control, mut child, mut stdin, mut poller, mut events, mut scratch,
         )?
         io_acquire_sigpipe(mut poller, mut stdin, mut child, cmd.program)?
     }
