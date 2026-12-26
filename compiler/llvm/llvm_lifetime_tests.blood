@@ -172,11 +172,11 @@ priv fn life_own(move f: BirFunction) -> BirFunction {
     f
 }
 
-/// Types: 0=Unit, 1=U64, 2=Bool, 3=Box96 (12*u64), 4=Inner32 (4*u64), 5=Leaf24 (3*u64, sret),
-/// 6=Mid32 (Leaf24, u64), 7=Box96Nest (Mid32, 8*u64), 8=Buf<u64>, 9=OwnBox96 (Buf<u64>, 9*u64),
-/// 10=Closure(|| -> ()).
+/// Types: 0=Unit, 1=U64, 2=Bool, 3=Box96 (12*u64), 4=Inner32 (4*u64),
+/// 5=Leaf24 (3*u64, register words), 6=Mid32 (Leaf24, u64, sret), 7=Box96Nest (Mid32, 8*u64),
+/// 8=Buf<u64>, 9=OwnBox96 (Buf<u64>, 9*u64), 10=Closure(|| -> ()).
 /// Callees: 1=read_box96(Read), 2=take_box96(Move), 3=read_nest(Read), 4=make_leaf() -> Leaf24,
-/// 5=take_own(Move), 12=take_nest(Move), 13=thunk(Read Box96) -> ().
+/// 5=take_own(Move), 12=take_nest(Move), 13=thunk(Read Box96) -> (), 14=make_mid() -> Mid32.
 priv fn life_box_unit(move caller: BirFunction) -> UnitInput fails { Malformed, BodyGap } {
     let m = empty_module()
     m.types = [
@@ -189,7 +189,7 @@ priv fn life_box_unit(move caller: BirFunction) -> UnitInput fails { Malformed, 
     m.refs = [
         tcallee(0xFB0), tcallee(0xFB1), tcallee(0xFB2), tcallee(0xFB3), tcallee(0xFB4), tcallee(0xFB5),
         tlayout(0xFC0), tlayout(0xFC1), tlayout(0xFC2), tlayout(0xFC3), tlayout(0xFC4), tlayout(0xFC5),
-        tcallee(0xFB6), tcallee(0xFB7),
+        tcallee(0xFB6), tcallee(0xFB7), tcallee(0xFB8),
     ]
     let mid_fields: Vec<BirField> = [BirField { name: "leaf", ty: 5 }, BirField { name: "a", ty: 1 }]
     let nest_fields: Vec<BirField> = [BirField { name: "mid", ty: 6 }]
@@ -226,6 +226,11 @@ priv fn life_box_unit(move caller: BirFunction) -> UnitInput fails { Malformed, 
         [ir_probe_const(0, .Scalar { scalar: .U64, bits: 4 })], 0)
     let thunk = ir_probe_fn(13, [BirParam { name: "b", slot: 0, ty: 3, convention: .Read }],
         [BirSlot { id: 0, name: "b", ty: 3, kind: .ParamBorrow }], 0, [0], [ir_probe_const(0, .Unit)], 0)
+    let make_mid = ir_probe_fn(14, [], [], 6, [1, 5, 6], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 3 }),
+        ir_probe_inst(.MakeStruct { dst: 1, struct_hash: 8, fields: [0, 0, 0] }),
+        ir_probe_inst(.MakeStruct { dst: 2, struct_hash: 9, fields: [1, 0] }),
+    ], 2)
     m.functions = [
         BirFunctionEntry { def: 0, function: caller },
         BirFunctionEntry { def: 1, function: read_box },
@@ -235,6 +240,7 @@ priv fn life_box_unit(move caller: BirFunction) -> UnitInput fails { Malformed, 
         BirFunctionEntry { def: 5, function: take_own },
         BirFunctionEntry { def: 12, function: take_nest },
         BirFunctionEntry { def: 13, function: thunk },
+        BirFunctionEntry { def: 14, function: make_mid },
     ]
     ir_probe_unit(BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 65536,
         unchecked_bounds: false, module: m, library: .None }, [])?
@@ -282,7 +288,7 @@ test "stack lifetimes span single-pred jump chains across out-of-order blocks fo
     assert !emit_fn_unit(input)?.contains("@llvm.lifetime.")
 }
 
-test "stack lifetimes start before nested DestField inits and skip sret-initialized fields" {
+test "stack lifetimes start before nested DestField inits including direct sret fields" {
     let f = ir_probe_fn(0, [], [BirSlot { id: 0, name: "n", ty: 7, kind: .Temp }], 1, [1, 5, 6, 7, 1], [
         ir_probe_const(0, .Scalar { scalar: .U64, bits: 5 }),
         ir_probe_inst(.MakeStruct { dst: 1, struct_hash: 8, fields: [0, 0, 0] }),
@@ -298,8 +304,9 @@ test "stack lifetimes start before nested DestField inits and skip sret-initiali
     let en = ir.find("call void @llvm.lifetime.end.p0(i64 96, ptr %slot_0)")?
     assert st < leaf_store && leaf_store < call_pos && call_pos < en
 
-    // Replacing the 2-hop leaf init with an sret call must suppress %slot_0's lifetime.
-    let f_sret = ir_probe_fn(0, [], [BirSlot { id: 0, name: "n", ty: 7, kind: .Temp }], 1, [1, 5, 6, 7, 1], [
+    // A 2-hop 24 B leaf returned in register words ({ i64, i64, i64 }) never exposes %slot_0's
+    // address, so %slot_0 stays bracketed starting before the call.
+    let f_reg = ir_probe_fn(0, [], [BirSlot { id: 0, name: "n", ty: 7, kind: .Temp }], 1, [1, 5, 6, 7, 1], [
         ir_probe_const(0, .Scalar { scalar: .U64, bits: 5 }),
         ir_probe_inst(.Call { dst: 1, callee: 4, args: [] }),
         ir_probe_inst(.MakeStruct { dst: 2, struct_hash: 9, fields: [1, 0] }),
@@ -307,8 +314,30 @@ test "stack lifetimes start before nested DestField inits and skip sret-initiali
         life_store(0, 3),
         ir_probe_inst(.Call { dst: 4, callee: 3, args: [.ByPlace { place: life_place(0), convention: .Read }] }),
     ], 4)
+    let ir_reg = emit_fn_unit(life_box_unit(life_own(move f_reg))?)?
+    let rst = ir_reg.find("call void @llvm.lifetime.start.p0(i64 96, ptr %slot_0)")?
+    let rleaf = ir_reg.find("call fastcc { i64, i64, i64 }")?
+    let ren = ir_reg.find("call void @llvm.lifetime.end.p0(i64 96, ptr %slot_0)")?
+    assert rst < rleaf
+    assert rleaf < ren
+
+    // A direct Blood sret call initializing the 32 B mid DestField pulls %slot_0's start before it.
+    let f_sret = ir_probe_fn(0, [], [BirSlot { id: 0, name: "n", ty: 7, kind: .Temp }], 1, [1, 6, 7, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 5 }),
+        ir_probe_inst(.Call { dst: 1, callee: 14, args: [] }),
+        ir_probe_inst(.MakeStruct { dst: 2, struct_hash: 10, fields: [1, 0, 0, 0, 0, 0, 0, 0, 0] }),
+        life_store(0, 2),
+        ir_probe_inst(.Call { dst: 3, callee: 3, args: [.ByPlace { place: life_place(0), convention: .Read }] }),
+    ], 3)
     let ir_sret = emit_fn_unit(life_box_unit(life_own(move f_sret))?)?
-    assert !ir_sret.contains("@llvm.lifetime.")
+    assert ir_sret.count("call void @llvm.lifetime.") == 2
+    let sst = ir_sret.find("call void @llvm.lifetime.start.p0(i64 96, ptr %slot_0)")?
+    let smid = ir_sret.find("call fastcc void ")?
+    let sread = ir_sret.find("%r_3 = call fastcc")?
+    let sen = ir_sret.find("call void @llvm.lifetime.end.p0(i64 96, ptr %slot_0)")?
+    assert sst < smid
+    assert smid < sread
+    assert sread < sen
 }
 
 test "stack lifetimes bracket non-escaping ScratchAlloca move call-arg temporaries" {
@@ -333,10 +362,25 @@ test "stack lifetimes bracket non-escaping ScratchAlloca move call-arg temporari
         assert cc != ""
         ir_judge(cc, "stack-lifetime-scratch", ir)?
     }
-    // Without nocapture on the move callee, ScratchAlloca lifetimes stay off.
+    // Even without body_nocapture, a Move AggregateByMovePtr (NoAlias) callee owns
+    // its ParamSink slot, so the caller's ScratchAlloca dies on return (while the
+    // callee signature still omits nocapture). A Read callee still requires nocapture.
     assert input.callees.len() == 1
     input.callees[0].body_nocapture = false
-    assert !emit_fn_unit(input)?.contains("@llvm.lifetime.")
+    let ir_mv = emit_fn_unit(input)?
+    assert ir_mv.count("call void @llvm.lifetime.") == 4
+    let mv_decl = ir_mv.find("declare hidden fastcc")?
+    let mv_eol = ir_mv.find_from("\n", mv_decl)?
+    assert !ir_mv[mv_decl..mv_eol].contains("nocapture")
+    let f_rd = ir_probe_fn(0, [], [], 1, [1, 3, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 7 }),
+        life_mk96(1, 0),
+        ir_probe_inst(.Call { dst: 2, callee: 1, args: [.ByValue { reg: 1, convention: .Read }] }),
+    ], 2)
+    let inp_rd = life_box_unit(life_own(move f_rd))?
+    assert inp_rd.callees.len() == 1
+    inp_rd.callees[0].body_nocapture = false
+    assert !emit_fn_unit(inp_rd)?.contains("@llvm.lifetime.")
 
     // Nested DestField into a ScratchAlloca move arg pulls start before the earliest leaf init.
     let fnest = ir_probe_fn(0, [], [], 1, [1, 5, 6, 7, 1], [
@@ -353,7 +397,7 @@ test "stack lifetimes bracket non-escaping ScratchAlloca move call-arg temporari
     assert ns < nleaf && nleaf < ne
 }
 
-test "stack lifetimes skip returns_twice, owns_buf, borrowed and multi-use ScratchAlloca" {
+test "stack lifetimes skip returns_twice, owns_buf slots, borrowed and multi-use ScratchAlloca" {
     let sj_sig = CSignature { symbol: "setjmp", kind: .Plain, params: [], ret: .Void, errno: false, variadic_from: .None, callbacks: [] }
     let f_sj = ir_probe_fn(0, [], [BirSlot { id: 0, name: "b", ty: 3, kind: .Temp }], 1, [1, 0, 3, 1, 3, 1], [
         ir_probe_const(0, .Scalar { scalar: .U64, bits: 1 }),
@@ -387,8 +431,40 @@ test "stack lifetimes skip returns_twice, owns_buf, borrowed and multi-use Scrat
     let memo_o = emit_memo(m_own)
     let ops_o: Vec<BirOp> = [inst.op.clone() for inst in fo.blocks[0].insts]
     let own_o = match fo.counted.clone() { .Some(v) => v, .None => FnOwnership { slots: [], regs: [], blocks: [] } }
-    let ctx_o = FnCtx { f: fo.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m_own, mut memo_o.abi, fo), ownership: own_o, strings: static_strings() }
-    assert home_function(m_own, mut memo_o, ctx_o, ops_o).lifetimes.len() == 0
+    let ctx_o = FnCtx { f: fo.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m_own, mut memo_o.abi, fo), ownership: own_o.clone(), strings: static_strings() }
+    // `slot 0` (owns_buf SlotHome.Own) stays unmarked (`cleanup_slots` drops slots at return);
+    // `reg 3` (owns_buf ScratchAlloca, !needs_zero, nocapture callee) is bracketed around 4..5.
+    let got_o = home_function(m_own, mut memo_o, ctx_o, ops_o).lifetimes
+    assert got_o == [
+        LifetimeMark { inst: 4, edge: .Start, target: .Reg { id: 3 }, bytes: 96 },
+        LifetimeMark { inst: 5, edge: .End, target: .Reg { id: 3 }, bytes: 96 },
+    ]
+    // Setting `needs_zero` or recording `dead_on_entry` suppresses `reg 3`.
+    let own_nz = own_o.clone()
+    own_nz.regs[3] = RcFlags { borrowed: false, needs_zero: true }
+    let ctx_nz = FnCtx { f: fo.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m_own, mut memo_o.abi, fo), ownership: own_nz, strings: static_strings() }
+    assert home_function(m_own, mut memo_o, ctx_nz, ops_o).lifetimes.len() == 0
+    let own_doe = own_o
+    own_doe.blocks[0].dead_on_entry = [3]
+    let ctx_doe = FnCtx { f: fo.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m_own, mut memo_o.abi, fo), ownership: own_doe, strings: static_strings() }
+    assert home_function(m_own, mut memo_o, ctx_doe, ops_o).lifetimes.len() == 0
+    // Single-use BufNew homed as an owning DestField pulls lifetime.start back to inst 1.
+    let f_df = life_own(ir_probe_fn(0, [], [], 1, [1, 2, 3, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 1 }),
+        ir_probe_inst(.BufNew { dst: 1, elem_ty: 1 }),
+        ir_probe_inst(.MakeStruct { dst: 2, struct_hash: 2, fields: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0] }),
+        ir_probe_inst(.Call { dst: 3, callee: 1, args: [.ByValue { reg: 2, convention: .Move }] }),
+    ], 3))
+    let own_df = match f_df.counted.clone() { .Some(v) => v, .None => FnOwnership { slots: [], regs: [], blocks: [] } }
+    own_df.blocks[0].insts[2].single_use_dead = [1]
+    let ops_df: Vec<BirOp> = [inst.op.clone() for inst in f_df.blocks[0].insts]
+    let ctx_df = FnCtx { f: f_df.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m_own, mut memo_o.abi, f_df), ownership: own_df, strings: static_strings() }
+    let h_df = home_function(m_own, mut memo_o, ctx_df, ops_df)
+    assert h_df.regs[1] is .DestField { .. }
+    assert h_df.lifetimes == [
+        LifetimeMark { inst: 1, edge: .Start, target: .Reg { id: 2 }, bytes: 96 },
+        LifetimeMark { inst: 3, edge: .End, target: .Reg { id: 2 }, bytes: 96 },
+    ]
 
     let f_bor = life_own(ir_probe_fn(0, [], [], 1, [1, 3, 1], [
         ir_probe_const(0, .Scalar { scalar: .U64, bits: 1 }),
@@ -449,4 +525,565 @@ test "stack lifetimes handle loop-body chain, skip read-before-write and unreach
     assert ir.contains("call void @llvm.lifetime.start.p0(i64 96, ptr %slot_0)")
     assert ir.contains("call void @llvm.lifetime.end.p0(i64 96, ptr %slot_0)")
     assert ir.count("call void @llvm.lifetime.") == 2
+}
+
+priv fn life_sret_enum_unit(move caller: BirFunction) -> UnitInput fails { Malformed, BodyGap } {
+    let m = empty_module()
+    // 0: Unit, 1: u64, 2: u8, 3: Box96 (96 B), 4: Res (Ok(Box96) | Err(u64), 104 B), 5: bool
+    m.types = [.Unit, ty_scalar(.U64), ty_scalar(.U8), .Struct { def: 2 }, .Enum { def: 3 }, .Bool]
+    m.refs = [tcallee(0xFE0), tcallee(0xFE1), tlayout(0xFE2), tlayout(0xFE3), tcallee(0xFE4), tcallee(0xFE5)]
+    m.structs = [BirStructDef { def: 2, fields: life_box_fields(12, 1), field_ranges: life_box_ranges(12), copy: true }]
+    m.enums = [BirEnumDef {
+        def: 3,
+        group: [],
+        variants: [
+            BirVariantDef { name: "Ok", fields: [BirField { name: "v", ty: 3 }], field_ranges: [.None] },
+            BirVariantDef { name: "Err", fields: [BirField { name: "e", ty: 1 }], field_ranges: [.None] },
+        ],
+    }]
+    let mk_res = ir_probe_fn(1, [], [], 4, [1, 4], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 9 }),
+        ir_probe_inst(.MakeEnum { dst: 1, enum_hash: 3, variant_idx: 1, fields: [0] }),
+    ], 1)
+    let sink_res = ir_probe_fn(4, [BirParam { name: "r", slot: 0, ty: 4, convention: .Read }],
+        [BirSlot { id: 0, name: "r", ty: 4, kind: .ParamBorrow }], 1, [1],
+        [ir_probe_const(0, .Scalar { scalar: .U64, bits: 0 })], 0)
+    let sink_two = ir_probe_fn(5, [
+        BirParam { name: "a", slot: 0, ty: 4, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 4, convention: .Read },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 4, kind: .ParamBorrow },
+        BirSlot { id: 1, name: "b", ty: 4, kind: .ParamBorrow },
+    ], 1, [1], [ir_probe_const(0, .Scalar { scalar: .U64, bits: 0 })], 0)
+    m.functions = [
+        BirFunctionEntry { def: 0, function: caller },
+        BirFunctionEntry { def: 1, function: mk_res },
+        BirFunctionEntry { def: 4, function: sink_res },
+        BirFunctionEntry { def: 5, function: sink_two },
+    ]
+    ir_probe_unit(BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: .None }, [])?
+}
+
+test "stack lifetimes bracket sret ScratchAlloca switch-unwrap and same-block uses" {
+    // Two sequential sret Result calls unwrapped via Switch into single-edge Ok/Err arms.
+    // Ok arm reads Box96 into a local slot (not InlinePlace); Err arm reads u64 and returns.
+    let f = ir_probe_fn(0, [], [BirSlot { id: 0, name: "b", ty: 3, kind: .Local }], 1,
+        [4, 2, 3, 1, 4, 2, 3, 1, 1], [], 0)
+    f.blocks = [
+        quiet_block(0, [
+            ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+            ir_probe_inst(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }], default_bb: 2 }),
+        quiet_block(1, [
+            ir_probe_inst(.ExtractEnumField { dst: 2, enum_hash: 3, variant_idx: 0, field_idx: 0, src: 0 }),
+            life_store(0, 2),
+            ir_probe_inst(.Call { dst: 4, callee: 1, args: [] }),
+            ir_probe_inst(.ExtractEnumTag { dst: 5, enum_hash: 3, src: 4 }),
+        ], .Switch { discr: 5, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 3 }], default_bb: 4 }),
+        quiet_block(2, [
+            ir_probe_inst(.ExtractEnumField { dst: 3, enum_hash: 3, variant_idx: 1, field_idx: 0, src: 0 }),
+        ], .Return { value: 3, origin: .None }),
+        quiet_block(3, [
+            ir_probe_inst(.ExtractEnumField { dst: 6, enum_hash: 3, variant_idx: 0, field_idx: 0, src: 4 }),
+            life_store(0, 6),
+            ir_probe_const(8, .Scalar { scalar: .U64, bits: 1 }),
+        ], .Return { value: 8, origin: .None }),
+        quiet_block(4, [
+            ir_probe_inst(.ExtractEnumField { dst: 7, enum_hash: 3, variant_idx: 1, field_idx: 0, src: 4 }),
+        ], .Return { value: 7, origin: .None }),
+    ]
+    let ir = emit_fn_unit(life_sret_enum_unit(life_own(move f))?)?
+    assert ir.count("call void @llvm.lifetime.start.p0(i64 104, ptr %areg_0)") == 1
+    assert ir.count("call void @llvm.lifetime.end.p0(i64 104, ptr %areg_0)") == 2
+    assert ir.count("call void @llvm.lifetime.start.p0(i64 104, ptr %areg_4)") == 1
+    assert ir.count("call void @llvm.lifetime.end.p0(i64 104, ptr %areg_4)") == 2
+    // In bb_1, %areg_0 ends before %areg_4 starts so LLVM StackColoring can share one slot.
+    let e0 = ir.find("call void @llvm.lifetime.end.p0(i64 104, ptr %areg_0)")?
+    let s4 = ir.find("call void @llvm.lifetime.start.p0(i64 104, ptr %areg_4)")?
+    assert e0 < s4
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "stack-lifetime-sret-unwrap", ir)?
+    }
+
+    // Same-block unused sret call and same-block tag-only sret call both get start/end.
+    let f_same = ir_probe_fn(0, [], [], 1, [4, 4, 2, 1], [
+        ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+        ir_probe_inst(.Call { dst: 1, callee: 1, args: [] }),
+        ir_probe_inst(.ExtractEnumTag { dst: 2, enum_hash: 3, src: 1 }),
+        ir_probe_const(3, .Scalar { scalar: .U64, bits: 0 }),
+    ], 3)
+    let ir_same = emit_fn_unit(life_sret_enum_unit(life_own(move f_same))?)?
+    assert ir_same.count("call void @llvm.lifetime.") == 4
+    let ss0 = ir_same.find("call void @llvm.lifetime.start.p0(i64 104, ptr %areg_0)")?
+    let se0 = ir_same.find("call void @llvm.lifetime.end.p0(i64 104, ptr %areg_0)")?
+    let ss1 = ir_same.find("call void @llvm.lifetime.start.p0(i64 104, ptr %areg_1)")?
+    let se1 = ir_same.find("call void @llvm.lifetime.end.p0(i64 104, ptr %areg_1)")?
+    assert ss0 < se0
+    assert se0 < ss1
+    assert ss1 < se1
+
+    // Untouched non-empty arm (including dead_on_entry) closes after its first instruction.
+    let f_doe = ir_probe_fn(0, [], [], 1, [4, 2, 1, 1], [], 0)
+    f_doe.blocks = [
+        quiet_block(0, [
+            ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+            ir_probe_inst(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }], default_bb: 2 }),
+        quiet_block(1, [
+            ir_probe_const(2, .Scalar { scalar: .U64, bits: 5 }),
+        ], .Return { value: 2, origin: .None }),
+        quiet_block(2, [
+            ir_probe_inst(.ExtractEnumField { dst: 3, enum_hash: 3, variant_idx: 1, field_idx: 0, src: 0 }),
+        ], .Return { value: 3, origin: .None }),
+    ]
+    let f_doe_o = life_own(move f_doe)
+    if f_doe_o.counted is .Some(own0) {
+        let own = own0.clone()
+        own.blocks[1].dead_on_entry = [0]
+        f_doe_o.counted = .Some(own)
+    }
+    let ir_doe = emit_fn_unit(life_sret_enum_unit(move f_doe_o)?)?
+    assert ir_doe.count("call void @llvm.lifetime.start.p0(i64 104, ptr %areg_0)") == 1
+    assert ir_doe.count("call void @llvm.lifetime.end.p0(i64 104, ptr %areg_0)") == 2
+
+    // Negative: grandchild use, multi-pred arm, empty Jump arm, and capturing call consumer skip.
+    let f_grand = ir_probe_fn(0, [], [], 1, [4, 2, 1, 1], [], 0)
+    f_grand.blocks = [
+        quiet_block(0, [
+            ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+            ir_probe_inst(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }], default_bb: 2 }),
+        quiet_block(1, [ir_probe_const(2, .Scalar { scalar: .U64, bits: 0 })], .Jump(3)),
+        quiet_block(2, [ir_probe_const(3, .Scalar { scalar: .U64, bits: 1 })], .Return { value: 3, origin: .None }),
+        quiet_block(3, [
+            ir_probe_inst(.ExtractEnumField { dst: 2, enum_hash: 3, variant_idx: 1, field_idx: 0, src: 0 }),
+        ], .Return { value: 2, origin: .None }),
+    ]
+    assert !emit_fn_unit(life_sret_enum_unit(life_own(move f_grand))?)?.contains("@llvm.lifetime.")
+
+    let f_mp = ir_probe_fn(0, [], [], 1, [4, 2, 1], [], 0)
+    f_mp.blocks = [
+        quiet_block(0, [
+            ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+            ir_probe_inst(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }], default_bb: 1 }),
+        quiet_block(1, [
+            ir_probe_inst(.ExtractEnumField { dst: 2, enum_hash: 3, variant_idx: 1, field_idx: 0, src: 0 }),
+        ], .Return { value: 2, origin: .None }),
+    ]
+    assert !emit_fn_unit(life_sret_enum_unit(life_own(move f_mp))?)?.contains("@llvm.lifetime.")
+
+    let f_empty = ir_probe_fn(0, [], [], 1, [4, 2, 1, 1], [], 0)
+    f_empty.blocks = [
+        quiet_block(0, [
+            ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+            ir_probe_inst(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }], default_bb: 2 }),
+        quiet_block(1, [], .Jump(3)),
+        quiet_block(2, [
+            ir_probe_inst(.ExtractEnumField { dst: 2, enum_hash: 3, variant_idx: 1, field_idx: 0, src: 0 }),
+        ], .Return { value: 2, origin: .None }),
+        quiet_block(3, [ir_probe_const(3, .Scalar { scalar: .U64, bits: 0 })], .Return { value: 3, origin: .None }),
+    ]
+    assert !emit_fn_unit(life_sret_enum_unit(life_own(move f_empty))?)?.contains("@llvm.lifetime.")
+
+    let f_esc = ir_probe_fn(0, [], [], 1, [4, 1], [
+        ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+        ir_probe_inst(.Call { dst: 1, callee: 4, args: [.ByValue { reg: 0, convention: .Read }] }),
+    ], 1)
+    let inp_esc = life_sret_enum_unit(life_own(move f_esc))?
+    for i in 0..inp_esc.callees.len() { inp_esc.callees[i].body_nocapture = false }
+    assert !emit_fn_unit(inp_esc)?.contains("@llvm.lifetime.")
+
+    // Multi-arg direct Call with two sret candidates: bracketed iff nocapture.
+    let f_two = ir_probe_fn(0, [], [], 1, [4, 4, 1], [
+        ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+        ir_probe_inst(.Call { dst: 1, callee: 1, args: [] }),
+        ir_probe_inst(.Call { dst: 2, callee: 5, args: [
+            .ByValue { reg: 0, convention: .Read },
+            .ByValue { reg: 1, convention: .Read },
+        ] }),
+    ], 2)
+    let inp_two = life_sret_enum_unit(life_own(move f_two))?
+    let ir_two = emit_fn_unit(inp_two)?
+    assert ir_two.count("call void @llvm.lifetime.start.p0(i64 104, ptr %areg_0)") == 1
+    assert ir_two.count("call void @llvm.lifetime.end.p0(i64 104, ptr %areg_0)") == 1
+    assert ir_two.count("call void @llvm.lifetime.start.p0(i64 104, ptr %areg_1)") == 1
+    assert ir_two.count("call void @llvm.lifetime.end.p0(i64 104, ptr %areg_1)") == 1
+    for i in 0..inp_two.callees.len() { inp_two.callees[i].body_nocapture = false }
+    assert !emit_fn_unit(inp_two)?.contains("@llvm.lifetime.")
+
+    // Re-entered arm (back-edge from bb_2 into bb_1 gives preds[1] == 2) is skipped.
+    let f_re = ir_probe_fn(0, [], [], 1, [4, 2, 1, 1], [], 0)
+    f_re.blocks = [
+        quiet_block(0, [
+            ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+            ir_probe_inst(.ExtractEnumTag { dst: 1, enum_hash: 3, src: 0 }),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }], default_bb: 2 }),
+        quiet_block(1, [
+            ir_probe_inst(.ExtractEnumField { dst: 2, enum_hash: 3, variant_idx: 1, field_idx: 0, src: 0 }),
+        ], .Return { value: 2, origin: .None }),
+        quiet_block(2, [ir_probe_const(3, .Scalar { scalar: .U64, bits: 0 })], .Jump(1)),
+    ]
+    assert !emit_fn_unit(life_sret_enum_unit(life_own(move f_re))?)?.contains("@llvm.lifetime.")
+
+    // Owning sret Result: dead_on_entry drop in bb_1 runs strictly before lifetime.end.
+    let mo = empty_module()
+    mo.types = [.Unit, ty_scalar(.U64), ty_scalar(.U8), .Str, .Enum { def: 2 }]
+    mo.refs = [tcallee(0xFF0), tcallee(0xFF1), tlayout(0xFF2), tcallee(0xFF3), tcallee(0xFF4)]
+    mo.runtime = [
+        BirName { def: 3, name: "std.rt.str_clone_val" },
+        BirName { def: 4, name: "std.rt.str_free_val" },
+    ]
+    mo.enums = [BirEnumDef {
+        def: 2,
+        group: [],
+        variants: [
+            BirVariantDef { name: "Ok", fields: [BirField { name: "s", ty: 3 }, BirField { name: "x", ty: 1 }], field_ranges: [.None, .None] },
+            BirVariantDef { name: "Err", fields: [BirField { name: "e", ty: 1 }], field_ranges: [.None] },
+        ],
+    }]
+    let mk_own = ir_probe_fn(1, [], [], 4, [1, 4], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 1 }),
+        ir_probe_inst(.MakeEnum { dst: 1, enum_hash: 2, variant_idx: 1, fields: [0] }),
+    ], 1)
+    let rt_clone = ir_probe_fn(3, [], [], 0, [0], [ir_probe_const(0, .Unit)], 0)
+    let rt_free = ir_probe_fn(4, [], [], 0, [0], [ir_probe_const(0, .Unit)], 0)
+    let f_od = ir_probe_fn(0, [], [], 1, [4, 2, 1, 1], [], 0)
+    f_od.blocks = [
+        quiet_block(0, [
+            ir_probe_inst(.Call { dst: 0, callee: 1, args: [] }),
+            ir_probe_inst(.ExtractEnumTag { dst: 1, enum_hash: 2, src: 0 }),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }], default_bb: 2 }),
+        quiet_block(1, [ir_probe_const(2, .Scalar { scalar: .U64, bits: 5 })], .Return { value: 2, origin: .None }),
+        quiet_block(2, [
+            ir_probe_inst(.ExtractEnumField { dst: 3, enum_hash: 2, variant_idx: 1, field_idx: 0, src: 0 }),
+        ], .Return { value: 3, origin: .None }),
+    ]
+    let f_odo = life_own(move f_od)
+    if f_odo.counted is .Some(own0) {
+        let own = own0.clone()
+        own.blocks[1].dead_on_entry = [0]
+        f_odo.counted = .Some(own)
+    }
+    mo.functions = [
+        BirFunctionEntry { def: 0, function: f_odo },
+        BirFunctionEntry { def: 1, function: mk_own },
+        BirFunctionEntry { def: 3, function: rt_clone },
+        BirFunctionEntry { def: 4, function: rt_free },
+    ]
+    let ir_od = emit_fn_unit(ir_probe_unit(BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program,
+        arena_capacity_bytes: 65536, unchecked_bounds: false, module: mo, library: .None },
+        ["std.rt.str_clone_val", "std.rt.str_free_val"])?)?
+    let bb1 = ir_od.find("bb_1:\n")?
+    let bb2 = ir_od.find("bb_2:\n")?
+    let bb1_ir = ir_od[bb1..bb2]
+    let drop_pos = bb1_ir.find("__blood_drop_")?
+    let end_pos = bb1_ir.find("call void @llvm.lifetime.end.p0(")?
+    assert drop_pos < end_pos
+}
+
+priv fn life_move_mix_unit(move caller: BirFunction) -> UnitInput fails { Malformed, BodyGap } {
+    let m = empty_module()
+    // 0=Unit, 1=U64, 2=Box96 (12*u64, AggregateByMovePtr), 3=Leaf24 (3*u64, Scalar)
+    m.types = [.Unit, ty_scalar(.U64), .Struct { def: 5 }, .Struct { def: 6 }]
+    m.refs = [
+        tcallee(0xFD0), tcallee(0xFD1), tcallee(0xFD2), tcallee(0xFD3), tcallee(0xFD4),
+        tlayout(0xFE0), tlayout(0xFE1),
+    ]
+    m.structs = [
+        BirStructDef { def: 5, fields: life_box_fields(12, 1), field_ranges: life_box_ranges(12), copy: true },
+        BirStructDef { def: 6, fields: life_box_fields(3, 1), field_ranges: life_box_ranges(3), copy: true },
+    ]
+    let mv_rd = ir_probe_fn(1, [
+        BirParam { name: "a", slot: 0, ty: 2, convention: .Move },
+        BirParam { name: "b", slot: 1, ty: 2, convention: .Read },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 2, kind: .ParamValue },
+        BirSlot { id: 1, name: "b", ty: 2, kind: .ParamBorrow },
+    ], 1, [1], [ir_probe_const(0, .Scalar { scalar: .U64, bits: 1 })], 0)
+    let rd_mv = ir_probe_fn(2, [
+        BirParam { name: "a", slot: 0, ty: 2, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 2, convention: .Move },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 2, kind: .ParamBorrow },
+        BirSlot { id: 1, name: "b", ty: 2, kind: .ParamValue },
+    ], 1, [1], [ir_probe_const(0, .Scalar { scalar: .U64, bits: 2 })], 0)
+    let take_leaf = ir_probe_fn(3, [
+        BirParam { name: "x", slot: 0, ty: 3, convention: .Move },
+    ], [
+        BirSlot { id: 0, name: "x", ty: 3, kind: .ParamValue },
+    ], 1, [1], [ir_probe_const(0, .Scalar { scalar: .U64, bits: 3 })], 0)
+    let mv_mv = ir_probe_fn(4, [
+        BirParam { name: "a", slot: 0, ty: 2, convention: .Move },
+        BirParam { name: "b", slot: 1, ty: 2, convention: .Move },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 2, kind: .ParamValue },
+        BirSlot { id: 1, name: "b", ty: 2, kind: .ParamValue },
+    ], 1, [1], [ir_probe_const(0, .Scalar { scalar: .U64, bits: 4 })], 0)
+    m.functions = [
+        BirFunctionEntry { def: 0, function: caller },
+        BirFunctionEntry { def: 1, function: mv_rd },
+        BirFunctionEntry { def: 2, function: rd_mv },
+        BirFunctionEntry { def: 3, function: take_leaf },
+        BirFunctionEntry { def: 4, function: mv_mv },
+    ]
+    let inp = ir_probe_unit(BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program,
+        arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: .None }, [])?
+    for i in 0..inp.callees.len() { inp.callees[i].body_nocapture = false }
+    inp
+}
+
+priv fn life_mix_mk96(dst: u32) -> BirInst {
+    ir_probe_inst(.MakeStruct { dst, struct_hash: 5, fields: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] })
+}
+
+test "stack lifetimes allow Move and Scalar args without nocapture and reject Read or mixed args" {
+    // Distinct Move + Read args on a non-nocapture call: only the Move arg is bracketed.
+    let f_mix = ir_probe_fn(0, [], [], 1, [1, 2, 2, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 9 }),
+        life_mix_mk96(1),
+        life_mix_mk96(2),
+        ir_probe_inst(.Call { dst: 3, callee: 1, args: [
+            .ByValue { reg: 1, convention: .Move },
+            .ByValue { reg: 2, convention: .Read },
+        ] }),
+    ], 3)
+    let ir_mix = emit_fn_unit(life_move_mix_unit(life_own(move f_mix))?)?
+    assert ir_mix.count("call void @llvm.lifetime.") == 2
+    assert ir_mix.contains("call void @llvm.lifetime.start.p0(i64 96, ptr %areg_1)")
+    assert ir_mix.contains("call void @llvm.lifetime.end.p0(i64 96, ptr %areg_1)")
+    assert !ir_mix.contains("lifetime.start.p0(i64 96, ptr %areg_2)")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "stack-lifetime-move-mix", ir_mix)?
+    }
+
+    // Same register passed as (Move, Read) or (Read, Move) without nocapture is skipped.
+    let f_mr = ir_probe_fn(0, [], [], 1, [1, 2, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 9 }),
+        life_mix_mk96(1),
+        ir_probe_inst(.Call { dst: 2, callee: 1, args: [
+            .ByValue { reg: 1, convention: .Move },
+            .ByValue { reg: 1, convention: .Read },
+        ] }),
+    ], 2)
+    assert !emit_fn_unit(life_move_mix_unit(life_own(move f_mr))?)?.contains("@llvm.lifetime.")
+
+    let f_rm = ir_probe_fn(0, [], [], 1, [1, 2, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 9 }),
+        life_mix_mk96(1),
+        ir_probe_inst(.Call { dst: 2, callee: 2, args: [
+            .ByValue { reg: 1, convention: .Read },
+            .ByValue { reg: 1, convention: .Move },
+        ] }),
+    ], 2)
+    assert !emit_fn_unit(life_move_mix_unit(life_own(move f_rm))?)?.contains("@llvm.lifetime.")
+
+    // Two distinct Move args on the same non-nocapture call are both bracketed in one pass.
+    let f_mm = ir_probe_fn(0, [], [], 1, [1, 2, 2, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 9 }),
+        life_mix_mk96(1),
+        life_mix_mk96(2),
+        ir_probe_inst(.Call { dst: 3, callee: 4, args: [
+            .ByValue { reg: 1, convention: .Move },
+            .ByValue { reg: 2, convention: .Move },
+        ] }),
+    ], 3)
+    let ir_mm = emit_fn_unit(life_move_mix_unit(life_own(move f_mm))?)?
+    assert ir_mm.count("call void @llvm.lifetime.") == 4
+
+    // Register-passed Scalar (24 B Leaf24) loads before the call, so it brackets without nocapture.
+    let f_sc = ir_probe_fn(0, [], [], 1, [1, 3, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 9 }),
+        ir_probe_inst(.MakeStruct { dst: 1, struct_hash: 6, fields: [0, 0, 0] }),
+        ir_probe_inst(.Call { dst: 2, callee: 3, args: [.ByValue { reg: 1, convention: .Move }] }),
+    ], 2)
+    let ir_sc = emit_fn_unit(life_move_mix_unit(life_own(move f_sc))?)?
+    assert ir_sc.count("call void @llvm.lifetime.") == 2
+    assert ir_sc.contains("call void @llvm.lifetime.start.p0(i64 24, ptr %areg_1)")
+    assert ir_sc.contains("call void @llvm.lifetime.end.p0(i64 24, ptr %areg_1)")
+}
+
+@derive(Copy)
+priv enum LifeNoCap { Clear, Keep }
+
+priv fn life_sret_move_unit(move caller: BirFunction, nocap: LifeNoCap) -> UnitInput fails { Malformed, BodyGap } {
+    let m = empty_module()
+    // 0=Unit, 1=U64, 2=U8, 3=Box96 (1), 4=OptU64 (2, Coerced), 5=Cell96 (3, interior_mut)
+    m.types = [.Unit, ty_scalar(.U64), ty_scalar(.U8), .Struct { def: 1 }, .Enum { def: 2 }, .Struct { def: 3 }]
+    m.refs = [
+        tcallee(0xFC0), tlayout(0xFC1), tlayout(0xFC2), tlayout(0xFC3),
+        tcallee(0xFC4), tcallee(0xFC5), tcallee(0xFC6), tcallee(0xFC7),
+        tcallee(0xFC8), tcallee(0xFC9),
+    ]
+    m.structs = [
+        BirStructDef { def: 1, fields: life_box_fields(12, 1), field_ranges: life_box_ranges(12), copy: true },
+        BirStructDef { def: 3, fields: life_box_fields(12, 1), field_ranges: life_box_ranges(12), interior_mut: true },
+    ]
+    m.enums = [BirEnumDef {
+        def: 2,
+        group: [],
+        variants: [
+            BirVariantDef { name: "None", fields: [], field_ranges: [] },
+            BirVariantDef { name: "Some", fields: [BirField { name: "v", ty: 1 }], field_ranges: [.None] },
+        ],
+    }]
+    let mk_box = ir_probe_fn(4, [], [], 3, [1, 3], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 1 }),
+        ir_probe_inst(.MakeStruct { dst: 1, struct_hash: 1, fields: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }),
+    ], 1)
+    let take_box = ir_probe_fn(5, [BirParam { name: "b", slot: 0, ty: 3, convention: .Move }],
+        [BirSlot { id: 0, name: "b", ty: 3, kind: .ParamValue }], 1, [1],
+        [ir_probe_const(0, .Scalar { scalar: .U64, bits: 2 })], 0)
+    let mv_rd = ir_probe_fn(6, [
+        BirParam { name: "a", slot: 0, ty: 3, convention: .Move },
+        BirParam { name: "b", slot: 1, ty: 3, convention: .Read },
+    ], [
+        BirSlot { id: 0, name: "a", ty: 3, kind: .ParamValue },
+        BirSlot { id: 1, name: "b", ty: 3, kind: .ParamBorrow },
+    ], 1, [1], [ir_probe_const(0, .Scalar { scalar: .U64, bits: 3 })], 0)
+    let take_opt = ir_probe_fn(7, [BirParam { name: "o", slot: 0, ty: 4, convention: .Move }],
+        [BirSlot { id: 0, name: "o", ty: 4, kind: .ParamValue }], 1, [1],
+        [ir_probe_const(0, .Scalar { scalar: .U64, bits: 4 })], 0)
+    let read_box = ir_probe_fn(8, [BirParam { name: "b", slot: 0, ty: 3, convention: .Read }],
+        [BirSlot { id: 0, name: "b", ty: 3, kind: .ParamBorrow }], 1, [1],
+        [ir_probe_const(0, .Scalar { scalar: .U64, bits: 5 })], 0)
+    let mk_cell = ir_probe_fn(9, [], [], 5, [1, 5], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 6 }),
+        ir_probe_inst(.MakeStruct { dst: 1, struct_hash: 3, fields: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }),
+    ], 1)
+    m.functions = [
+        BirFunctionEntry { def: 0, function: caller },
+        BirFunctionEntry { def: 4, function: mk_box },
+        BirFunctionEntry { def: 5, function: take_box },
+        BirFunctionEntry { def: 6, function: mv_rd },
+        BirFunctionEntry { def: 7, function: take_opt },
+        BirFunctionEntry { def: 8, function: read_box },
+        BirFunctionEntry { def: 9, function: mk_cell },
+    ]
+    let inp = ir_probe_unit(BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program,
+        arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: .None }, [])?
+    if nocap is .Clear {
+        for i in 0..inp.callees.len() { inp.callees[i].body_nocapture = false }
+    }
+    inp
+}
+
+test "stack lifetimes bracket sret DestField, DestPlace, moved sret args, and Coerced args" {
+    // sret DestField inside a ScratchAlloca Move arg without body_nocapture.
+    let f_df = ir_probe_fn(0, [], [], 1, [1, 6, 7, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 5 }),
+        ir_probe_inst(.Call { dst: 1, callee: 14, args: [] }),
+        ir_probe_inst(.MakeStruct { dst: 2, struct_hash: 10, fields: [1, 0, 0, 0, 0, 0, 0, 0, 0] }),
+        ir_probe_inst(.Call { dst: 3, callee: 12, args: [.ByValue { reg: 2, convention: .Move }] }),
+    ], 3)
+    let inp_df = life_box_unit(life_own(move f_df))?
+    for i in 0..inp_df.callees.len() { inp_df.callees[i].body_nocapture = false }
+    let ir_df = emit_fn_unit(inp_df)?
+    assert ir_df.count("call void @llvm.lifetime.") == 2
+    let df_s = ir_df.find("call void @llvm.lifetime.start.p0(i64 96, ptr %areg_2)")?
+    let df_m = ir_df.find("call fastcc void ")?
+    let df_t = ir_df.find("%r_3 = call fastcc")?
+    let df_e = ir_df.find("call void @llvm.lifetime.end.p0(i64 96, ptr %areg_2)")?
+    assert df_s < df_m
+    assert df_m < df_t
+    assert df_t < df_e
+
+    // Direct sret DestPlace into a plain slot starts before the sret call; interior_mut is skipped.
+    let f_dp = ir_probe_fn(0, [], [BirSlot { id: 0, name: "b", ty: 3, kind: .Temp }], 1, [3, 1], [
+        ir_probe_inst(.Call { dst: 0, callee: 4, args: [] }),
+        life_store(0, 0),
+        ir_probe_inst(.Call { dst: 1, callee: 8, args: [.ByPlace { place: life_place(0), convention: .Read }] }),
+    ], 1)
+    let ir_dp = emit_fn_unit(life_sret_move_unit(life_own(move f_dp), .Keep)?)?
+    assert ir_dp.count("call void @llvm.lifetime.") == 2
+    let dp_s = ir_dp.find("call void @llvm.lifetime.start.p0(i64 96, ptr %slot_0)")?
+    let dp_c = ir_dp.find("call fastcc void ")?
+    let dp_e = ir_dp.find("call void @llvm.lifetime.end.p0(i64 96, ptr %slot_0)")?
+    assert dp_s < dp_c
+    assert dp_c < dp_e
+
+    let f_im = ir_probe_fn(0, [], [BirSlot { id: 0, name: "c", ty: 5, kind: .Temp }], 1, [5, 1], [
+        ir_probe_inst(.Call { dst: 0, callee: 9, args: [] }),
+        life_store(0, 0),
+        ir_probe_const(1, .Scalar { scalar: .U64, bits: 0 }),
+    ], 1)
+    let ir_im = emit_fn_unit(life_sret_move_unit(life_own(move f_im), .Keep)?)?
+    assert ir_im.contains("%slot_0 = alloca")
+    assert !ir_im.contains("@llvm.lifetime.")
+
+    // Single-use sret moved directly into a non-nocapture call: exactly one start/end pair.
+    let f_sm = ir_probe_fn(0, [], [], 1, [3, 1], [
+        ir_probe_inst(.Call { dst: 0, callee: 4, args: [] }),
+        ir_probe_inst(.Call { dst: 1, callee: 5, args: [.ByValue { reg: 0, convention: .Move }] }),
+    ], 1)
+    let ir_sm = emit_fn_unit(life_sret_move_unit(life_own(move f_sm), .Clear)?)?
+    assert ir_sm.count("call void @llvm.lifetime.") == 2
+    assert ir_sm.contains("call void @llvm.lifetime.start.p0(i64 96, ptr %areg_0)")
+    assert ir_sm.contains("call void @llvm.lifetime.end.p0(i64 96, ptr %areg_0)")
+
+    // Same across a two-block single-pred Jump chain (handled by scratch_call_windows).
+    let f_ch = ir_probe_fn(0, [], [], 1, [3, 1], [], 0)
+    f_ch.blocks = [
+        quiet_block(0, [ir_probe_inst(.Call { dst: 0, callee: 4, args: [] })], .Jump(1)),
+        quiet_block(1, [
+            ir_probe_inst(.Call { dst: 1, callee: 5, args: [.ByValue { reg: 0, convention: .Move }] }),
+        ], .Return { value: 1, origin: .None }),
+    ]
+    let ir_ch = emit_fn_unit(life_sret_move_unit(life_own(move f_ch), .Clear)?)?
+    assert ir_ch.count("call void @llvm.lifetime.") == 2
+
+    // sret result moved in both single-edge Switch arms (handled by push_scratch_sret_marks).
+    let f_arm = ir_probe_fn(0, [BirParam { name: "d", slot: 0, ty: 2, convention: .Read }],
+        [BirSlot { id: 0, name: "d", ty: 2, kind: .ParamValue }], 1, [3, 2, 1, 1], [], 0)
+    f_arm.blocks = [
+        quiet_block(0, [
+            ir_probe_inst(.Call { dst: 0, callee: 4, args: [] }),
+            ir_probe_copy_load(1, life_place(0)),
+        ], .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }], default_bb: 2 }),
+        quiet_block(1, [
+            ir_probe_inst(.Call { dst: 2, callee: 5, args: [.ByValue { reg: 0, convention: .Move }] }),
+        ], .Return { value: 2, origin: .None }),
+        quiet_block(2, [
+            ir_probe_inst(.Call { dst: 3, callee: 5, args: [.ByValue { reg: 0, convention: .Move }] }),
+        ], .Return { value: 3, origin: .None }),
+    ]
+    let ir_arm = emit_fn_unit(life_sret_move_unit(life_own(move f_arm), .Clear)?)?
+    assert ir_arm.count("call void @llvm.lifetime.start.p0(i64 96, ptr %areg_0)") == 1
+    assert ir_arm.count("call void @llvm.lifetime.end.p0(i64 96, ptr %areg_0)") == 2
+
+    // Multi-use sret passed as both Move and non-nocapture Read is rejected in sret_note_call_args.
+    let f_mr = ir_probe_fn(0, [], [], 1, [3, 1], [
+        ir_probe_inst(.Call { dst: 0, callee: 4, args: [] }),
+        ir_probe_inst(.Call { dst: 1, callee: 6, args: [
+            .ByValue { reg: 0, convention: .Move },
+            .ByValue { reg: 0, convention: .Read },
+        ] }),
+    ], 1)
+    assert !emit_fn_unit(life_sret_move_unit(life_own(move f_mr), .Clear)?)?.contains("@llvm.lifetime.")
+
+    // Coerced 16 B WordPair enum is loaded before the call, so it brackets without nocapture.
+    let f_co = ir_probe_fn(0, [], [], 1, [1, 4, 1], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 42 }),
+        ir_probe_inst(.MakeEnum { dst: 1, enum_hash: 2, variant_idx: 1, fields: [0] }),
+        ir_probe_inst(.Call { dst: 2, callee: 7, args: [.ByValue { reg: 1, convention: .Move }] }),
+    ], 2)
+    let ir_co = emit_fn_unit(life_sret_move_unit(life_own(move f_co), .Clear)?)?
+    assert ir_co.contains("({ i64, i64 })")
+    assert ir_co.count("call void @llvm.lifetime.") == 2
+    assert ir_co.contains("call void @llvm.lifetime.start.p0(i64 16, ptr %areg_1)")
+    assert ir_co.contains("call void @llvm.lifetime.end.p0(i64 16, ptr %areg_1)")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "stack-lifetime-sret-df-move", ir_df)?
+        ir_judge(cc, "stack-lifetime-sret-arm-move", ir_arm)?
+        ir_judge(cc, "stack-lifetime-coerced", ir_co)?
+    }
 }

@@ -25,6 +25,92 @@ test "drive test_runner: a child exit maps to its code, 128 plus its signal, or 
     assert exit_code(std.sys.Exit.Signal { number: 9 }) == 137
     assert exit_code(std.sys.Exit.Unknown) == 255
 }
+test "drive test_runner: link_first_bad_rpath_flag and link_objects_with refuse unsafe rpaths" {
+    let bad_other: Vec<Vec<str>> = [
+        ["-Wl,-rpath,@rpath"],
+        ["-Wl,-rpath,@loader_path"],
+        ["-Wl,-rpath,@executable_path"],
+        ["-Wl,-rpath,@loader_path/some-file"],
+        ["-Wl,-rpath=@rpath"],
+        ["-Wl,--rpath,@rpath"],
+        ["-Wl,--rpath=@rpath"],
+        ["-Wl,-rpath", "-Wl,@rpath"],
+        ["-Xlinker", "-rpath", "-Xlinker", "@rpath"],
+        ["-rpath", "@rpath"],
+        ["-Wl,-rpath"],
+        ["-Wl,-rpath,"],
+        ["-Wl,-rpath,lib"],
+        ["-Wl,-rpath,./lib"],
+        ["-Wl,-rpath,:"],
+        ["-Wl,-rpath,/usr/lib:"],
+        ["-Wl,-rpath,:/usr/lib"],
+        ["-Wl,-rpath,/usr/lib::/usr/local/lib"],
+        ["-Wl,-rpath,/usr/lib:lib"],
+    ]
+    for flags in bad_other {
+        assert link_first_bad_rpath_flag(flags.clone(), .Other) is .Some(_)
+    }
+    assert link_first_bad_rpath_flag(["-Wl,-rpath,/usr/local/lib"], .Other) is .None
+    assert link_first_bad_rpath_flag([r"-Wl,-rpath,$ORIGIN"], .Other) is .None
+    assert link_first_bad_rpath_flag([r"-Wl,-rpath,$ORIGIN/../lib"], .Other) is .None
+    assert link_first_bad_rpath_flag(["-Wl,-rpath,/a:/b"], .Other) is .None
+
+    assert link_first_bad_rpath_flag(["-Wl,-rpath,@loader_path/../lib"], .MachO) is .None
+    assert link_first_bad_rpath_flag(["-Wl,-rpath,@executable_path"], .MachO) is .None
+    assert link_first_bad_rpath_flag(["-Wl,-rpath,@rpath"], .MachO) is .None
+    assert link_first_bad_rpath_flag(["-rpath", "@rpath"], .MachO) is .Some(_)
+    let xl_at: Vec<str> = ["-Xlinker", "-rpath", "-Xlinker", "@rpath"]
+    assert link_first_bad_rpath_flag(xl_at, .MachO) is .Some(_)
+    assert link_first_bad_rpath_flag(["-Wl,-rpath,@evil.rsp"], .MachO) is .Some(_)
+    assert link_first_bad_rpath_flag(["-Wl,-rpath,lib"], .MachO) is .Some(_)
+    assert link_first_bad_rpath_flag(["-Wl,-rpath,"], .MachO) is .Some(_)
+    assert link_at_rpath_tokens(["-Wl,-rpath,@rpath", "-Wl,-rpath,/usr/lib"]) == ["@rpath"]
+
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("link-rpath-guard")?
+        defer { std.os.remove_all(dir) ?? () }
+        write_rsp("$dir/rpath", "x -o pwned\n")?
+        assert link_response_file_present("$dir/rpath")
+        assert !link_response_file_present("$dir/rpath/sub")
+        assert !link_response_file_present("$dir/missing")
+
+        for target in [LINUX_X64, WINDOWS_X64] {
+            for flag in ["-Wl,-rpath,@rpath", "-Wl,-rpath,lib", "-Wl,-rpath,"] {
+                let plan = LinkPlan {
+                    objects: ["$dir/missing.o"],
+                    out_path: "$dir/out",
+                    kind: .Executable,
+                    purpose: .Dev,
+                    target,
+                }
+                let refused = try {
+                    let ins = LinkInputs { ld_flags: [flag.clone()] }
+                    let _ = link_objects_with(plan, ins, "/nonexistent-cc")?
+                    false
+                } catch {
+                    LinkFault.Cc { stderr, .. } => stderr.contains("refused unsafe rpath")
+                    _ => ?
+                }
+                assert refused
+            }
+        }
+        let comma_plan = LinkPlan {
+            objects: ["$dir/missing.o"],
+            out_path: "$dir/liba,b.dylib",
+            kind: .CDylib,
+            purpose: .Dev,
+            target: MACOS_ARM64,
+        }
+        let comma_refused = try {
+            let _ = link_objects_with(comma_plan, LinkInputs {}, "/nonexistent-cc")?
+            false
+        } catch {
+            LinkFault.Cc { stderr, .. } => stderr.contains("comma splits")
+            _ => ?
+        }
+        assert comma_refused
+    }
+}
 
 /// Link `plan` on its own: the shape a program with no native sources or declared libs links in.
 pub fn link_objects(plan: LinkPlan, cc_path: str) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
@@ -1136,11 +1222,13 @@ priv fn letest_make_exec(path: str) needs { std.os.Libc } fails { std.os.Errno }
     }
 }
 
-priv fn letest_write_elf64(path: str) needs { std.os.Libc } fails { std.os.Errno } {
-    let out = std.bytes.Bytes.new()
-    for b in [0x7fu8, 'E', 'L', 'F', 2u8, 1u8, 1u8] { out.push_byte(b) }
-    for _ in 0u64..57u64 { out.push_byte(0u8) }
-    std.os.replace_file(path, out.view_of(), std.os.Durability.RenameOnly)?
+/// Write a minimal 64-byte little-endian ELF64 `ET_REL` stub matching `target`.
+priv fn letest_write_elf64(
+    path: str, target: Target,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let .Some(machine) = target_elf_machine(target) else { assert false; return }
+    let out = direct_ld_elf64_stub(binfmt.ET_REL, machine)
+    std.os.replace_file(path, out.view_of(), .RenameOnly)?
 }
 
 test "drive test_runner: link_objects_with skips scratch.rsp for small inline ELF links and writes it on @rsp fallback" {
@@ -1186,11 +1274,11 @@ test "drive test_runner: link_objects_with skips scratch.rsp for small inline EL
         letest_write(ld_lld.clone(), ld_script)?
         letest_make_exec(ld_lld)?
         let crt = "$dir/crt.o"
-        letest_write_elf64(crt)?
+        letest_write_elf64(crt, host)?
 
         // Run 1: one object, small enough to inline; --threads=1 and no response file.
         let a_obj = "$dir/a.o"
-        letest_write_elf64(a_obj.clone())?
+        letest_write_elf64(a_obj.clone(), host)?
         let out1 = "$out_dir/app1"
         host_setenv("TEST_OUT_DIR", out_dir.clone())
         host_setenv("TEST_LOG", "$dir/log1")
@@ -1210,7 +1298,7 @@ test "drive test_runner: link_objects_with skips scratch.rsp for small inline EL
         // Run 2: 33 objects exceed ELF_SMALL_LINK_MAX_OBJS, so @rsp and --rsp-quoting=posix appear and --threads=1 is dropped.
         let objs: Vec<str> = []
         for i in 0u64..33u64 {
-            letest_write_elf64("$dir/o${i}.o")?
+            letest_write_elf64("$dir/o${i}.o", host)?
             objs.push("$dir/o${i}.o")
         }
         let out2 = "$out_dir/app2"
@@ -1747,7 +1835,7 @@ test "drive test_runner: link_objects_staged clears ThinLTO cache on disabled pe
         letest_write(clang, script)?
         letest_make_exec(clang)?
         let obj = "$dir/a.o"
-        letest_write_elf64(obj)?
+        letest_write_elf64(obj, LINUX_X64)?
         let thin = "$dir/thinlto"
         std.os.mkdir_all(thin)?
 
@@ -1996,7 +2084,7 @@ test "drive test_runner: link_objects_staged purges ThinLTO cache after stack-fr
         let script = "#!/bin/sh\necho \"warning: stack frame size (200000) exceeds limit (65536) in 'f'\" >&2\nexit 1\n"
         letest_write(clang, script)?
         letest_make_exec(clang)?
-        letest_write_elf64("$dir/a.o")?
+        letest_write_elf64("$dir/a.o", LINUX_X64)?
         let thin = "$dir/thinlto"
         std.os.mkdir_all(thin)?
 
@@ -2187,6 +2275,7 @@ test "drive test_runner: link_elf_driver_triple_for stamp-caches, invalidates, s
         write_test_script(cc, [
             "#!/bin/sh",
             "if [ -n \"$${CCC_OVERRIDE_OPTIONS+x}\" ] || [ -n \"$${CPATH+x}\" ]; then exit 1; fi",
+            "if [ \"$$1\" = '-v' ]; then exit 0; fi",
             "printf 'PROBE\\n' >> '$log'",
             "case \"$$0\" in",
             "  *suse*) printf 'x86_64-suse-linux\\n' ;;",
@@ -2236,6 +2325,7 @@ test "drive test_runner: link_elf_driver_triple_for stamp-caches, invalidates, s
         write_test_script(cc, [
             "#!/bin/sh",
             "# replaced binary with different length to shift stamp",
+            "if [ \"$$1\" = '-v' ]; then exit 0; fi",
             "printf 'PROBE\\n' >> '$log'",
             "printf 'x86_64-rocky-linux-gnu\\n'",
         ])?
@@ -2253,8 +2343,10 @@ test "drive test_runner: link_elf_driver_triple_for stamp-caches, invalidates, s
             return
         }
         let pcpath = clang_dumpmachine_cache_path(cache, ptag)
+        let pguard = clang_config_probe_from_output(cc, "", clang_config_pre_probe(cc)).guard
         let bad_entry1 = ClangDumpmachineCacheEntry {
             key: pkey.clone(), triple: "x86_64-redhat-linux-gnu extra",
+            config_state: .Absent, config_guard: pguard.clone(),
         }
         assert toolchain_cache_write<ClangDumpmachineCacheEntry>(pcpath, bad_entry1)
         link_test_rename_quiet(log, "$dir/p-bad1.log")
@@ -2264,6 +2356,7 @@ test "drive test_runner: link_elf_driver_triple_for stamp-caches, invalidates, s
         assert link_test_read_text(log)? == "PROBE\n"
         let bad_entry2 = ClangDumpmachineCacheEntry {
             key: pkey, triple: "aarch64-unknown-linux-android28",
+            config_state: .Absent, config_guard: pguard,
         }
         assert toolchain_cache_write<ClangDumpmachineCacheEntry>(pcpath, bad_entry2)
         link_test_rename_quiet(log, "$dir/p-bad2.log")
@@ -2280,7 +2373,13 @@ test "drive test_runner: link_elf_driver_triple_for stamp-caches, invalidates, s
         // Canonical zero-exit -dumpmachine is also cached for warm zero-probe reuse.
         let clog = "$dir/canon.log"
         let canon_cc = "$dir/clang-canon"
-        write_dumpmachine_driver(canon_cc, clog, "x86_64-unknown-linux-gnu")?
+        write_test_script(canon_cc, [
+            "#!/bin/sh",
+            "if [ \"$$1\" = '-v' ]; then exit 0; fi",
+            "printf 'CALL %s\\n' \"$$*\" >> '$clog'",
+            "if [ \"$$1\" = '-dumpmachine' ]; then printf 'x86_64-unknown-linux-gnu\\n'; exit 0; fi",
+            "exit 1",
+        ])?
         assert link_elf_driver_triple_for(
             cache, LINUX_X64, LINUX_X64, canon_cc, [], CLANG_PROBE_TIMEOUT_NS,
         ) is .None
@@ -2297,6 +2396,7 @@ test "drive test_runner: link_elf_driver_triple_for stamp-caches, invalidates, s
         let bgate = "$dir/flaky-2"
         write_test_script(flaky, [
             "#!/bin/sh",
+            "if [ \"$$1\" = '-v' ]; then exit 0; fi",
             "if [ ! -e '$fgate' ]; then : > '$fgate'; exit 1; fi",
             "if [ ! -e '$bgate' ]; then : > '$bgate'; printf '\\n'; exit 0; fi",
             "printf 'x86_64-redhat-linux-gnu\\n'",
@@ -2315,6 +2415,7 @@ test "drive test_runner: link_elf_driver_triple_for stamp-caches, invalidates, s
         let sgate = "$dir/slow-once"
         write_test_script(slow, [
             "#!/bin/sh",
+            "if [ \"$$1\" = '-v' ]; then exit 0; fi",
             "if [ ! -e '$sgate' ]; then : > '$sgate'; exec sleep 2; fi",
             "printf 'x86_64-redhat-linux-gnu\\n'",
         ])?
@@ -2581,8 +2682,8 @@ test "drive test_runner: link_objects_with uses explicit vendor triple for PGO/a
         let lld = "$dir/bin/ld.lld"
         let crt = "$dir/crt.o"
         let obj = "$dir/a.o"
-        letest_write_elf64(crt)?
-        letest_write_elf64(obj)?
+        letest_write_elf64(crt, host)?
+        letest_write_elf64(obj, host)?
         write_test_script(lld, [
             "#!/bin/sh",
             "out=\"\"; prev=\"\"",

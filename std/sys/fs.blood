@@ -30,7 +30,7 @@ impl std.Show for std.sys.FileKind {
 
 /// Identity while the file is open. POSIX uses (st_dev, st_ino); Windows uses the
 /// complete volume serial and all 16 opaque bytes of FILE_ID_128.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Ord)
 pub struct std.sys.FileId {
     dev: u64,
     low: u64,
@@ -57,6 +57,10 @@ pub struct std.sys.Stat {
     /// on handle-denied fallbacks), saturated to `i64` nanoseconds like `modified`; Unix epoch
     /// (`ns: 0`) on virtual/in-memory layers and devices without a change timestamp.
     changed: std.time.Timestamp = std.time.Timestamp { ns: 0 },
+    /// Number of hard links to this inode. `0` means unlinked or unavailable; providers that
+    /// cannot determine the count must leave it at `0`, never assume a single link. For
+    /// directories the count is filesystem-specific (virtual filesystems count live names).
+    pub nlink: u64 = 0,
 }
 
 /// An all-zero file number is unavailable, even on a known device. Device zero is
@@ -183,8 +187,14 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
     /// Flushes `fd`'s written bytes as `how` asks (`std.os.sync_as`).
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError };
-    /// Takes the advisory lock `how` names on `fd`, or releases it (`Unlock`). To test a
-    /// whole-file lock without waiting, open the file again and lock that descriptor with
+    /// Takes the advisory lock `how` names on `fd`, or releases it (`Unlock`). A whole-file lock
+    /// request replaces the previous whole-file mode for the same open file description; repeating
+    /// a held mode does not stack another lock. Conversion between shared and exclusive need not be
+    /// atomic: on Linux and Windows the previous lock may be released before the new mode is
+    /// acquired, and if acquiring the new mode then fails, the previous lock is not restored. On
+    /// Windows, byte-range modes (`Range*`, including `RangeTestExclusive`) overlapping the
+    /// reserved sentinel byte `0x7FFF_FFFF_0000_0000` fail with `IoKind.Invalid` (`EINVAL`). To
+    /// test a whole-file lock without waiting, open the file again and lock that descriptor with
     /// `.ExclusiveNonBlocking`: `IoKind.WouldBlock` means someone holds it.
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError };
     /// The size in bytes of the file open as `fd` (`fstat`).
@@ -278,7 +288,7 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     }
     /// Atomically exchanges the directory entries at `from` and `to` without following a trailing
     /// symbolic link on either path (`renameat2(RENAME_EXCHANGE)` on Linux,
-    /// `renamex_np(RENAME_SWAP)` on macOS). Both paths must already exist on the same filesystem
+    /// `renameatx_np(RENAME_SWAP)` on macOS). Both paths must already exist on the same filesystem
     /// and may differ in kind (for example a regular file and a directory, or a file and a
     /// symbolic link). Exchanging an existing path with itself is a no-op; a missing path leaves
     /// the other untouched and fails `NotFound`. Never simulates exchange with a non-atomic
@@ -1104,12 +1114,31 @@ pub fn std.sys.Fs.create_dir_os(path: std.path.OsPath) needs { std.sys.Fs } fail
 /// discard with [[abort]]. Any failure before `rename` succeeds closes the descriptor and removes
 /// the temp file, leaving any existing target intact. A failed parent-directory flush after
 /// `rename` leaves the new file in place.
+///
+/// Path-based calls go through the `OsPath` operations of [[std.sys.Fs]] even when opened with
+/// [[std.sys.AtomicFile.create]]: [[std.sys.Fs.open_mode_os]], [[std.sys.Fs.rename_os]],
+/// [[std.sys.Fs.remove_os]] (on cleanup), [[std.sys.Fs.stat_os]] (when `path` ends with a
+/// separator), and [[std.sys.Fs.sync_dir_os]] (on durable commits), not `open`, `rename`,
+/// `remove`, or `stat`. A wrapping `Fs` layer must override those `*_os` operations to intercept
+/// them.
 pub linear struct std.sys.AtomicFile {
     priv fd: std.os.Fd,
     priv tmp: std.path.OsPath,
     priv target: std.path.OsPath,
     priv dir: std.path.OsPath,
     priv shown: str,
+}
+
+/// Rejects `leaf` when it is not a single path component under `flavor` (such as a Windows `:`
+/// alternate-data-stream separator past the path prefix), tagging the error with `path`.
+priv fn std.sys.require_sibling_leaf(
+    flavor: std.path.PathFlavor,
+    leaf: [u8],
+    path: str,
+) fails { std.sys.IoError } {
+    std.os.validate_single_leaf_bytes_in(flavor is .Windows, leaf) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
 }
 
 /// Creates an exclusive sibling staging file beside lossless `OsPath` `path` with `mode`
@@ -1137,6 +1166,7 @@ pub fn std.sys.AtomicFile.create_os(path: std.path.OsPath, mode: u32) -> std.sys
     let std.Option.Some { value: leaf } = path.file_name_in(flavor) else {
         fail std.sys.io(std.sys.IoKind.Invalid, shown)
     };
+    std.sys.require_sibling_leaf(flavor, leaf, shown)?
     let std.Option.Some { value: dir } = path.parent_in(flavor) else {
         fail std.sys.io(std.sys.IoKind.Invalid, shown)
     };
@@ -1378,6 +1408,13 @@ pub fn std.sys.Fs.write_atomic_os(path: std.path.OsPath, bytes: [u8]) needs { st
 /// Any failure before `rename` succeeds unlinks the temp file and leaves any existing file at
 /// `path` intact.
 ///
+/// Delegates to [[std.sys.AtomicFile]], so path-based calls invoke [[std.sys.Fs.open_mode_os]],
+/// [[std.sys.Fs.rename_os]], [[std.sys.Fs.remove_os]] (on cleanup), and [[std.sys.Fs.stat_os]]
+/// (when `path` ends with a separator) rather than `open`, `rename`, `remove`, or `stat`,
+/// alongside [[std.sys.Fs.temp_seed]], [[std.sys.Fs.write_all]], and [[std.sys.Fs.close]]. A
+/// layer that should see the rename overrides `rename_os` (and likewise for the other `*_os`
+/// operations).
+///
 /// Provides rename atomicity without calling `fsync`; use [[std.sys.Fs.write]] or
 /// [[std.os.save_atomic]] (`std.os.Durability.Synced`) when power-loss durability or mode `0600`
 /// with existing permission preservation is required, or [[std.sys.Fs.write_durable]] for explicit
@@ -1393,6 +1430,11 @@ pub fn std.sys.Fs.write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fail
 /// temp; a failed directory flush leaves the new file in place, never unlinks a published name.
 /// With [[std.sys.SystemFs]] on POSIX, the new file gets mode `0644`, less the umask, and
 /// [[std.os.save_atomic]] keeps an existing regular file's `0777` bits instead.
+///
+/// Like [[std.sys.Fs.write_atomic]], it delegates to [[std.sys.AtomicFile]], so a wrapping `Fs`
+/// layer intercepts its path-based calls through [[std.sys.Fs.open_mode_os]],
+/// [[std.sys.Fs.rename_os]], [[std.sys.Fs.remove_os]], [[std.sys.Fs.stat_os]] (on a trailing
+/// separator), and [[std.sys.Fs.sync_dir_os]] rather than `open`, `rename`, `remove`, or `stat`.
 pub fn std.sys.Fs.write_durable(path: str, bytes: [u8], mode: std.os.SyncMode)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     fs_write_staged_os(std.path.OsPath.from_str(path), bytes, std.Option.Some { value: mode })?
@@ -1481,7 +1523,9 @@ priv fn fs_copy_errno(code: i32, path: str) -> std.sys.IoError {
 }
 
 /// Fails `path` for a copy when a copy could never mean it: empty (`NotFound`), holding an
-/// embedded NUL (`Invalid`), or ending in `'/'` (`IsDir` for a directory, else `NotDir`).
+/// embedded NUL (`Invalid`), or ending in a path separator (`'/'`, or `'\\'` on Windows).
+/// For a trailing separator, propagates `Fs.stat` errors (such as `NotFound` for a missing
+/// path); when `Fs.stat` succeeds, fails with `IsDir` for a directory or `NotDir` otherwise.
 priv fn fs_copy_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.len == 0 {
         fail std.sys.io(std.sys.IoKind.NotFound, path)
@@ -1556,23 +1600,32 @@ priv fn fs_copy_bytes_fd(src_fd: std.os.Fd, dst_fd: std.os.Fd) -> u64 needs { st
 }
 
 /// Publishes the already-created temp file `tmp` at `to`: `rename` replaces `to`, while
-/// `FailIfExists` atomically links `tmp` to `to` (failing `Exists` if `to` appeared meanwhile)
-/// and unlinks `tmp`.
+/// `FailIfExists` prefers atomic no-replace rename (`renameat2(RENAME_NOREPLACE)` on Linux,
+/// `renameatx_np(RENAME_EXCL)` on macOS, `win_rename_at_noreplace` on Windows, requiring no
+/// hard-link support on ReFS/FAT32/exFAT and never holding a transient `nlink == 2`), falling
+/// back to `link` + best-effort `unlink_quiet(tmp)` only when the host lacks no-replace rename.
+/// Once `link(tmp, to)` publishes `to`, cleanup of `tmp` stays best-effort and never unlinks `to`.
 priv fn fs_copy_publish_host(tmp: str, to: str, overwrite: std.sys.CopyOverwrite) needs { std.os.Libc } fails { std.sys.IoError } {
-    if overwrite is std.sys.CopyOverwrite.Replace {
+    if overwrite is .Replace {
         try {
             std.os.rename(tmp, to)?
         } catch {
             std.os.Errno { code } => fail fs_copy_errno(code, to),
         }
-    } else {
-        try {
-            std.os.link(tmp, to)?;
-            std.os.unlink(tmp)?;
-        } catch {
-            std.os.Errno { code } => fail fs_copy_errno(code, to),
-        }
+        return
     }
+    let outcome: RenameNoReplaceOutcome = try {
+        publish_rename_noreplace(tmp, to)?
+    } catch {
+        std.os.Errno { code } => fail fs_copy_errno(code, to),
+    }
+    if outcome is .Renamed { return }
+    try {
+        std.os.link(tmp, to)?
+    } catch {
+        std.os.Errno { code } => fail fs_copy_errno(code, to),
+    }
+    std.os.unlink_quiet(tmp)
 }
 
 /// Finalizes a newly `fclonefileat`-created `tmp`: opens `tmp` with `O_NOFOLLOW`, applies the
@@ -1682,10 +1735,17 @@ priv fn fs_copy_attempt_host(
 /// Host implementation backing [[std.sys.SystemFs]]'s `copy_file_with`: kernel `O_NOFOLLOW` open,
 /// `(st_dev, st_ino)` + canonical self-copy rejection, SUID-safe macOS `fclonefileat` / Linux
 /// `copy_file_range` fast paths with 64 KiB `0o600` staged fallback, `fchmod` permission control,
-/// and atomic `rename` / `link`+`unlink` publishing.
+/// and atomic `rename` / `publish_rename_noreplace` (with `link`+`unlink` fallback) publishing.
 priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     fs_copy_path(from)?;
     fs_copy_path(to)?;
+    if std.os.target() is .Windows && opts.overwrite is .FailIfExists {
+        try {
+            win_require_remove_path(to)?
+        } catch {
+            std.os.Errno { code } => fail fs_copy_errno(code, to),
+        }
+    }
     // O_NONBLOCK is a no-op on regular files and keeps a planted FIFO from blocking forever before fstat.
     let src_fd: std.os.Fd = try {
         std.os.open(from, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK, 0u32)?
@@ -1708,6 +1768,10 @@ priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs
     let src_mode: u32 = (raw_mode & 511u16).to_u32();
     // Skip fclonefileat when source has SUID/SGID/sticky (0o7000) so those bits never hit disk.
     let allow_clone: bool = (raw_mode & 3584u16) == 0u16;
+    let flavor = std.path.host_flavor()
+    if std.path.file_name_view_in(flavor, to) is .Some(leaf) {
+        std.sys.require_sibling_leaf(flavor, leaf, to)?
+    }
     let dst_st: std.Option<std.sys.CStat> = try {
         std.Option.Some { value: std.os.lstat(to)? }
     } catch {
@@ -1736,7 +1800,6 @@ priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs
     if from_abs == to_abs {
         fail std.sys.io(std.sys.IoKind.Invalid, to)
     };
-    let flavor: std.path.PathFlavor = std.path.host_flavor();
     let leaf: str = try {
         std.path.file_name_in(flavor, to)?
     } catch {
@@ -1857,20 +1920,6 @@ pub fn std.sys.Fs.close_quiet(move fd: std.os.Fd) needs { std.sys.Fs } {
     std.sys.close_quiet(move fd)
 }
 
-priv fn fs_read_bounded_at(
-    fd: std.os.Fd,
-    at: u64,
-    len: u64,
-    path: str,
-    mut into: std.bytes.Bytes,
-) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    try {
-        std.sys.Fs.read_at(fd, at, len, mut into)?
-    } catch {
-        e => fail e.with_path(path),
-    }
-}
-
 priv fn fs_read_regular_bounded(
     path: str,
     max_bytes: u64,
@@ -1882,21 +1931,29 @@ priv fn fs_read_regular_bounded(
         e => fail e.with_path(path),
     };
     defer std.sys.Fs.close_quiet(move fd);
-    let st: std.sys.Stat = try {
-        std.sys.Fs.stat_fd(fd)?
+    try {
+        std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?
     } catch {
         e => fail e.with_path(path),
-    };
+    }
+}
+
+/// Reads the regular file already open as `fd`, from offset zero, with the same file-kind,
+/// allocation and growth bounds as [[std.sys.Fs.read_regular_bounded]]. The descriptor's own
+/// offset is unchanged; callers can use the same descriptor for identity and contents.
+pub fn std.sys.Fs.read_regular_bounded_fd(fd: std.os.Fd, max_bytes: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?;
     if !(st.kind is std.sys.FileKind.File) {
         let kind: std.sys.IoKind = if st.kind is std.sys.FileKind.Dir {
             std.sys.IoKind.IsDir
         } else {
             std.sys.IoKind.Invalid
         };
-        fail std.sys.io(kind, path)
+        fail std.sys.io(kind, "")
     };
     if st.len > max_bytes {
-        fail std.sys.io(std.sys.IoKind.Invalid, path)
+        fail std.sys.io(.Invalid, "")
     };
     let cap_limit: u64 = 16_777_216u64;
     let stream_chunk: u64 = 65_536u64;
@@ -1921,12 +1978,12 @@ priv fn fs_read_regular_bounded(
         let spare: u64 = out.cap() - out.len();
         if spare == 0u64 && (total == max_bytes || out.cap() == 0u64) {
             let probe: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64);
-            let extra: u64 = fs_read_bounded_at(fd, total, 1u64, path, mut probe)?;
+            let extra: u64 = std.sys.Fs.read_at(fd, total, 1u64, mut probe)?;
             if extra == 0u64 {
                 break
             };
             if extra > max_bytes - total || probe.len() > max_bytes {
-                fail std.sys.io(std.sys.IoKind.Invalid, path)
+                fail std.sys.io(.Invalid, "")
             };
             out = probe;
             total += extra;
@@ -1944,12 +2001,12 @@ priv fn fs_read_regular_bounded(
         };
         let rem_file: u64 = std.sys.MAX_FILE_LEN - total;
         let step: u64 = if want > rem_file { rem_file } else { want };
-        let n: u64 = fs_read_bounded_at(fd, total, step, path, mut out)?;
+        let n: u64 = std.sys.Fs.read_at(fd, total, step, mut out)?;
         if n == 0u64 {
             break
         };
         if n > max_bytes - total || out.len() > max_bytes {
-            fail std.sys.io(std.sys.IoKind.Invalid, path)
+            fail std.sys.io(.Invalid, "")
         };
         total += n;
     };

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Run from site/concepts/home. The examples use the nested Star.SoA API.
+# Run stage or full build from site/ (or any directory); run compile from the staged directory.
+# The examples use the nested Star.SoA API.
 set -eu
 if [ "${1:-}" = compile ]; then
     blood="${BLOOD:-blood}"
@@ -11,16 +12,23 @@ if [ "${1:-}" = compile ]; then
     exit
 fi
 
-dir=../dist/derive-build
-rev=1633db3e7a40442731e696a3ec4d63ade4f27e5f
+site_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+repo_root=$(CDPATH='' cd -- "$site_dir/.." && pwd)
+dir="$site_dir/dist/derive-build"
+rev=${REV:-HEAD}
 mkdir -p "$dir/derive"
-git -C ../../.. archive "$rev" std pkg/verify pkg/schedule pkg/tls pkg/http > "$dir/source.tar"
+if ! git -C "$repo_root" archive -- "$rev" std pkg/verify pkg/html pkg/schedule pkg/tls pkg/http ':!pkg/http/h3' > "$dir/source.tar"; then
+    rm -f "$dir/source.tar"
+    exit 1
+fi
+rm -rf "$dir/std" "$dir/pkg"
 tar -xf "$dir/source.tar" -C "$dir"
 rm "$dir/source.tar"
-cp derive/*.blood Refinements.blood "$dir/derive/"
-cp derive/build.sh "$dir/"
-cp derive/workspace.template "$dir/workspace.blood"
-cp derive/package.template "$dir/derive/package.blood"
+cp "$site_dir"/derive/*.blood "$site_dir/Refinements.blood" "$dir/derive/"
+cp "$site_dir/derive/build.sh" "$dir/"
+cp "$site_dir/derive/workspace.template" "$dir/workspace.blood"
+cp "$site_dir/derive/package.template" "$dir/derive/package.blood"
 if [ "${1:-}" = stage ]; then exit; fi
 (cd "$dir" && sh build.sh compile)
-cp "$dir/derived.wasm" ../dist/derived.wasm
+mkdir -p "$site_dir/wasm-bin"
+cp "$dir/derived.wasm" "$site_dir/wasm-bin/derived.wasm"

@@ -1,6 +1,11 @@
 /// Host triples, tool and path discovery, temporary directories and prerequisite hints.
 namespace blood.drive_core;
 
+/// Test helper calling [[cc_prereq_hint_for]] without a host CPU architecture override.
+priv fn cc_prereq_hint(cc_prog: str, os: std.os.Os, failure: CcFailure) -> Option<str> {
+    cc_prereq_hint_for(cc_prog, os, .None, failure)
+}
+
 test "the host Target uses the host OS and canonical LLVM architecture spelling" {
     assert host_target_of(.X86_64, .Windows) == WINDOWS_X64 && host_target_of(.X86_64, .Windows).triple() == "x86_64-pc-windows-msvc"
     assert host_target_of(.Aarch64, .Windows) == WINDOWS_ARM64 && host_target_of(.Aarch64, .Windows).triple() == "aarch64-pc-windows-msvc"
@@ -12,13 +17,34 @@ test "the host Target uses the host OS and canonical LLVM architecture spelling"
 }
 
 test "the emitter and host agree on probe cache layout for each path style" {
-    let win_dir = toolchain_cache_path(.Windows, "C:\\Local", "C:\\Profile", "/home")
-    let unix_dir = toolchain_cache_path(.Posix, "C:\\Local", "C:\\Profile", "/home")
-    assert win_dir == "C:\\Local\\blood\\toolchain"
-    assert unix_dir == "/home/.cache/blood/toolchain"
-    assert toolchain_cache_path(.Windows, "", "C:\\Profile\\", "/home") == "C:\\Profile\\.cache\\blood\\toolchain"
-    assert toolchain_cache_path(.Windows, "", "", "C:\\Profile") == "C:\\Profile\\.cache\\blood\\toolchain"
-    assert toolchain_cache_path(.Windows, "", "", "") == ".\\.cache\\blood\\toolchain"
+    let win_dir = (blood.host.CacheEnv { flavor: .Windows, local_app_data: "C:\\Local", user_profile: "C:\\Profile", home: "/home" }).subdir("toolchain")
+    let unix_dir = (blood.host.CacheEnv { flavor: .Posix, local_app_data: "C:\\Local", user_profile: "C:\\Profile", home: "/home" }).subdir("toolchain")
+    assert win_dir is .Some("C:\\Local\\blood\\cache\\toolchain")
+    assert unix_dir is .Some("/home/.cache/blood/toolchain")
+    assert (blood.host.CacheEnv { flavor: .Windows, user_profile: "C:\\Profile\\", home: "/home" }).subdir("toolchain") is .Some("C:\\Profile\\.cache\\blood\\toolchain")
+    assert (blood.host.CacheEnv { flavor: .Windows, home: "C:\\Profile" }).subdir("toolchain") is .Some("C:\\Profile\\.cache\\blood\\toolchain")
+    assert (blood.host.CacheEnv { flavor: .Windows }).subdir("toolchain") is .None
+    assert (blood.host.CacheEnv { flavor: .Windows, home: "rel\\home" }).subdir("toolchain") is .None
+    assert (blood.host.CacheEnv { flavor: .Posix, xdg_cache_home: "/xdg", home: "/home" }).subdir("toolchain") is .Some("/xdg/blood/toolchain")
+    assert (blood.host.CacheEnv { flavor: .Posix, cache_dir: "/custom/blood", xdg_cache_home: "/xdg", home: "/home" }).subdir("toolchain") is .Some("/custom/blood/toolchain")
+    assert (blood.host.CacheEnv { flavor: .Posix, home: "rel/home" }).subdir("toolchain") is .None
+}
+
+test "toolchain cache path helpers keep a trailing POSIX backslash inside the cache dir" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let scratch = scratch_work_dir("cache-paths-backslash")?
+        defer { std.os.remove_all(scratch) ?? () }
+        let cache_dir = "$scratch/cache\\"
+        std.os.mkdir(cache_dir, 0o700)?
+        let prefix = "$cache_dir/derived/"
+        let wasm_path = clang_wasm_target_cache_path(cache_dir, "/usr/bin/clang")
+        let dump_path = clang_dumpmachine_cache_path(cache_dir, "tag")
+        let lld_path = lld_version_cache_path(cache_dir, "/usr/bin/ld.lld")
+        assert wasm_path.starts_with(prefix)
+        assert dump_path == "${prefix}clang-dumpmachine.v2-tag.cache"
+        assert lld_path.starts_with(prefix)
+    }
 }
 
 test "resolve_wasm_ld_for prefers PATH before keg-only fallbacks and honors its override" {
@@ -342,7 +368,27 @@ test "drive test_runner: Windows prerequisite hints and full parent env inherita
     let h_wasm = cc_prereq_hint("wasm-ld.exe", .Windows, CcFailure.Spawn {}) ?? ""
     assert h_wasm.contains("LLVM.LLVM") && h_wasm.contains("BLOOD_WASM_LD")
     let h_sdk = cc_prereq_hint("clang.exe", .Windows, CcFailure.Exit { stderr: "lld-link: error: could not open 'kernel32.lib': no such file" }) ?? ""
-    assert h_sdk.contains("Visual Studio Build Tools")
+    assert h_sdk.contains("Visual Studio Build Tools") && h_sdk.contains("`x64 Native Tools Command Prompt`")
+    // LLD's own words when it gets a file for another CPU.
+    let x86_file = "lld-link: error: mine.lib(helper.obj): machine type x86 conflicts with x64\r\nclang: error: linker command failed"
+    let h_x86 = cc_prereq_hint("clang.exe", .Windows, .Exit { stderr: x86_file.clone(), target: .Some(WINDOWS_X64) }) ?? ""
+    assert h_x86.contains("link the x64 version") && h_x86.ends_with("open the `x64 Native Tools Command Prompt` (in PowerShell: `Enter-VsDevShell` with `-Arch amd64`).") && !h_x86.contains("--target")
+    let arm_file = "lld-link: error: kernel32.lib(KERNEL32.dll): machine type arm64 conflicts with x64"
+    let h_arm = cc_prereq_hint("clang.exe", .Windows, .Exit { stderr: arm_file, target: .Some(WINDOWS_X64) }) ?? ""
+    assert h_arm.contains("got a file for arm64. To build for arm64, run `blood build` with `--target windows-arm64`. To build for x64, link")
+    // The CPU LLD names counts: a `/MACHINE:` flag can make it differ from the target.
+    let targets: Vec<Option<Target>> = [.Some(WINDOWS_ARM64), .Some(WINDOWS_X64), .None]
+    for target in targets {
+        let x64_file = "lld-link: error: mine.lib(helper.obj): machine type x64 conflicts with arm64"
+        let h_x64 = cc_prereq_hint("clang.exe", .Windows, .Exit { stderr: x64_file, target }) ?? ""
+        assert h_x64.contains("`--target windows-x64`") && h_x64.contains("link the arm64 version") && h_x64.ends_with("clear it.")
+    }
+    let other_errors: Vec<str> = [
+        "lld-link: error: could not open 'mine: machine type x86 conflicts with x64.lib': no such file",
+        "lld-link: error: mine.obj: machine type x64 conflicts with arm64ec",
+    ]
+    for stderr in move other_errors { assert cc_prereq_hint("clang.exe", .Windows, .Exit { stderr, target: .Some(WINDOWS_X64) }) is .None }
+    assert cc_prereq_hint("clang", .Linux, .Exit { stderr: x86_file, target: .Some(WINDOWS_X64) }) is .None
     // A misspelled user/package library must NOT be misdiagnosed as a missing Windows SDK.
     assert cc_prereq_hint("clang.exe", .Windows, CcFailure.Exit { stderr: "lld-link: error: unable to find library -lmy_typo_lib" }) is Option.None
     let h_old = cc_prereq_hint("clang-14.exe", .Windows, CcFailure.Exit { stderr: "error: expected type", clang_major: Option.Some(14) }) ?? ""
@@ -605,6 +651,9 @@ test "link_elf_lld_for matches link_elf_lld when raw and resolved agree" {
 test "probe_lld_major_cached spawns a linker once per file stamp" {
     if std.os.target() is .Windows { return }
     provide { std.os.Libc } {
+        let old_verify = tcm_env_var("BLOOD_VERIFY")
+        defer { tcm_restore_env("BLOOD_VERIFY", old_verify) }
+        host_unsetenv("BLOOD_VERIFY")
         let dir = scratch_work_dir("lld-version-cache")?
         defer { std.os.remove_all(dir) ?? () }
         let cache = path_join_sep(dir.clone(), "cache")
@@ -624,6 +673,58 @@ test "probe_lld_major_cached spawns a linker once per file stamp" {
         assert probe_lld_major_cached(cache.clone(), bfd.clone()) is Option.None
         assert probe_lld_major_cached(cache, bfd) is Option.None
         assert ltt_lines(count)? == 3u64
+    }
+}
+
+test "probe_lld_major_cached bypasses cache on empty cache_dir and BLOOD_VERIFY=1|full" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let old_verify = tcm_env_var("BLOOD_VERIFY")
+        defer { tcm_restore_env("BLOOD_VERIFY", old_verify) }
+        host_unsetenv("BLOOD_VERIFY")
+
+        let dir = scratch_work_dir("lld-version-cache-bypass")?
+        defer { std.os.remove_all(dir) ?? () }
+        let count = path_join_sep(dir, "count")
+        let exe = ltt_fake_tool(dir, "bin", "ld.lld", "echo x >> ${std.os.shell_quote(count)}\necho 'LLD 20.1.0 (compatible with GNU linkers)'")?
+
+        // Empty cache_dir re-probes every call and never writes a relative derived/ cache file.
+        let relative_cache_path = lld_version_cache_path("", exe)
+        let had_relative_derived = link_path_exists("derived")
+        assert probe_lld_major_cached("", exe) == .Some(20)
+        assert probe_lld_major_cached("", exe) == .Some(20)
+        assert ltt_lines(count)? == 2
+        assert !link_path_exists(relative_cache_path)
+        if !had_relative_derived {
+            assert !link_path_exists("derived")
+        }
+
+        // Populate a warm cache with BLOOD_VERIFY unset.
+        let cache = path_join_sep(dir, "cache")
+        assert probe_lld_major_cached(cache, exe) == .Some(20)
+        assert probe_lld_major_cached(cache, exe) == .Some(20)
+        assert ltt_lines(count)? == 3
+
+        // BLOOD_VERIFY=1 and BLOOD_VERIFY=full bypass both reads and writes.
+        let verify_cache = path_join_sep(dir, "verify-cache")
+        host_setenv("BLOOD_VERIFY", "1")
+        assert probe_lld_major_cached(cache, exe) == .Some(20)
+        assert ltt_lines(count)? == 4
+        assert probe_lld_major_cached(verify_cache, exe) == .Some(20)
+        assert ltt_lines(count)? == 5
+        assert !link_path_exists(verify_cache)
+
+        host_setenv("BLOOD_VERIFY", "full")
+        assert probe_lld_major_cached(cache, exe) == .Some(20)
+        assert ltt_lines(count)? == 6
+        assert probe_lld_major_cached(verify_cache, exe) == .Some(20)
+        assert ltt_lines(count)? == 7
+        assert !link_path_exists(verify_cache)
+
+        // BLOOD_VERIFY=dirty (VerifyMode.Dirty) keeps reusing the warm cache.
+        host_setenv("BLOOD_VERIFY", "dirty")
+        assert probe_lld_major_cached(cache, exe) == .Some(20)
+        assert ltt_lines(count)? == 7
     }
 }
 
@@ -704,6 +805,10 @@ test "diagnose_cc_failure probes wasm-ld --version only on bitcode errors and tr
     provide { std.os.Libc } {
         let dir = scratch_work_dir("wasm-ld-hint")?
         defer { std.os.remove_all(dir) ?? () }
+        let env_names: Vec<str> = ["BLOOD_CC"]
+        let saved_env = letest_save_env(env_names)
+        defer { letest_restore_env(env_names, saved_env) }
+        host_setenv("BLOOD_CC", path_join_sep(dir, "missing/clang"))
         let count = path_join_sep(dir, "count")
         let old = ltt_fake_tool(dir, "old", "wasm-ld", "echo x >> '$count'\necho 'Ubuntu LLD 18.1.3'")?
         let cur = ltt_fake_tool(dir, "llvm23", "wasm-ld", "echo x >> '$count'\necho 'Ubuntu LLD 23.1.6'")?
@@ -725,6 +830,130 @@ test "diagnose_cc_failure probes wasm-ld --version only on bitcode errors and tr
         assert ltt_lines(count)? == 4u64
         // Missing `wasm-ld-23` path with no `--version` output still stays quiet via its basename.
         assert diagnose_cc_failure(path_join_sep(dir, "missing/wasm-ld-23"), Option.Some(WASM32_UNKNOWN), bc_err, false) is Option.None
+    }
+}
+
+test "wasm-ld bitcode hint names the producer or Clang LLVM major version" {
+    let prod19 = "wasm-ld-18: error: Invalid attribute group entry (Producer: 'LLVM19.1.1' Reader: 'LLVM 18.1.3')"
+    for (prog, err, lld, cc, want) in [
+        ("/usr/bin/wasm-ld-18", prod19.clone(), Option.Some(18u64), Option<u64>.None, "19"),
+        ("/usr/bin/wasm-ld-18", "wasm-ld-18: error: bad (Producer: 'LLVM 19.1.1' Reader: 'LLVM 18.1.3')", Option.Some(18u64), Option.Some(23u64), "19"),
+        ("/usr/bin/wasm-ld-23", "wasm-ld-23: error: bad (Producer: 'LLVM24.0.0' Reader: 'LLVM 23.1.0')", Option.Some(23u64), Option<u64>.None, "24"),
+        ("/usr/bin/wasm-ld-18", "wasm-ld-18: error: Invalid summary version 14.", Option.Some(18u64), Option.Some(19u64), "19"),
+    ] {
+        let h = cc_prereq_hint(prog, .Linux, CcFailure.Exit {
+            stderr: err.clone(), clang_major: cc, lld_major: lld, target: .Some(WASM32_UNKNOWN),
+        }) ?? ""
+        assert h.contains("LLVM $want bitcode") && h.contains("lld-$want") && h.contains("wasm-ld-$want")
+        assert !h.contains("lld-23")
+    }
+    // Already matching the producer stays quiet; a wasm-ld invocation never blames Clang < 16.
+    assert cc_prereq_hint("/usr/bin/wasm-ld-19", .Linux, CcFailure.Exit {
+        stderr: prod19.clone(), lld_major: .Some(19), target: .Some(WASM32_UNKNOWN),
+    }) is .None
+    let h_old_cc = cc_prereq_hint("/usr/bin/wasm-ld-18", .Linux, CcFailure.Exit {
+        stderr: "wasm-ld-18: error: Invalid record", clang_major: .Some(15), lld_major: .Some(18), target: .Some(WASM32_UNKNOWN),
+    })
+    assert h_old_cc is .None
+
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("wasm-ld-prod-hint")?
+        defer { std.os.remove_all(dir) ?? () }
+        let env_names: Vec<str> = ["BLOOD_CC", "BLOOD_WASM_LD", "PATH"]
+        let saved_env = letest_save_env(env_names)
+        defer { letest_restore_env(env_names, saved_env) }
+        let wld18 = ltt_fake_tool(dir, "bin", "wasm-ld-18", "echo 'Ubuntu LLD 18.1.3'")?
+        let cc19 = ltt_fake_tool(dir, "bin", "clang-19", "echo 'Ubuntu clang version 19.1.1'")?
+        let cc23 = ltt_fake_tool(dir, "bin", "clang-23", "echo 'Ubuntu clang version 23.1.0'")?
+        host_setenv("PATH", path_join_sep(dir, "bin"))
+        host_setenv("BLOOD_CC", cc19)
+        host_unsetenv("BLOOD_WASM_LD")
+        let (want_pkg, old_pkg) = if std.os.target() is .MacOs { ("lld@19", "lld@23") } else { ("lld-19", "lld-23") }
+        let h_sum = diagnose_cc_failure(wld18, .Some(WASM32_UNKNOWN), "wasm-ld-18: error: Invalid summary version 14.", false) ?? ""
+        assert h_sum.contains("LLVM 19 bitcode") && h_sum.contains(want_pkg) && h_sum.contains("wasm-ld-19")
+            && !h_sum.contains(old_pkg) && !h_sum.contains("wasm-ld-23")
+        host_setenv("BLOOD_CC", cc23)
+        let h_prod = diagnose_cc_failure(wld18, .Some(WASM32_UNKNOWN), prod19, false) ?? ""
+        assert h_prod.contains("LLVM 19 bitcode") && h_prod.contains(want_pkg) && h_prod.contains("wasm-ld-19")
+            && !h_prod.contains(old_pkg) && !h_prod.contains("wasm-ld-23")
+    }
+}
+
+test "cc_program_for pairs WebAssembly Clang with the selected wasm-ld major" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("wasm-cc-pair")?
+        defer { std.os.remove_all(dir) ?? () }
+        let env_names: Vec<str> = ["BLOOD_CC", "BLOOD_WASM_LD", "PATH"]
+        let saved_env = letest_save_env(env_names)
+        defer { letest_restore_env(env_names, saved_env) }
+        let bin = path_join_sep(dir, "bin")
+        let cc18 = ltt_fake_tool(dir, "bin", "clang-18", "exit 0")?
+        let cc19 = ltt_fake_tool(dir, "bin", "clang-19", "exit 0")?
+        let cc21 = ltt_fake_tool(dir, "bin", "clang-21", "exit 0")?
+        let cc23 = ltt_fake_tool(dir, "bin", "clang-23", "exit 0")?
+        let wld18 = ltt_fake_tool(dir, "bin", "wasm-ld-18", "exit 0")?
+        let wld19 = ltt_fake_tool(dir, "bin", "wasm-ld-19", "exit 0")?
+        let wld23 = ltt_fake_tool(dir, "bin", "wasm-ld-23", "exit 0")?
+        let keg21 = ltt_fake_tool(dir, "opt/lld@21/bin", "wasm-ld", "exit 0")?
+        let keg18 = ltt_fake_tool(dir, "usr/lib/llvm-18/bin", "wasm-ld", "exit 0")?
+        let cellar21 = ltt_fake_tool(dir, "Cellar/lld/21.1.0_1/bin", "lld", "exit 0")?
+        let plain_lld = ltt_fake_tool(dir, "plain", "lld", "exit 0")?
+        let sym_dir = path_join_sep(dir, "sym")
+        let sym18_dir = path_join_sep(dir, "sym18")
+        let cwd_dir = path_join_sep(dir, "cwd")
+        std.os.mkdir_all(sym_dir)?
+        std.os.mkdir_all(sym18_dir)?
+        std.os.mkdir_all(cwd_dir)?
+        let sym_cellar = path_join_sep(sym_dir, "wasm-ld")
+        let sym_wld18 = path_join_sep(sym18_dir, "wasm-ld")
+        let sym_unv18 = path_join_sep(sym18_dir, "wasm-ld-18")
+        std.os.symlink(cellar21, sym_cellar)?
+        std.os.symlink(wld18, sym_wld18)?
+        std.os.symlink(plain_lld, sym_unv18)?
+        std.os.symlink(wld18, path_join_sep(cwd_dir, "wasm-ld"))?
+        let sdk = "opt/rocm/lib/llvm/bin"
+        let _ = ltt_fake_tool(dir, sdk, "clang-18", "exit 0")?
+        host_unsetenv("BLOOD_CC")
+        host_setenv("PATH", bin)
+        // Versioned basenames (including major 23 on PATH ahead of system /usr/bin/clang-23),
+        // versioned kegs, Cellar bottle-revision targets, and symlinked wasm-ld all pair.
+        for (wld, want) in [
+            (wld18.clone(), cc18.clone()),
+            (wld19, cc19.clone()),
+            (wld23, cc23),
+            (keg21, cc21.clone()),
+            (keg18, cc18.clone()),
+            (cellar21, cc21.clone()),
+            (sym_cellar, cc21.clone()),
+            (sym_wld18, cc18.clone()),
+            (sym_unv18, cc18.clone()),
+        ] {
+            host_setenv("BLOOD_WASM_LD", wld)
+            assert cc_program_for(WASM32_UNKNOWN) == want
+        }
+        // Bare BLOOD_WASM_LD resolves on PATH, never against `./wasm-ld` when missing from PATH.
+        host_setenv("PATH", "$sym_dir:$bin")
+        host_setenv("BLOOD_WASM_LD", "wasm-ld")
+        assert cc_program_for(WASM32_UNKNOWN) == cc21
+        if !(std.os.target() is .Wasm) {
+            let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+            defer { let _ = try { provide { TcmPosixCwd } { TcmPosixCwd.chdir(saved_cwd)? } } }
+            provide { TcmPosixCwd } { let _ = TcmPosixCwd.chdir(cwd_dir)? }
+            host_setenv("PATH", bin)
+            host_setenv("BLOOD_WASM_LD", "wasm-ld")
+            assert cc_program_for(WASM32_UNKNOWN) != cc18
+        }
+        host_setenv("BLOOD_WASM_LD", wld18)
+        if std.os.linux() {
+            host_setenv("PATH", "$dir/$sdk:$bin")
+            assert cc_program_for(WASM32_UNKNOWN) == cc18
+            host_setenv("PATH", bin)
+        }
+        // Explicit BLOOD_CC stays authoritative over wasm-ld pairing.
+        host_setenv("BLOOD_CC", cc19)
+        assert cc_program_for(WASM32_UNKNOWN) == cc19
     }
 }
 
@@ -1241,6 +1470,42 @@ test "drive test_runner: Android sibling lld resolves bare compiler names via PA
     }
 }
 
+/// Test-only choice-only adapter for [[android_ndk_sibling_lld_choice_in_path_with]].
+priv fn android_ndk_sibling_lld_in_path_with(
+    cc_path: str,
+    path_env: str,
+    pathext_env: str,
+    extra_win_dirs: Vec<str>,
+    style: PathStyle,
+) -> LinkLld needs { std.os.Libc } {
+    android_ndk_sibling_lld_choice_in_path_with(
+        cc_path, path_env, pathext_env, extra_win_dirs, style,
+    ).lld
+}
+
+/// Test-only shorthand for [[android_ndk_sibling_lld_in_path_with]] with no extra Windows dirs.
+priv fn android_ndk_sibling_lld_in_path(
+    cc_path: str, path_env: str, pathext_env: str, style: PathStyle,
+) -> LinkLld needs { std.os.Libc } {
+    android_ndk_sibling_lld_in_path_with(cc_path, path_env, pathext_env, [], style)
+}
+
+/// Test-only shorthand for choice-only [[link_elf_lld_for_android_choice_with]].
+priv fn link_elf_lld_for_android_with(
+    raw_cc: str,
+    resolved_cc: str,
+    blood_cc: str,
+    ndk_clang: Option<str>,
+    path_env: str,
+    pathext_env: str,
+    extra: Vec<str>,
+    style: PathStyle,
+) -> LinkLld needs { std.os.Libc } {
+    link_elf_lld_for_android_choice_with(
+        raw_cc, resolved_cc, blood_cc, ndk_clang, path_env, pathext_env, extra, style,
+    ).lld
+}
+
 test "drive test_runner: Android bare default compiler without BLOOD_CC never falls back to host PATH lld" {
     assert cc_is_bare_default("") && cc_is_bare_default("clang") && cc_is_bare_default("clang.exe")
     assert cc_is_bare_default("CLANG.EXE") && cc_is_bare_default("/usr/bin/clang")
@@ -1681,13 +1946,16 @@ test "drive test_runner: Android link driver resolution matches cc_resolve_for_t
     assert link_driver_is_clang(ANDROID_ARM64, LinkKind.CDylib, "aarch64-linux-android28-clang", LtoMode.Thin)
     assert !link_driver_is_clang(ANDROID_ARM64, LinkKind.CDylib, "", LtoMode.Thin)
     provide { std.os.Libc } {
+        let names: Vec<str> = ["BLOOD_CC"]
+        let saved = letest_save_env(names)
+        defer { letest_restore_env(names, saved) }
+        host_unsetenv("BLOOD_CC")
         assert cc_resolve_for_target("/opt/ndk/bin/clang", ANDROID_ARM64) == "/opt/ndk/bin/clang"
-        assert cc_resolve_for_target("aarch64-linux-android28-clang", ANDROID_ARM64) == "aarch64-linux-android28-clang"
-        if env_text("BLOOD_CC") == "" {
-            let want = cc_program_for(ANDROID_ARM64)
-            for raw in ["", "clang", "clang.exe", "/usr/bin/clang"] {
-                assert cc_resolve_for_target(raw, ANDROID_ARM64) == want
-            }
+        assert cc_resolve_for_target("aarch64-linux-android28-clang", ANDROID_ARM64)
+            == "aarch64-linux-android28-clang"
+        let want = cc_program_for(ANDROID_ARM64)
+        for raw in ["", "clang", "clang.exe", "/usr/bin/clang"] {
+            assert cc_resolve_for_target(raw, ANDROID_ARM64) == want
         }
     }
 }
@@ -2158,6 +2426,105 @@ test "check_cc_supports_target caches wasm32 probes, scrubs CCC_OVERRIDE_OPTIONS
     }
 }
 
+test "drive_core: cc_scrubbed_env strips all 12 override vars and keeps CLANG_NO_DEFAULT_CONFIG" {
+    let expected: [str; 12] = ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH", "CCC_OVERRIDE_OPTIONS", "CLANG_CONFIG_PATH", "CLANG_CONFIG_FILE_USER_DIR",
+        "CLANG_CONFIG_FILE_SYSTEM_DIR", "CL", "_CL_", "EXTERNAL_INCLUDE"]
+    assert CC_SCRUBBED_ENV.len() == 12
+    for n in expected {
+        let found = false
+        for s in CC_SCRUBBED_ENV { if s == n { found = true } }
+        assert found
+    }
+    for s in CC_SCRUBBED_ENV { assert !ascii_eq_ignore_case(s, "CLANG_NO_DEFAULT_CONFIG") }
+    provide { std.os.Libc } {
+        let saved: Vec<Option<str>> = []
+        for n in CC_SCRUBBED_ENV { saved.push(tcm_env_var(n)) }
+        defer {
+            for i in 0..CC_SCRUBBED_ENV.len() {
+                tcm_restore_env(CC_SCRUBBED_ENV[i], saved[i].clone())
+            }
+        }
+        let old_keep = tcm_env_var("CLANG_NO_DEFAULT_CONFIG")
+        defer { tcm_restore_env("CLANG_NO_DEFAULT_CONFIG", old_keep) }
+        let old_test = tcm_env_var("CC_SCRUB_KEEP_SENTINEL")
+        defer { tcm_restore_env("CC_SCRUB_KEEP_SENTINEL", old_test) }
+        let posix = std.os.target() is .Linux | .MacOs
+        let old_lower: Option<str> = if posix { tcm_env_var("clang_config_path") } else { .None }
+        defer { if posix { tcm_restore_env("clang_config_path", old_lower) } }
+        for n in CC_SCRUBBED_ENV { host_setenv(n, "poison") }
+        host_setenv("CLANG_NO_DEFAULT_CONFIG", "1")
+        host_setenv("CC_SCRUB_KEEP_SENTINEL", "keep")
+        if posix { host_setenv("clang_config_path", "poison") }
+        let env = cc_scrubbed_env()
+        for e in env {
+            for n in CC_SCRUBBED_ENV { assert !ascii_starts_with_ignore_case(e, "$n=") }
+        }
+        assert env.contains("CLANG_NO_DEFAULT_CONFIG=1")
+        assert env.contains("CC_SCRUB_KEEP_SENTINEL=keep")
+    }
+}
+
+test "drive_core: link and clang probe spawns scrub CC_SCRUBBED_ENV" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("cc-env-scrub")?
+        defer { std.os.remove_all(dir) ?? () }
+        let log = path_join_sep(dir, "seen.log")
+        let ld = path_join_sep(dir, "fake-ld")
+        let qlog = std.os.shell_quote(log)
+        let qld = std.os.shell_quote(ld)
+        let body: str = "leaked=\n"
+        for v in CC_SCRUBBED_ENV {
+            body.push("if [ -n \"$${")
+            body.push(v)
+            body.push("+x}\" ]; then echo \"LEAK:$v\" >> $qlog; leaked=1; fi\n")
+        }
+        body.push("if [ -z \"$${leaked-}\" ]; then\n")
+        body.push("  if [ \"$${CLANG_NO_DEFAULT_CONFIG-}\" = \"1\" ]; then")
+        body.push(" echo \"OK:$$1\" >> $qlog; else echo MISSING_KEEP >> $qlog; fi\n")
+        body.push("fi\n")
+        body.push("if [ \"$$1\" = \"-print-prog-name=ld.lld\" ]; then printf '%s\\n' $qld; fi\n")
+        body.push("exit 0")
+        let shim = ltt_fake_tool(dir, "bin", "fake-clang", body)?
+        let saved: Vec<Option<str>> = []
+        for n in CC_SCRUBBED_ENV { saved.push(tcm_env_var(n)) }
+        defer {
+            for i in 0..CC_SCRUBBED_ENV.len() {
+                tcm_restore_env(CC_SCRUBBED_ENV[i], saved[i].clone())
+            }
+        }
+        let old_keep = tcm_env_var("CLANG_NO_DEFAULT_CONFIG")
+        defer { tcm_restore_env("CLANG_NO_DEFAULT_CONFIG", old_keep) }
+        for n in CC_SCRUBBED_ENV { host_setenv(n, "poison") }
+        host_setenv("CLANG_NO_DEFAULT_CONFIG", "1")
+        let cmd = link_cc_command(shim, ["-o", "$dir/out"], false)
+        assert cmd.env is .None
+        write_rsp(log, "")?
+        run_link_command(cmd, host_target(), "$dir/out")?
+        let t1 = link_test_read_text(log)?
+        assert t1 == "OK:-o\n"
+        write_rsp(log, "")?
+        assert link_print_prog_name(shim, "", "ld.lld", .Posix, .Allow) == .Some(ld)
+        let t2 = link_test_read_text(log)?
+        assert t2 == "OK:-print-prog-name=ld.lld\n"
+        write_rsp(log, "")?
+        let _ = probe_clang_linker(shim, LINUX_X64, [], "$dir/out")
+        let t3 = link_test_read_text(log)?
+        assert t3 == "OK:-###\n"
+        write_rsp(log, "")?
+        let _ = clang_has_sanitizer_for_host(shim, LINUX_X64, LINUX_X64, .Executable, .Address)
+        let t4 = link_test_read_text(log)?
+        assert !t4.contains("LEAK:")
+        assert !t4.contains("MISSING_KEEP")
+        assert t4.contains("OK:-###\n")
+        write_rsp(log, "")?
+        let _ = probe_win_lld_toolchain(shim, WINDOWS_X64)
+        let t5 = link_test_read_text(log)?
+        assert t5 == "OK:-###\n"
+    }
+}
+
 test "drive_core: newest_versioned_clang and resolve_elf_lld_for_cc scan >=16 PATH dirs and enforce X_OK" {
     if !(std.os.target() is .Linux | .MacOs) { return }
     provide { std.os.Libc } {
@@ -2287,5 +2654,144 @@ test "drive_core: PathStyle.Windows rejects extensionless lld/clang and scans >=
             path_env: win_path.clone(), style: .Windows,
         }) == .Versioned { ver: 21 }
         assert newest_versioned_clang_for(win_path, .Windows) == .Some("clang-21.exe")
+    }
+}
+
+test "cc_prereq_hint reports BLOOD_CC cross-sysroot hint on Linux glibc arch mismatch" {
+    let fedora_err = "ld.lld-22: error: /usr/lib/gcc/aarch64-linux-gnu/16/crtbegin.o "
+    fedora_err.push("is incompatible with elf64-x86-64")
+    let h_fedora = cc_prereq_hint(
+        "clang", .Linux, .Exit { stderr: fedora_err, target: .Some(LINUX_ARM64) },
+    ) ?? ""
+    assert h_fedora.contains("aarch64-unknown-linux-gnu-clang")
+    assert h_fedora.contains("no `.sh` suffix")
+    assert h_fedora.contains("BLOOD_CC")
+    assert h_fedora.contains("--sysroot=")
+    assert std.text.count(h_fedora, "`") % 2 == 0
+    assert link_cc_is_clang("aarch64-unknown-linux-gnu-clang")
+    assert !link_cc_is_clang("aarch64-clang.sh")
+    assert !link_cc_is_clang("arm64-cc")
+
+    let obj_err = "ld.lld-22: error: k2-objects/o0774.o is incompatible with elf64-x86-64"
+    let h_obj = cc_prereq_hint(
+        "clang", .Linux, .Exit { stderr: obj_err, target: .Some(LINUX_ARM64) },
+    ) ?? ""
+    assert h_obj.contains("BLOOD_CC")
+
+    let crt_err = "ld.lld: error: /usr/lib64/crt1.o is incompatible with elf64-littleaarch64"
+    let h_crt = cc_prereq_hint(
+        "clang", .Linux, .Exit { stderr: crt_err.clone(), target: .Some(LINUX_ARM64) },
+    ) ?? ""
+    assert h_crt.contains("BLOOD_CC")
+
+    let libgcc_err = "ld: skipping incompatible /usr/lib64/libgcc_s.so when searching for -lgcc_s"
+    let h_gcc = cc_prereq_hint_for(
+        "clang", .Linux, .Some(.X86_64),
+        .Exit { stderr: libgcc_err, target: .Some(LINUX_ARM64) },
+    ) ?? ""
+    assert h_gcc.contains("BLOOD_CC")
+
+    let mold_err = "mold: error: /usr/lib64/libc_nonshared.a(init.o): incompatible file type: x64"
+    let h_mold = cc_prereq_hint(
+        "clang", .Linux, .Exit { stderr: mold_err, target: .Some(LINUX_ARM64) },
+    ) ?? ""
+    assert h_mold.contains("BLOOD_CC")
+
+    let gnu_err = "ld: aarch64 architecture of input file 'a.o' "
+    gnu_err.push("is incompatible with i386:x86-64 output")
+    let h_gnu = cc_prereq_hint(
+        "clang", .Linux, .Exit { stderr: gnu_err, target: .Some(LINUX_ARM64) },
+    ) ?? ""
+    assert h_gnu.contains("BLOOD_CC")
+
+    let rev_err = "ld.lld: error: app.o is incompatible with elf64-littleaarch64"
+    let h_rev = cc_prereq_hint(
+        "clang", .Linux, .Exit { stderr: rev_err, target: .Some(LINUX_X64) },
+    ) ?? ""
+    assert h_rev.contains("x86_64-unknown-linux-gnu")
+
+    // Cross-links (non-Linux host or Linux cross-arch) missing CRT or -lc get the hint.
+    let miss_crt = "ld.lld: error: cannot open Scrt1.o: No such file or directory"
+    let miss_lc = "ld.lld: error: unable to find library -lc"
+    assert (cc_prereq_hint(
+        "clang", .MacOs, .Exit { stderr: miss_crt.clone(), target: .Some(LINUX_ARM64) },
+    ) ?? "").contains("BLOOD_CC")
+    assert (cc_prereq_hint(
+        "clang", .MacOs, .Exit { stderr: miss_lc.clone(), target: .Some(LINUX_ARM64) },
+    ) ?? "").contains("BLOOD_CC")
+    assert (cc_prereq_hint_for(
+        "clang", .Linux, .Some(.X86_64),
+        .Exit { stderr: miss_crt.clone(), target: .Some(LINUX_ARM64) },
+    ) ?? "").contains("BLOOD_CC")
+    assert (cc_prereq_hint_for(
+        "clang", .Linux, .Some(.X86_64), .Exit { stderr: miss_lc, target: .Some(LINUX_ARM64) },
+    ) ?? "").contains("BLOOD_CC")
+    assert cc_prereq_hint_for(
+        "clang", .Linux, .Some(.X86_64), .Exit { stderr: miss_crt, target: .Some(LINUX_X64) },
+    ) is .None
+
+    // Ordinary native mismatch on a user object, musl targets, and unrelated errors stay quiet.
+    let user_err = "ld.lld: error: build/arm_plugin.o is incompatible with elf64-x86-64"
+    assert cc_prereq_hint(
+        "clang", .Linux, .Exit { stderr: user_err, target: .Some(LINUX_X64) },
+    ) is .None
+    assert cc_prereq_hint(
+        "clang", .Linux, .Exit { stderr: crt_err, target: .Some(LINUX_ARM64_MUSL) },
+    ) is .None
+    assert cc_prereq_hint(
+        "clang", .Linux, .Exit { stderr: "undefined reference to foo", target: .Some(LINUX_ARM64) },
+    ) is .None
+}
+
+test "cc_prereq_hint matches Linux glibc artifacts by basename and gates skipping on cross" {
+    // False positives: output file, dir component, substring-only names, and native multiarch.
+    let out_err = "ld.lld: error: cannot open output file /readonly/libc.so: Permission denied"
+    let out_enoent = "ld.lld: error: cannot open output file /readonly/libc.so: "
+    out_enoent.push("No such file or directory")
+    let case_lib = "ld.lld: error: unable to find library -l:libC.so"
+    let inside_fp = "ld: cannot find /lib/libmylibc.so inside /opt/sysroot/libc.so"
+    let dir_err = "ld.lld: error: cannot open vendor/crtbegin-tests/missing.o: No such file"
+    let my_so = "ld.lld: error: cannot open build/libmylibc.so: No such file or directory"
+    let my_a = "ld.lld: error: cannot open build/my_libc.a: No such file or directory"
+    let my_crt = "ld.lld: error: cannot open build/crtbegin-test.o: No such file or directory"
+    let my_bak = "ld.lld: error: cannot open build/libc.so.bak: No such file or directory"
+    let my_mem = "ld.lld: error: build/my_libc.a(libc.a) is incompatible with elf64-x86-64"
+    let native_skip = "ld: skipping incompatible /usr/lib/i386-linux-gnu/libc.so "
+    native_skip.push("when searching for -lc\nld: undefined reference to 'foo'")
+    let fps = [out_err, out_enoent, case_lib, inside_fp, dir_err, my_so, my_a, my_crt, my_bak]
+    for err in fps {
+        assert cc_prereq_hint_for(
+            "clang", .Linux, .Some(.X86_64),
+            .Exit { stderr: err.clone(), target: .Some(LINUX_ARM64) },
+        ) is .None
+    }
+    assert cc_prereq_hint_for(
+        "clang", .Linux, .Some(.X86_64), .Exit { stderr: my_mem, target: .Some(LINUX_X64) },
+    ) is .None
+    assert cc_prereq_hint_for(
+        "clang", .Linux, .Some(.X86_64), .Exit { stderr: native_skip, target: .Some(LINUX_X64) },
+    ) is .None
+    assert cc_prereq_hint_for(
+        "clang", .Linux, .Some(.X86_64),
+        .Exit {
+            stderr: "ld: skipping incompatible build/libmylibc.so when searching for -lmylibc",
+            target: .Some(LINUX_ARM64),
+        },
+    ) is .None
+
+    // True positives: versioned .so.<N>, archive members, dynamic loader, and quoted operands.
+    let so_ver = "ld.lld: error: cannot open '/usr/lib/aarch64-linux-gnu/libc.so.6': No such file"
+    let loader = "ld.lld: error: /lib64/ld-linux-x86-64.so.2 is incompatible with "
+    loader.push("elf64-littleaarch64")
+    let ar_mem = "ld.lld: error: /usr/lib64/libc.a(foo.o) is incompatible with elf64-littleaarch64"
+    let gnu_crt = "ld: i386:x86-64 architecture of input file `/usr/lib64/crt1.o' "
+    gnu_crt.push("is incompatible with aarch64 output")
+    let colon_lib = "ld.lld: error: unable to find library -l:libgcc_s.so.1"
+    let inside_tp = "ld: cannot find /lib/aarch64-linux-gnu/libc.so.6 inside /opt/sysroot"
+    for err in [so_ver, loader, ar_mem, gnu_crt, colon_lib, inside_tp] {
+        assert (cc_prereq_hint_for(
+            "clang", .Linux, .Some(.X86_64),
+            .Exit { stderr: err.clone(), target: .Some(LINUX_ARM64) },
+        ) ?? "").contains("BLOOD_CC")
     }
 }

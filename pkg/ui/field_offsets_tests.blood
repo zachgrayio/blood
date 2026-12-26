@@ -502,6 +502,124 @@ test "field_offsets: FieldLine.shape sanitizes NaN, Inf, and negative font sizes
     }
 }
 
+test "FieldLine.shape sanitizes non-finite letter_spacing and preserves negative tracking" {
+    provide { ui.WindowHost } {
+        for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -0.0] {
+            let f = ui.TextField {}
+            f.set("abc")
+            f.layout(0, ui.FieldFont { size: 10.0, letter_spacing: bad }, 100.0)
+            assert !f.line.dirty
+            assert f.line.font.letter_spacing.to_bits() == 0
+            assert f.line.x.len() == 4
+            assert near(f.line.x[1], 5.5)
+            assert near(f.line.x[2], 11.0)
+            assert near(f.line.x[3], 16.5)
+            assert near(f.line.width, 16.5)
+            // Repeated layout with the same input or 0.0 must hit the shape cache.
+            f.line.width = 7.0
+            f.layout(0, ui.FieldFont { size: 10.0, letter_spacing: bad }, 100.0)
+            assert f.line.width == 7.0
+            f.layout(0, ui.FieldFont { size: 10.0, letter_spacing: 0.0 }, 100.0)
+            assert f.line.width == 7.0
+        }
+
+        let tracked = ui.TextField {}
+        tracked.set("abc")
+        tracked.layout(0, ui.FieldFont { size: 10.0, letter_spacing: std.f32.NAN }, 100.0)
+        tracked.layout(0, ui.FieldFont { size: 10.0, letter_spacing: -1.0 }, 100.0)
+        assert tracked.line.font.letter_spacing == -1.0
+        assert near(tracked.line.width, 13.5)
+        tracked.line.width = 7.0
+        tracked.layout(0, ui.FieldFont { size: 10.0, letter_spacing: -1.0 }, 100.0)
+        assert tracked.line.width == 7.0
+        tracked.layout(0, ui.FieldFont { size: 10.0, letter_spacing: std.f32.INFINITY }, 100.0)
+        assert tracked.line.font.letter_spacing.to_bits() == 0
+        assert near(tracked.line.width, 16.5)
+        tracked.layout(0, ui.FieldFont { size: 10.0, letter_spacing: 1.5 }, 100.0)
+        assert tracked.line.font.letter_spacing == 1.5
+        assert near(tracked.line.width, 21.0)
+        tracked.layout(0, ui.FieldFont { size: 10.0, letter_spacing: -20.0 }, 100.0)
+        assert tracked.line.font.letter_spacing == -20.0
+        assert tracked.line.width == 0.0
+    }
+}
+
+test "FieldFont forwards tabular_digits and invalidates the FieldLine.shape cache" {
+    // Font.feature_bits puts tabular_digits at bit 9 (512); measure_key and run_style shift by 8.
+    let tabular_bit: u32 = 1 << 17
+    let plain = ui.FieldFont { size: 10.0, face: 2 }
+    let tabular = ui.FieldFont { size: 10.0, face: 2, tabular_digits: true }
+    assert !plain.text_font().tabular_digits
+    assert tabular.text_font().tabular_digits
+    assert plain.text_font().measure_key() == 2
+    assert tabular.text_font().measure_key() == (2 | tabular_bit)
+    assert plain.text_font().run_style() == 0
+    assert tabular.text_font().run_style() == tabular_bit
+
+    let tracked_plain = ui.FieldFont { size: 10.0, face: 2, letter_spacing: -0.5 }
+    let tracked_tabular = ui.FieldFont {
+        size: 10.0, face: 2, letter_spacing: -0.5, tabular_digits: true,
+    }
+    let key_off = tracked_plain.text_font().measure_key()
+    let key_on = tracked_tabular.text_font().measure_key()
+    assert (key_off & tabular_bit) == 0
+    assert key_off != 2
+    assert key_on == (key_off | tabular_bit)
+
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.set("123")
+        f.layout(0, plain, 100.0)
+        assert !f.line.font.tabular_digits
+        assert near(f.line.width, 16.5)
+        f.line.width = 7.0
+        f.layout(0, plain, 100.0)
+        assert f.line.width == 7.0
+
+        f.layout(0, tabular, 100.0)
+        assert f.line.font.tabular_digits
+        assert near(f.line.width, 16.5)
+        f.line.width = 7.0
+        f.layout(0, tabular, 100.0)
+        assert f.line.width == 7.0
+
+        f.layout(0, plain, 100.0)
+        assert !f.line.font.tabular_digits
+        assert near(f.line.width, 16.5)
+
+        let white = ui.Color.srgb(255, 255, 255, 1.0)
+        let ink = ui.FieldInk { text: white, placeholder: white, selection: white, caret: white }
+        let viewport = ui.Rect.new(0.0, 0.0, 100.0, 20.0)
+        let banded = ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
+
+        let fb_plain = ui.engine.FrameBuffers.new()
+        let bytes_plain: Vec<u8> = []
+        f.paint(mut fb_plain, mut bytes_plain, viewport, "000", ink, .Inactive)
+        assert fb_plain.runs.len() == 1
+        assert (fb_plain.runs[0].align & ui.engine.RUN_BANDED) == 0
+
+        let nan_tabular = ui.FieldFont {
+            size: 10.0, face: 2, letter_spacing: std.f32.NAN, tabular_digits: true,
+        }
+        f.layout(0, nan_tabular, 100.0)
+        let fb_tabular = ui.engine.FrameBuffers.new()
+        let bytes_tabular: Vec<u8> = []
+        f.paint(mut fb_tabular, mut bytes_tabular, viewport, "000", ink, .Inactive)
+        assert fb_tabular.runs.len() == 1
+        assert (fb_tabular.runs[0].align & banded) == banded
+        assert std.simd.f32x4.to_array(fb_tabular.runs[0].clip)[1].to_bits() == tabular_bit
+
+        let empty = ui.TextField {}
+        empty.layout(0, tabular, 100.0)
+        let fb_placeholder = ui.engine.FrameBuffers.new()
+        let bytes_placeholder: Vec<u8> = []
+        empty.paint(mut fb_placeholder, mut bytes_placeholder, viewport, "000", ink, .Inactive)
+        assert fb_placeholder.runs.len() == 1
+        assert (fb_placeholder.runs[0].align & banded) == banded
+        assert std.simd.f32x4.to_array(fb_placeholder.runs[0].clip)[1].to_bits() == tabular_bit
+    }
+}
+
 test "field_offsets: field_slide_info advances cursor monotonically and resets on backtrack" {
     let shown = ui.engine.Shown.new(8u64)
     let cur: u64 = 0u64

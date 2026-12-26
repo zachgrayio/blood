@@ -84,10 +84,22 @@ pub fn fail_operand(d: blood.Def, e: std.meta.Expr) -> Option<std.meta.Expr> fai
     }
 }
 
+/// Count of failures raised directly into failure frame `try_depth` (`0` is the enclosing body).
+priv fn frame_raises_at(s: State, try_depth: u64) -> u64 {
+    if try_depth == 0 { s.raises } else { s.tries[try_depth - 1].raises }
+}
+
+/// Record one failure raised (or deferred under `?`) into the active failure frame.
+priv fn note_frame_raise(mut s: State) {
+    let depth = s.tries.len()
+    if depth == 0 { s.raises += 1 } else { s.tries[depth - 1].raises += 1 }
+}
+
 pub fn raise_path(env: Env, mut s: State, path: blood.SlotPath, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
     let depth = s.tries.len()
     if path.forwarded && depth == 0 {
         if !EffectRow.subset(EffectRow.from_wire([blood.SlotPath { slots: [], forwarded: true }]), EffectRow.with_callback([], own_forwards(env)), env, at)? { fail reject(at, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text: "a callback's failures escape through this body: `try` the call here, or handle them inside the callback" }]) }
+        note_frame_raise(mut s)
         return
     }
     if depth > 0 {
@@ -104,6 +116,7 @@ pub fn raise_path(env: Env, mut s: State, path: blood.SlotPath, at: blood.Site) 
             _ => fail reject(at, blood.Code.UndeclaredFailure, unhandled_path_args(env, path))
         }
     }
+    note_frame_raise(mut s)
 }
 
 /// What an unhandled `?` or `fail` writes: the failure's slot, then its written name when the
@@ -169,8 +182,12 @@ priv fn non_exhaustive_catch_args(env: Env, path: blood.SlotPath) -> Vec<blood.D
     args
 }
 
+priv fn generic_failure_gap(at: blood.Site) -> blood.Unsupported {
+    blood.Unsupported { feature: .Generics, site: at, rule: blood.GENERICS_FAILURE_TYPE }
+}
+
 priv fn failure_type_sig(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, at: blood.Site) -> bool fails { blood.Unsupported } {
-    if sig.generics.len() > 0 { fail gap(at, blood.Feature.Generics) }
+    if sig.generics.len() > 0 { fail generic_failure_gap(at) }
     if sig.node is blood.SigNode.Struct || sig.node is blood.SigNode.Enum {
         let t = ty(mut s, blood.TyNode.Named { slot: path.clone(), args: [] }, at)?
         payload_can_leave(env, mut s, t, at)?
@@ -615,6 +632,203 @@ priv fn fail_variant_hint_for(env: Env, mut s: State, name: str, at: blood.Site)
     }
 }
 
+/// Whether a matched struct's escaped full name is guaranteed to resolve identically at the `fail`
+/// site without knowing the enclosing file's lexical namespace or dependency visibility.
+@derive(Copy)
+priv enum FailStructSpelling { Absolute, FromRow }
+
+/// Whether a suggested struct literal after `fail` must be parenthesized so its `{` is not claimed
+/// by an enclosing header parsed with constructors disabled (`if`, `while`, `match`, `for`,
+/// `requires`/`ensures`, or `prop ... where`).
+@derive(Copy)
+priv enum FailStructWrap { Bare, Paren }
+
+/// Replacement advice for one buildable, raisable struct matched by `fail_struct_advice`.
+priv enum FailStructFix { EmptyLiteral, Clause(str) }
+
+/// The most required field names `fail_struct_fix` lists inline.
+priv const FAIL_ADVICE_FIELDS: u64 = 4
+
+/// Conservatively detect whether `at` sits under a header expression parsed with
+/// `constructors = false`. Parentheses are erased before `Def`, and `..` / compound assignment /
+/// tagged-format `??` lower through `Call` / `Let` / `Block`, so walking those children via
+/// `sn_push_children` (ignoring its loop flag) may add harmless extra parentheses inside a header
+/// without missing an unparenthesized site.
+priv fn fail_struct_wrap(d: blood.Def, at: blood.Site) -> FailStructWrap {
+    let .Expr(raw_id) = at else { return .Bare }
+    let want = raw_id.to_u64()
+    if want >= d.exprs.len() { return .Bare }
+    let work: Vec<(u64, bool)> = []
+    for n in d.exprs {
+        match n {
+            .If { cond, .. } => work.push((cond.id, false))
+            .Match { scrutinee, .. } => work.push((scrutinee.id, false))
+            .For(each) => sn_push_src(each.source, false, mut work)
+            _ => ()
+        }
+    }
+    match d.kind {
+        .Fn(func) => {
+            for e in func.pre { work.push((e.id, false)) }
+            for e in func.post { work.push((e.id, false)) }
+        }
+        .Impl { ops, .. } | .Layer { ops, .. } => for op in ops {
+            for e in op.func.pre { work.push((e.id, false)) }
+            for e in op.func.post { work.push((e.id, false)) }
+        }
+        .Test { guard: .Some(g), .. } => work.push((g.id, false))
+        _ => ()
+    }
+    let seen: Set<u64> = Set.new()
+    while work.len() > 0 {
+        let (id, _) = work.pop() ?? break
+        if id == want { return .Paren }
+        if id >= d.exprs.len() || !seen.insert(id) { continue }
+        match d.exprs[id] {
+            .Try { body, .. } => work.push((body.id, false))
+            .Index { base, .. } | .ByteSlice { base, .. } => work.push((base.id, false))
+            .Unary | .Binary | .Assign | .Let | .Block | .FailValue | .Fail | .Propagate
+            | .Break | .Return | .Move | .Assert | .Is | .Field | .Closure | .Call
+            | .CallClosure | .Quoted => sn_push_children(d.exprs[id], false, mut work)
+            _ => ()
+        }
+    }
+    .Bare
+}
+
+/// Multi-segment `std.*` paths always resolve absolutely in `blood.resolve` (skipping the
+/// enclosing namespace, own leaf, and prelude), and a row from a distinct known package cannot be
+/// a same-package `priv` item. Every other row defers to the spelling written in the `fails` row
+/// because `Env` lacks `ItemProjection.lexical` and dependency-row visibility.
+priv fn fail_struct_spelling(env: Env, row: u64, raw: str) -> FailStructSpelling {
+    if raw.starts_with("std.")
+        && raw.len() > 4
+        && row < env.row_pkgs.len()
+        && !assign_same_pkg(env, row)
+        && (row >= env.sigs.names.len() || !blood.ingest.vis_is_private(env.sigs.names[row]))
+    {
+        .Absolute
+    } else {
+        .FromRow
+    }
+}
+
+/// Describe a `.FromRow` target, noting any segment that `escape_ident` escapes with `r#` because
+/// `fails` rows parse their head under `WordPosition.Name` (allowing unescaped expression-head and
+/// contextual words such as `scope`, `try`, or `is` that change meaning after `fail` or before
+/// `{`).
+priv fn fail_struct_row_target(raw: str, shown: str) -> str {
+    let escapes: Vec<str> = []
+    for seg in raw.split(".") {
+        let esc = blood.print.escape_ident(seg)
+        if esc != seg {
+            let pair = "`$seg` written `$esc`"
+            if !escapes.contains(pair) { escapes.push(pair) }
+        }
+    }
+    if escapes.len() == 0 {
+        "`$shown` as spelled in the `fails` row"
+    } else {
+        "`$shown` as spelled in the `fails` row (with ${std.text.join(escapes, ", ")} if present)"
+    }
+}
+
+priv fn fail_struct_fix(raw: str, shown: str, spelling: FailStructSpelling, wrap: FailStructWrap, fields: Vec<blood.SigField>) -> FailStructFix {
+    let required: Vec<str> = []
+    for f in fields {
+        if !f.has_default { required.push("`${blood.print.escape_ident(f.name)}`") }
+    }
+    if required.len() == 0 && spelling is .Absolute { return .EmptyLiteral }
+    let target = match spelling {
+        .Absolute => "`$shown`"
+        .FromRow => fail_struct_row_target(raw, shown)
+    }
+    let lead = match wrap {
+        .Bare => "write `fail` with $target"
+        .Paren => "write `fail` with a parenthesized struct literal using $target"
+    }
+    if required.len() == 0 { return .Clause("$lead followed by `{}`") }
+    let suffix = if required.len() == 1 {
+        "its required field in braces (${required[0]})"
+    } else if required.len() <= FAIL_ADVICE_FIELDS {
+        "its required fields in braces (${std.text.join(required, ", ")})"
+    } else {
+        "its required fields in braces"
+    }
+    .Clause("$lead and $suffix")
+}
+
+/// Format replacement advice when `fail .Name` matches one or more non-union structs in `row` by
+/// unqualified leaf name.
+priv fn fail_struct_advice(env: Env, mut s: State, name: str, row: Vec<blood.SlotPath>, at: blood.Site) -> Option<str> fails { blood.Unsupported } {
+    let seen: Vec<u64> = []
+    let writable_names: Vec<str> = []
+    let empty_lits: Vec<str> = []
+    let clauses: Vec<str> = []
+    let sealed_names: Vec<str> = []
+    let invalid_names: Vec<str> = []
+    let wrap = fail_struct_wrap(env.d, at)
+    for ri in 0..row.len() {
+        let p = row[ri]
+        if p.forwarded || p.slots.len() == 0 { continue }
+        let k = row_of(env, p, at)?
+        let .Struct { fields, repr, .. } = env.sigs.sig_view(k).node else { continue }
+        if repr is .Union { continue }
+        let raw = sn_row_name(env.sigs, k)
+        if raw == "" { continue }
+        let ns = call_before_last_dot(raw)
+        let leaf = if ns.len() == 0 { 0 } else { ns.len() + 1 }
+        if raw[leaf..raw.len()] != name { continue }
+        let dup = for qi in seen { if same_effect(env, p, row[qi], at)? { break true } } else { false }
+        if dup { continue }
+        seen.push(ri)
+        let shown = blood.print.escape_path(raw)
+        let raisable = try { failure_type(env, mut s, p, at)? } catch {
+            blood.Unsupported { feature: .Generics | .Closure, .. } => false
+            _ => ?
+        }
+        if !raisable {
+            invalid_names.push("`$shown`")
+        } else if agg_build_sealed(env, p, at)? && blood.resolve.privacy_sealed(env.sigs, k.to_u32(), .Build) is .Some {
+            sealed_names.push("`$shown`")
+        } else {
+            writable_names.push("`$shown`")
+            match fail_struct_fix(raw, shown, fail_struct_spelling(env, k, raw), wrap, fields) {
+                .EmptyLiteral => {
+                    let lit = match wrap {
+                        .Bare => "`fail $shown {}`"
+                        .Paren => "`fail ($shown {})`"
+                    }
+                    clauses.push("write $lit")
+                    empty_lits.push(lit)
+                }
+                .Clause(text) => clauses.push(text)
+            }
+        }
+    }
+    if writable_names.len() == 0 {
+        if sealed_names.len() != 0 {
+            let verb = if sealed_names.len() == 1 { "is a struct" } else { "are structs" }
+            let base = "${std.text.join(sealed_names, ", ")} $verb and cannot be built directly here; call a constructor or raise an existing value"
+            return .Some(if invalid_names.len() == 0 { base } else { "$base (${std.text.join(invalid_names, ", ")} cannot be raised as an error)" })
+        }
+        if invalid_names.len() == 0 { return .None }
+        let verb = if invalid_names.len() == 1 { "is a struct" } else { "are structs" }
+        return .Some("${std.text.join(invalid_names, ", ")} $verb and cannot be raised as an error")
+    }
+    let verb = if writable_names.len() == 1 { "is a struct" } else { "are structs" }
+    let how = if empty_lits.len() == writable_names.len() {
+        "write ${std.text.join(empty_lits, " or ")}"
+    } else {
+        std.text.join(clauses, ", or ")
+    }
+    let base = "${std.text.join(writable_names, ", ")} $verb; $how"
+    let notes: Vec<str> = []
+    if sealed_names.len() != 0 { notes.push("${std.text.join(sealed_names, ", ")} cannot be built directly here") }
+    if invalid_names.len() != 0 { notes.push("${std.text.join(invalid_names, ", ")} cannot be raised as an error") }
+    .Some(if notes.len() == 0 { base } else { "$base (${std.text.join(notes, "; ")})" })
+}
+
 priv fn fail_variant_hint_in(env: Env, mut s: State, name: str, row: Vec<blood.SlotPath>, at: blood.Site) -> Option<blood.TyId> fails { blood.Rejected, blood.Unsupported } {
     let cands: Vec<u64> = []
     for ri in 0..row.len() {
@@ -638,7 +852,9 @@ priv fn fail_variant_hint_in(env: Env, mut s: State, name: str, row: Vec<blood.S
             fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`.$name` has no error type to name: this function forwards its `fails` row, so write the full type, as `MyErr.$name`" }])
         }
     } else {
-        fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`.$name` is not a variant of any type in this function's `fails` row ($names): write the full type, as `Type.$name`, or add the error type that declares it" }])
+        let dot = blood.print.escape_path(".$name")
+        let advice = fail_struct_advice(env, mut s, name, row, at)? ?? "write the full type, as `Type$dot`, or add the error type that declares it"
+        fail reject(at, .UnsupportedType, [.Word("`$dot` is not a variant of any type in this function's `fails` row ($names): $advice")])
     }
 }
 
@@ -678,7 +894,7 @@ pub fn fails(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, 
             let n = expr(env, mut s, child(r, value, hint))?
             let t = known_ty(mut s, n, site(value))?
             let path = match s.b.g.types.nodes[blood.Ordinal.index(t)] {
-                blood.TyNode.Named { slot, args } => { if args.len() > 0 { fail gap(site(value), blood.Feature.Generics) }; slot.clone() }
+                blood.TyNode.Named { slot, args } => { if args.len() > 0 { fail generic_failure_gap(site(value)) }; slot.clone() }
                 _ => fail reject(site(value), blood.Code.InvalidErrorType, [blood.DiagArg.Ty { ty: blood.detach_ty(s.b.g.types, t) }])
             }
             if !failure_type(env, mut s, path, site(value))? { fail reject(site(value), blood.Code.InvalidErrorType, [blood.DiagArg.Ty { ty: blood.detach_ty(s.b.g.types, t) }]) }
@@ -711,7 +927,11 @@ pub fn fails(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, 
             }
             let args_covered = s.covered != 0
             s.covered = outer
-            if pending_dot_at(s, n) is .Some(i) { s.elab.dots[i].propagated = true; return n }
+            if pending_dot_at(s, n) is .Some(i) {
+                s.elab.dots[i].propagated = true
+                note_frame_raise(mut s)
+                return n
+            }
             let row = failure_row(s, n)
             if row.len() != 0 { raise_row(env, mut s, row, at)?; return n }
             if !args_covered { return propagate_shaped(env, mut s, r, value, n)? }

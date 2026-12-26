@@ -692,6 +692,9 @@ test "unconstrained, overflowing, and mismatched untyped literal generic args ke
         ("pub fn f() -> u64 { take_box(1 + 2) }", "1 + 2", .Some(blood.UNTYPED_INT_NEUTRAL_MSG)),
         ("pub fn f() -> u64 { take_box(-1) }", "-1", .Some(blood.UNTYPED_INT_NEUTRAL_MSG)),
         ("pub fn f() -> u64 { take_box(-(1 + 2)) }", "1 + 2", .Some(blood.UNTYPED_INT_NEUTRAL_MSG)),
+        ("pub fn f(c: bool) -> u64 { let x = 1; take_box(loop { if c { break x } else { break 1 + 2 } }) }", "1 + 2", .Some(blood.UNTYPED_INT_NEUTRAL_MSG)),
+        ("pub fn f(c: bool) -> u64 { let x = 1; take_box(loop { if c { break x } else { break -(1 + 2) } }) }", "1 + 2", .Some(blood.UNTYPED_INT_NEUTRAL_MSG)),
+        ("pub fn f(n: u64) -> u64 { let x = 1; take_box(for i in 0..n { if i == 0 { break x } } else { 1 + 2 }) }", "1 + 2", .Some(blood.UNTYPED_INT_NEUTRAL_MSG)),
         ("pub fn f() -> u64 { takes_opt(Opt.Some(1)) }", "1))", .Some("1u64")),
         ("pub fn f() -> u64 { if id_opt(Opt.Some(1)) is .Some(_) { 1 } else { 0 } }", "1))", .Some("1u64")),
         ("pub fn f() -> u64 { if id_opt(Opt.Some(1.5)) is .Some(_) { 1 } else { 0 } }", "1.5", .Some(UNTYPED_FLOAT_MSG)),
@@ -751,8 +754,7 @@ test "unconstrained, overflowing, and mismatched untyped literal generic args ke
     }
 
     // Mutable parameter exclusion: bare literals on `mut` params stay in Synth (untyped_literal
-    // in check) instead of deferring to later peers (whereas a typed rvalue passes check and is
-    // refused by ownership as invalid_inout_argument)
+    // in check) instead of deferring to later peers.
     let mut_res = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(n: u64) -> u64 { if bump(mut 1, n) == 0 { 1 } else { 0 } }")?
     assert mut_res.len() == 1 && mut_res[0].code is .UntypedLiteral
     let mut_self_res = ulu_check_diags_with(ULU_NEG1207_HEAD, "pub fn f(n: u64) -> u64 { MutSink.put(mut (1 + 2), n) }")?
@@ -770,6 +772,16 @@ test "unconstrained, overflowing, and mismatched untyped literal generic args ke
     assert late_bound.len() == 0
     let late_bound_for = ulu_check_diags_with(str_prelude, "pub fn f(a: [u64; 2], n: u64) -> u64 { let s = []; SliceSink.put(for i in 0..n { if i == 0 { break s } } else { let t: [u64] = s; let _ = t; a }, n) }")?
     assert late_bound_for.len() == 0
+
+    // Open-head param and field slots still defer a later loop break after an open local break
+    let open_slot_ok = [
+        "pub fn f(c: bool, n: u64) -> u64 { let x = 1; min(loop { if c { break x } else { break 1 + 2 } }, n) }",
+        "pub fn f(n: u64) -> u64 { let x = 1; min(for i in 0..n { if i == 0 { break x } } else { 1 + 2 }, n) }",
+        "pub fn f(c: bool, n: u64) -> u64 { let x = 1; (Pair { a: loop { if c { break x } else { break 1 + 2 } }, b: n }).a }",
+    ]
+    for fn_src in open_slot_ok {
+        assert ulu_check_diags_with(ULU_NEG1207_HEAD, fn_src)?.len() == 0
+    }
 
     // Stuck dot receiver and eager open-Self rewrite on deferred open-literal call preserve peer-enriched float hints
     let dot_prelude = "${ULU_PRELUDE}\npub fn min_f<T>(move a: T, move b: T) -> T { let _ = b; a }\n"
@@ -1754,6 +1766,37 @@ impl<T> TagOpt for Opt<T> { fn tag(x: Opt<T>) { let _ = x } }
 priv fn scalar_bare_expr_is_int(node: std.meta.ExprNode) -> bool {
     match node {
         .Lit { lit: .Int { .. } } | .Int { .. } | .Uint { .. } => true
+        _ => false
+    }
+}
+
+test "loop_break_mode forwards slot origin only for open-head param and field frames" {
+    let empty_sig = fx_sig([], .Test([]))
+    let env = fx_env([.Lit(.Int { high: 0, low: 1 })], empty_sig)
+    let s = fx_state(env)
+    let (_, slot_var) = elab_fresh(mut s, .Param { site: .Whole, index: 2 }, .General)?
+    let (_, exit_var) = elab_fresh(mut s, .Binding(.Whole), .General)?
+    let box_open = ty(mut s, .Named { slot: blood.SlotPath { slots: [0] }, args: [slot_var] }, .Whole)?
+    let lit = fx_e(0)
+    let want_site = site(lit)
+
+    let nom_param = loop_break_mode(env, mut s, [], .Some(exit_var), .Check { expected: box_open, origin: .Param { site: .Whole, index: 0 } }, lit)
+    assert nom_param is .Check { origin: .LoopBreak(_), .. }
+    let nom_field = loop_break_mode(env, mut s, [], .Some(exit_var), .Check { expected: box_open, origin: .Field(.Whole) }, lit)
+    assert nom_field is .Check { origin: .LoopBreak(_), .. }
+    let synth = loop_break_mode(env, mut s, [], .Some(exit_var), .Synth, lit)
+    assert synth is .Check { origin: .LoopBreak(_), .. }
+    let binding = loop_break_mode(env, mut s, [], .Some(exit_var), .Check { expected: slot_var, origin: .Binding(.Whole) }, lit)
+    assert binding is .Check { origin: .LoopBreak(_), .. }
+
+    let open_param = loop_break_mode(env, mut s, [], .Some(exit_var), .Check { expected: slot_var, origin: .Param { site: .Whole, index: 2 } }, lit)
+    assert match open_param {
+        .Check { origin: .Param { site: got, index: 2 }, .. } => got.eq(want_site)
+        _ => false
+    }
+    let open_field = loop_break_mode(env, mut s, [], .Some(exit_var), .Check { expected: slot_var, origin: .Field(.Whole) }, lit)
+    assert match open_field {
+        .Check { origin: .Field(got), .. } => got.eq(want_site)
         _ => false
     }
 }

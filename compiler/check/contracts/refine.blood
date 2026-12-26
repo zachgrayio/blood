@@ -1,31 +1,13 @@
-/// Refinement boundaries preserve the declared type of the original value. Only a read may
+/// Refinement boundaries preserve a value's declared type; only a read may project to its base.
 namespace blood.check;
 
-priv fn refine_base_sig(env: Env, mut s: State, sig: blood.Sig, slot: blood.SlotPath, args: Vec<blood.TyId>, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
-    let blood.SigNode.Refined { base, .. } = sig.node else { return .None }
-    if args.len() != sig.generics.len() { fail missing(at, blood.Construct.Malformed) }
-    Option.Some(import_inst(env, mut s, sig.types, slot, base, args_subst(args), at)?)
-}
-
 pub fn refine_base(env: Env, mut s: State, t: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
-    if blood.Ordinal.index(t) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
-    let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(t)] else { return .None }
-    if slot.slots.len() == 0 {
-        if !(env.own.node is blood.SigNode.Refined) { return .None }
-        let sp = slot.clone(); let ap = args.clone()
-        refine_base_sig(env, mut s, env.own, sp, ap, at)?
-    } else {
-        let row = row_of(env, slot, at)?
-        let sig = env.sigs.sig_view(row)
-        if !(sig.node is blood.SigNode.Refined) { return .None }
-        let sp = slot.clone(); let ap = args.clone()
-        refine_base_sig(env, mut s, sig, sp, ap, at)?
-    }
+    refine_base_in(env, mut s.b.g.types, mut s.ty_index, t, at)?
 }
 
 pub fn refine_unwrap(env: Env, mut s: State, t: blood.TyId, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
     let cur = t
-    for _ in 0..32 {
+    for _ in 0..(SIG_WF_NOMINAL_HOPS + 1) {
         match refine_base(env, mut s, cur, at)? {
             .Some(next) => cur = next
             .None => break cur
@@ -57,15 +39,26 @@ priv fn refine_domain_sig(
     if args.len() != sig.generics.len() { fail missing(at, blood.Construct.Malformed) }
     if args.len() == 0 {
         if domain is .Signed {
-            let .Some(layer_law) = law_of(sig) else {
-                // An unread signed layer makes the whole domain unprovable, even after a
-                // readable outer layer. Resetting both values answers .Open to the caller.
-                seen = false
-                span = .None
-                return .None
+            match law_domain(sig) {
+                .Open => {
+                    // An unread signed layer makes the whole domain unprovable, even after a
+                    // readable outer layer. Resetting both values answers .Open to the caller.
+                    seen = false
+                    span = .None
+                    return .None
+                }
+                .Span { lo, hi } => {
+                    seen = true
+                    span = match span {
+                        .Some(value) => law_meet(value, IntSpan { lo, hi })
+                        .None => .None
+                    }
+                }
+                .Empty => {
+                    seen = true
+                    span = .None
+                }
             }
-            seen = true
-            span = match span { .Some(value) => law_meet(value, layer_law), .None => .None }
         } else {
             for c in law.clauses {
                 if c is .InSpan { lo, hi } {
@@ -95,13 +88,10 @@ pub fn refine_domain(
     for _ in 0..32 {
         if blood.Ordinal.index(cur) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
         let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(cur)] else { break () }
+        if domain is .Signed && args.len() != 0 { return .Open }
+        let sig = nominal_sig_view(env, slot, at)?
+        if !(sig.node is blood.SigNode.Refined) { break () }
         let sp = slot.clone(); let ap = args.clone()
-        if domain is .Signed && ap.len() != 0 { return .Open }
-        let sig: view blood.Sig = if sp.slots.len() == 0 {
-            env.own
-        } else {
-            env.sigs.sig_view(row_of(env, sp, at)?)
-        }
         let next = refine_domain_sig(env, mut s, sig, sp, ap, domain, mut seen, mut span, at)?
         match next { .Some(value) => cur = value, .None => break () }
     } else { fail missing(at, blood.Construct.Malformed) }
@@ -153,11 +143,52 @@ priv fn refine_project_below(env: Env, mut s: State, value: u32, base: blood.TyI
     }
 }
 
+/// Wrap `base` in `depth` `view` layers after checking it is a widenable refinement target
+/// (scalar root, or plain `str` without a stacked refinement).
+priv fn refine_viewed_target(
+    env: Env,
+    mut s: State,
+    base: blood.TyId,
+    depth: u64,
+    at: blood.Site,
+) -> blood.TyId fails { blood.Unsupported } {
+    let root = refine_unwrap(env, mut s, base, at)?
+    let root_node = s.b.g.types.nodes[blood.Ordinal.index(root)]
+    let plain_str = blood.Ordinal.index(root) == blood.Ordinal.index(base) && root_node is .Str
+    if !v_node_small(root_node) && !plain_str { fail missing(at, .Refinement) }
+    let viewed = base
+    for _ in 0..depth {
+        viewed = ty(mut s, .View { elem: viewed }, at)?
+    }
+    viewed
+}
+
+/// Widen a `depth`-layered `view` of a refined type to the matching `depth`-layered `view` of
+/// `base` below it, keeping the `view` count so `Rel.Write` sites reject views into owned slots
+/// just like `view Base` while `Rel.Read` sites accept and peel them through the standard path.
+priv fn refine_project_viewed(
+    env: Env,
+    mut s: State,
+    value: u32,
+    base: blood.TyId,
+    depth: u64,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Unsupported } {
+    let viewed = refine_viewed_target(env, mut s, base, depth, site(origin))?
+    if s.b.is_dead() || v_is_dead(s, value) { return v_dead(mut s, viewed, origin) }
+    // Materialize into a `viewed`-typed temp so both `v_coerce_temp` and downstream `v_place_of` /
+    // `v_deref_to` (such as `view_operand` in `call_coerce_arg`) see `view^k Base` rather than
+    // `view^k Refined` and keep every `Step.Deref`.
+    let projected = v_new(mut s, .Project { base: value, path: [] }, viewed, origin)
+    let .Some(temp) = v_value(env, mut s, projected)? else { return v_dead(mut s, viewed, origin) }
+    v_temp(mut s, temp, viewed, origin)
+}
+
 /// The type below refined `t` in its stack of refinements that is `want`, if any: the base of
 /// `type Small = NonZeroU8 where ..` is `NonZeroU8`, and `u8` beneath it.
 priv fn refine_below(env: Env, mut s: State, t: blood.TyId, want: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
     let cur = t
-    for _ in 0..32 {
+    for _ in 0..(SIG_WF_NOMINAL_HOPS + 1) {
         match refine_base(env, mut s, cur, at)? {
             .Some(next) => {
                 if same(env, s.b.g.types, next, want, at)? { break Option<blood.TyId>.Some(next) }
@@ -206,10 +237,10 @@ fn refine_unproved_fix(env: Env, mut s: State, actual: blood.TyId, expected: blo
     if signed {
         return "the checker proves a refined type's rule only over an unsigned base, so this `i$bits` value is not known to meet it: $checked"
     }
-    let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(expected)].clone() else {
+    let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(expected)] else {
         return "the checker cannot prove this value meets the refined type's rule: $checked"
     }
-    let law = if args.len() != 0 { Option<IntSpan>.None } else if slot.slots.len() == 0 { law_of(env.own) } else { law_of(env.sigs.sig_view(row_of(env, slot, at)?)) }
+    let law = if args.len() != 0 { Option<IntSpan>.None } else { law_of(nominal_sig_view(env, slot, at)?) }
     let .Some(span) = law else {
         return "the checker cannot prove this value meets the refined type's rule: $checked"
     }
@@ -221,7 +252,7 @@ fn refine_unproved_fix(env: Env, mut s: State, actual: blood.TyId, expected: blo
 /// The written name of refined type `t` as a fix spells its constructor: its row's name, or `T`.
 fn refine_name(env: Env, s: State, t: blood.TyId, at: blood.Site) -> str fails { blood.Unsupported } {
     let blood.TyNode.Named { slot, .. } = s.b.g.types.nodes[blood.Ordinal.index(t)] else { return "T" }
-    if slot.slots.len() == 0 { return "T" }
+    if is_self_slot(slot) { return "T" }
     let row = row_of(env, slot, at)?
     if row < env.sigs.names.len() && env.sigs.names[row] != "" { env.sigs.names[row].clone() } else { "T" }
 }
@@ -236,15 +267,18 @@ priv fn refine_read_fallback(
     origin: std.meta.Expr,
 ) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
-    match refine_base(env, mut s, actual, at)? {
-        .Some(_) => match refine_below(env, mut s, actual, want, at)? {
-            .Some(base) => refine_project_below(env, mut s, value, base, origin)?
+    let (inner, depth) = ty_peel_views(s.b.g.types, actual, at)? ?? (actual, 0)
+    match refine_base(env, mut s, inner, at)? {
+        .Some => match refine_below(env, mut s, inner, want, at)? {
+            .Some(base) if depth == 0 => refine_project_below(env, mut s, value, base, origin)?
+            .Some(base) => refine_project_viewed(env, mut s, value, base, depth, origin)?
             .None => { refine_pending(env, mut s, actual, want, at)?; value }
         }
-        .None => match refine_constant(env, mut s, value, want, origin)? {
+        .None if depth == 0 => match refine_constant(env, mut s, value, want, origin)? {
             .Some(checked) => checked
             .None => { refine_pending(env, mut s, actual, want, at)?; value }
         }
+        .None => { refine_pending(env, mut s, actual, want, at)?; value }
     }
 }
 
@@ -316,8 +350,110 @@ pub fn refine_constant(env: Env, mut s: State, value: u32, expected: blood.TyId,
     Option.Some(refine_dispatch(env, mut s, callee, move path, want, value, origin, RefineMode.Trap)?)
 }
 
-/// The target range law when `range_prove` can attempt a CFG span proof from closed `actual` to
-/// closed `expected`, or `None` when either type is ineligible.
+/// Eligibility of proving closed `actual` into closed refined `expected` via unsigned spans.
+@derive(Copy)
+priv enum RefineLaw {
+    Eligible { span: IntSpan },
+    AlreadyBelow,
+    Ineligible,
+}
+
+priv fn refine_base_sig_in(
+    env: Env,
+    sig: blood.Sig,
+    slot: blood.SlotPath,
+    args: Vec<blood.TyId>,
+    mut types: blood.Types,
+    mut ix: TypeInterner,
+    at: blood.Site,
+) -> blood.TyId fails { blood.Unsupported } {
+    let blood.SigNode.Refined { base } = sig.node else { fail missing(at, blood.Construct.Malformed) }
+    if args.len() != sig.generics.len() { fail missing(at, blood.Construct.Malformed) }
+    import_inst_in(env, mut types, mut ix, sig.types, slot, base, args_subst(args), at)?
+}
+
+priv fn refine_base_in(
+    env: Env,
+    mut types: blood.Types,
+    mut ix: TypeInterner,
+    t: blood.TyId,
+    at: blood.Site,
+) -> Option<blood.TyId> fails { blood.Unsupported } {
+    let ti = blood.Ordinal.index(t)
+    if ti >= types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+    let blood.TyNode.Named { slot, args } = types.nodes[ti] else { return .None }
+    let sig = nominal_sig_view(env, slot, at)?
+    if !(sig.node is blood.SigNode.Refined) { return .None }
+    let sp = slot.clone()
+    let ap = args.clone()
+    .Some(refine_base_sig_in(env, sig, sp, ap, mut types, mut ix, at)?)
+}
+
+/// The unsigned range `actual` must satisfy to enter refined `expected`, walking stacked layers
+/// and intersecting every required layer's complete range law. Layers at and below `actual` already
+/// hold on `actual`, so their non-range predicates need not be re-proved; any complete range law
+/// they carry still clamps the returned span.
+priv fn refine_range_law_in(
+    env: Env,
+    mut types: blood.Types,
+    mut ix: TypeInterner,
+    actual: blood.TyId,
+    expected: blood.TyId,
+    at: blood.Site,
+) -> RefineLaw fails { blood.Unsupported } {
+    let cur = expected
+    let hops = 0u32
+    let equal_start = false
+    let reached_actual = false
+    let acc: Option<IntSpan> = .None
+    let root = for _ in 0..(SIG_WF_NOMINAL_HOPS + 1) {
+        let ci = blood.Ordinal.index(cur)
+        if ci >= types.nodes.len() { fail missing(at, .Malformed) }
+        let .Named { slot, args } = types.nodes[ci] else { break cur }
+        if args.len() != 0 { return .Ineligible }
+        let sig = nominal_sig_view(env, slot, at)?
+        if !(sig.node is .Refined) { break cur }
+        let sp = slot.clone()
+        if !reached_actual && ty_same(env, types, cur, actual, .Exact, at)? {
+            if hops == 0 { equal_start = true }
+            reached_actual = true
+        }
+        match law_of(sig) {
+            .Some(layer) => {
+                acc = match acc {
+                    .Some(prev) => .Some(law_meet(prev, layer) ?? return .Ineligible)
+                    .None => .Some(layer)
+                }
+            }
+            .None => if !reached_actual { return .Ineligible }
+        }
+        let next = refine_base_sig_in(env, sig, sp, [], mut types, mut ix, at)?
+        hops += 1
+        cur = next
+    } else { fail missing(at, .Malformed) }
+    if hops == 0 { return .Ineligible }
+    let .Int { signed: false, bits } = types.nodes[blood.Ordinal.index(root)] else {
+        return .Ineligible
+    }
+    if equal_start { return .AlreadyBelow }
+    let .Some(raw) = acc else { return .Ineligible }
+    let law = law_meet(raw, IntSpan { lo: 0, hi: law_word_max(bits) }) ?? return .Ineligible
+    if !reached_actual {
+        let have_cur = actual
+        let have = for _ in 0..(SIG_WF_NOMINAL_HOPS + 1) {
+            let .Some(next) = refine_base_in(env, mut types, mut ix, have_cur, at)? else {
+                break have_cur
+            }
+            if ty_same(env, types, next, expected, .Exact, at)? { return .AlreadyBelow }
+            have_cur = next
+        } else { fail missing(at, .Malformed) }
+        if !ty_same(env, types, have, root, .Exact, at)? { return .Ineligible }
+    }
+    .Eligible { span: law }
+}
+
+/// The target range law when `actual` requires a CFG span proof to enter closed refined
+/// `expected`, or `None` when ineligible or already at or below `expected`.
 priv fn refine_range_law(
     env: Env,
     mut s: State,
@@ -325,17 +461,9 @@ priv fn refine_range_law(
     expected: blood.TyId,
     at: blood.Site,
 ) -> Option<IntSpan> fails { blood.Unsupported } {
-    let .Some(want) = refine_base(env, mut s, expected, at)? else { return .None }
-    if !(s.b.g.types.nodes[blood.Ordinal.index(want)] is .Int { signed: false, .. }) { return .None }
-    let .Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(expected)].clone() else {
-        return .None
-    }
-    if args.len() != 0 { return .None }
-    let .Some(law) = law_of(nominal_sig_view(env, slot, at)?) else { return .None }
-    if same(env, s.b.g.types, refine_base(env, mut s, actual, at)? ?? actual, want, at)? {
-        .Some(law)
-    } else {
-        .None
+    match refine_range_law_in(env, mut s.b.g.types, mut s.ty_index, actual, expected, at)? {
+        .Eligible { span } => .Some(span)
+        .AlreadyBelow | .Ineligible => .None
     }
 }
 
@@ -367,8 +495,13 @@ priv fn refine_dead_target(
     if refine_base(env, mut s, expected, at)? is .Some(want) && same(env, s.b.g.types, actual, want, at)? {
         return .Some(expected)
     }
-    if refine_below(env, mut s, actual, expected, at)? is .Some(base) {
-        return .Some(base)
+    let (inner, depth) = ty_peel_views(s.b.g.types, actual, at)? ?? (actual, 0)
+    if refine_below(env, mut s, inner, expected, at)? is .Some(base) {
+        return .Some(if depth == 0 {
+            base
+        } else {
+            refine_viewed_target(env, mut s, base, depth, at)?
+        })
     }
     if refine_range_law(env, mut s, actual, expected, at)? is .Some(law) {
         if refine_domain(env, mut s, actual, .Unsigned, at)? is .Span { lo, hi }
@@ -465,7 +598,13 @@ priv fn refine_lit_prove(
 pub fn range_prove(env: Env, mut s: State, value: u32, expected: blood.TyId, origin: std.meta.Expr) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
     let actual = known_ty(mut s, value, at)?
-    let .Some(law) = refine_range_law(env, mut s, actual, expected, at)? else { return .None }
+    let law = match refine_range_law_in(
+        env, mut s.b.g.types, mut s.ty_index, actual, expected, at,
+    )? {
+        .Eligible { span } => span
+        .AlreadyBelow => return .Some(refine_retag(mut s, value, expected, origin))
+        .Ineligible => return .None
+    }
     if refine_lit_prove(
         env, mut s, value, actual, expected, law, .Unsigned, origin,
     )? is .Some(proved) {
@@ -496,11 +635,17 @@ priv fn field_default_prove(
     }
     let actual = known_ty(mut s, value, at)?
     if !same(env, s.b.g.types, actual, root, at)? { return .None }
-    let .Span { lo, hi } = refine_domain(env, mut s, expected, .Signed, at)? else {
-        return .None
+    match refine_domain(env, mut s, expected, .Signed, at)? {
+        .Span { lo, hi } => refine_lit_prove(env, mut s, value, actual, expected, IntSpan { lo, hi }, .Signed, origin)?
+        .Empty => {
+            let .Some(temp) = v_value(env, mut s, value)? else { return .None }
+            if refine_lit_bits(s, value, actual, temp) is .Some {
+                fail reject(at, .ContractViolationStatic, [scalar_arg(s.b.g.types, expected)])
+            }
+            .None
+        }
+        .Open => .None
     }
-    let law = IntSpan { lo, hi }
-    refine_lit_prove(env, mut s, value, actual, expected, law, .Signed, origin)?
 }
 
 pub fn view_operand(mut s: State, value: u32, origin: std.meta.Expr) -> u32 {

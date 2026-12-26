@@ -791,3 +791,71 @@ test "H1 and H5 keep borrowed str reads in place for non-view StrSlice and StrPu
     )
     assert h5e_home(m_h5, f_h5_blk, move o_h5_blk, body_ops(f_h5_blk)).regs[0] is .ScratchAlloca
 }
+
+/// `pure_reads_only` allows intervening non-owning `OwnershipOp.Copy` `LoadPlace` instructions so
+/// H5 `InlinePlace` fires across scalar/Copy index loads such as `p.a[a..b]`, while still rejecting
+/// owning `Copy` loads (which retain) and mismatched `Copy.dst` indices.
+test "H5 keeps projected borrowed str in place across non-owning Copy LoadPlace" {
+    let m = empty_module()
+    m.refs = [tlayout(0xD301)]
+    m.types = [.Str, ty_scalar(.U64), .Struct(0)]
+    m.structs = [BirStructDef { def: 0, fields: fields([("a", 0), ("b", 0)]), field_ranges: [.None, .None] }]
+    m.struct_order = [0]
+    let fa = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 0 }] }
+    let read_fa = hown(.LoadPlace { dst: 0, place: fa.clone() }, .Read { dst: 0, access: .Root(fa), loan: 0 })
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "pair", ty: 2, kind: .Local, ownership: .Lexical },
+        BirSlot { id: 1, name: "lo", ty: 1, kind: .Local, ownership: .Lexical },
+        BirSlot { id: 2, name: "hi", ty: 1, kind: .Local, ownership: .Lexical },
+        local_str(3),
+    ]
+    let init4: Vec<SlotState> = [.Init, .Init, .Init, .Init]
+
+    // Positive: two intervening u64 OwnershipOp.Copy loads between p.a read and StrSlice.
+    let o_ok = mp_own(4, init4.clone(), 4)
+    o_ok.regs[0] = lent()
+    let f_ok = om_fn(
+        0, [], 1, slots.clone(), [0, 1, 1, 0],
+        [
+            read_fa.clone(),
+            param_h1_copy(1, 1),
+            param_h1_copy(2, 2),
+            quiet_inst(.StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: .Checked }),
+        ],
+        1, o_ok.clone(),
+    )
+    assert h5e_home(m, f_ok, move o_ok, body_ops(f_ok)).regs[0] is .InlinePlace { alias: .Shared }
+
+    // Negative: intervening owning str OwnershipOp.Copy load (may retain/allocate) blocks H5.
+    let o_own = mp_own(5, init4.clone(), 5)
+    o_own.regs[0] = lent()
+    let f_own = om_fn(
+        0, [], 1, slots.clone(), [0, 1, 1, 0, 0],
+        [
+            read_fa.clone(),
+            param_h1_copy(1, 1),
+            param_h1_copy(4, 3),
+            param_h1_copy(2, 2),
+            quiet_inst(.StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: .Checked }),
+        ],
+        1, o_own.clone(),
+    )
+    assert h5e_home(m, f_own, move o_own, body_ops(f_own)).regs[0] is .ScratchAlloca
+
+    // Negative: mismatched OwnershipOp.Copy.dst != LoadPlace.dst fails closed.
+    let p1 = hwhole(1)
+    let bad_copy = hown(.LoadPlace { dst: 1, place: p1.clone() }, .Copy { dst: 2, access: .Root(p1) })
+    let o_mis = mp_own(4, init4, 4)
+    o_mis.regs[0] = lent()
+    let f_mis = om_fn(
+        0, [], 1, slots, [0, 1, 1, 0],
+        [
+            read_fa,
+            bad_copy,
+            param_h1_copy(2, 2),
+            quiet_inst(.StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: .Checked }),
+        ],
+        1, o_mis.clone(),
+    )
+    assert h5e_home(m, f_mis, move o_mis, body_ops(f_mis)).regs[0] is .ScratchAlloca
+}

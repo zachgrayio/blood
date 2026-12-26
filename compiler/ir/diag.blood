@@ -77,10 +77,12 @@ pub enum ServiceRefusal {
 pub enum CaptureKind { ParallelForwarding, ParallelUnshareable, PlainFn, ClosureParam }
 
 /// Whether the current package may write `@derive` or `impl` for a missing `Code.TraitImpl`
-/// obligation, classified under the orphan rule (`check_impl_orphan`).
+/// obligation, classified under the orphan rule (`check_impl_orphan`) and declaration
+/// derivability (`sig_node_derivable`).
 @derive(Eq, bind.Pack, Copy, blood.Name)
 pub enum TraitImplOwner {
-    /// The `Self` head type belongs to the current package (`@derive` when derivable, or `impl`).
+    /// The `Self` head type belongs to the current package and its declaration can take
+    /// `@derive(...)` (a non-linear, non-union `struct` or `enum`).
     LocalType,
     /// The trait belongs to the current package, while the `Self` head type does not (`impl` only).
     LocalTrait,
@@ -93,6 +95,11 @@ pub enum TraitImplOwner {
     /// The `Self` head is `Self` inside a `trait` declaration or default method (traits declare no
     /// bounds on `Self`).
     TraitSelf,
+    /// The `Self` head type belongs to the current package, but its declaration form does not
+    /// derive trait impls (for example a refined `type`, a `@repr(C, union)` struct, a `linear`
+    /// type rejected by standard value derivers, or a non-nominal built-in type inside `std`);
+    /// `impl` only.
+    LocalNonDerivable,
 }
 
 pub enum DiagArg {
@@ -132,7 +139,7 @@ pub fn declaration_sites(d: Diag) -> Option<DeclarationSites> {
 pub enum Construct {
     For, Assign, ByteSlice, Is, Destructure, Assert, Region, Provide, Scope,
     FailValue, Quote,
-    Guard, MatchOnNever, VariantType,
+    Guard, VariantType,
     FieldDefault, IndexNominal, Requires, IntrinsicFails,
     GroupMember, DefKind, IntrinsicBody,
     GenericTrait, BareParamImpl, AmbiguousImpl, UnboundImplParam, TraitOpForm, TraitPath, ImplDepth, ImplCall,
@@ -207,7 +214,24 @@ pub fn feature_name(f: Feature) -> str { if f is Feature.Region { "borrowed_view
 /// beside the spelling, printed by the same table where its sentence says.
 @derive(blood.Name)
 pub enum WorkerViolation {
-    CaptureNotPortable, LayerState { field: str }, UnsharedExtern { origin: NominalOrigin },
+    CaptureNotPortable,
+    LinearCapture,
+    LayerState { field: str },
+    UnsharedExtern { origin: NominalOrigin },
+    DetachedCapture,
+    DetachedLayerState { field: str },
+    DetachedService,
+}
+
+/// How a displaced `linear` value can be moved out before an overwriting assignment.
+@derive(Eq, Copy)
+pub enum OverwriteMode {
+    /// Target is fully live and can be moved out directly before assigning.
+    Direct
+    /// Target is fully live but crosses an intact `linear` ancestor, index, or dereference.
+    InPlace
+    /// Target is partially or conditionally moved.
+    Partial
 }
 
 /// Shared `Code.UntypedLiteral` wording between `blood.check` (which emits diagnostics) and
@@ -256,7 +280,7 @@ pub fn diag_fix(d: Diag) -> str {
         Code.InternalError => fix_unless_site(d, "a compiler invariant broke, not your program: report it with this definition (`blood check <symbol>` shows it alone), and leave the line itself alone")
         Code.UnsupportedDefKind => fix_unless_site(d, "that definition kind cannot stand here: use a `fn`, `const`, `type` or `layer` (a `test` is not callable, and `needs` lives on a `fn` or a layer op)")
         Code.UnsupportedType => fix_unless_site(d, "this position cannot take that type: use a scalar, a `struct` or `enum`, `[T]`, `Vec<T>`, `buf` or `str`, or move the value into a `struct` that holds it")
-        Code.UnsupportedPattern => fix_unless_word(d, "this pattern can't be used here. `x is .Some(_)` tests without taking the value. To use the value, write `if x is .Some(v) { .. }`, or a `match` for alternatives (`.A(v) | .B(v)`). A float has no pattern: compare it with `==` or `<`")
+        .UnsupportedPattern => fix_unless_word(d, "this pattern can't be used here. `x is .Some(_)` tests without taking the value. To use the value, write `if x is .Some(v) { .. }` or `if x is .A(v) | .B(v) { .. }` (every alternative must bind the same names). A float has no pattern: compare it with `==` or `<`")
         Code.InvalidIntrinsicSignature => fix_unless_site(d, "an intrinsic must keep its own signature and live in `std`: copy the declared shape exactly, and call it from the `std` definition that owns it")
         Code.TypeMismatch => match fix_word(d, 0) {
             Option.Some { value: w } => w
@@ -276,10 +300,10 @@ pub fn diag_fix(d: Diag) -> str {
         Code.MissingStructField => fix_unless_site(d, "a literal leaves out a field with no default: write `field: value`, spread a value of the same type with `..base`, or default the field in the `struct`")
         Code.ExtraStructField => fix_unless_site(d, "the literal writes a field the type does not declare: delete it, or `show` the type and rename it to a declared field")
         Code.InvalidIndexType => fix_unless_site(d, "an index or slice bound must be an unsigned integer (`u8`, `u16` and `u32` widen to `u64`): convert a signed or non-integer index with `.to_u64()`, or iterate `for i in 0..v.len()`")
-        Code.InvalidPlace => fix_unless_site(d, "a write or `mut` call needs a place: assign to a local, a field (`x.f = v`) or an element (`v[i] = x`), never to a call result")
+        .InvalidPlace => fix_unless_site(d, "only a local, a `mut` or `move` parameter, and a field (`x.f`) or an element (`v[i]`) of one can be changed in place here. Put a `const` or a call's result in a `let` first, write a slice of a list (`v[a..b]`) element by element, and a tuple part by part: for `(a, b) = (b, a)`, write `std.mem.swap(mut a, mut b)`, or `let (x, y) = (b, a)`, then `a = x` and `b = y`")
         Code.CannotMutateImmutableBorrow => if has_leading_num(d) { "" } else { fix_unless_site(d, "this writes through a read borrow: mark the parameter `mut` (`fn f(mut x: T)`), pass `mut x` at the call, or write a local copy") }
         Code.SealedFieldWrite => sealed_use_fix(d)
-        Code.MoveFromIndex => fix_unless_site(d, "`move v[i]` cannot move an element out of a `Vec`: bind it first (`let x = v[i].clone(); f(move x)`), or take it out with `v.swap_remove(i)`")
+        .MoveFromIndex => fix_unless_word(d, "an element, or a part of one, can't be moved out of a list. Copy it (`v[i].clone()`). In a list you can change, `std.mem.replace(mut v[i], other)` takes it and leaves `other` there; a `Vec` also has `v.remove(i)` and `v.swap_remove(i)`, which raise `std.NotFound` if `i` is past the end. `for x in move v` takes every element of a `Vec` you own")
         Code.InvalidInoutArgument => fix_unless_site(d, "a `mut` argument must be a place: pass a local, a field, or `v[i]`, never a literal or a call result")
         Code.AliasedCallArguments => fix_unless_site(d, "two arguments of this call reach the same `mut` owner: compute one into a local first (`let n = c.ns.clone(); f(mut c, move n)`)")
         Code.AliasedLoopSource => fix_unless_site(d, "the loop writes the source it iterates: iterate `for i in 0..v.len()` and index, or iterate a `.clone()` of the source")
@@ -288,15 +312,16 @@ pub fn diag_fix(d: Diag) -> str {
         Code.RegionEscapeAssign => fix_unless_site(d, "a slice is bound outside the `Arena` block that supplies it: bind it inside, and return only what you derived from it")
         Code.RegionEscapeLoopControl => fix_unless_site(d, "a slice leaves the loop through `break` or `continue`: carry an owned value (`.to_owned()` or `.clone()`) across the loop boundary")
         Code.WorkerViolation => match fix_word(d, 0) {
-            Option.Some { value: name } => {
-                let unshared = WorkerViolation.UnsharedExtern { origin: NominalOrigin { a: 0, b: 0 } }.name()
-                let extra = if name == unshared { "" } else { fix_extra(d) }
+            .Some(name) => {
+                let layer = WorkerViolation.LayerState { field: "" }.name()
+                let det_layer = WorkerViolation.DetachedLayerState { field: "" }.name()
+                let extra = if name == layer || name == det_layer { fix_extra(d) } else { "" }
                 worker_violation_fix(name, extra)
             }
             Option.None => "a worker must be a named `fn` with no captures, taking and returning flat values (`Portable` + `Shareable`): pass scalars or owned records, and return only what the worker builds"
         }
-        Code.TotalityViolation => fix_unless_site(d, "a `requires`, `ensures` or `where` rule may only call functions the compiler can show always return, and it can't show that for this one. Common reasons are `while`, `loop`, recursion, `catch`, and a `for i in 0..n` where the function assigns `n`")
-        Code.ContractViolationStatic => if d.args.len() == 0 { "the checker proved a `requires` or `ensures` law broken here: tighten the law, or make the call satisfy it" } else { outside_rule_fix(d) }
+        Code.TotalityViolation => fix_unless_site(d, "a `requires`, `ensures` or `where` rule may only call functions the compiler can show always return, and it can't show that for this one. $NOT_TOTAL")
+        Code.ContractViolationStatic => if d.args.len() == 0 { "the arguments here always break a `requires` of the function called: pass values that meet it, or correct the rule" } else { outside_rule_fix(d) }
         Code.LoopArityMismatch => fix_unless_site(d, "`continue` passes a different number of values than the loop holds: pass every loop value in order, as in `loop (n: u64 = 0) { .. continue(n + 1) }`")
         Code.LoopBreakTypeMismatch => fix_unless_site(d, "`break` values of different types in one loop: make every `break` one type (`break .None` beside `break .Some(x)`), or `break ()`")
         Code.ForBreakValueWithoutElse => fix_unless_word(d, "a `for` that breaks with a value needs an `else` for when it never breaks, as in `for x in xs { .. break x .. } else { 0 }`. If nothing uses the value, write a plain `break`")
@@ -331,13 +356,13 @@ pub fn diag_fix(d: Diag) -> str {
         Code.DeriveAttr => fix_unless_site(d, "the deriver refused this `@derive`: read its message (usually a field the derive cannot handle), then drop that derive or write the `impl` by hand")
         Code.TypeArgument => fix_word_or_site(d, "the call's type arguments are missing or ambiguous: write them at the call (`f<u64>(x)`), or annotate the value's type")
         Code.DotCall => fix_unless_site(d, "no companion or trait provides this `.method()`: inspect exports with `blood map --sig`, or call it as a free fn (`std.text.trim(s)`)")
-        Code.SecondClassClosure => fix_unless_site(d, "pass the closure as a call argument, or keep it as a `fn(T) -> R` value, which copies its captures; wrap a generic, effectful or fallible fn in a closure literal: `{ x => my_fn(x) }`")
+        .SecondClassClosure => fix_unless_site(d, "a parameter written `T -> R` can only be called, or passed on to another one. To store or return it, declare the parameter itself as `fn(T) -> R`: callers can then pass only functions and closures with no captures, `needs` or `fails`")
         Code.ExternSignature => fix_unless_site(d, "an `extern` declaration the ABI refuses: match the C shape exactly (scalars and pointers, no callbacks or structs by value), and mark the binding `shareable extern service` only if its C functions are thread-safe")
         Code.RefutableLet => fix_unless_site(d, "this `let` pattern can miss: add `else { .. }` (`let .Some(v) = x else { return }`), or use `match`")
         Code.LetElseFallsThrough => fix_unless_site(d, "a `let .. else` block must diverge: end it in `fail`, `return`, `break` or `continue`")
         Code.UnboundName => fix_unless_site(d, "nothing declares this name: fix the spelling, or write it by its full path (`std.x.y`); a `priv` item is visible only in its own file or same-namespace sibling files in the same package")
         Code.UnclosedDelimiter => fix_unless_site(d, "a `(`, `[` or `{` has no partner: close it; the caret is where the parser ran out of openers")
-        Code.OldSyntax => fix_unless_site(d, "a form Blood replaced: `as` becomes a conversion (`.to_u64()`), `inout` becomes `mut`, `region { .. }` becomes `provide { std.mem.Arena } { .. }` — write the form the message names")
+        Code.OldSyntax => fix_unless_site(d, "a form Blood replaced: `as` becomes a conversion (`.to_u64()`), `inout` becomes `mut`, `region { .. }` becomes `provide { std.mem.Arena } { .. }`; write the form the message names, or see `blood rewrite --list` and `blood guide upgrading`")
         Code.UnterminatedString => fix_unless_site(d, "a string literal has no closing quote: close it on this line, and escape an inner quote as a backslash (`\\`)")
         Code.DuplicateDefinition => fix_unless_site(d, "one name is declared twice in this scope: rename one, or make it a method (`fn T.name`) so the two names differ")
         Code.NotBuiltYet => fix_unless_site(d, "this construct parses but is not implemented: use the shape the message names, or move the work into a `fn` the compiler can lower")
@@ -573,15 +598,37 @@ priv fn convention_fix(w: Binder) -> str {
     }
 }
 
-/// The one sentence per worker-crossing rule, keyed by the evidence spelling the rejection
-/// carries. Every WorkerViolation site in access goes through `crossing`; only this function
-/// knows the prose. A payload case's key renders from a dummy instance - the deriver ignores
-/// the payload - and its carried value arrives as `extra`, printed where its sentence says;
-/// plain cases ignore it.
+/// The `capture_not_portable` sentence when the offending capture (such as
+/// `` `c` of type `std.cell.Cell<u64>` ``) is known, matching `mode`.
+pub fn worker_capture_fix(capture: str, mode: Binder) -> str {
+    match mode {
+        .View => "cannot borrow $capture in a concurrent task: the type must be `Shareable`"
+        .Move => "cannot move $capture into a concurrent task: the type must be `Portable`"
+        .Mut => std.text.join([
+            "cannot mutate $capture in a concurrent task:",
+            "return the result and update the binding after the task finishes",
+        ], " ")
+    }
+}
+
+/// The default sentence per worker-crossing rule, keyed by the evidence spelling the rejection
+/// carries. Every WorkerViolation site in access goes through `crossing`; this function and
+/// `worker_capture_fix` own the prose. A payload case's key renders from a dummy instance because
+/// the deriver ignores the payload; `extra` supplies the hydrated field, service, or capture text.
 pub fn worker_violation_fix(name: str, extra: str) -> str {
     let layer = WorkerViolation.LayerState { field: "" }.name()
     let unshared = WorkerViolation.UnsharedExtern { origin: NominalOrigin { a: 0, b: 0 } }.name()
+    let detached_layer = WorkerViolation.DetachedLayerState { field: "" }.name()
     if name == WorkerViolation.CaptureNotPortable.name() { "parallel callbacks can only read captures: pass the data workers need and keep pinned state on the caller. Generic captures and direct fork views must be Shareable; values moved across threads must be Portable" }
+    else if name == WorkerViolation.LinearCapture.name() {
+        let body = std.text.join([
+            "even a read-only `fork` or concurrent task requires the whole capture to be",
+            "`Shareable`. Declaring this type `linear` prevents sharing it even when all",
+            "its fields are `Shareable`. If you can copy or compute the data you need",
+            "before the fork or concurrent task, capture that separate `Shareable` value instead",
+        ], " ")
+        if extra != "" { "capture $extra: $body" } else { body }
+    }
     else if name == layer { "the worker reaches a layer whose state `${extra}` every thread would then read at once, so it must be both Portable and Shareable: hold it in a `Shared`, a `Mutex` or an `Atomic`, or call the service before the fork and hand the worker what it returned" }
     else if name == unshared {
         if extra != "" {
@@ -590,6 +637,15 @@ pub fn worker_violation_fix(name: str, extra: str) -> str {
             "the worker reaches an `extern service` not declared `shareable`: mark the foreign binding `shareable extern service` only if its C functions are thread-safe, or call it outside the fork"
         }
     }
+    else if name == WorkerViolation.DetachedCapture.name() { "a dedicated thread entry cannot capture enclosing locals or callbacks because the thread may outlive the caller's frame: move owned `Portable` values in through the spawn argument instead" }
+    else if name == detached_layer {
+        if extra != "" {
+            "a dedicated thread cannot reach a layer with state `${extra}` because layer state lives on the caller's `provide` frame: wire a stateless `shareable` layer, move state through the spawn argument, or provide the stateful layer inside a helper function called by the thread"
+        } else {
+            "a dedicated thread cannot reach a stateful layer because layer state lives on the caller's `provide` frame: wire a stateless `shareable` layer, or provide the stateful layer inside a helper function called by the thread"
+        }
+    }
+    else if name == WorkerViolation.DetachedService.name() { "a dedicated thread may only reach `shareable` services or `std.tasks.Tasks`, backed by resolved stateless layers (including every service of a multi-service layer): mark the service `shareable` if safe, or call it before spawning and pass its result in" }
     else { "" }
 }
 
@@ -597,15 +653,21 @@ pub fn worker_violation_fix(name: str, extra: str) -> str {
 /// prints it after the refused `dyn Name`, and `unsupported_fix` after a `trait_object` gap.
 pub const TRAIT_OBJECT_FIX: str = "Blood has no trait objects yet: use a closed `enum` with one variant per case, a generic parameter `<T: Trait>` (monomorphized, no vtable), or a `service` with one `layer` per implementation"
 
+/// What most often keeps the compiler from showing that a rule always gives an answer. Both the
+/// refused call (`Code.TotalityViolation`) and a refused `where` rule (`Construct.Totality`) end with it.
+priv const NOT_TOTAL: str = "Common reasons, in it or in what it calls: a closure, recursion, `assert`, `defer`, a call that can fail or that changes an argument (`.push(..)`), a new string, `contains`, `find` or `get` from `std`, `==` on a `Vec`, slice, array, tuple or `Option`, a conversion other than to an integer type that holds every value of the old one, or a loop other than `for x in xs` (`Vec`, slice or array) and `for i in a..b`, where nothing assigns `xs`, `a` or `b`"
+
 /// The fix appended to an `unsupported` refusal: the spellings the checker places. Call this
 /// from the composer that prints the feature; never match the string yourself.
 pub fn unsupported_fix(f: Feature) -> str {
     if f is Feature.Region { "a borrowed view cannot be kept here: make an owned `.clone()` at the place that keeps it (a store, a return or a call argument); if a service or trait op's result owns what it returns, declare `from {}` on that op; a slice of a view inside a conditional, or a method call on a join of views, has no legal spelling yet" }
     else if f is Feature.Ownership { "a value that is kept (stored, returned or moved on) must be owned, and copies are stated, never implicit: write `.clone()` where it is kept, `move x` if the caller gives it up, or return `-> view T` to hand back the parameter itself" }
-    else if f is Feature.Closure { "a closure is second-class: pass a closure literal directly as a call argument (such as `{ x => my_fn(x) }` or `{ (a) -> u64 => a + 1 }`) rather than storing a closure or passing a generic/effectful/fallible named `fn` directly; inside `fork { ... }`, move inline closure calls (such as `Shared.with` or `Shared.with_mutex`) into a named `fn`" }
+    else if f is .Closure { "a closure or function can be stored or returned only as a `fn(T) -> R`, and only if it captures nothing: `let f: fn(u64) -> u64 = { x => x + 1 }`. A closure that captures goes straight into a call whose parameter is written `f: T -> R`, without `move` or `mut`. If it moves a captured value, let it move a `.clone()`, or move the value outside the closure. Wrap a generic function: `{ x => my_fn(x) }`" }
     else if f is Feature.Construct { what: Construct.TraitObject } { TRAIT_OBJECT_FIX }
     else if f is Feature.Construct { what: Construct.FieldDefault } { "a field or parameter default must be a closed value (a literal, `const`, list, `[x; n]`, `std.buf.new<T>()`, struct/enum initializer, or `fn` call with no `needs` or `fails`): simplify the default, wrap it in a helper `fn`, or supply the value explicitly" }
-    else if f is Feature.Construct { what: Construct.Requires } { "a `requires` or `ensures` clause must be a pure `bool` expression (read-only intrinsics, integer-to-integer casts, and pure calls without `needs`, `fails`, mutation, moves, loops, or `defer`): simplify the clause or precompute constant values in a `const`" }
+    else if f is .Construct { what: .Requires } { "a `requires` or `ensures` rule only reads: it moves nothing, allows only integer-to-integer casts, and has no closure, loop, assignment, `mut`, `return`, `fail`, `?`, `defer`, `assert`, `.clone()`, new string or enum value built like `.Some(3)` (to compare with one, write `is .Some(3)`). A function it calls must borrow its arguments and have no `needs` or `fails`. Put a longer check in a function that returns `bool`, with `for x in xs` over a `Vec`, slice or array instead of a closure" }
+    else if f is .Construct { what: .Totality } { "a `where` rule must always give an answer, and the compiler can't show that for this one. A loop, a `move` argument and a call to a generic function (`.is_some()`, or `.is_empty()` on a `Vec`) belong in a function without type parameters that the rule calls. $NOT_TOTAL" }
+    else if f is .Link { stop: .NominalDepth } { "nominal type expansion hit its depth, size, or recursive-group limit (for example, polymorphic recursion such as `Node<Vec<T>>` growing type arguments at each step, or an overly large/deep recursive type graph): keep recursive type arguments fixed across cycles or break large recursive groups with `Box` or `Vec`" }
     else { "" }
 }
 
@@ -693,8 +755,8 @@ priv const BIR_OWN_RULES: [str; 14] = [
     "BIR ownership rule LivenessMismatch: register liveness disagrees with ownership plan",
     "BIR ownership rule SlotMismatch: slot state disagrees across control-flow merge",
     "BIR ownership rule UseUninit: reading from an uninitialized or already-moved slot",
-    "BIR ownership rule BorrowedWrite: mutating or dropping a borrowed or lending slot",
-    "BIR ownership rule LenderKilled: lender was overwritten or dropped while a loan was live",
+    "BIR ownership rule BorrowedWrite: this needs to change a value that can only be read here (such as a `for` element), or to move something out of it: `.clone()` the part you need, or own the value first (`for x in move xs`, a `move` parameter, or both)",
+    "BIR ownership rule LenderKilled: the compiler can't rule out that a view is still used after the value it points into is changed, moved or freed: keep a copy instead (`.clone()`, `.to_owned()` on a `view`, `.to_vec()` on a `[T]` slice), give a temporary value its own `let`, or finish with the view first",
     "BIR ownership rule BorrowWithoutLoan: borrowed value used without an active loan",
     "BIR ownership rule LinearAtExit: linear value left unconsumed at function exit",
 ]
@@ -716,6 +778,18 @@ pub const LAYER_STEP_NESTED_CALL: u32 = 1
 pub fn layer_step_rule_text(rule: u32) -> str {
     if rule == LAYER_STEP_NESTED_CALL {
         "a layer step call argument must be a parameter, earlier `let`, or closed value rather than this nested call: move the expression into a helper `fn` and call that"
+    } else { "" }
+}
+
+/// Wire code packed into `Unsupported.rule` on `Feature.Generics` when a generic nominal type is
+/// raised or checked as a failure type (`fail`, `Result` `?`/`catch`, or a `fails` row).
+pub const GENERICS_FAILURE_TYPE: u32 = 1
+
+/// Human-readable reason for a `Feature.Generics` gap's `Unsupported.rule`, or `""` when `rule`
+/// names no specific shape.
+pub fn generics_rule_text(rule: u32) -> str {
+    if rule == GENERICS_FAILURE_TYPE {
+        "generic error types cannot be raised or caught in `try`/`catch` yet; for a `Result`, `match` on it directly or return `Result` with the same error type"
     } else { "" }
 }
 

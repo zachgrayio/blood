@@ -6,6 +6,7 @@ namespace blood.query;
 pub struct PinnedCheckout {
     priv owner: blood.store_v2.Session
     priv stamp: blood.query.CacheStamp
+    priv image_admitted: bool = false
 }
 
 /// The cursor still names the fence it was pinned to and its backing has not moved.
@@ -56,16 +57,264 @@ pub fn PinnedCheckout.member(mut p: PinnedCheckout, id: blood_core.DefId) -> Opt
     .Some(member)
 }
 
+priv const PINNED_ADMIT_IMAGE_MIN: u64 = 1024
+priv const PINNED_PAR_MIN: u64 = 64
+
+@derive(Copy, Eq)
+priv enum PinnedAdmitMode { Keys, FullImage }
+
+/// Admit the full pinned image at most once per checkout in `.FullImage` mode, then refresh
+/// routing via [[Session.prepare_routing]] before `SnapshotSource.fetch` reads.
+priv fn pinned_prepare_batch(mut p: PinnedCheckout, mode: PinnedAdmitMode) needs { std.sys.Fs } {
+    if mode is .FullImage && !p.image_admitted {
+        p.image_admitted = true
+        let _ = p.owner.admit_image()
+    }
+    p.owner.prepare_routing()
+}
+
+/// Prefer `.Source(.Superseded)` whenever the pin moved; otherwise return `fault` verbatim so
+/// resident, single-key retry, and batched retry paths report the same `QueryFault` kind.
+priv fn pinned_fail(
+    p: PinnedCheckout, move fault: QueryFault,
+) -> QueryFault needs { std.sys.Fs } {
+    if !pinned_live(p) { return .Source(.Superseded) }
+    fault
+}
+
+priv struct PinnedMemberChunk {
+    priv out: Vec<Option<MemberInput>>
+    priv retry: Vec<u64>
+    priv fault: Option<blood_core.SourceFault>
+}
+
+priv fn pinned_decode_member_bytes(name: blood_core.DefName, bytes: [u8]) -> Option<MemberInput> {
+    let content = blood_core.unpacked<blood_core.DefContent>(bytes) ?? return .None
+    (try decode_form(name.clone(), content)).ok()
+}
+
+priv fn pinned_members_slice(
+    store: blood.store_v2.Store, head: blood_core.SnapshotId,
+    items: [(blood_core.DefId, blood_core.DefName)], slice: WorkSlice,
+) -> PinnedMemberChunk {
+    let out: Vec<Option<MemberInput>> = Vec.with_capacity(slice.hi - slice.lo)
+    let retry: Vec<u64> = []
+    let fault: Option<blood_core.SourceFault> = .None
+    for i in slice.lo..slice.hi {
+        let (id, name) = items[i]
+        let key = blood.store_v2.member(id, .Form)
+        match try blood_core.SnapshotSource.fetch(store, head, key) {
+            .Ok(input) => match input.bytes {
+                .Some(bytes) => out.push(pinned_decode_member_bytes(name, bytes))
+                .None => out.push(.None)
+            }
+            .Err(blood_core.SourceFault.Unavailable) => {
+                out.push(.None)
+                retry.push(i)
+            }
+            .Err(sf) => {
+                out.push(.None)
+                if fault is .None { fault = .Some(sf) }
+            }
+        }
+    }
+    PinnedMemberChunk { out, retry, fault }
+}
+
+/// Batch-read and decode bound forms for `items` when the caller already holds each `DefName`.
+/// Verifies the pin once before and once after, skips redundant `.Binding` lookups, pre-admits
+/// the image once for catalog-scale batches, and decodes resident blobs across `PoolTasks`.
+/// Resident, single-key retry, and batched retry faults preserve the exact `QueryFault` (with
+/// `.Source(.Superseded)` winning when the pin moved).
+pub fn PinnedCheckout.members_named(
+    mut p: PinnedCheckout, items: [(blood_core.DefId, blood_core.DefName)],
+) -> Vec<Option<MemberInput>> needs { std.sys.Fs } fails { QueryFault } {
+    if !pinned_live(p) { fail .Source(.Superseded) }
+    let n = items.len()
+    if n == 0 { return [] }
+    let mode: PinnedAdmitMode = if n >= PINNED_ADMIT_IMAGE_MIN { .FullImage } else { .Keys }
+    pinned_prepare_batch(mut p, mode)
+    let head = p.stamp.fence.head
+    let results: Vec<Option<MemberInput>> = Vec.with_capacity(n)
+    let retry: Vec<u64> = []
+    let first_fault: Option<blood_core.SourceFault> = .None
+    if n >= PINNED_PAR_MIN {
+        let chunks = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let width = std.tasks.Tasks.width()
+            let slices = work_slices(n, width)
+            let store = p.owner.view()
+            std.tasks.par_map(slices.view_of(), { s =>
+                pinned_members_slice(store, head, items, s)
+            })
+        }
+        for chunk in mut chunks {
+            let part = std.mem.take(mut chunk.out)
+            results.append_move(move part)
+            for idx in chunk.retry { retry.push(idx) }
+            if first_fault is .None && chunk.fault is .Some(sf) { first_fault = .Some(sf) }
+        }
+    } else {
+        let s = WorkSlice { lo: 0, hi: n }
+        let chunk = pinned_members_slice(p.owner.view(), head, items, s)
+        results = move chunk.out
+        retry = move chunk.retry
+        first_fault = chunk.fault
+    }
+    if first_fault is .Some(sf) { fail pinned_fail(p, map_source_fault(sf)) }
+    if retry.len() > 0 {
+        let keys = [blood.store_v2.member(items[idx].0, .Form) for idx in retry]
+        if pre_admit_input_keys(mut p.owner, p.stamp.fence, keys.view_of()) is .Some((_, fault)) {
+            fail pinned_fail(p, move fault)
+        }
+        for idx in retry {
+            let (id, name) = items[idx]
+            let key = blood.store_v2.member(id, .Form)
+            match try fetch_input(mut p.owner, p.stamp.fence, key) {
+                .Ok(val) => if val.bytes is .Some(bytes) {
+                    results[idx] = pinned_decode_member_bytes(name, bytes.view_of())
+                }
+                .Err(fault) => fail pinned_fail(p, move fault)
+            }
+        }
+    }
+    if !pinned_live(p) { fail .Source(.Superseded) }
+    results
+}
+
+priv struct PinnedScanChunk {
+    priv matched: Vec<u64>
+    priv retry: Vec<u64>
+    priv fault: Option<blood_core.SourceFault>
+    priv missing: u64
+    priv corrupt: u64
+}
+
+priv fn pinned_scan_slice(
+    store: blood.store_v2.Store, head: blood_core.SnapshotId, ids: [blood_core.DefId],
+    want_ids: [blood_core.DefId], want_stems: [blood.Hash], sets: PinnedWantSets,
+    slice: WorkSlice,
+) -> PinnedScanChunk {
+    let matched: Vec<u64> = []
+    let retry: Vec<u64> = []
+    let fault: Option<blood_core.SourceFault> = .None
+    let missing: u64 = 0
+    let corrupt: u64 = 0
+    for i in slice.lo..slice.hi {
+        let key = blood.store_v2.member(ids[i], .Form)
+        match try blood_core.SnapshotSource.fetch(store, head, key) {
+            .Ok(input) => match input.bytes {
+                .Some(bytes) => {
+                    match try packed_def_content_refs_any(bytes, want_ids, want_stems, sets) {
+                        .Ok(hit) => if hit { matched.push(i) }
+                        .Err(_) => corrupt += 1
+                    }
+                }
+                .None => missing += 1
+            }
+            .Err(blood_core.SourceFault.Unavailable) => retry.push(i)
+            .Err(sf) => if fault is .None { fault = .Some(sf) }
+        }
+    }
+    PinnedScanChunk { matched, retry, fault, missing, corrupt }
+}
+
+/// Scan `ids`' packed `.Form` blobs in parallel without hydrating full ASTs, returning ascending
+/// indices into `ids` whose `.Follow` or sidecar `.Pinned` slots reference `want_ids` or
+/// `want_stems`. Verifies the pin once before and once after, pre-admitting the full image only
+/// for catalog-scale batches (`>= PINNED_ADMIT_IMAGE_MIN`). Store/disk/source/I/O faults are
+/// preserved identically across resident, single-key retry, and batched retry paths (with
+/// `.Source(.Superseded)` winning when the pin moved); malformed payloads report
+/// `.Source(.Corrupt)` and absent blobs report `.Source(.Unavailable)`.
+pub fn PinnedCheckout.scan_form_refs(
+    mut p: PinnedCheckout, ids: [blood_core.DefId], want_ids: [blood_core.DefId],
+    want_stems: [blood.Hash],
+) -> Vec<u64> needs { std.sys.Fs } fails { QueryFault } {
+    if !pinned_live(p) { fail .Source(.Superseded) }
+    let n = ids.len()
+    if n == 0 || (want_ids.len() == 0 && want_stems.len() == 0) { return [] }
+    let mode: PinnedAdmitMode = if n >= PINNED_ADMIT_IMAGE_MIN { .FullImage } else { .Keys }
+    pinned_prepare_batch(mut p, mode)
+    let sets = pinned_want_sets(want_ids, want_stems)
+    let head = p.stamp.fence.head
+    let matched: Vec<u64> = []
+    let retry: Vec<u64> = []
+    let first_fault: Option<blood_core.SourceFault> = .None
+    let missing: u64 = 0
+    let corrupt: u64 = 0
+    if n >= PINNED_PAR_MIN {
+        let chunks = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let width = std.tasks.Tasks.width()
+            let slices = work_slices(n, width)
+            let store = p.owner.view()
+            std.tasks.par_map(slices.view_of(), { s =>
+                pinned_scan_slice(store, head, ids, want_ids, want_stems, sets, s)
+            })
+        }
+        for chunk in chunks {
+            for idx in chunk.matched { matched.push(idx) }
+            for idx in chunk.retry { retry.push(idx) }
+            if first_fault is .None && chunk.fault is .Some(sf) { first_fault = .Some(sf) }
+            missing += chunk.missing
+            corrupt += chunk.corrupt
+        }
+    } else {
+        let s = WorkSlice { lo: 0, hi: n }
+        let chunk = pinned_scan_slice(p.owner.view(), head, ids, want_ids, want_stems, sets, s)
+        matched = move chunk.matched
+        retry = move chunk.retry
+        first_fault = chunk.fault
+        missing = chunk.missing
+        corrupt = chunk.corrupt
+    }
+    if first_fault is .Some(sf) { fail pinned_fail(p, map_source_fault(sf)) }
+    if retry.len() > 0 {
+        let keys = [blood.store_v2.member(ids[idx], .Form) for idx in retry]
+        if pre_admit_input_keys(mut p.owner, p.stamp.fence, keys.view_of()) is .Some((_, fault)) {
+            fail pinned_fail(p, move fault)
+        }
+        let need_sort = false
+        for idx in retry {
+            let key = blood.store_v2.member(ids[idx], .Form)
+            match try fetch_input(mut p.owner, p.stamp.fence, key) {
+                .Ok(val) => match val.bytes {
+                    .Some(bytes) => {
+                        let res = try packed_def_content_refs_any(
+                            bytes.view_of(), want_ids, want_stems, sets,
+                        )
+                        match res {
+                            .Ok(hit) => if hit { matched.push(idx); need_sort = true }
+                            .Err(_) => corrupt += 1
+                        }
+                    }
+                    .None => missing += 1
+                }
+                .Err(fault) => fail pinned_fail(p, move fault)
+            }
+        }
+        if need_sort { matched.sort_unstable() }
+    }
+    if !pinned_live(p) { fail .Source(.Superseded) }
+    if corrupt != 0 { fail .Source(.Corrupt) }
+    if missing != 0 { fail .Source(.Unavailable) }
+    matched
+}
+
 /// The pin still names the same owner after a read sequence.
 pub fn PinnedCheckout.verify(p: PinnedCheckout) -> bool needs { std.sys.Fs } {
     pinned_live(p)
 }
 
 /// Check the prepared candidate and publish it when clean, answering the stamp the accepted head
-/// now carries. `None` means the candidate did not check (or the pin moved) and nothing was accepted.
-pub fn PinnedCheckout.accept(move p: PinnedCheckout, request: QueryRequest) -> Option<CacheStamp> needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+/// now carries. `None` means the candidate did not check (or the pin moved) and nothing was
+/// accepted. Invokes `on_commit` with [[CommitStep]] around a clean `.WhenClean` commit (see
+/// [[QuerySession.check_with_commit]]).
+pub fn PinnedCheckout.accept(
+    move p: PinnedCheckout,
+    request: QueryRequest,
+    on_commit: CommitStep -> Option<std.sys.FileId>,
+) -> Option<CacheStamp> needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     if !pinned_live(p) { return Option<CacheStamp>.None }
-    let cs = QuerySession.check(move p.owner, request)?
+    let cs = QuerySession.check_with_commit(move p.owner, request, on_commit)?
     let out = if cs.is_clean() { Option<CacheStamp>.Some(cs.result.evaluated) } else { Option<CacheStamp>.None }
     cs.close()
     out
@@ -242,7 +491,9 @@ pub fn QuerySession.inspect(move owner: blood.store_v2.Session, request: QueryRe
         .Workspace(products) | .Roots(products) => for p in products { let _ = selected.insert(p) }
         .Default(_) => ()
     }
-    QuerySession { result, reader, selected }
+    let cs = QuerySession { result, reader, selected }
+    if cs.result.issues.len() != 0 { enrich_undeclared_dot_issues(mut cs) }
+    cs
 }
 
 /// Extend a clean, unreleased, read-only `.Roots` inspection with `extra` products at the exact
@@ -349,6 +600,7 @@ pub fn QuerySession.inspect_more(
     cs.result.stats = stats
     cs.result.issues = move cs.reader.wave.issues
     cs.reader.wave.issues = []
+    if cs.result.issues.len() != 0 { enrich_undeclared_dot_issues(mut cs) }
     true
 }
 
@@ -386,11 +638,12 @@ priv enum ProductRefusal { MatchesCause, Clean, Incomplete }
 /// referencing one shared helper walk it once. Any specialized refused product, tainted SCC ring
 /// member, unverified `Blocked` product, cycle, or foreign root cause resolves to `.Incomplete`.
 priv fn refusal_product_matches_cause(
-    wave: Wave,
+    mut cache: Cache,
+    mut wave: Wave,
     root: blood_core.Product,
     want_id: blood_core.DefId,
     mut memo: Map<blood_core.Product, ProductRefusal>,
-) -> ProductRefusal {
+) -> ProductRefusal needs { std.sys.Fs } {
     if memo.get_cloned(root) is .Some(hit) { return hit }
     let visiting = Set.new<blood_core.Product>()
     let stack: Vec<(blood_core.Product, bool)> = [(root, false)]
@@ -445,7 +698,8 @@ priv fn refusal_product_matches_cause(
             }
             continue
         }
-        if !wave.refusal.verified.contains(p) {
+        if !wave.refusal.verified.contains(p) &&
+            !resolve_prior_access_refusal(mut cache, mut wave, p) {
             memo.insert(p, .Incomplete)
             continue
         }
@@ -555,7 +809,9 @@ priv fn refusal_reach_single_cause(
                 rev.push_entry<blood_core.Product, blood_core.Product>(cp, cur)
                 continue
             }
-            match refusal_product_matches_cause(cs.reader.wave, cp, want_id, mut memo) {
+            match refusal_product_matches_cause(
+                mut cs.reader.cache, mut cs.reader.wave, cp, want_id, mut memo,
+            ) {
                 .Clean => {
                     rev.push_entry<blood_core.Product, blood_core.Product>(cp, cur)
                     queue.push(cp)
@@ -670,7 +926,9 @@ pub fn QuerySession.member_refusal_causes(
             continue
         }
         let p_inst = member_product(id, .Instance)
-        match refusal_product_matches_cause(cs.reader.wave, p_inst, want_id, mut memo) {
+        match refusal_product_matches_cause(
+            mut cs.reader.cache, mut cs.reader.wave, p_inst, want_id, mut memo,
+        ) {
             .MatchesCause => out.push(.Refused)
             .Incomplete => out.push(.Incomplete)
             .Clean => out.push(refusal_reach_single_cause(
@@ -1078,7 +1336,7 @@ pub struct ReplayObservation {
 /// its absence is the observation; a clean wave that lost one is incomplete.
 priv fn observed_facets(mut r: PinnedQuery, p: blood_core.Product, clean: bool) -> Vec<blood_core.Projection> needs { std.sys.Fs } fails { QueryFault } {
     if r.wave.computed.get_view(p) is .Some(outputs) &&
-        (!(p.phase is .Check | .Link | .Unit | .CountedUnit | .Instance) || r.wave.produced.contains(p)) {
+        (!(p.phase is .Check | .Access | .Link | .Unit | .CountedUnit | .Instance) || r.wave.produced.contains(p)) {
         return [blood_core.projection(row) for row in outputs.view_of()]
     }
     let probe = blood_core.Probe { product: p, domain: r.wave.domains.at(p.phase) }

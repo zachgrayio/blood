@@ -404,7 +404,7 @@ priv fn copy_op_loc(g: blood.cfg.Cfg, bw: BorrowWalk, oi: u64) -> Option<(u32, u
 /// Callers precompute `start_loc`/`stop_loc` via `copy_op_loc` so `check_op` can capture `mut bw`.
 priv fn copy_walk_reachable_ops(
     g: blood.cfg.Cfg,
-    start_oi: u64,
+    _start_oi: u64,
     stop_oi: Option<u64>,
     start_loc: Option<(u32, u64)>,
     stop_loc: Option<(u32, u64)>,
@@ -412,15 +412,7 @@ priv fn copy_walk_reachable_ops(
     check_op: u64 -> bool,
 ) -> bool {
     let bn = g.blocks.rows.len()
-    if bn == 0 {
-        let .Some(end_oi) = stop_oi else { return false }
-        if start_oi >= end_oi || end_oi >= g.ops.rows.len() { return false }
-        for moi in (start_oi + 1)..end_oi {
-            if skip_oi is .Some(sk) && moi == sk { continue }
-            if !check_op(moi) { return false }
-        }
-        return true
-    }
+    if bn == 0 { return false }
     let .Some((b0, p0)) = start_loc else { return false }
     let ops0 = g.blocks.rows[b0.to_u64()].ops
     let stop_resolved: Option<(u32, u64)> = match stop_oi {
@@ -734,12 +726,11 @@ priv fn copy_spill_view_dst(
                 return .Some((loi, want_arg, dst))
             }
             .ClobberCheck => {
-                if g.blocks.rows.len() != 0 {
-                    let fb = bw.op_block[fill_oi]
-                    let lb = bw.op_block[loi]
-                    if fb == std.u32.MAX || lb == std.u32.MAX || (fb == lb && bw.op_pos[fill_oi] >= bw.op_pos[loi]) {
-                        return .None
-                    }
+                if g.blocks.rows.len() == 0 { return .None }
+                let fb = bw.op_block[fill_oi]
+                let lb = bw.op_block[loi]
+                if fb == std.u32.MAX || lb == std.u32.MAX || (fb == lb && bw.op_pos[fill_oi] >= bw.op_pos[loi]) {
+                    return .None
                 }
                 let .Intrinsic { dst, row, args, .. } = g.ops.rows[loi] else { return .None }
                 if !copy_is_borrow_forwarding_intrinsic(row, args, want_arg) { return .None }
@@ -920,10 +911,13 @@ priv fn copy_resolve_consumer(
             {
                 return fail_out
             }
+            match g.locals.rows[li].role {
+                .User => ()
+                .LoopSource | .PatternRoot => return fail_out
+            }
             let is_synth_local = p.steps.len() == 0
                 && !copy_scope_is_param(g, bw.scope, li)
                 && !copy_scope_is_capture(bw.scope, li)
-                && g.locals.rows[li].role is .User
                 && g.locals.rows[li].pres_local is .None
             if !is_synth_local { return copy_proj_read_or_none(proj_read) }
             if bw.mutated[li] { return fail_out }
@@ -969,8 +963,10 @@ priv fn copy_resolve_consumer(
             let us = g.uses.rows[ui]
             let uoi = blood.Ordinal.index(us.op)
             if uoi >= g.ops.rows.len() { return .Unknown }
+            let hop_borrows = path.via_lend() || us.how is .View | .Mut
+            let hop_path: CopyChainPath = if hop_borrows { CopyChainPath.Proj.with_lend() } else { .Proj }
             let site_arg: blood.cfg.Arg = .Site { site: blood.Ordinal.of(ui) }
-            if copy_consumer_from_op(g, bw, uoi, site_arg, .Proj, proj_read_oi, .ClobberCheck) is .Some(consumer) {
+            if copy_consumer_from_op(g, bw, uoi, site_arg, hop_path, .None, .ClobberCheck) is .Some(consumer) {
                 return .Consumer { consumer }
             }
             let .Read { dst: rd_dst, site } = g.ops.rows[uoi] else { return .Unknown }
@@ -984,21 +980,17 @@ priv fn copy_resolve_consumer(
                 if bw.temp_uses[rti] != 0 { return .Unknown }
                 let aoi = site_op.to_u64()
                 if aoi >= g.ops.rows.len() { return .Unknown }
-                return match copy_consumer_from_op(g, bw, aoi, site_arg, .Proj, .Some(uoi), .ClobberCheck) {
+                return match copy_consumer_from_op(g, bw, aoi, site_arg, hop_path, .Some(uoi), .ClobberCheck) {
                     .Some(consumer) => .Consumer { consumer }
                     .None => .Unknown
                 }
             }
             cur_temp = rd_dst
-            path = .Proj
-            let prev_borrows = match proj_read {
-                .Some(pr) => pr.borrows
-                .None => false
-            }
+            path = hop_path
             proj_read = .Some(CopyProjRead {
                 op_oi: uoi,
                 dst: rd_dst,
-                borrows: prev_borrows || us.how is .View | .Mut,
+                borrows: hop_borrows,
             })
             continue
         }
@@ -1246,10 +1238,10 @@ priv fn copy_consumer_safe(
                     if !(kb is .View) || k_writes { return false }
                 }
                 .ClobberCheck => {
+                    if kb is .Mut || k_writes { return false }
                     let is_borrowed = consumer.path.via_lend()
                         || !(kb is .Move)
                         || (k == 0 && blood.check.v_reads_place(row))
-                        || k_writes
                     if !is_borrowed {
                         if !consumer.path.via_proj() { return true }
                         if consumer.proj_read_oi is .Some(proi) {

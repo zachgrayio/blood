@@ -600,16 +600,269 @@ priv fn fast_agg_hdr_miss(page: [u8], body: u64, total: u64, need: u64,
     .Some((types, offs))
 }
 
+/// Starting accumulator bound for one leaf scan: `end - start <= 32,768`
+/// (`MAX_PAGE_SIZE / 2`), so adding up to `2^15` values with `|v| <= 2^47`
+/// (serial types `1..=5`, `8`, `9`, or rowids in `0..2^47`) stays inside
+/// `[-3 * 2^61, 3 * 2^61]`, strictly within signed `i64`.
+priv const FAST_AGG_SAFE_SUM_LIM: i64 = 1i64 << 61
+priv const FAST_AGG_SAFE_ROWID_LIM: u64 = 1u64 << 47
+
+/// Returns true when the wrapped sum `nxt = cur + v` overflowed signed `i64`.
+@inline(always) @overflow(wrap)
+priv fn fast_agg_add_overflows(cur: i64, v: i64, nxt: i64) -> bool {
+    ((cur ^ nxt) & (v ^ nxt)) < 0
+}
+
+/// Reverts already-applied column terms `0..applied` for a row that bailed on
+/// column term `applied` (non-integer value or `i64` overflow).
+@cold @overflow(wrap)
+priv fn fast_agg_undo_cols(page: [u8], u: u64, body: u64, types: u64, offs: u64,
+                           col_sh: [u8; 8], col_op: [u8; 8], applied: u64,
+                           mut col_sums: [i64; 8], mut col_nulls: [u64; 8]) {
+    for k in 0..applied {
+        let sh = col_sh[k].to_u64()
+        let st = ((types >> sh) & 0xff).to_u8()
+        if st == 0 {
+            col_nulls[k] -= 1
+            continue
+        }
+        if col_op[k] > 1 {
+            col_sums[k] -= fast_page_int_short(page, u, body + ((offs >> sh) & 0xff), st)
+        }
+    }
+}
+
+/// Probes the 8-slot `hc` cache for a nonzero `hdr_cache_key` and `total`.
+@inline(always) @overflow(wrap)
+priv fn fast_agg_hdr_probe(hc: FastAggHdrCache, key: u64, total: u64) -> Option<(u64, u64)> {
+    let ci = hdr_cache_slot(key)
+    if hc.keys[ci] == key && hc.total[ci] == total {
+        return .Some((hc.types[ci], hc.offs[ci]))
+    }
+    .None
+}
+
+/// Single-pass leaf scan for unbounded, unfiltered, `COUNT`/`SUM`/`TOTAL`/`AVG`
+/// (`op <= 4`) scans. Applies `COUNT(*)` and `COUNT(rowid)` once at leaf end,
+/// folds `SUM`/`TOTAL`/`AVG(rowid)` into one scalar delta, loops only over
+/// column terms (counting NULLs instead of non-NULLs), and skips per-row
+/// overflow checks on `|v| <= 2^47` values when starting accumulators lie in
+/// `[-FAST_AGG_SAFE_SUM_LIM, FAST_AGG_SAFE_SUM_LIM]` (staying in
+/// `[-3 * 2^61, 3 * 2^61]` across the leaf) until a serial-6 sum or rowid
+/// outside `0..2^47` switches that group to checked adds. Reverts a bailed
+/// row via `fast_agg_undo_cols`. Caller guarantees `ung_ready` and `op <= 4`.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_sums(page: [u8], first: u64, content: u64, start: u64, end: u64,
+                           ft: FastAggTerms, mut hc: FastAggHdrCache,
+                           mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let u = page.len()
+    let need = ft.need.to_u64()
+    let n_terms = ft.len.to_u64()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u || content > u ||
+       end > (u - first) >> 1 || n_terms > FAST_AGG_MAX_TERMS { return start }
+    let col_sh = [0u8; 8]
+    let col_op = [0u8; 8]
+    let col_reg = [0u8; 8]
+    let col_sums = [0i64; 8]
+    let col_nulls = [0u64; 8]
+    let n_col = 0u64
+    let col_safe = true
+    let has_rid_sum = false
+    let rid_safe = true
+    let rid_min = std.i64.MAX
+    let rid_max = std.i64.MIN
+    for ti in 0..n_terms {
+        let op = ft.op[ti]
+        if op == 0 { continue }
+        let sl = ft.slot[ti]
+        if sl == RANGE_ROWID {
+            if op > 1 {
+                let s0 = regs[ti].isum
+                has_rid_sum = true
+                if s0 < rid_min { rid_min = s0 }
+                if s0 > rid_max { rid_max = s0 }
+                if s0 < -FAST_AGG_SAFE_SUM_LIM || s0 > FAST_AGG_SAFE_SUM_LIM { rid_safe = false }
+            }
+            continue
+        }
+        col_sh[n_col] = ((sl.to_u64() & 7) << 3).to_u8()
+        col_op[n_col] = op
+        col_reg[n_col] = ti.to_u8()
+        if op > 1 {
+            let s0 = regs[ti].isum
+            col_sums[n_col] = s0
+            if s0 < -FAST_AGG_SAFE_SUM_LIM || s0 > FAST_AGG_SAFE_SUM_LIM { col_safe = false }
+        }
+        n_col += 1
+    }
+    // `rid_delta` accumulates accepted rowids modulo 2^64. Every rowid-sum
+    // register `s0` satisfies `rid_min <= s0 <= rid_max`, and each accepted row
+    // keeps both endpoints inside `i64`, so `s0 + rid_delta` (wrapping) is exact
+    // even when `rid_delta` itself wraps (for example `s0 = MIN`, `+10`, `+MAX`).
+    let rid_delta = 0i64
+    let seen_last = has_last
+    let prev_id = last_id
+    let (last_key, last_total, last_types, last_offs) = (0u64, 0u64, 0u64, 0u64)
+    let ptr = first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content { break }
+        let total = 0u64
+        let raw_id = 0u64
+        let body = 0u64
+        if !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if seen_last && rowid <= prev_id { break }
+        let next_rid_safe = rid_safe
+        if has_rid_sum && (!rid_safe || raw_id >= FAST_AGG_SAFE_ROWID_LIM) {
+            let cur_min = rid_min + rid_delta
+            let cur_max = rid_max + rid_delta
+            if fast_agg_add_overflows(cur_min, rowid, cur_min + rowid) ||
+               fast_agg_add_overflows(cur_max, rowid, cur_max + rowid) { break }
+            next_rid_safe = false
+        }
+        let types = 0u64
+        let offs = 0u64
+        if need > 0 {
+            let hit = false
+            if u - body >= 8 {
+                let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
+                if key != 0 {
+                    if key == last_key && total == last_total {
+                        types = last_types
+                        offs = last_offs
+                        hit = true
+                    } else if fast_agg_hdr_probe(hc, key, total) is .Some((ct, co)) {
+                        types = ct
+                        offs = co
+                        last_key = key
+                        last_total = total
+                        last_types = ct
+                        last_offs = co
+                        hit = true
+                    }
+                }
+            }
+            if !hit {
+                let .Some((mt, mo)) = fast_agg_hdr_miss(page, body, total, need, mut hc) else { break }
+                types = mt
+                offs = mo
+            }
+        }
+        let bailed = false
+        let k = 0u64
+        while k < n_col {
+            let sh = col_sh[k].to_u64()
+            let st = ((types >> sh) & 0xff).to_u8()
+            if st == 0 {
+                col_nulls[k] += 1
+                k += 1
+                continue
+            }
+            if st <= 5 {
+                if col_op[k] > 1 {
+                    let v = fast_page_int_short(page, u, body + ((offs >> sh) & 0xff), st)
+                    if col_safe {
+                        col_sums[k] += v
+                    } else {
+                        let cur = col_sums[k]
+                        let nxt = cur + v
+                        if fast_agg_add_overflows(cur, v, nxt) { bailed = true; break }
+                        col_sums[k] = nxt
+                    }
+                }
+            } else if st == 8 || st == 9 {
+                if col_op[k] > 1 && st == 9 {
+                    if col_safe {
+                        col_sums[k] += 1
+                    } else {
+                        let cur = col_sums[k]
+                        if cur == std.i64.MAX { bailed = true; break }
+                        col_sums[k] = cur + 1
+                    }
+                }
+            } else if st == 6 {
+                if col_op[k] > 1 {
+                    let v = fast_page_int_short(page, u, body + ((offs >> sh) & 0xff), st)
+                    let cur = col_sums[k]
+                    let nxt = cur + v
+                    if fast_agg_add_overflows(cur, v, nxt) { bailed = true; break }
+                    col_sums[k] = nxt
+                    // An 8-byte integer can move `col_sums[k]` outside the safe
+                    // bound, so check overflow on all later additions in this leaf.
+                    col_safe = false
+                }
+            } else {
+                bailed = true
+                break
+            }
+            k += 1
+        }
+        if bailed {
+            fast_agg_undo_cols(page, u, body, types, offs, col_sh, col_op, k, mut col_sums, mut col_nulls)
+            break
+        }
+        if has_rid_sum {
+            rid_delta += rowid
+            rid_safe = next_rid_safe
+        }
+        seen_last = true
+        prev_id = rowid
+        ptr += 2
+        i += 1
+    }
+    let done = i - start
+    if done != 0 {
+        for ti in 0..n_terms {
+            let op = ft.op[ti]
+            if op == 0 {
+                regs[ti].count += done
+            } else if ft.slot[ti] == RANGE_ROWID {
+                if op > 1 { regs[ti].isum += rid_delta }
+                regs[ti].count += done
+            }
+        }
+        for k in 0..n_col {
+            let ti = col_reg[k].to_u64()
+            if col_op[k] > 1 { regs[ti].isum = col_sums[k] }
+            regs[ti].count += done - col_nulls[k]
+        }
+    }
+    has_last = seen_last
+    last_id = prev_id
+    i
+}
+
 /// Decode and fold cells `start..` of one table leaf directly, stopping at the
 /// first row the general loop must handle (keeping `has_last`/`last_id` and
 /// `regs` untouched for it) or at the end of the leaf. Caller keeps `ft.need`
 /// constant across calls sharing `hc`.
-@overflow(wrap)
+@inline
 priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end: u64, bounded: bool,
                   lo: i64, hi: i64, ung_ready: bool, fp: FastAggPreds, ft: FastAggTerms,
                   mut hc: FastAggHdrCache,
                   mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
-    let u = page.len
+    let n_terms = ft.len.to_u64()
+    if !bounded && fp.len == 0 && n_terms <= FAST_AGG_MAX_TERMS {
+        if !ung_ready { return start }
+        let only_sums = for ti in 0..n_terms {
+            if ft.op[ti] > 4 { break false }
+        } else { true }
+        if only_sums {
+            return fast_agg_leaf_sums(page, first, content, start, end, ft, mut hc, mut has_last, mut last_id, mut regs)
+        }
+    }
+    fast_agg_leaf_general(page, first, content, start, end, bounded, lo, hi, ung_ready, fp, ft,
+                          mut hc, mut has_last, mut last_id, mut regs)
+}
+
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_general(page: [u8], first: u64, content: u64, start: u64, end: u64, bounded: bool,
+                  lo: i64, hi: i64, ung_ready: bool, fp: FastAggPreds, ft: FastAggTerms,
+                  mut hc: FastAggHdrCache,
+                  mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let u = page.len()
     if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u || content > u ||
        end > (u - first) >> 1 { return start }
     let need = ft.need.to_u64()
@@ -642,10 +895,9 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
             if total < 128 && u - body >= 8 {
                 let key = hdr_cache_key(std.bytes.load_u64_le(page, body))
                 if key != 0 {
-                    let ci = hdr_cache_slot(key)
-                    if hc.keys[ci] == key && hc.total[ci] == total {
-                        types = hc.types[ci]
-                        offs = hc.offs[ci]
+                    if fast_agg_hdr_probe(hc, key, total) is .Some((ct, co)) {
+                        types = ct
+                        offs = co
                         hit = true
                     }
                 }
@@ -736,7 +988,7 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
             if op <= 4 {
                 let cur = regs[ti].isum
                 let nxt = cur + v
-                if ((cur ^ nxt) & (v ^ nxt)) < 0i64 {
+                if fast_agg_add_overflows(cur, v, nxt) {
                     t_bail = true
                     break
                 }

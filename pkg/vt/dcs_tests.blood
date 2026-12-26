@@ -837,3 +837,110 @@ test "DECSDM (CSI ? 80 h/l) anchors Sixel at top-left without scrolling or movin
     t.feed_str("\x1b[?80h\x1bc")
     assert !t.modes().sixel_display
 }
+
+@budget(max_heap_allocs: 0)
+priv fn dc_t_push_slice_overflow_zero_alloc(chunk: [u8], limit: u64) -> bool {
+    let p = Parser.new()
+    parser_str_push_bytes(mut p, chunk, limit)
+    p.str_overflow && p.str_buf.len() == 0
+}
+
+priv fn dc_t_feed_both(mut bulk: Terminal, mut slow: Terminal, chunk: [u8]) {
+    bulk.feed(chunk)
+    // Call `vt_feed_slow_bytes` directly so the oracle exercises `feed_one_byte`, not `feed_active`.
+    vt_feed_slow_bytes(mut slow, chunk)
+}
+
+test "bulk DCS/APC scan matches feed_one_byte oracle" {
+    let pad = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bulk = Terminal.new(4, 40)
+    let slow = Terminal.new(4, 40)
+
+    // Part 1: ignored DCS/SOS/PM/APC, CAN/SUB cancel, Sixel, Kitty APC, stopping inside Glyph APC.
+    let seg1 = std.bytes.Bytes.new()
+    seg1.push_bytes(b"A\x1bP")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x00\x07\x0a\x7f\x90\x9c\xc3\xa9")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x1b\\B\x1bX")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x07\x1b\\C\x1b^")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x7f\x1b\\D\x1b_Z")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x01\x1b\\E\x1b_X")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x18F\x1bP")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x1aG\x1bPq#1@")
+    let si: u64 = 0
+    while si < 80 { seg1.push_byte(0x24); si += 1 }
+    seg1.push_bytes(b"\x00\x07\x7f\x1b\\H\x1b_Ga=t,i=7,f=32,s=1,v=1,q=0;\x07\x7fAQID/w==\x1b\\I")
+    seg1.push_bytes(b"\x1b_25a1;bad\x90\x9c\xc3\xa9")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x07\x7f")
+    dc_t_feed_both(mut bulk, mut slow, seg1.view_of())
+
+    let want_glyph = std.bytes.Bytes.new()
+    want_glyph.push_bytes(b"bad\x90\x9c\xc3\xa9")
+    want_glyph.push_bytes(pad)
+    assert dc_t_eq(bulk.parser.str_buf, want_glyph.view_of())
+    assert dc_t_eq(slow.parser.str_buf, want_glyph.view_of())
+
+    // Part 2: finish Glyph APC, mismatched prefix `2x`, stop right before tmux `-CC` newline.
+    let seg2 = std.bytes.Bytes.new()
+    seg2.push_bytes(b"\x1b\\\x1b_2x")
+    seg2.push_bytes(pad)
+    seg2.push_bytes(b"\x1b\\J\x1bP1000p%output %0 \x90\x9c\xc3\xa9")
+    seg2.push_bytes(pad)
+    seg2.push_bytes(b"\t\r\x07\x7f")
+    dc_t_feed_both(mut bulk, mut slow, seg2.view_of())
+
+    let want_tmux = std.bytes.Bytes.new()
+    want_tmux.push_bytes(b"%output %0 \x90\x9c\xc3\xa9")
+    want_tmux.push_bytes(pad)
+    want_tmux.push_bytes(b"\t\r")
+    assert dc_t_eq(bulk.parser.str_buf, want_tmux.view_of())
+    assert dc_t_eq(slow.parser.str_buf, want_tmux.view_of())
+
+    // Part 3: flush tmux line, exercise DECRQSS and XTGETTCAP.
+    dc_t_feed_both(mut bulk, mut slow, b"\n\x1b\\K\x1bP$q\x07m\x1b\\L\x1bP+q544e\x1b\\M")
+
+    let plain_b = bulk.format_plain(0)
+    assert plain_b == slow.format_plain(0) && plain_b.contains("ABCDEFGHIJKLM")
+    assert bulk.cursor() == slow.cursor()
+    assert bulk.kitty_image_count() == slow.kitty_image_count() && bulk.kitty_image_count() == 2
+    assert bulk.kitty_revision() == slow.kitty_revision()
+    let ev_b = Vec.new<Event>()
+    let ev_s = Vec.new<Event>()
+    bulk.drain_events(mut ev_b)
+    slow.drain_events(mut ev_s)
+    assert ev_b.len() == ev_s.len() && ev_b.len() == 6
+    let ei = 0
+    while ei < ev_b.len() {
+        assert ev_b[ei] == ev_s[ei]
+        ei += 1
+    }
+}
+
+test "bulk DCS overflow across DCS_MAX_BYTES latches and releases capacity" {
+    let ov = Terminal.new(4, 10)
+    ov.feed(b"\x1bP$q")
+    ov.parser.str_buf.resize(DCS_MAX_BYTES - 4, 0x6D)
+    ov.feed(b"1234567890")
+    assert ov.parser.str_overflow && ov.parser.str_buf.len() == 0 && ov.parser.str_buf.cap() == 0
+    ov.feed(b"\x1b\\")
+    assert !ov.parser.str_overflow
+}
+
+test "parser_str_push_bytes accepts exact limit and rejects overflow without allocating" {
+    let p = Parser.new()
+    parser_str_push_bytes(mut p, b"12345678", 8)
+    assert !p.str_overflow && p.str_buf.len() == 8
+    parser_str_push_bytes(mut p, b"9", 8)
+    assert p.str_overflow && p.str_buf.len() == 0
+
+    let big = std.bytes.Bytes.new()
+    big.resize(16, 0x41)
+    assert dc_t_push_slice_overflow_zero_alloc(big.view_of(), 8)
+}

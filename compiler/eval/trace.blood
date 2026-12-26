@@ -2,7 +2,7 @@
 /// frame snapshots. With `ring.on` and `keep_frames` both off, nothing is recorded or allocated;
 /// with `keep_frames` alone, a trap accepted by `trace_trap_keeps_frames` allocates bounded frames
 /// with strings redacted to `str(len=...)` summaries (`trace_tests.blood`).
-namespace blood.eval;
+namespace blood.eval
 
 priv const TRACE_CAP: u64 = 256
 priv const TRACE_NO_ORIGIN: u32 = std.u32.MAX
@@ -51,42 +51,46 @@ pub struct TraceCapture { pub ring: TraceRing = TraceRing {}, pub frames: Vec<Tr
 
 /// Detach the running fiber's origin cursor and install `next`, with no allocation or clone.
 priv fn trace_swap_cursor(mut r: TraceRing, move next: TraceCursor) -> TraceCursor {
-    std.mem.replace<TraceCursor>(mut r.cursor, move next)
+    std.mem.replace(mut r.cursor, move next)
 }
 
 priv fn trace_push(mut r: TraceRing, step: u64, func: u32, origin: Option<u32>, move kind: ws.TraceKind) {
     if !r.on { return }
-    let o: u32 = match kind {
+    let o = match kind {
         .Call => {
             if r.cursor.callers.len() < MAX_CALL_FRAMES {
                 r.cursor.callers.push(TraceOrigin { func: r.cursor.last_func, origin: r.cursor.last_origin })
             } else {
-                r.cursor.callers_dropped = r.cursor.callers_dropped + 1
+                r.cursor.callers_dropped += 1
             }
             let next = origin ?? TRACE_NO_ORIGIN
-            r.cursor.last_func = func; r.cursor.last_origin = next
+            r.cursor.last_func = func
+            r.cursor.last_origin = next
             next
         }
         .Return => {
             let cur = origin ?? (if func == r.cursor.last_func { r.cursor.last_origin } else { TRACE_NO_ORIGIN })
             if r.cursor.callers_dropped > 0 {
-                r.cursor.callers_dropped = r.cursor.callers_dropped - 1
-                r.cursor.last_func = std.u32.MAX; r.cursor.last_origin = TRACE_NO_ORIGIN
+                r.cursor.callers_dropped -= 1
+                r.cursor.last_func = std.u32.MAX
+                r.cursor.last_origin = TRACE_NO_ORIGIN
             } else {
                 let prev = r.cursor.callers.pop() ?? TraceOrigin { func: std.u32.MAX, origin: TRACE_NO_ORIGIN }
-                r.cursor.last_func = prev.func; r.cursor.last_origin = prev.origin
+                r.cursor.last_func = prev.func
+                r.cursor.last_origin = prev.origin
             }
             cur
         }
         _ => {
             let cur = origin ?? (if func == r.cursor.last_func { r.cursor.last_origin } else { TRACE_NO_ORIGIN })
-            r.cursor.last_func = func; r.cursor.last_origin = cur
+            r.cursor.last_func = func
+            r.cursor.last_origin = cur
             cur
         }
     }
     let ev = TraceEvent { step, func, origin: o, kind }
     if r.events.len() < TRACE_CAP { r.events.push(ev) } else { r.events[r.written % TRACE_CAP] = ev }
-    r.written = r.written + 1
+    r.written += 1
 }
 
 /// The ring's events, oldest first.
@@ -103,15 +107,15 @@ priv enum EntryFn { Func { index: u64 }, Const { index: u64 } }
 priv fn eval_entry_fn(m: compiler.BirModule, entry: u32) -> Option<EntryFn> {
     let k = entry.to_u64()
     let nf = m.functions.len()
-    if k < nf { .Some(.Func { index: k }) }
-    else if k - nf < m.consts.len() { .Some(.Const { index: k - nf }) }
+    if k < nf { .Some(.Func(k)) }
+    else if k - nf < m.consts.len() { .Some(.Const(k - nf)) }
     else { .None }
 }
 
 priv fn trace_entry_has_fails(m: compiler.BirModule, func: u32) -> bool {
     match eval_entry_fn(m, func) {
-        .Some(.Func { index }) => m.functions[index].function.fails is .Some(_)
-        .Some(.Const { index }) => m.consts[index].init_fn.fails is .Some(_)
+        .Some(.Func(index)) => m.functions[index].function.fails is .Some
+        .Some(.Const(index)) => m.consts[index].init_fn.fails is .Some
         .None => false
     }
 }
@@ -126,20 +130,20 @@ priv fn trace_origin(fn_: compiler.BirFunction, pc: EvalPc) -> u32 {
 }
 
 @derive(Copy)
-priv enum TraceCtrl { None, Ascii, C1 }
+priv enum TraceControl { Ascii, C1 }
 
-priv fn trace_str_ctrl(s: str, n: u64) -> TraceCtrl {
+priv fn trace_str_control(s: str, n: u64) -> Option<TraceControl> {
     let saw_ascii = false
     for i in 0..n {
         let b = s.byte(i)
-        if b < ' ' || b == 127u8 {
+        if b < ' ' || b == 127 {
             saw_ascii = true
-        } else if b == 0xc2u8 && i + 1 < n {
+        } else if b == 0xc2 && i + 1 < n {
             let b2 = s.byte(i + 1)
-            if b2 >= 0x80u8 && b2 <= 0x9fu8 { return TraceCtrl.C1 }
+            if b2 >= 0x80 && b2 <= 0x9f { return .Some(.C1) }
         }
     }
-    if saw_ascii { TraceCtrl.Ascii } else { TraceCtrl.None }
+    if saw_ascii { .Some(.Ascii) } else { .None }
 }
 
 /// How trace frame formatting renders `str` values.
@@ -148,23 +152,23 @@ priv enum TraceStrings { Redacted, Preview }
 
 /// Format a string slot: `TraceStrings.Redacted` prints `str(len=...)`; `TraceStrings.Preview`
 /// prints a quoted preview of up to 64 input bytes, truncated at a UTF-8 boundary at or before
-/// byte 61 when needed, before quoting and escaping (`TraceCtrl.None` leaves `"` and `\`
-/// unescaped; `TraceCtrl.Ascii` escapes via `std.json.push_str_with` with `escape_del: true`;
-/// `TraceCtrl.C1` sets `escape_non_ascii: true`, escaping all scalars `>= U+0080` in the slice
+/// byte 61 when needed, before quoting and escaping (`None` leaves `"` and `\`
+/// unescaped; `Some(TraceControl.Ascii)` escapes via `std.json.push_str_with` with `escape_del: true`;
+/// `Some(TraceControl.C1)` sets `escape_non_ascii: true`, escaping all scalars `>= U+0080` in the slice
 /// as well).
 priv fn trace_str_val(s: str, strings: TraceStrings) -> str {
     if strings is .Redacted { return "str(len=${s.len()})" }
     let truncated = s.len() > 64
     let cut = if truncated { std.text.floor_char_boundary(s, 61) } else { s.len() }
-    let opts = match trace_str_ctrl(s, cut) {
-        .None => return if truncated { "\"${s[0u64..cut]}...\"" } else { "\"$s\"" }
-        .Ascii => std.json.PutStrOptions { escape_del: true }
-        .C1 => std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
+    let opts = match trace_str_control(s, cut) {
+        .None => return if truncated { "\"${s[0..cut]}...\"" } else { "\"$s\"" }
+        .Some(.Ascii) => std.json.PutStrOptions { escape_del: true }
+        .Some(.C1) => std.json.PutStrOptions { escape_del: true, escape_non_ascii: true }
     }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    std.json.push_str_with(mut buf, s[0u64..cut], opts)
+    let buf = std.bytes.Bytes.new()
+    std.json.push_str_with(mut buf, s[0..cut], opts)
     let quoted = buf.to_str() ?? "\"\""
-    if truncated && quoted.len() >= 2 { "${quoted[0u64..quoted.len() - 1]}...\"" } else { quoted }
+    if truncated && quoted.len() >= 2 { "${quoted[0..quoted.len() - 1]}...\"" } else { quoted }
 }
 
 @derive(Copy)
@@ -172,52 +176,52 @@ priv enum TraceSeqTy { Other, Items, Bytes }
 
 priv fn trace_seq_ty(m: compiler.BirModule, ty: u32) -> TraceSeqTy {
     let idx = ty.to_u64()
-    if idx >= m.types.len() { return TraceSeqTy.Other }
+    if idx >= m.types.len() { return .Other }
     match m.types[idx] {
-        compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.Array { elem, .. } => {
-            if elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 } {
-                TraceSeqTy.Bytes
+        .Buf(elem) | .Slice(elem) | .Array { elem, .. } => {
+            if elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is .Scalar(.U8) {
+                .Bytes
             } else {
-                TraceSeqTy.Items
+                .Items
             }
         }
-        _ => TraceSeqTy.Other
+        _ => .Other
     }
 }
 
 priv fn trace_val_in(m: compiler.BirModule, raw_ty: u32, v: Val, h: Heap, strings: TraceStrings) -> str {
     let ty = eval_unwrap_view_ty(m, raw_ty)
     match v {
-        Val.Unit => "()"
-        Val.Bool { b } => "$b"
-        Val.Bits { bits } => {
+        .Unit => "()"
+        .Bool(b) => "$b"
+        .Bits(bits) => {
             let idx = ty.to_u64()
             if idx < m.types.len() {
                 match m.types[idx] {
-                    compiler.BirTypeNode.Bool => return if bits == 0 { "false" } else { "true" }
-                    .Scalar { scalar: .F16 } => return eval_fmt_f64(compiler.float_at(16, bits).to_bits())
-                    compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 } => return eval_fmt_f32(bits.to_u32())
-                    compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F64 } => return eval_fmt_f64(bits)
-                    compiler.BirTypeNode.Scalar { scalar } if compiler.is_signed_int(scalar) => return "${scalar_signed(scalar, bits)}"
+                    .Bool => return if bits == 0 { "false" } else { "true" }
+                    .Scalar(.F16) => return eval_fmt_f64(compiler.float_at(16, bits).to_bits())
+                    .Scalar(.F32) => return eval_fmt_f32(bits.to_u32())
+                    .Scalar(.F64) => return eval_fmt_f64(bits)
+                    .Scalar(scalar) if compiler.is_signed_int(scalar) => return "${scalar_signed(scalar, bits)}"
                     _ => ()
                 }
             }
             "$bits"
         }
         .Str { s, .. } => trace_str_val(s, strings)
-        Val.Fn { func } => "fn#$func"
-        Val.Cell { id } => {
+        .Fn(func) => "fn#$func"
+        .Cell(id) => {
             let seq = trace_seq_ty(m, ty)
             match heap_trace_cell(h, id) {
-                TraceCellKind.Bytes { len } => "bytes(len=$len)"
-                TraceCellKind.Items { len } => if seq is TraceSeqTy.Bytes { "bytes(len=$len)" } else { "[$len items]" }
-                TraceCellKind.Fields { len } => match seq {
-                    TraceSeqTy.Bytes => "bytes(len=$len)"
-                    TraceSeqTy.Items => "[$len items]"
-                    TraceSeqTy.Other => "{$len fields}"
+                .Bytes(len) => "bytes(len=$len)"
+                .Items(len) => if seq is .Bytes { "bytes(len=$len)" } else { "[$len items]" }
+                .Fields(len) => match seq {
+                    .Bytes => "bytes(len=$len)"
+                    .Items => "[$len items]"
+                    .Other => "{$len fields}"
                 }
-                TraceCellKind.Closure => "<closure>"
-                TraceCellKind.Unknown => "cell#${id.raw}"
+                .Closure => "<closure>"
+                .Unknown => "cell#${id.raw}"
             }
         }
     }
@@ -229,7 +233,7 @@ priv fn trace_frame_of(m: compiler.BirModule, func: u32, fn_: compiler.BirFuncti
     let n = if fn_.slots.len() < f.slots.len() { fn_.slots.len() } else { f.slots.len() }
     let slots: Vec<TraceSlot> = []
     for k in 0..n {
-        if f.slots[k] is Val.Unit { continue }
+        if f.slots[k] is .Unit { continue }
         if slots.len() >= MAX_FAIL_LOCALS {
             slots[MAX_FAIL_LOCALS - 1] = TraceSlot { name: "... (more locals omitted)", value: "" }
             break
@@ -241,8 +245,8 @@ priv fn trace_frame_of(m: compiler.BirModule, func: u32, fn_: compiler.BirFuncti
 
 priv fn trace_frame_in(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, h: Heap, strings: TraceStrings) -> TraceFrame {
     match eval_entry_fn(m, f.func) {
-        .Some(.Func { index }) => trace_frame_of(m, f.func, m.functions[index].function, f, pc, h, strings)
-        .Some(.Const { index }) => trace_frame_of(m, f.func, m.consts[index].init_fn, f, pc, h, strings)
+        .Some(.Func(index)) => trace_frame_of(m, f.func, m.functions[index].function, f, pc, h, strings)
+        .Some(.Const(index)) => trace_frame_of(m, f.func, m.consts[index].init_fn, f, pc, h, strings)
         .None => TraceFrame { func: f.func, origin: TRACE_NO_ORIGIN }
     }
 }
@@ -276,7 +280,9 @@ priv fn trace_frames_in(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: 
 priv fn trace_keep(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, ring: TraceRing, mut cap: TraceCapture) {
     if ring.on {
         let (frames, omitted) = trace_frames_in(m, f, pc, stack, h, .Preview)
-        cap.frames = frames; cap.frames_omitted = omitted; cap.ring = ring.clone()
+        cap.frames = frames
+        cap.frames_omitted = omitted
+        cap.ring = ring.clone()
     }
 }
 
@@ -286,21 +292,21 @@ priv fn trace_keep(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<E
 /// and `CallbackOffThread` return `false`.
 priv fn trace_trap_keeps_frames(kind: compiler.BirTrapKind) -> bool {
     match kind {
-        compiler.BirTrapKind.AssertionFailed
-        | compiler.BirTrapKind.BoundsCheck
-        | compiler.BirTrapKind.IntegerOverflow
-        | compiler.BirTrapKind.DivisionByZero
-        | compiler.BirTrapKind.ShiftOutOfBounds
-        | compiler.BirTrapKind.Utf8Boundary
-        | compiler.BirTrapKind.Deadlock
-        | compiler.BirTrapKind.RequiresViolation
-        | compiler.BirTrapKind.EnsuresViolation
-        | compiler.BirTrapKind.HostDepthLimit => true
-        compiler.BirTrapKind.StepBudgetExceeded
-        | compiler.BirTrapKind.HeapBudgetExceeded
-        | compiler.BirTrapKind.ArenaOutOfMemory
-        | compiler.BirTrapKind.HostMemoryLimit
-        | compiler.BirTrapKind.CallbackOffThread => false
+        .AssertionFailed
+        | .BoundsCheck
+        | .IntegerOverflow
+        | .DivisionByZero
+        | .ShiftOutOfBounds
+        | .Utf8Boundary
+        | .Deadlock
+        | .RequiresViolation
+        | .EnsuresViolation
+        | .HostDepthLimit => true
+        .StepBudgetExceeded
+        | .HeapBudgetExceeded
+        | .ArenaOutOfMemory
+        | .HostMemoryLimit
+        | .CallbackOffThread => false
     }
 }
 
@@ -312,6 +318,7 @@ priv fn trace_keep_trap(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: 
         trace_keep(m, f, pc, stack, h, ring, mut cap)
     } else if cap.keep_frames && trace_trap_keeps_frames(kind) {
         let (frames, omitted) = trace_frames_in(m, f, pc, stack, h, .Redacted)
-        cap.frames = frames; cap.frames_omitted = omitted
+        cap.frames = frames
+        cap.frames_omitted = omitted
     }
 }

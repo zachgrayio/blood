@@ -3,8 +3,8 @@
 /// `image_tests.blood` own the arena and the bodies; these own the channel around them.
 ///
 /// Spawning needs the harness to name a compiler built from this revision (`BLOOD_DEV_TEST_HOST`):
-/// a test runner binary has no CLI, so only the compiler can answer `--internal-x64-worker`
-/// (PR #661). A production compiler always names itself.
+/// a test runner binary has no CLI, so only the compiler can answer `--internal-x64-worker`.
+/// A production compiler always names itself.
 namespace blood.dev_x64;
 
 /// One `SigIgn:`/`SigBlk:` line of `/proc/<pid>/status`, trimmed. An absent file or field reads "".
@@ -104,25 +104,6 @@ test "a supervisor is not born with its first client's ignored or blocked signal
             if !gone { let _ = blood.dev.readable(-1, 5) }
         }
         assert gone
-    }
-}
-
-test "reap_child waits for a child exit and leaves no zombie" {
-    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
-    provide { std.sys.ProcSys } {
-        assert (try reap_child(0)) is .Err
-        assert (try reap_child(-1)) is .Err
-        let pid = std.sys.SpawnPid { value: 0 }
-        let argv: Vec<str> = ["sh", "-c", "exit 7"]
-        let rc = std.sys.ProcSys.spawn_attrs(mut pid, "/bin/sh", Option.None, Option.None, argv, [])?
-        assert rc == 0 && pid.value > 0
-        assert std.sys.wait_exit(reap_child(pid.value)?) == .Code(7)
-        let st = std.sys.SpawnStatus { value: 0 }
-        assert match (try std.sys.ProcSys.wait(pid.value, mut st, std.sys.WNOHANG)) {
-            .Err(e) => e.code == std.os.ECHILD,
-            .Ok(_) => false,
-        }
-        assert (try reap_child(pid.value)) is .Err
     }
 }
 
@@ -669,19 +650,21 @@ test "x64 channel streams observed replies past 16 MiB packet cap and preserves 
         // Truncated stream (EOF partway through declared `stdout_len`) fails cleanly.
         let tc: std.os.Fd = std.os.unix_connect(path)?
         defer std.os.close_quiet(move tc)
-        let ts: std.os.Fd = std.os.unix_accept(listener)?
-        let ts_raw: i32 = std.os.into_raw(move ts)
-        let ts_closed = false
-        defer { if !ts_closed { std.sys.close_raw(ts_raw) } }
-        send(ts_raw, ObservedReplyHead.Reply(blood.dev.WorkerReplyHead { pid: 2u32, count: 1u64, run_ns: 0u64 }))?
-        let ten_head: Vec<blood.dev.WorkerCaseHead> = [blood.dev.WorkerCaseHead { status: 0, stdout_len: 10u64, stderr_len: 0u64, timed_out: false, elapsed_ms: 0u64, truncated: false }]
-        send(ts_raw, ten_head)?
-        let ten_entered: Vec<u64> = [1u64]
-        send(ts_raw, ten_entered)?
-        let partial: Vec<u8> = [1u8, 2u8, 3u8]
-        blood.dev.send_raw(ts_raw, partial.view_of())?
-        ts_closed = true
-        std.sys.close_raw(ts_raw)
+        {
+            let truncated_server = std.os.unix_accept(listener)?
+            defer std.os.close_quiet(move truncated_server)
+            let truncated_server_fd = truncated_server.borrow().raw_fd()
+            let head = blood.dev.WorkerReplyHead { pid: 2, count: 1, run_ns: 0 }
+            send(truncated_server_fd, ObservedReplyHead.Reply(head))?
+            let ten_head: Vec<blood.dev.WorkerCaseHead> = [blood.dev.WorkerCaseHead {
+                status: 0, stdout_len: 10, stderr_len: 0,
+                timed_out: false, elapsed_ms: 0, truncated: false,
+            }]
+            send(truncated_server_fd, ten_head)?
+            let ten_entered: Vec<u64> = [1]
+            send(truncated_server_fd, ten_entered)?
+            std.os.send_all(truncated_server, [1, 2, 3])?
+        }
         assert recv_fallback_reason(try receive_observed_reply(tc.borrow().raw_fd(), 1u64, 1000)).contains("worker disconnected")
     }
 }
@@ -900,7 +883,7 @@ test "x64 send_observed_reply enforces one shared deadline across full reply str
 
         let defaults = blood.dev.default_reply_limits()
 
-        // 1. Stalled reader filling the socket buffer during `send_case_heads`.
+        // 1. Stalled reader filling the socket buffer during `send_case_heads_until`.
         let (hc, hs) = x64_open_pair(path, listener)?
         defer std.sys.close_raw(hc)
         defer std.sys.close_raw(hs)
@@ -932,7 +915,7 @@ test "x64 send_observed_reply enforces one shared deadline across full reply str
         let got_h1: ObservedReplyHead = receive(hc, 1000i32)?
         assert got_h1 is .Reply(_)
 
-        // 2. Stalled reader filling the socket buffer during `send_case_streams` (after head, case heads, and entered).
+        // 2. Stalled reader during `send_case_streams_until` (after head, case heads, entered).
         let (sc, ss) = x64_open_pair(path, listener)?
         defer std.sys.close_raw(sc)
         defer std.sys.close_raw(ss)
@@ -1276,12 +1259,12 @@ test "dial_attempt classifies a full worker backlog as Busy and restores blockin
         }
         assert full
         let t0 = std.rt.monotonic_ns()
-        assert dial_attempt(full_path) is .Busy
+        assert blood.dev.dial_worker_attempt(full_path) is .Busy
         assert (std.rt.monotonic_ns() - t0) / 1_000_000u64 < 1_000u64
         let live_path = "$dir/live"
         let live_l = std.os.unix_listen(live_path, 1)?
         defer std.os.close_quiet(move live_l)
-        let .Connected(fd) = dial_attempt(live_path) else { return assert false }
+        let .Connected(fd) = blood.dev.dial_worker_attempt(live_path) else { return assert false }
         defer std.sys.close_raw(fd)
         assert_fd_blocking(fd)?
     }
@@ -1957,94 +1940,34 @@ test "stale socket sweep refuses regular files and cleans socket sidecars" {
     }
 }
 
-priv fn assert_fd_err(
-    move res: Result<std.os.Fd, blood.dev.Fallback>,
-) needs { std.os.Libc } {
+priv fn assert_stage_parent_err(
+    move res: Result<(blood.host.StageDir, str), blood.dev.Fallback>,
+) {
     match move res {
         .Err(_) => ()
-        .Ok(fd) => { std.os.close_quiet(move fd); assert false }
+        .Ok((stage, _)) => { blood.host.StageDir.close(move stage); assert false }
     }
 }
 
-priv fn assert_opt_fd_err(
-    move res: Result<Option<std.os.Fd>, blood.dev.Fallback>,
-) needs { std.os.Libc } {
-    match move res {
-        .Err(_) => ()
-        .Ok(.None) => assert false
-        .Ok(.Some(fd)) => { std.os.close_quiet(move fd); assert false }
-    }
-}
-
-test "private lock helpers enforce DirFd pinning, 0600 mode, and regular-file checks" {
-    if !std.os.linux() { return }
+test "open_private_stage_parent rejects invalid, symlinked, and loose parents" {
+    if !(std.os.target() is .Linux) { return }
     provide { std.os.Libc, std.sys.SystemFs, ChanTestPosix } {
         let base = std.os.temp_dir("/tmp", "blood-x64-priv-lock")?
         defer { let _ = try std.os.remove_all(base) }
         let dir = "$base/priv"
-        let moved = "$base/moved"
-        let other = "$base/other"
         let _ = blood.dev.ensure_private_dir(dir)?
-        let _ = blood.dev.ensure_private_dir(other)?
-        let dfd = blood.dev.open_private_dir(dir)?
-        defer std.os.DirFd.close_quiet(move dfd)
-
-        // Existing lookup returns None on ENOENT; Create makes a 0600 regular file.
-        match open_private_rw_at(dfd, "ep.busy", .Existing, "worker busy")? {
-            .None => ()
-            .Some(fd) => { std.os.close_quiet(move fd); assert false }
-        }
-        let created = open_private_lock_at(dfd, "ep.busy", "worker busy")?
-        std.os.close_quiet(move created)
-        let st = std.os.lstat("$dir/ep.busy")?
-        assert (std.sys.stat_mode(st) & 0xf000u16) == 0x8000u16
-        assert (std.sys.stat_mode(st).to_u32() & 0xfffu32) == PRIVATE_FILE_MODE
-        match open_private_rw_at(dfd, "ep.busy", .Existing, "worker busy")? {
-            .Some(fd) => std.os.close_quiet(move fd)
-            .None => assert false
-        }
-
-        // Group- and world-writable regular files fail fstat checks on both modes.
-        for mode in [0o620u32, 0o602u32] {
-            let _ = ChanTestPosix.chmod("$dir/ep.busy", mode)?
-            assert_opt_fd_err(try open_private_rw_at(dfd, "ep.busy", .Existing, "worker busy"))
-            assert_fd_err(try open_private_lock_at(dfd, "ep.busy", "worker busy"))
-        }
-        let _ = ChanTestPosix.chmod("$dir/ep.busy", PRIVATE_FILE_MODE)?
-
-        // Symlink, directory, socket, and invalid leaf names fail closed.
-        std.sys.Fs.write("$dir/real", std.bytes.of_str("x"))?
-        std.sys.Fs.symlink("$dir/real", "$dir/sym.lock")?
-        assert_opt_fd_err(try open_private_rw_at(dfd, "sym.lock", .Existing, "worker lock"))
-        assert_fd_err(try open_private_lock_at(dfd, "sym.lock", "worker lock"))
-        std.sys.Fs.make_dir_all("$dir/sub.lock")?
-        assert_fd_err(try open_private_lock_at(dfd, "sub.lock", "worker lock"))
-        let sock_l = std.os.unix_listen("$dir/sock.lock", 1)?
-        defer std.os.close_quiet(move sock_l)
-        assert_fd_err(try open_private_lock_at(dfd, "sock.lock", "worker lock"))
-        for bad in ["", ".", "..", "sub.lock/child", "a\0b"] {
-            assert_fd_err(try open_private_lock_at(dfd, bad, "worker lock"))
-        }
-        assert !std.sys.Fs.exists("$dir/sub.lock/child")?
-
-        // open_private_lock_at stays pinned to dfd after dir is renamed and replaced.
-        std.sys.Fs.rename(dir, moved)?
-        std.sys.Fs.rename(other, dir)?
-        let pinned = open_private_lock_at(dfd, "pool.lock", "worker pool lock")?
-        std.os.close_quiet(move pinned)
-        assert std.sys.Fs.exists("$moved/pool.lock")?
-        assert !std.sys.Fs.exists("$dir/pool.lock")?
-
-        // Reject missing parent, trailing slash, symlink parent, and loose 0750 parent.
+        let (ok_stage, ok_leaf) = open_private_stage_parent("$dir/ep.lock", "worker lock")?
+        blood.host.StageDir.close(move ok_stage)
+        assert ok_leaf == "ep.lock"
         for bad_path in ["", "bare.lock", "$dir/", "$dir/a\0b", "$dir/."] {
-            assert_fd_err(try open_private_lock(bad_path, "worker lock"))
+            assert_stage_parent_err(try open_private_stage_parent(bad_path, "worker lock"))
         }
         let link_dir = "$base/link-dir"
         std.sys.Fs.symlink(dir, link_dir)?
-        assert_fd_err(try open_private_lock("$link_dir/ep.lock", "worker lock"))
-        std.os.fchmod(dfd.raw_fd(), 0o750u32)?
-        defer { let _ = try std.os.fchmod(dfd.raw_fd(), blood.dev.PRIVATE_DIR_CREATE_MODE) }
-        assert_fd_err(try open_private_lock("$moved/ep2.lock", "worker lock"))
+        assert_stage_parent_err(try open_private_stage_parent("$link_dir/ep.lock", "worker lock"))
+        let _ = ChanTestPosix.chmod(dir, 0o750u32)?
+        defer { let _ = try ChanTestPosix.chmod(dir, blood.dev.PRIVATE_DIR_CREATE_MODE) }
+        assert_stage_parent_err(try open_private_stage_parent("$dir/ep2.lock", "worker lock"))
     }
 }
 

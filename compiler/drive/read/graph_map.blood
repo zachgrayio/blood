@@ -68,63 +68,69 @@ fn k2_add_site_dot_edges(read: K2Read, mut g: K2UseGraph, fi: u64, cands: Vec<bl
     }
 }
 
+/// Add all outgoing use edges from loaded row `fi` into `g`.
+priv fn k2_add_row_edges(read: K2Read, mut g: K2UseGraph, fi: u64) {
+    let d = read.defs[fi]
+    let bits: Vec<u8> = Vec.filled(d.def.refs.len(), K2_USE_BODY)
+    for e in 0..d.def.exprs.len() {
+        match d.def.exprs[e] {
+            .Call { callee, .. } => if callee.id < bits.len() { bits[callee.id] |= K2_USE_CALL }
+            .Def { target, .. } => if target.id < bits.len() { bits[target.id] |= K2_USE_BODY }
+            .StructInit { ty, .. } | .EnumInit { ty, .. } =>
+                if ty.id < bits.len() { bits[ty.id] |= K2_USE_IFACE }
+            _ => ()
+        }
+    }
+    for t in d.def.types {
+        if t is .Named { def } && def.id < bits.len() { bits[def.id] = bits[def.id] | K2_USE_IFACE }
+    }
+    for r in 0..d.def.refs.len() {
+        let .Some(to) = k2_ref_row(read, d, std.meta.Def { id: r }) else { continue }
+        k2_graph_add(mut g, fi, to, bits[r])
+    }
+    if d.dot_sites.len() > 0 {
+        let pinned: Vec<blood.DotCandidate> = [
+            c.clone() for c in d.dots
+            if k2_is_unrouted_pinned_dot(c, read.by_id, read.by_stem)
+        ]
+        for site in d.dot_sites {
+            let m = if site.dots.len() > 0 {
+                site.dots[0].member.clone()
+            } else {
+                for o in d.open {
+                    if o is .DotCall { expr, member } && expr == site.expr { break member.clone() }
+                } else { "" }
+            }
+            k2_add_site_dot_edges(read, mut g, fi, site.dots, site.builtin_intercepted, pinned, m)
+        }
+    } else if d.dots.len() > 0 {
+        let by_mem: Map<str, Vec<blood.DotCandidate>> = Map.new()
+        let pinned: Vec<blood.DotCandidate> = []
+        for c in d.dots {
+            if k2_is_unrouted_pinned_dot(c, read.by_id, read.by_stem) {
+                pinned.push(c.clone())
+            } else {
+                by_mem.push_entry<str, blood.DotCandidate>(c.member.clone(), c.clone())
+            }
+        }
+        for mem in by_mem.keys_view() {
+            k2_add_site_dot_edges(read, mut g, fi, by_mem.get_cloned(mem) ?? [], false, pinned, mem)
+        }
+        for pd in pinned {
+            if !by_mem.contains_str(pd.member) {
+                k2_add_site_dot_edges(read, mut g, fi, [], false, [pd.clone()], pd.member)
+            }
+        }
+    }
+}
+
 /// One graph over the bound slots and actual use kinds. Every `DefContent.slot` is a real use
 /// the source bound; calls, types and open dot candidates add their own bits. Unambiguous routed
 /// dot sites set `K2_USE_DOT`, while multi-target or unrouted-pinned candidate sets set only
 /// `K2_USE_DOT_CAND` and intercepted Tier-1 builtin sites set neither.
-fn k2_use_graph(read: K2Read) -> K2UseGraph {
+priv fn k2_use_graph(read: K2Read) -> K2UseGraph {
     let g = K2UseGraph {}
-    for fi in 0..read.defs.len() {
-        let d = read.defs[fi]
-        let bits: Vec<u8> = Vec.filled(d.def.refs.len(), K2_USE_BODY)
-        for e in 0..d.def.exprs.len() {
-            match d.def.exprs[e] {
-                .Call { callee, .. } => if callee.id < bits.len() { bits[callee.id] = bits[callee.id] | K2_USE_CALL }
-                .Def { target, .. } => if target.id < bits.len() { bits[target.id] = bits[target.id] | K2_USE_BODY }
-                .StructInit { ty, .. } => if ty.id < bits.len() { bits[ty.id] = bits[ty.id] | K2_USE_IFACE }
-                .EnumInit { ty, .. } => if ty.id < bits.len() { bits[ty.id] = bits[ty.id] | K2_USE_IFACE }
-                _ => ()
-            }
-        }
-        for t in d.def.types {
-            if t is .Named { def } && def.id < bits.len() { bits[def.id] = bits[def.id] | K2_USE_IFACE }
-        }
-        for r in 0..d.def.refs.len() {
-            let .Some(to) = k2_ref_row(read, d, std.meta.Def { id: r }) else { continue }
-            k2_graph_add(mut g, fi, to, bits[r])
-        }
-        if d.dot_sites.len() > 0 {
-            let pinned: Vec<blood.DotCandidate> = [c.clone() for c in d.dots if k2_is_unrouted_pinned_dot(c, read.by_id, read.by_stem)]
-            for site in d.dot_sites {
-                let m = if site.dots.len() > 0 {
-                    site.dots[0].member.clone()
-                } else {
-                    for o in d.open {
-                        if o is .DotCall { expr, member } && expr == site.expr { break member.clone() }
-                    } else { "" }
-                }
-                k2_add_site_dot_edges(read, mut g, fi, site.dots, site.builtin_intercepted, pinned, m)
-            }
-        } else if d.dots.len() > 0 {
-            let by_mem: Map<str, Vec<blood.DotCandidate>> = Map.new()
-            let pinned: Vec<blood.DotCandidate> = []
-            for c in d.dots {
-                if k2_is_unrouted_pinned_dot(c, read.by_id, read.by_stem) {
-                    pinned.push(c.clone())
-                } else {
-                    by_mem.push_entry<str, blood.DotCandidate>(c.member.clone(), c.clone())
-                }
-            }
-            for mem in by_mem.keys_view() {
-                k2_add_site_dot_edges(read, mut g, fi, by_mem.get_cloned(mem) ?? [], false, pinned, mem)
-            }
-            for pd in pinned {
-                if !by_mem.contains_str(pd.member) {
-                    k2_add_site_dot_edges(read, mut g, fi, [], false, [pd.clone()], pd.member)
-                }
-            }
-        }
-    }
+    for fi in 0..read.defs.len() { k2_add_row_edges(read, mut g, fi) }
     g
 }
 
@@ -209,9 +215,121 @@ fn k2_caller_hits(read: K2Read, g: K2UseGraph, target: u64, scope: CallersScope,
     k2_caller_hits_with(read, k2_reverse(g), target, scope, kind)
 }
 
+priv const K2_TARGET_SET_MIN: u64 = 16
+
+priv fn k2_row_slots_contain(
+    slots: [blood_core.DefId], want: [blood_core.DefId], want_set: Option<Set<blood_core.DefId>>,
+) -> bool {
+    match want_set {
+        .Some(s) => {
+            for sid in slots { if s.contains(sid) { return true } }
+            false
+        }
+        .None => {
+            for sid in slots {
+                for w in want { if sid == w { return true } }
+            }
+            false
+        }
+    }
+}
+
+/// Build a caller use graph covering only edges needed for `targets` under `scope`, avoiding
+/// full-catalog AST hydration and dot-call inference when scanning direct non-dot callers.
+priv fn k2_callers_graph(
+    mut read: K2Read, targets: Vec<u64>, scope: CallersScope,
+) -> K2UseGraph needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    k2_load(mut read, targets)?
+    if scope is .All {
+        k2_load_all(mut read)?
+        k2_ensure_all_dots(mut read)
+        return k2_use_graph(read)
+    }
+    let target_set = Set.with_capacity<u64>(targets.len())
+    let want_ids: Vec<blood_core.DefId> = Vec.with_capacity(targets.len())
+    let want_stems: Vec<blood.Hash> = Vec.with_capacity(targets.len())
+    for t in targets {
+        let _ = target_set.insert(t)
+        want_ids.push(read.defs[t].id)
+        want_stems.push(read.defs[t].stem)
+    }
+    let want_id_set: Option<Set<blood_core.DefId>> = if want_ids.len() >= K2_TARGET_SET_MIN {
+        let s = Set.with_capacity<blood_core.DefId>(want_ids.len())
+        for id in want_ids.view_of() { let _ = s.insert(id) }
+        .Some(move s)
+    } else { .None }
+    let dot_members = k2_target_dot_members(mut read, targets.view_of())?
+    if dot_members.len() > 0 {
+        k2_load_all(mut read)?
+        k2_ensure_dots_for_members(mut read, dot_members, target_set)
+        let g = K2UseGraph {}
+        for fi in 0..read.defs.len() {
+            let hit = k2_row_slots_contain(
+                read.defs[fi].slots.view_of(), want_ids.view_of(), want_id_set,
+            ) || k2_row_has_dot_for_targets(read, fi, target_set)
+            if hit { k2_add_row_edges(read, mut g, fi) }
+        }
+        return g
+    }
+    let candidates: Vec<u64> = []
+    let unloaded_rows: Vec<u64> = []
+    for fi in 0..read.defs.len() {
+        if read.defs[fi].loaded {
+            let hit = k2_row_slots_contain(
+                read.defs[fi].slots.view_of(), want_ids.view_of(), want_id_set,
+            ) || k2_row_has_dot_for_targets(read, fi, target_set)
+            if hit { candidates.push(fi) }
+        } else {
+            unloaded_rows.push(fi)
+        }
+    }
+    if unloaded_rows.len() > 0 {
+        k2_bind_rows(mut read, unloaded_rows.view_of())?
+        let scan_ids: Vec<blood_core.DefId> = Vec.with_capacity(unloaded_rows.len())
+        let missing: u64 = 0
+        for fi in unloaded_rows {
+            if !read.defs[fi].bound {
+                missing += 1
+            } else {
+                scan_ids.push(read.defs[fi].id)
+            }
+        }
+        if missing != 0 {
+            if !read.pin.verify() { fail blood.query.QueryFault.Source(.Superseded) }
+            fail blood.query.QueryFault.Source(.Unavailable)
+        }
+        let hits = read.pin.scan_form_refs(
+            scan_ids.view_of(), want_ids.view_of(), want_stems.view_of(),
+        )?
+        let to_load: Vec<u64> = Vec.with_capacity(hits.len())
+        for pos in hits {
+            let fi = unloaded_rows[pos]
+            to_load.push(fi)
+            candidates.push(fi)
+        }
+        if to_load.len() > 0 { k2_load(mut read, to_load)? }
+    }
+    candidates.sort_unstable()
+    let dot_rows: Vec<u64> = []
+    for fi in candidates {
+        if !k2_row_dots_done(read, fi) && k2_row_has_dot_for_targets(read, fi, target_set) {
+            dot_rows.push(fi)
+        }
+    }
+    if dot_rows.len() > 0 {
+        k2_load_all(mut read)?
+        k2_ensure_dots_for_rows(mut read, dot_rows.view_of())
+    }
+    let g = K2UseGraph {}
+    for fi in candidates { k2_add_row_edges(read, mut g, fi) }
+    g
+}
+
 /// `show --callers SYM...`: every target resolves first, then one use graph answers them all. One
 /// target keeps its own report and refusal; several print each report, then the misses (exit 2).
-fn k2_exec_show_callers(mut read: K2Read, names: Vec<str>, all: bool, kind: CallersKind, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+priv fn k2_exec_show_callers(
+    mut read: K2Read, names: Vec<str>, all: bool, kind: CallersKind, fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered needs { std.sys.Fs } {
     if names.len() == 0 { return blood.diag.Rendered { text: "show --callers needs a SYM\n", code: 2u8 } }
     let one = names.len() == 1
     let seen = Set.new<u64>()
@@ -231,8 +349,9 @@ fn k2_exec_show_callers(mut read: K2Read, names: Vec<str>, all: bool, kind: Call
     let scope = if all { CallersScope.All } else { CallersScope.Direct }
     let reports: Vec<CallersReport> = []
     if targets.len() > 0 {
-        k2_ensure_all_dots(mut read)
-        let g = k2_use_graph(read)
+        let g = try { k2_callers_graph(mut read, targets, scope)? } catch {
+            fault => return k2_render_query_fault(fault, fmt)
+        }
         if targets.len() == 1u64 {
             let t = targets[0u64]
             let callers = k2_caller_hits(read, g, t, scope, kind)
@@ -750,7 +869,7 @@ fn k2_file_filter_matches(stored: str, filters: Vec<K2NormFileFilter>) -> bool {
     false
 }
 
-fn k2_defs_grouped(read: K2Read, matches: Vec<DefMatch>, listings: Vec<DefListing>) -> str {
+priv fn k2_defs_groups(read: K2Read, matches: Vec<DefMatch>, listings: Vec<DefListing>) -> Vec<DefGroup> {
     let groups: Vec<DefGroup> = []
     let keys = Map.new<str, u64>()
     for i in 0..matches.len() {
@@ -773,9 +892,7 @@ fn k2_defs_grouped(read: K2Read, matches: Vec<DefMatch>, listings: Vec<DefListin
             groups[idx].items.push(item.clone())
         }
     }
-    let out = ""
     for gi in 0..groups.len() {
-        if gi > 0 { out.push("\n") }
         let g = groups[gi]
         let hdr = g.header_sig.clone()
         if hdr == "" && g.owner != "" {
@@ -788,15 +905,30 @@ fn k2_defs_grouped(read: K2Read, matches: Vec<DefMatch>, listings: Vec<DefListin
                 }
             }
             if hdr == "" { hdr = g.owner.clone() }
+            groups[gi].header_sig = hdr
         }
+    }
+    groups
+}
+
+priv fn k2_defs_item_line(group: DefGroup, item: DefListing) -> str {
+    let line = defs_compact_sig(item.sig, group.owner, group.is_type_owner)
+    "$line${map_doc_suffix(item.doc)}"
+}
+
+priv fn k2_defs_render_groups(groups: Vec<DefGroup>) -> str {
+    let out = ""
+    for gi in 0..groups.len() {
+        if gi > 0 { out.push("\n") }
+        let g = groups[gi]
+        let hdr = g.header_sig
         if hdr != "" {
             k2_push_clean_line(mut out, "// ${g.file} — $hdr${map_doc_suffix(g.header_doc)}")
         } else {
             k2_push_clean_line(mut out, "// ${g.file}")
         }
         for item in g.items {
-            let line = defs_compact_sig(item.sig, g.owner, g.is_type_owner)
-            k2_push_clean_line(mut out, "$line${map_doc_suffix(item.doc)}")
+            k2_push_clean_line(mut out, k2_defs_item_line(g, item))
         }
     }
     out
@@ -853,7 +985,10 @@ fn k2_exec_defs(mut read: K2Read, patterns: Vec<str>, paths: Vec<str>, files: Ve
         for r in rows { k2_push_clean_line(mut text, r.name) }
         return blood.diag.Rendered { text, code: 0 }
     }
-    blood.diag.Rendered { text: k2_defs_grouped(read, matches, rows), code: 0 }
+    let groups = k2_defs_groups(read, matches, rows)
+    let text = k2_defs_render_groups(groups)
+    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty { .Some(build_defs_doc(rows.len(), groups)) } else { .None }
+    blood.diag.Rendered { text, code: 0, doc }
 }
 
 fn k2_exec_query(mut read: K2Read, cmd: QueryCmd, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {

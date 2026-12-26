@@ -1,7 +1,7 @@
 // Rebuild both Wasm modules before running these tests.
 import {expect,test} from "bun:test"
 import {bindDerived} from "./Derived"
-const {instance}=await WebAssembly.instantiate(await Bun.file("../dist/airlock.wasm").arrayBuffer())
+const {instance}=await WebAssembly.instantiate(await Bun.file("./wasm-bin/airlock.wasm").arrayBuffer())
 const wasm=instance.exports as unknown as {
   memory:WebAssembly.Memory
   blood_alloc:(bytes:number,align:number)=>number
@@ -71,7 +71,7 @@ test("the liquid flows, follows a hold, and keeps moving on release",()=>{
   expect(advance(0)).toBeLessThan(held-15)
 })
 
-const derived = await WebAssembly.instantiate(await Bun.file("../dist/derived.wasm").arrayBuffer())
+const derived = await WebAssembly.instantiate(await Bun.file("./wasm-bin/derived.wasm").arrayBuffer())
 const api = bindDerived(derived.instance)
 
 test("the derive examples run without a host and return independent columns", () => {

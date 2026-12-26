@@ -2,8 +2,10 @@
 /// Exposes both linear `Group` / `RichGroup` / `IdScope` primitives (`open_*` / `end(move g)`) and
 /// `@inline` trailing-brace blocks (`v.row(gap: 1) { v => ... }`) backed by `defer`. Pure layout
 /// containers (`box`, `row`, `col` and `open_*`) are keyless and transparent to descendant `Id`
-/// scopes; use `*_keyed` / `open_*_keyed` when a container needs its own identity (focus, hover,
-/// or selectors), and `v.keyed` to scope descendant keys without adding a layout node.
+/// scopes. Unkeyed containers with `focusable: true` or a non-default `hover_background` receive a
+/// per-scope ordinal auto-`Id` while staying transparent to descendant `Id` scopes; use `*_keyed` /
+/// `open_*_keyed` (or `v.keyed` / `v.indexed`) for selectors or identity stability across
+/// conditional or reordered siblings.
 ///
 /// Every closure-taking container is `@inline`, and reusable container widgets (`panel`, `card`,
 /// `modal`) MUST open via `open_*`, call `body(mut v)` directly, and close via `end(move g)`
@@ -15,14 +17,17 @@ namespace tui
 pub linear struct Group {
     priv node: u32,
     priv ids_depth: u64,
+    priv scope_depth: u64,
     priv gen: u64,
 }
 
-priv fn Group.open(node: u32, ids_depth: u64, gen: u64) -> Group { Group { node, ids_depth, gen } }
+priv fn Group.open(node: u32, ids_depth: u64, scope_depth: u64, gen: u64) -> Group {
+    Group { node, ids_depth, scope_depth, gen }
+}
 
-priv fn Group.close(move g: Group) -> (u32, u64, u64) {
-    let Group { node, ids_depth, gen } = g
-    (node, ids_depth, gen)
+priv fn Group.close(move g: Group) -> (u32, u64, u64, u64) {
+    let Group { node, ids_depth, scope_depth, gen } = g
+    (node, ids_depth, scope_depth, gen)
 }
 
 /// Linear proof that an opened `RichText` span builder is closed via `View.end_rich(move g)`.
@@ -65,9 +70,17 @@ priv fn require_closed(open_len: u64, active_rich: u32) requires open_len == 0 &
 
 priv fn require_rich_ok(ok: bool) requires ok { () }
 
-priv fn require_keyed_focus(focusable: bool, keyed: bool) requires !focusable || keyed { () }
+@derive(Copy)
+priv struct View.ScopeFrame {
+    priv next_ordinal: u32,
+    priv kind: View.ScopeFrame.Kind,
+}
 
-priv fn require_keyed_hover(has_hover_bg: bool, keyed: bool) requires !has_hover_bg || keyed { () }
+@derive(Copy)
+priv enum View.ScopeFrame.Kind {
+    Pure,
+    Container,
+}
 
 /// Phase-1 frame builder accumulating into a reusable `tui.engine.Decl` and message table.
 pub struct View<Msg> {
@@ -75,6 +88,9 @@ pub struct View<Msg> {
     pub msgs: Vec<Msg>,
     priv open: Vec<u32>,
     priv ids: Vec<Id>,
+    // One entry per distinct Id scope (pushed only by push_key, push_index, and keyed containers)
+    // so transparent wrappers share one ordinal counter and scope_hovered stays exact on hash collisions.
+    priv scopes: Vec<View.ScopeFrame>,
     pub cols: u16,
     pub rows: u16,
     pub now_ns: u64,
@@ -102,11 +118,14 @@ pub struct View<Msg> {
 pub fn View.new<Msg>(cap: u64, cols: u16, rows: u16, theme: Theme) -> View<Msg> {
     let ids = Vec.with_capacity<Id>(32)
     ids.push(Id.root())
+    let scopes = Vec.with_capacity<View.ScopeFrame>(32)
+    scopes.push(View.ScopeFrame { next_ordinal: 0, kind: .Pure })
     View<Msg> {
         decl: tui.engine.Decl.new(cap),
         msgs: Vec.with_capacity<Msg>(if cap < 16 { 16 } else { cap / 4 }),
         open: Vec.with_capacity<u32>(32),
         ids,
+        scopes,
         cols,
         rows,
         now_ns: 0,
@@ -137,6 +156,8 @@ pub fn View.reset<Msg>(mut v: View<Msg>, cols: u16, rows: u16, now_ns: u64, focu
     v.open.clear()
     v.ids.clear()
     v.ids.push(Id.root())
+    v.scopes.clear()
+    v.scopes.push(View.ScopeFrame { next_ordinal: 0, kind: .Pure })
     v.cols = cols
     v.rows = rows
     v.now_ns = now_ns
@@ -247,7 +268,7 @@ pub fn View.set_hover_state<Msg>(mut v: View<Msg>, chain: Vec<Id>, col: i16, row
     v.mouse_row = row
 }
 
-/// Deepest named node currently under the pointer, or `Id.none()`.
+/// Deepest node with an `Id` (keyed or auto-identified) currently under the pointer, or `Id.none()`.
 @inline
 pub fn View.hovered<Msg>(v: View<Msg>) -> Id { v.hovered }
 
@@ -261,7 +282,7 @@ pub fn View.is_hovered<Msg>(v: View<Msg>, id: Id) -> bool {
     false
 }
 
-/// Whether `id` is the exact deepest named node currently under the pointer.
+/// Whether `id` is the exact deepest node with an `Id` currently under the pointer.
 @inline
 pub fn View.is_hovered_exact<Msg>(v: View<Msg>, id: Id) -> bool {
     !id.is_none() && v.hovered == id
@@ -278,14 +299,7 @@ pub fn View.last_hovered<Msg>(v: View<Msg>) -> bool {
 /// scopes emit no container node, even if a sibling shares the same derived `Id` or an enclosing
 /// keyed container is hovered.
 pub fn View.scope_hovered<Msg>(v: View<Msg>) -> bool {
-    let sid = v.scope_id()
-    let d = v.open.len()
-    loop (i: u64 = d) {
-        if i == 0 { return false }
-        let nid = v.decl.id[v.open[i - 1].to_u64()]
-        if !nid.is_none() { return nid == sid && v.is_hovered(sid) }
-        continue(i - 1)
-    }
+    v.scopes[v.scopes.len() - 1].kind is .Container && v.is_hovered(v.scope_id())
 }
 
 /// Current pointer column in cells, or `-1` when outside the viewport / unknown.
@@ -459,11 +473,20 @@ priv fn view_flush_input_spans<Msg>(mut v: View<Msg>) {
     v.pending_input_attrs.clear()
 }
 
+/// Consumes the next ordinal in the active `Id` scope and derives a domain-tag-3 auto-`Id`.
+priv fn next_auto_id<Msg>(mut v: View<Msg>) -> Id {
+    let top = v.scopes.len() - 1
+    let frame = v.scopes[top]
+    v.scopes[top] = View.ScopeFrame { next_ordinal: frame.next_ordinal.wrapping_add(1), kind: frame.kind }
+    auto_id(v.scope_id(), frame.next_ordinal.to_u64())
+}
+
 /// Pushes a named key scope onto `v`. Close with `View.pop_scope(move tok)`.
 pub fn View.push_key<Msg>(mut v: View<Msg>, key: str) -> IdScope {
     let d = v.ids.len()
     let next = v.child_id(key)
     v.ids.push(next)
+    v.scopes.push(View.ScopeFrame { next_ordinal: 0, kind: .Pure })
     IdScope.open(d, v.gen)
 }
 
@@ -471,6 +494,7 @@ pub fn View.push_key<Msg>(mut v: View<Msg>, key: str) -> IdScope {
 pub fn View.push_index<Msg>(mut v: View<Msg>, at: u64) -> IdScope {
     let d = v.ids.len()
     v.ids.push(v.scope_id().index(at))
+    v.scopes.push(View.ScopeFrame { next_ordinal: 0, kind: .Pure })
     IdScope.open(d, v.gen)
 }
 
@@ -480,6 +504,7 @@ pub fn View.pop_scope<Msg>(mut v: View<Msg>, move tok: IdScope) {
     require_frame_gen(gen, v.gen)
     require_scope_depth(v.ids.len(), want)
     let _ = v.ids.try_pop()
+    let _ = v.scopes.try_pop()
 }
 
 priv fn view_open_container<Msg>(
@@ -492,9 +517,10 @@ priv fn view_open_container<Msg>(
     extra_flags: u8,
     extra_ff: u8,
 ) -> (u32, Group) {
-    require_keyed_focus(b.focusable, !id.is_none())
-    require_keyed_hover(!b.hover_background.is_default(), !id.is_none())
-    let bg = if !b.hover_background.is_default() && v.is_hovered(id) {
+    let keyed = !id.is_none()
+    let has_hover_background = !b.hover_background.is_default()
+    let node_id = if !keyed && (b.focusable || has_hover_background) { next_auto_id(mut v) } else { id }
+    let bg = if has_hover_background && v.is_hovered(node_id) {
         b.hover_background.raw()
     } else {
         b.background.raw()
@@ -514,7 +540,7 @@ priv fn view_open_container<Msg>(
     let node = view_push_node(
         mut v,
         NodeSpec {
-            id,
+            id: node_id,
             kind,
             style: st,
             w: b.width,
@@ -529,11 +555,13 @@ priv fn view_open_container<Msg>(
             ff0: ff,
         },
     )
-    let scope = if id.is_none() { v.scope_id() } else { id }
+    let scope = if keyed { id } else { v.scope_id() }
     let ids_depth = v.ids.len()
+    let scope_depth = v.scopes.len()
     v.open.push(node)
     v.ids.push(scope)
-    (node, Group.open(node, ids_depth, v.gen))
+    if keyed { v.scopes.push(View.ScopeFrame { next_ordinal: 0, kind: .Container }) }
+    (node, Group.open(node, ids_depth, scope_depth, v.gen))
 }
 
 /// Opens an unkeyed single-child `Box` container (transparent to descendant `Id` scopes). Close with `View.end(move g)`.
@@ -613,7 +641,7 @@ pub fn View.open_overlay<Msg>(mut v: View<Msg>, key: str, overlay: Overlay = Ove
 
 /// Closes the innermost opened container, enforcing LIFO order and rejecting stale-frame tokens.
 pub fn View.end<Msg>(mut v: View<Msg>, move g: Group) {
-    let (got, ids_depth, gen) = Group.close(move g)
+    let (got, ids_depth, scope_depth, gen) = Group.close(move g)
     require_frame_gen(gen, v.gen)
     let n_open = v.open.len()
     let top = if n_open == 0 { tui.engine.NO_NODE } else { v.open[n_open - 1] }
@@ -621,6 +649,9 @@ pub fn View.end<Msg>(mut v: View<Msg>, move g: Group) {
     require_scope_depth(v.ids.len(), ids_depth)
     let _ = v.open.try_pop()
     let _ = v.ids.try_pop()
+    if v.scopes.len() > scope_depth {
+        let _ = v.scopes.try_pop()
+    }
     v.last_node = got
 }
 

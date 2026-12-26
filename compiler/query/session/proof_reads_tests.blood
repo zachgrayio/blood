@@ -144,7 +144,9 @@ test "do_reads_hold still rejects a stale digest on a visited or verified_clean 
             let _ = pr_store(mut cache, dom, caller, [rc, r_good], [], 8)?
             let (ca, ci) = read_memo_slot(mut cache, blood_core.Probe { domain: dom, product: caller })? ?? fail NotFound {}
             assert reads_hold_slots(mut cache, mut sw, [(ca, ci)])?
-            assert !sw.verified_clean.contains(caller) && !sw.verified_clean.contains(shared)
+            // `caller` depended on `fresh` (`.Settled`) so it stays out of `verified_clean`,
+            // while its independent `.Parent`-clean dependency `shared` is certified per frame.
+            assert !sw.verified_clean.contains(caller) && sw.verified_clean.contains(shared)
         }
     }
 }
@@ -1311,17 +1313,85 @@ test "QuerySession.member_refusal_causes fails closed on specialized, tainted ri
             assert !f.refusal.deps.contains(p_acc_clean)
             cs.reader.wave.had_issues = true
 
-            // Specialized and non-`Check|Access` root refusals (and specialized blocked products) fail closed.
+            // Specialized and non-`Check|Access` root refusals (and specialized blocked products)
+            // fail closed. First check the entry gate while `id_s` has no unspecialized
+            // `Check`/`Access` root refusal.
             let id_s = blood_core.DefId { hi: 7, lo: 72 }
             let id_ts = blood_core.DefId { hi: 7, lo: 73 }
+            let id_ts_check = blood_core.DefId { hi: 7, lo: 79 }
             let spec = blood_core.ContentDigest { a: 1, b: 2, c: 3, d: 4 }
-            let p_spec = blood_core.Product { subject: .Member(id_s), phase: .Instance, specialization: .Some(spec) }
-            let spec_calls: Vec<UnitCall> = [UnitCall { id: close_identity(id_s), key: DevKey { id: id_s, specialization: .Some(spec) } }]
-            cs.reader.wave.computed.insert(p_spec, [blood_core.Output { facet: .CheckedUnit, answer: .Failed([2u8]) }])
-            cs.reader.wave.computed.insert(pr_product(73, .Instance), [blood_core.Output { facet: .Calls, answer: .Ready(blood_core.packed(spec_calls)) }])
+            let p_spec = blood_core.Product {
+                subject: .Member(id_s), phase: .Instance, specialization: .Some(spec),
+            }
+            let p_spec_check = blood_core.Product {
+                subject: .Member(id_s), phase: .Check, specialization: .Some(spec),
+            }
+            let spec_call = UnitCall {
+                id: close_identity(id_s), key: DevKey { id: id_s, specialization: .Some(spec) },
+            }
+            let spec_calls: Vec<UnitCall> = [spec_call]
+            let plain_calls: Vec<UnitCall> = [UnitCall.root(id_s)]
+            let p_s_inst = pr_product(72, .Instance)
+            let p_ts_inst = pr_product(73, .Instance)
+            let p_ts_check_inst = pr_product(79, .Instance)
+            cs.reader.wave.computed.insert(
+                p_spec, [blood_core.Output { facet: .CheckedUnit, answer: .Failed([2]) }],
+            )
+            cs.reader.wave.computed.insert(
+                p_ts_inst,
+                [blood_core.Output {
+                    facet: .Calls, answer: .Ready(blood_core.packed(spec_calls)),
+                }],
+            )
             assert cs.member_refusal_causes([id_ts], id_s) == [MemberRefusal.Incomplete]
 
-            cs.reader.wave.computed.insert(pr_product(72, .Instance), [blood_core.Output { facet: .CheckedUnit, answer: .Failed([2u8]) }])
+            cs.reader.wave.computed.insert(
+                p_spec_check, [blood_core.Output { facet: .Diagnostics, answer: .Rejected([1]) }],
+            )
+            cs.reader.wave.computed.insert(
+                p_ts_check_inst, [blood_core.Output { facet: .Diagnostics, answer: .Blocked([1]) }],
+            )
+            let _ = cs.reader.wave.refusal.verified.insert(p_ts_check_inst)
+            cs.reader.wave.refusal.deps.insert(p_ts_check_inst, [p_spec_check])
+            assert cs.member_refusal_causes([id_ts_check], id_s) == [.Incomplete]
+
+            cs.reader.wave.computed.insert(
+                p_s_inst, [blood_core.Output { facet: .CheckedUnit, answer: .Failed([2]) }],
+            )
+            assert cs.member_refusal_causes([id_ts], id_s) == [.Incomplete]
+
+            // Now give `id_s` an unspecialized `.Check` rejection so calls pass the entry gate and
+            // exercise `refusal_product_matches_cause` directly (specialized and non-`Check|Access`
+            // guards), plus a positive `.Refused` baseline.
+            let p_s_check = pr_product(72, .Check)
+            cs.reader.wave.computed.insert(
+                p_s_check, [blood_core.Output { facet: .Diagnostics, answer: .Rejected([1]) }],
+            )
+            assert cs.member_refusal_causes([id_ts], id_s) == [.Incomplete]
+            assert cs.member_refusal_causes([id_ts_check], id_s) == [.Incomplete]
+
+            cs.reader.wave.computed.insert(
+                p_ts_inst,
+                [blood_core.Output {
+                    facet: .Calls, answer: .Ready(blood_core.packed(plain_calls)),
+                }],
+            )
+            assert cs.member_refusal_causes([id_ts], id_s) == [.Incomplete]
+
+            cs.reader.wave.computed.insert(
+                p_s_inst, [blood_core.Output { facet: .Diagnostics, answer: .Blocked([1]) }],
+            )
+            let _ = cs.reader.wave.refusal.verified.insert(p_s_inst)
+            cs.reader.wave.refusal.deps.insert(p_s_inst, [p_s_check])
+            assert cs.member_refusal_causes([id_ts], id_s) == [.Refused]
+
+            let both_calls: Vec<UnitCall> = [UnitCall.root(id_s), spec_call]
+            cs.reader.wave.computed.insert(
+                p_ts_inst,
+                [blood_core.Output {
+                    facet: .Calls, answer: .Ready(blood_core.packed(both_calls)),
+                }],
+            )
             assert cs.member_refusal_causes([id_ts], id_s) == [MemberRefusal.Incomplete]
 
             let id_mid = blood_core.DefId { hi: 7, lo: 74 }
@@ -1463,6 +1533,127 @@ test "QuerySession.member_refusal_causes fails closed on specialized, tainted ri
             cs.reader.wave.computed.insert(p_gen, [gen_out])
             cs.reader.wave.computed.insert(pr_product(86, .Instance), [tg_out])
             assert cs.member_refusal_causes([id_tg], id_c) == [MemberRefusal.Refused]
+        }
+    }
+}
+
+test "wave_product_is_refused classifies all Answer variants without allocating" {
+    let request = cutoff_request()
+    let wave = Wave { domains: request.domains, parameters: Map.new() }
+    let payload = Vec.filled<u8>(256u64, 0x5au8)
+    let p_ready = pr_product(901, .Check)
+    let p_pass = pr_product(902, .Check)
+    let p_rej = pr_product(903, .Check)
+    let p_blk = pr_product(904, .Check)
+    let p_fail = pr_product(905, .Check)
+    let p_miss = pr_product(906, .Check)
+    let o_p_ready = blood_core.Output { facet: .TypedCore, answer: .Ready(payload.clone()) }
+    wave.computed.insert(p_ready, [o_p_ready])
+    let o_p_pass = blood_core.Output { facet: .TypedCore, answer: .Passed(payload.clone()) }
+    wave.computed.insert(p_pass, [o_p_pass])
+    let o_p_rej = blood_core.Output { facet: .TypedCore, answer: .Rejected(payload.clone()) }
+    wave.computed.insert(p_rej, [o_p_rej])
+    let o_p_blk = blood_core.Output { facet: .TypedCore, answer: .Blocked(payload.clone()) }
+    wave.computed.insert(p_blk, [o_p_blk])
+    let o_p_fail = blood_core.Output { facet: .TypedCore, answer: .Failed(payload) }
+    wave.computed.insert(p_fail, [o_p_fail])
+    // Clean waves short-circuit before inspecting `wave.computed`.
+    assert !wave_product_is_refused(wave, p_rej)
+    wave.had_issues = true
+    let before = std.perf.heap_allocs()
+    let hits = 0u64
+    for _ in 0..100u64 {
+        if wave_product_is_refused(wave, p_rej) { hits += 1u64 }
+        if wave_product_is_refused(wave, p_blk) { hits += 1u64 }
+        if wave_product_is_refused(wave, p_fail) { hits += 1u64 }
+        if wave_product_is_refused(wave, p_ready) { hits += 1u64 }
+        if wave_product_is_refused(wave, p_pass) { hits += 1u64 }
+        if wave_product_is_refused(wave, p_miss) { hits += 1u64 }
+    }
+    let allocs = std.perf.heap_allocs() - before
+    assert hits == 300u64
+    assert allocs == 0u64
+    assert !wave_product_is_refused(wave, p_ready)
+    assert !wave_product_is_refused(wave, p_pass)
+    assert !wave_product_is_refused(wave, p_miss)
+    assert wave_product_is_refused(wave, p_rej)
+    assert wave_product_is_refused(wave, p_blk)
+    assert wave_product_is_refused(wave, p_fail)
+}
+
+/// Warm blocked `Access` products defer prior-memo verification until `member_refusal_causes`
+/// asks for attribution, resolve once on demand, and fail closed on a second refused loan or
+/// `CacheFault`.
+test "warm blocked Access defers prior-memo verification until member_refusal_causes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let request = cutoff_request()
+            let tail = "pub fn side(x: u64) -> u64 { x + 2 }\n"
+            tail.push("pub fn mid(x: u64) -> u64 { leaf(x) + side(x) }\n")
+            tail.push("pub fn top(x: u64) -> u64 { mid(x) + 1 }\n")
+            let good = real_check("pub fn leaf(x: u64) -> u64 { x + 1 }\n$tail", request)?
+            assert good.is_clean()
+            good.close()
+
+            let bad = real_check("pub fn leaf(x: u64) -> u64 { x + true }\n$tail", request)?
+            defer bad.close()
+            assert !bad.is_clean()
+            assert bad.reader.wave.ranked
+            let id_leaf = find_def_id(mut bad, "leaf", 64)?
+            let id_side = find_def_id(mut bad, "side", 64)?
+            let id_mid = find_def_id(mut bad, "mid", 64)?
+            let id_top = find_def_id(mut bad, "top", 64)?
+            let leaf_acc = member_product(id_leaf, .Access)
+            let side_acc = member_product(id_side, .Access)
+            let mid_acc = member_product(id_mid, .Access)
+            let top_acc = member_product(id_top, .Access)
+            assert bad.reader.wave.refusal.pending_access.get_cloned(mid_acc) == .Some(leaf_acc)
+            assert bad.reader.wave.refusal.pending_access.get_cloned(top_acc) == .Some(mid_acc)
+            assert !bad.reader.wave.refusal.verified.contains(mid_acc)
+            assert !bad.reader.wave.refusal.verified.contains(top_acc)
+            let reads_before = bad.reader.cache.stats.work.proof_reads
+
+            // Attribution resolves both deferred entries once and caches them in `verified`.
+            let top_inst = member_product(id_top, .Instance)
+            let blk = blood_core.Output { facet: .Diagnostics, answer: .Blocked([1u8]) }
+            bad.reader.wave.computed.insert(top_inst, [blk])
+            let _ = bad.reader.wave.refusal.verified.insert(top_inst)
+            bad.reader.wave.refusal.deps.insert(top_inst, [top_acc])
+            assert bad.member_refusal_causes([id_top], id_leaf) == [MemberRefusal.Refused]
+            assert !bad.reader.wave.refusal.pending_access.contains(mid_acc)
+            assert !bad.reader.wave.refusal.pending_access.contains(top_acc)
+            assert bad.reader.wave.refusal.verified.contains(mid_acc)
+            assert bad.reader.wave.refusal.verified.contains(top_acc)
+            let reads_after = bad.reader.cache.stats.work.proof_reads
+            assert reads_after > reads_before
+            assert bad.member_refusal_causes([id_top], id_leaf) == [MemberRefusal.Refused]
+            assert bad.reader.cache.stats.work.proof_reads == reads_after
+
+            // A second refused loan fails closed and pops the pending entry.
+            let _ = bad.reader.wave.refusal.verified.remove(mid_acc)
+            let _ = bad.reader.wave.refusal.deps.remove(mid_acc)
+            bad.reader.wave.refusal.pending_access.insert(mid_acc, leaf_acc)
+            let rej = blood_core.Output { facet: .Diagnostics, answer: .Rejected([2u8]) }
+            bad.reader.wave.computed.insert(side_acc, [rej])
+            assert bad.member_refusal_causes([id_top], id_leaf) == [MemberRefusal.Incomplete]
+            assert !bad.reader.wave.refusal.pending_access.contains(mid_acc)
+            assert !bad.reader.wave.refusal.verified.contains(mid_acc)
+
+            // A `CacheFault` while reading the prior memo also fails closed.
+            let _ = bad.reader.wave.computed.remove(side_acc)
+            let probe = blood_core.Probe {
+                domain: bad.reader.wave.domains.access, product: mid_acc,
+            }
+            let .Some((row, slot)) = read_memo_slot(mut bad.reader.cache, probe)? else {
+                fail QueryFault.Invalid
+            }
+            bad.reader.cache.rows[row].memos[slot].reads.push(std.u32.MAX)
+            bad.reader.wave.refusal.pending_access.insert(mid_acc, leaf_acc)
+            assert bad.member_refusal_causes([id_top], id_leaf) == [MemberRefusal.Incomplete]
+            assert !bad.reader.wave.refusal.verified.contains(mid_acc)
         }
     }
 }

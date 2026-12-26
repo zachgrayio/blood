@@ -643,6 +643,24 @@ fn seq_copy_traps_oob(m: compiler.BirModule, op: compiler.BirOp, mut f: EvalFram
     }
 }
 
+priv fn seq_copy_hits_byte_limit(
+    m: compiler.BirModule,
+    op: compiler.BirOp,
+    mut f: EvalFrame,
+    mut h: Heap,
+    at: u64,
+    from: u64,
+    count: u64,
+) -> bool fails { Gap } {
+    seq_copy_at(mut f, at, from, count)?
+    let clk = seq_clock(m)
+    let hit = try { let _ = eval_sequence(m, op, mut f, mut h, mut clk)?; false } catch {
+        Gap { what } => what == "byte copy materialization limit",
+        Trap { .. } => false,
+    }
+    hit && clk.bytes == 0 && clk.allocs == 0
+}
+
 test "buf_copy_bytes enforces destination extent for buf<u8> and untyped frames" {
     let h = heap_new()
     let m = seq_copy_module(compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 })
@@ -752,7 +770,8 @@ test "buf_copy_bytes enforces destination extent for buf<u8> and untyped frames"
     eval_set(mut f, 0, move Val.Bits { bits: 42 })?
     assert eval_sequence(m, compiler.BirOp.BufPush { place: interp_root(0), elem: 0 }, mut f, mut h, mut big_clk)?
     assert big_clk.allocs == p_allocs + 1 && heap_cap(h, f.slots[0])? is .Some(8192)
-    // Explicit SEQ_MAX_BYTES end check traps even when both logical capacity and source length exceed SEQ_MAX_BYTES.
+    // In-bounds copies past SEQ_MAX_BYTES return a materialization-limit Gap for both Checked and
+    // Proved bounds, while a source-OOB span past SEQ_MAX_BYTES still traps BoundsCheck.
     let huge = heap_put(mut h, Cell.Buf { items: [Val.Bits { bits: 1 }] })
     heap_set_cap(mut h, huge, SEQ_MAX_BYTES + 16)?
     let huge_src = t_bytes(mut h, Vec.filled(SEQ_MAX_BYTES + 1, 0u8), SEQ_MAX_BYTES + 1)
@@ -760,8 +779,12 @@ test "buf_copy_bytes enforces destination extent for buf<u8> and untyped frames"
     let hf = seq_frame([Val.Bits { bits: 0 }, Val.Bits { bits: 0 }, Val.Bits { bits: 0 }, huge_src])
     hf.func = 0
     hf.slots = [huge]
-    assert seq_copy_traps_oob(m, from_str, mut hf, mut h, 1, 0, SEQ_MAX_BYTES)?
-    assert seq_copy_traps_oob(m, from_str, mut hf, mut h, 0, 0, SEQ_MAX_BYTES + 1)?
+    assert seq_copy_hits_byte_limit(m, from_str, mut hf, mut h, 1, 0, SEQ_MAX_BYTES)?
+    assert seq_copy_hits_byte_limit(m, from_str, mut hf, mut h, 0, 0, SEQ_MAX_BYTES + 1)?
+    assert seq_copy_hits_byte_limit(m, proved, mut hf, mut h, 1, 0, SEQ_MAX_BYTES)?
+    assert seq_copy_hits_byte_limit(m, proved, mut hf, mut h, 0, 0, SEQ_MAX_BYTES + 1)?
+    assert seq_copy_traps_oob(m, from_str, mut hf, mut h, 0, 0, SEQ_MAX_BYTES + 2)?
+    assert heap_buf_len(h, eval_load(interp_root(0), hf, h)?)? == 1
 
     // Explicit cap == 0 on a non-empty buffer uses extent == len, matching native static-buffer semantics.
     let static_like = heap_put(mut h, Cell.Buf { items: [Val.Bits { bits: 5 }, Val.Bits { bits: 6 }] })
@@ -4284,12 +4307,28 @@ test "seq_slot_cost rejects a view over a cyclic diff chain" {
     }
 }
 
+priv fn push_within_cap_rng_tape_module(dead_reg: Option<(u64, u32)>) -> compiler.BirModule {
+    let m = tape_ops_module()
+    m.types.push(.Enum(9))
+    m.enums.push(compiler.BirEnumDef {
+        def: 9,
+        variants: [
+            compiler.BirVariantDef { name: "Ok", fields: [compiler.BirField { name: "value", ty: 2 }], field_ranges: [.None] },
+            compiler.BirVariantDef { name: "Err", fields: [compiler.BirField { name: "error", ty: 7 }], field_ranges: [.None] },
+        ],
+        group: [],
+    })
+    m.functions[0].function.reg_types = [7, 11]
+    m.functions[0].function.counted = .Some(r3_counted_single(2, 2, 1, dead_reg, .None))
+    m
+}
+
 priv fn bwp_seq_test_op() -> compiler.BirOp {
     compiler.BirOp.BufPushWithinCap { dst: 1u32, enum_hash: 9u32, place: interp_root(0), elem: 0u32 }
 }
 
 priv fn assert_bwp_seq_rejects_counted(movable: bool) fails { Trap, Gap } {
-    let m = bwp_rng_tape_mod(movable)
+    let m = push_within_cap_rng_tape_module(if movable { .Some((0, 0)) } else { .None })
     let (h, _, clk) = tape_direct_env(m, Budget { max_steps: 2048 })
     let Option.Some { value: hrid } = clk.harness_rng else { assert false; return }
     let buf = heap_put_move(mut h, move Cell.Buf { items: [] })
@@ -4309,12 +4348,71 @@ priv fn assert_bwp_seq_rejects_counted(movable: bool) fails { Trap, Gap } {
     }
 }
 
+test "VM BufPushWithinCap detaches non-movable counted Rng on Ok and Err and preserves movable identity" {
+    // Non-movable with spare capacity: the pushed element detaches and reg 0 keeps harness_rng.
+    let ok_mod = push_within_cap_rng_tape_module(.None)
+    let (ok_heap, _, ok_clk) = tape_direct_env(ok_mod, Budget { max_steps: 2_048 })
+    let .Some(ok_rng) = ok_clk.harness_rng else {
+        assert false
+        return
+    }
+    let ok_buf = heap_put_move(mut ok_heap, .Buf([]))
+    heap_set_cap(mut ok_heap, ok_buf, 1)?
+    let ok_frame = eval_frame_with([.Cell(ok_rng), .Unit], [ok_buf], 0, 0)
+    let ok_bc = bc_new(ok_mod)
+    let ok_pending = EvalCallee {}
+    let _ = eval_inst(ok_mod, eval_callees(ok_mod), 0, 0, bwp_seq_test_op(), .None, .None, 0, mut ok_frame, mut ok_heap, mut ok_clk, mut ok_pending, mut ok_bc)?
+    let ok_pushed = tape_cell_raw(heap_buf_at(ok_heap, ok_frame.slots[0], 0)?)
+    assert ok_pushed != ok_rng.raw
+    assert ok_pushed != std.u32.MAX
+    assert tape_cell_raw(eval_reg(ok_frame, 0)?) == ok_rng.raw
+
+    // Non-movable at capacity 0: the returned Err payload detaches and reg 0 keeps harness_rng.
+    let err_mod = push_within_cap_rng_tape_module(.None)
+    let (err_heap, _, err_clk) = tape_direct_env(err_mod, Budget { max_steps: 2_048 })
+    let .Some(err_rng) = err_clk.harness_rng else {
+        assert false
+        return
+    }
+    let err_buf = heap_put_move(mut err_heap, .Buf([]))
+    let err_frame = eval_frame_with([.Cell(err_rng), .Unit], [err_buf], 0, 0)
+    let err_bc = bc_new(err_mod)
+    let err_pending = EvalCallee {}
+    let _ = eval_inst(err_mod, eval_callees(err_mod), 0, 0, bwp_seq_test_op(), .None, .None, 0, mut err_frame, mut err_heap, mut err_clk, mut err_pending, mut err_bc)?
+    let err_slot = tape_cell_raw(eval_reg(err_frame, 1)?)
+    assert err_slot != std.u32.MAX
+    let .Plain(.Enum { variant: 1, fields }) = err_heap.cells[err_slot.to_u64()] else {
+        assert false
+        return
+    }
+    assert fields.len() == 1
+    let err_payload = tape_cell_raw(fields[0])
+    assert err_payload != err_rng.raw
+    assert err_payload != std.u32.MAX
+    assert tape_cell_raw(eval_reg(err_frame, 0)?) == err_rng.raw
+
+    // Movable with spare capacity: the pushed element keeps harness_rng identity.
+    let movable_mod = push_within_cap_rng_tape_module(.Some((0, 0)))
+    let (movable_heap, _, movable_clk) = tape_direct_env(movable_mod, Budget { max_steps: 2_048 })
+    let .Some(movable_rng) = movable_clk.harness_rng else {
+        assert false
+        return
+    }
+    let movable_buf = heap_put_move(mut movable_heap, .Buf([]))
+    heap_set_cap(mut movable_heap, movable_buf, 1)?
+    let movable_frame = eval_frame_with([.Cell(movable_rng), .Unit], [movable_buf], 0, 0)
+    let movable_bc = bc_new(movable_mod)
+    let movable_pending = EvalCallee {}
+    let _ = eval_inst(movable_mod, eval_callees(movable_mod), 0, 0, bwp_seq_test_op(), .None, .None, 0, mut movable_frame, mut movable_heap, mut movable_clk, mut movable_pending, mut movable_bc)?
+    assert tape_cell_raw(heap_buf_at(movable_heap, movable_frame.slots[0], 0)?) == movable_rng.raw
+}
+
 test "eval_sequence fails closed on BufPushWithinCap for counted functions and runs uncounted ones" {
     assert_bwp_seq_rejects_counted(true)?
     assert_bwp_seq_rejects_counted(false)?
 
     // Same fixture with counted metadata removed still runs the standalone sequence path.
-    let m_plain = bwp_rng_tape_mod(false)
+    let m_plain = push_within_cap_rng_tape_module(.None)
     m_plain.functions[0].function.counted = Option.None
     let (h_plain, _, clk_plain) = tape_direct_env(m_plain, Budget { max_steps: 2048 })
     let Option.Some { value: hrid_plain } = clk_plain.harness_rng else { assert false; return }
@@ -4875,7 +4973,7 @@ test "projected StrPush bills once and rolls back the clock when eval_store fail
 }
 
 test "eval_sequence_at threads counted position to BufPushWithinCap" {
-    let m = bwp_rng_tape_mod(true)
+    let m = push_within_cap_rng_tape_module(.Some((0, 0)))
     let (h, _, clk) = tape_direct_env(m, Budget { max_steps: 2048 })
     let Option.Some { value: hrid } = clk.harness_rng else { assert false; return }
     let buf = heap_put_move(mut h, move Cell.Buf { items: [] })
@@ -4989,4 +5087,94 @@ test "VM and LLVM stay aligned on baked const structs with vs without recursive 
     let bcp = bc_new(m_plain); let capp = TraceCapture {}; let dlp = NoDeadline {}
     let ansp = eval_run_deadline(m_plain, eval_callees(m_plain), 0u32, [], mut hp, meta_hosts_empty(), mut capp, mut bcp, mut clkp, mut dlp)?
     assert clkp.allocs == 0u64 && eval_bits(ansp.value)? == 7u64
+}
+
+test "BufFilled charges max_buffer_copies for non-empty owned buffers and saturates bank_copied_n" {
+    let m = compiler.empty_module()
+    m.types = [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }, compiler.BirTypeNode.Buf { elem: 0u32 }, compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }, compiler.BirTypeNode.Buf { elem: 2u32 }, compiler.BirTypeNode.Array { elem: 0u32, len: 1u32 }, compiler.BirTypeNode.Buf { elem: 3u32 }, compiler.BirTypeNode.View { elem: 1u32 }]
+    let h = heap_new()
+    let v = heap_put(mut h, Cell.Buf { items: [Val.Bits { bits: 9 }] })
+    heap_set_cap(mut h, v, 1)?
+    let cells0 = h.cells.len()
+    heap_copies_bound(mut h, Budget { max_steps: 64, max_copies: 2 })
+    let f_tight = eval_frame_with([v.clone(), Val.Bits { bits: 3 }, Val.Unit], [], 0, 0)
+    let c_tight = eval_clock(m, Budget { max_steps: 64, max_copies: 2 }, Option<u8>.None, Reach {})
+    let err1 = try { let _ = eval_sequence(m, compiler.BirOp.BufFilled { dst: 2, count: 1, elem_ty: 1, elem: 0 }, mut f_tight, mut h, mut c_tight)?
+        "" } catch { Gap { what } => what.clone(), Trap { .. } => "trap" }
+    assert err1 == "VM buffer copy cap spent (2 remaining)"
+    assert h.copies == 0
+    assert c_tight.allocs == 0
+    assert c_tight.bytes == 0
+    assert h.cells.len() == cells0
+    heap_copies_bound(mut h, Budget { max_steps: 64, max_copies: 3 })
+    let f_ok = eval_frame_with([v.clone(), Val.Bits { bits: 3 }, Val.Unit], [], 0, 0)
+    let c_ok = eval_clock(m, Budget { max_steps: 64, max_copies: 3 }, Option<u8>.None, Reach {})
+    assert eval_sequence(m, compiler.BirOp.BufFilled { dst: 2, count: 1, elem_ty: 1, elem: 0 }, mut f_ok, mut h, mut c_ok)?
+    assert h.copies == 3
+    assert h.total_copies == 3
+    let hb = heap_new()
+    let vb = heap_put_bytes_cap(mut hb, [7u8], 1, 24)
+    heap_copies_bound(mut hb, Budget { max_steps: 64, max_copies: 1 })
+    let fb_tight = eval_frame_with([vb.clone(), Val.Bits { bits: 2 }, Val.Unit], [], 0, 0)
+    let cb_tight = eval_clock(m, Budget { max_steps: 64, max_copies: 1 }, Option<u8>.None, Reach {})
+    let err2 = try { let _ = eval_sequence(m, compiler.BirOp.BufFilled { dst: 2, count: 1, elem_ty: 3, elem: 0 }, mut fb_tight, mut hb, mut cb_tight)?
+        "" } catch { Gap { what } => what.clone(), Trap { .. } => "trap" }
+    assert err2 == "VM buffer copy cap spent (1 remaining)"
+    assert hb.copies == 0
+    heap_copies_bound(mut hb, Budget { max_steps: 64, max_copies: 2 })
+    let fb_ok = eval_frame_with([vb.clone(), Val.Bits { bits: 2 }, Val.Unit], [], 0, 0)
+    let cb_ok = eval_clock(m, Budget { max_steps: 64, max_copies: 2 }, Option<u8>.None, Reach {})
+    assert eval_sequence(m, compiler.BirOp.BufFilled { dst: 2, count: 1, elem_ty: 3, elem: 0 }, mut fb_ok, mut hb, mut cb_ok)?
+    assert hb.copies == 2
+    let hz = heap_new()
+    let empty_buf = heap_put(mut hz, Cell.Buf { items: [] })
+    let empty_bytes = heap_put_bytes_cap(mut hz, [], 0, 24)
+    let static_bytes = heap_put_bytes_cap(mut hz, [7u8], 1, 0)
+    let static_buf = heap_put(mut hz, Cell.Buf { items: [Val.Bits { bits: 9 }] })
+    heap_set_cap(mut hz, static_buf, 0)?
+    let fixed_arr = heap_put(mut hz, Cell.Buf { items: [Val.Bits { bits: 9 }] })
+    let borrowed_buf = heap_put(mut hz, .Buf([.Bits(9)]))
+    heap_set_cap(mut hz, borrowed_buf, 1)?
+    let controls: Vec<(Val, u32)> = [(empty_buf, 1), (empty_bytes, 3), (static_bytes, 3), (static_buf, 1), (fixed_arr, 4), (borrowed_buf, 6)]
+    heap_copies_bound(mut hz, Budget { max_steps: 64, max_copies: 0 })
+    for (item, elem_ty) in controls {
+        let fz = eval_frame_with([item.clone(), Val.Bits { bits: 2 }, Val.Unit], [], 0, 0)
+        let cz = eval_clock(m, Budget { max_steps: 64, max_copies: 0 }, Option<u8>.None, Reach {})
+        assert eval_sequence(m, compiler.BirOp.BufFilled { dst: 2, count: 1, elem_ty, elem: 0 }, mut fz, mut hz, mut cz)?
+        assert hz.copies == 0
+    }
+    let smk = heap_cell_count(hz)
+    let sealed_b = heap_put(mut hz, .Bytes([1u8, 2u8, 3u8]))
+    heap_seal_from(mut hz, smk)
+    let fs1 = eval_frame_with([sealed_b.clone(), .Bits(2), .Unit], [], 0, 0)
+    let cs1 = eval_clock(m, Budget { max_steps: 64, max_copies: 0 }, .None, Reach {})
+    assert eval_sequence(m, .BufFilled { dst: 2, count: 1, elem_ty: 3, elem: 0 }, mut fs1, mut hz, mut cs1)?
+    assert hz.copies == 0
+    assert cs1.allocs == 1
+    let outer = eval_reg(fs1, 2)?
+    let slot0 = heap_buf_at(hz, outer, 0)?
+    assert heap_id(slot0)?.raw == heap_id(sealed_b)?.raw
+    let fs2 = eval_frame_with([slot0, .Bits(2), .Unit], [], 0, 0)
+    let cs2 = eval_clock(m, Budget { max_steps: 64, max_copies: 0 }, .None, Reach {})
+    assert eval_sequence(m, .BufFilled { dst: 2, count: 1, elem_ty: 3, elem: 0 }, mut fs2, mut hz, mut cs2)?
+    assert hz.copies == 0
+    heap_copies_bound(mut hz, Budget { max_steps: 64, max_copies: 2 })
+    let fs3 = eval_frame_with([outer, .Bits(2), .Unit], [], 0, 0)
+    let cs3 = eval_clock(m, Budget { max_steps: 64, max_copies: 2 }, .None, Reach {})
+    assert eval_sequence(m, .BufFilled { dst: 2, count: 1, elem_ty: 5, elem: 0 }, mut fs3, mut hz, mut cs3)?
+    assert hz.copies == 2
+    let hn = heap_new()
+    let inner_n = heap_put_bytes_cap(mut hn, [4u8], 1, 24)
+    let outer_n = heap_put(mut hn, .Buf([inner_n]))
+    heap_set_cap(mut hn, outer_n, 1)?
+    heap_copies_bound(mut hn, Budget { max_steps: 64, max_copies: 4 })
+    let fn_ = eval_frame_with([outer_n, .Bits(2), .Unit], [], 0, 0)
+    let cn = eval_clock(m, Budget { max_steps: 64, max_copies: 4 }, .None, Reach {})
+    assert eval_sequence(m, .BufFilled { dst: 2, count: 1, elem_ty: 5, elem: 0 }, mut fn_, mut hn, mut cn)?
+    assert hn.copies == 4
+    let hs = heap_new()
+    hs.copies = std.u64.MAX - 1
+    bank_copied_n(mut hs, 5)
+    assert hs.copies == std.u64.MAX
+    assert hs.total_copies == 5
 }

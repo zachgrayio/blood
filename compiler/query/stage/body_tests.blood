@@ -57,13 +57,11 @@ test "body_finish preserves EmbeddedBody when plan_env has erased shells" {
     )
     assert pub_outs.len() == 3u64
 
-    let (fence, probe) = spine_probe()
-    let r = WaveRecorder { at: fence.head, product: probe.product }
-    let outs = body_finish(
-        mut r, id, def_hash, cfg.clone(), slot_lineages.clone(), slot_hashes.clone(),
+    let .Ok(outs) = body_finish(
+        id, def_hash, cfg.clone(), slot_lineages.clone(), slot_hashes.clone(),
         .Some(move embedded), BodyShape { is_template: false, has_closures: false, has_contract_bounds: false },
         move checked, sb_shelled_env(),
-    )?
+    ) else { assert false; return }
 
     assert outs.len() == 3u64
     assert outs[0].facet == .ControlFlowLoan
@@ -108,13 +106,11 @@ test "body_finish omits EmbeddedBody when embedded is None and plan_env has eras
     )
     assert pub_outs.len() == 2u64
 
-    let (fence, probe) = spine_probe()
-    let r = WaveRecorder { at: fence.head, product: probe.product }
-    let outs = body_finish(
-        mut r, id, def_hash, cfg.clone(), [], [],
+    let .Ok(outs) = body_finish(
+        id, def_hash, cfg.clone(), [], [],
         .None, BodyShape { is_template: false, has_closures: false, has_contract_bounds: false },
         move checked, sb_shelled_env(),
-    )?
+    ) else { assert false; return }
 
     assert outs.len() == 2u64
     assert outs[0].facet == .ControlFlowLoan
@@ -122,6 +118,37 @@ test "body_finish omits EmbeddedBody when embedded is None and plan_env has eras
     assert sb_ready_bytes(outs[0])? == want_loan
     assert sb_ready_bytes(outs[0])? == sb_ready_bytes(pub_outs[0])?
     assert sb_ready_bytes(outs[1])? == want_unit
+}
+
+test "body_finish passes through nonzero host_reach and returns unlabeled lowering fault without a reader" {
+    let id = blood_core.DefId { hi: 941, lo: 4 }
+    let def_hash = blood.Hash { a: 44u64, b: 0u64, c: 0u64, d: 0u64 }
+
+    // (a) body_finish leaves a caller-supplied non-boundary nonzero host_reach untouched without a reader.
+    let cfg = sb_unit_cfg()
+    let checked = sb_solve_unit(cfg)?
+    checked.facts.sig.host_reach = 4u32
+    checked.facts.sig.hash = blood.own.sig_hash(checked.facts.sig)
+    let .Ok(outs) = body_finish(
+        id, def_hash, move cfg, [], [], .None,
+        BodyShape { is_template: false, has_closures: false, has_contract_bounds: false },
+        move checked, sb_shelled_env(),
+    ) else { assert false; return }
+    let facts = decode_answer<BodyFactsSig>(sb_ready_bytes(outs[0])?.view_of())?
+    let .Some(sig) = facts.sig else { assert false; return }
+    assert sig.host_reach == 4u32
+
+    // (b) A lowering refusal comes back unlabeled for the caller to label.
+    let bad_cfg = sb_unit_cfg()
+    let bad_checked = sb_solve_unit(bad_cfg)?
+    bad_cfg.header.holes = 1u32
+    bad_checked.cfg.header.holes = 1u32
+    let bad = body_finish(
+        id, def_hash, move bad_cfg, [], [], .None,
+        BodyShape { is_template: false, has_closures: false, has_contract_bounds: false },
+        move bad_checked, blood.Sigs.empty(),
+    )
+    assert bad is .Err(.Unsupported { stage: .Lower, .. })
 }
 
 priv fn wire_interrupt_cfg() -> blood.cfg.Cfg {

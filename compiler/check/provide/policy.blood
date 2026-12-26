@@ -210,13 +210,21 @@ fn provide_row_trusted(env: Env, path: blood.SlotPath, std_name: bool) -> bool {
         let realm = blood.resolve.realm_def_trusted(env.path, env.home, provide_env_trust(env))
         return (std_name && realm is blood.resolve.Realm.Std) || (!std_name && realm is blood.resolve.Realm.Compiler)
     }
-    let Option.Some(row) = blood.row_at(env.sigs, path) else { return false }
+    let .Some(row) = blood.row_at(env.sigs, path) else { return false }
+    provide_row_vouched(env, row, if std_name { .Std } else { .Compiler })
+}
+
+/// A row belongs to a platform package only when both its package id and trust are present.
+priv fn provide_row_vouched(env: Env, row: u32, expected: blood.PackageTrust) -> bool {
     let r = row.to_u64()
     if r >= env.row_pkgs.len() || r >= env.row_trusts.len() { return false }
     let id = env.row_pkgs[r]
-    let trust = env.row_trusts[r]
-    if std_name { id == blood.PackageId.of_root("std") && trust is blood.PackageTrust.Std }
-    else { id == blood.PackageId.of_root("compiler") && trust is blood.PackageTrust.Compiler }
+    if env.row_trusts[r] != expected { return false }
+    match expected {
+        .Std => id == blood.PackageId.of_root("std")
+        .Compiler => id == blood.PackageId.of_root("compiler")
+        .User => false
+    }
 }
 
 /// Law S1: whether `path` is a platform bridge row, a `std.os.Libc` or `std.sys.*` foreign
@@ -389,6 +397,53 @@ priv fn provide_unsafe_root(env: Env) -> bool {
     pkg.allow_ffi && !pkg.is_external && provide_primary_root(env)
 }
 
+/// Actionable wording when an authorized entry cannot `provide` a layer or `@indirect`
+/// `extern service` solely because `std.Unsafe` is not open in an enclosing
+/// `provide { std.Unsafe } { ... }` block. Returns `.None` for `std.Unsafe` itself, non-entries,
+/// missing non-`Unsafe` caps, or ceiling denials so callers keep their existing refusals.
+/// Callers must pass `avail` and `ceiling` from `provide_authority` in an authority-bearing body.
+priv fn provide_unsafe_scope_message(
+    env: Env,
+    avail: u32,
+    ceiling: u32,
+    cost: u32,
+    cap_clamp: Option<u32>,
+    p: blood.SlotPath,
+    at: blood.Site,
+) -> Option<str> fails { blood.Unsupported } {
+    if !provide_entry_allowed(env) || (cost & ceiling) != cost { return .None }
+    let unsafe_bit = blood.Cap.Unsafe.bit()
+    if (cost & ~avail) != unsafe_bit || provide_is_std_unsafe(env, p, at)? { return .None }
+    // `ceiling` from `provide_authority` admits `Unsafe` for `.Some(pkg)` only when local FFI.
+    let .Some(pkg) = env.pkg else { return .None }
+    let row_name = provide_row_name(env, p)
+    let (subject, reason) = if provide_is_layer(env, p, at)? {
+        (if row_name != "" { "layer `${row_name}`" } else { "this layer" }, "")
+    } else if provide_indirect(env, p, at)? {
+        (
+            if row_name != "" { "`${row_name}`" } else { "this service" },
+            " (its `@indirect` ops call raw addresses)",
+        )
+    } else {
+        return .None
+    }
+    if !provide_unsafe_root(env) {
+        let who = "`${blood.ingest.vis_label(env.home)}`"
+        let target = "the manifest entry `${blood.ingest.vis_label(pkg.entry)}`"
+        let head = "cannot provide ${subject} in ${who} without `std.Unsafe`${reason}"
+        let tail = "only ${target}, a test, or a needs-free `@export`/`@c_fn` may open `std.Unsafe`"
+        return .Some("${head}: ${tail}")
+    }
+    let head = "cannot provide ${subject} without `std.Unsafe` in scope${reason}"
+    if cap_clamp is .Some(clamp) && (clamp & unsafe_bit) == 0 {
+        let tail = "an enclosing `provide` bundle narrows capabilities; wrap the outermost "
+        let wrap = "enclosing `provide` bundle in `provide { std.Unsafe } { ... }`"
+        return .Some("${head}: ${tail}${wrap}")
+    }
+    let wrap = "wrap it in an outer `provide { std.Unsafe } { ... }`"
+    .Some("${head}: ${wrap} (listing both in one `provide` is not enough)")
+}
+
 /// Whether `p` is the `std.Unsafe` service itself.
 priv fn provide_is_std_unsafe(env: Env, p: blood.SlotPath, at: blood.Site) -> bool fails { blood.Unsupported } {
     nominal_sig_view(env, p, at)?.node is blood.SigNode.Service { origin, .. } && origin == blood.STD_UNSAFE_ORIGIN
@@ -480,7 +535,7 @@ priv fn provide_external_needs_ok(env: Env, needs: Vec<blood.SlotPath>, at: bloo
         } else {
             "add ${host_caps} to its `Dep { caps: [...] }` and set `allow_ffi: true` there in `package.blood` (for a transitive dependency, also approve them in the root's `grants`; for a pure-Blood wrapper whose `extern service` dependency is transitive, use a root `Grant { via: [...], allow_ffi: true }`, or if that package is already a direct root `Dep`, set `allow_ffi: true` on the wrapper's own `Dep`; the package defining the FFI must also declare `ffi` and, if it writes `caps`, allow them), or drop this need"
         }
-        fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Def { slot: p.clone() }, blood.DiagArg.Word { text: "${who} needs ${svc} (${caps}), which its external package was not granted: ${fix}" }])
+        fail reject(at, .ServiceWiring, [.Word("${who} needs ${svc} (${caps}), which its external package was not granted: ${fix}")])
     }
 }
 
@@ -526,7 +581,9 @@ pub fn provide_entry_need_caps(env: Env, service: blood.SlotPath, at: blood.Site
 /// Refuses an external callback's need `p` that `provide_callback_need_ok` does not allow.
 priv fn provide_check_external_callback_need(env: Env, p: blood.SlotPath, at: blood.Site) fails { blood.Rejected } {
     if !provide_callback_need_ok(env, p) {
-        fail reject(at, blood.Code.ServiceWiring, [blood.DiagArg.Def { slot: p.clone() }, blood.DiagArg.Word { text: "an external package's `@export`/`@c_fn` callback has no Blood caller to hand it a service: it may need only an `extern service` its own package declares" }])
+        let name = provide_row_name(env, p)
+        let svc = if name != "" { "`$name`" } else { "a service" }
+        fail reject(at, .ServiceWiring, [.Word("an external package's `@export`/`@c_fn` callback has no Blood caller to hand it $svc: it may need only an `extern service` its own package declares")])
     }
 }
 

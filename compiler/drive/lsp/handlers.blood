@@ -1,5 +1,5 @@
 /// Refresh, request handlers, and stdio loop for the `blood lsp` backend.
-namespace blood.drive;
+namespace blood.drive
 
 /// Read all non-upstream user declarations from an already-authenticated lazy checkout catalog.
 /// Shares the lazy catalog walk with `compiler/drive/qv2/evidence.blood` so the LSP keeps `std` rows
@@ -46,6 +46,7 @@ priv fn lsp_single_fault_reply(
 priv fn lsp_clear_index(mut be: LspBackend) {
     be.defs = []
     be.defs_by_path = Map.new()
+    be.expr_targets = Map.new()
     be.snapshots = blood.lsp.SnapshotStore.new()
     be.nav_by_uri = Map.new()
     be.uri_by_rel = Map.new()
@@ -171,13 +172,27 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             let ce_decls: Vec<V2Decl> = []
             let ce_sites = ImportSites {}
             let source_files = qv2_source_map(program, capture.digests)
-            let ce_patch = checkout_edit_with_disk(
+            let ce_patch: Option<Vec<blood_core.EditOp>> = match checkout_edit_with_disk(
                 mut disk, be.cfg.root, mut owner, cmd, request, ix,
                 capture.omitted, capture.delta, .WhenClean,
                 qv2_source_request(cmd, be.cfg.root), be.std_lib, std_cache,
                 .Check, source_files,
                 mut ce_changed, mut ce_prof, mut ce_fallback, mut ce_decls, mut ce_sites,
-            )
+            ) {
+                .Patch(edits) => .Some(move edits)
+                .Rejected { faults, delta } => {
+                    qv2_splice_delta(mut capture.delta, move delta)
+                    let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
+                    let rows = match enrich_migration_hints(disk, .Rejected(move faults)) {
+                        .Rejected(enriched) => enriched
+                        .Duplicate | .Malformed | .Query => return .None
+                    }
+                    return lsp_located_faults_reply(
+                        be, rows, capture.delta, uri_by_rel, upstream_paths,
+                    )
+                }
+                .Fallback => .None
+            }
             if ce_patch is .Some(edits) {
                 let restore_ok = true
                 let ce_lazy = false
@@ -213,7 +228,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     }
     let overlay_used = false
     if patch is .None {
-        patch = be.std_lib.overlay(mut disk, be.cfg.root, std_cache, cmd, mut owner, capture.delta, workers, program.names, mut decls, mut sites)
+        patch = be.std_lib.overlay(mut disk, be.cfg.root, std_cache, cmd, mut owner, capture.delta, workers, program.names, mut decls, mut sites, capture.test_paths)
         overlay_used = patch is .Some(_)
     }
     let imported: Vec<blood_core.EditOp> = if patch is .Some(edits) { edits } else {
@@ -232,13 +247,13 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         }
         sites = ImportSites {}
         let imported_edits: Vec<blood_core.EditOp> = try {
-            import_query_edits(mut owner, be.std_lib, kept_delta, .WhenClean, [], workers, program.names, mut decls, mut sites)?
+            import_query_edits(mut owner, be.std_lib, kept_delta, .WhenClean, [], workers, program.names, mut decls, mut sites, capture.test_paths)?
         } catch {
             fault => {
                 if !(fault is .Query(_)) {
                     let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
                 }
-                return match fault {
+                return match enrich_migration_hints(disk, move fault) {
                     .Rejected(rows) => lsp_located_faults_reply(be, rows, capture.delta, uri_by_rel, upstream_paths)
                     .Duplicate(name) => {
                         let label = blood.declared_join(name.ns, name.label)
@@ -364,21 +379,17 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     lsp_build_diag_reply(be.open_docs, by_uri)
 }
 
-priv fn lsp_lookup_doc(be: LspBackend, doc: blood.lsp.OpenDoc, byte_offset: u64) -> Option<(blood.lsp.DocSnapshot, blood.lsp.LookupHit)> {
-    let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
-    let hit = if snap.text == doc.text {
-        snap.lookup(byte_offset)
-    } else {
-        snap.lookup_mapped(doc.text, byte_offset)
-    } ?? return .None
-    if hit.def_index >= be.defs.len() { return .None }
-    .Some((snap, hit))
+priv fn lsp_lookup_nav(be: LspBackend, uri: str, query_off: u64) -> Option<LspNavSpan> {
+    let nav = be.nav_by_uri.get_view_str(uri) ?? return .None
+    lsp_doc_nav_lookup(nav, query_off)
 }
 
 priv fn lsp_resolve_target(be: LspBackend, hit: blood.lsp.LookupHit, include_self: bool) -> Option<u64> {
     let d = be.defs[hit.def_index]
     if hit.expr_id is .Some(eid) {
-        if d.expr_targets.get_cloned(eid) is .Some(to) && to < be.defs.len() {
+        if be.expr_targets.get_view(hit.def_index) is .Some(targets)
+            && targets.get_cloned(eid) is .Some(to)
+            && to < be.defs.len() {
             return .Some(to)
         }
     }
@@ -397,8 +408,7 @@ priv fn lsp_def_location(
     let uri = lsp_uri_for_rel(be, be.uri_by_rel, target.path) ?? return .None
     // Prefer the last-good snapshot for open documents because `selection_span` was computed
     // against that snapshot rather than an unindexed syntax-errored live buffer.
-    let (text, li) = lsp_read_file_text(be, be.uri_by_rel, target.path, mut cache, true) ?? return .None
-    let range = target.selection_span.to_range(li, text, be.encoding)
+    let range = lsp_cached_snapshot_range(be, target.path, target.selection_span, mut cache) ?? return .None
     .Some(blood.lsp.Location { uri, range })
 }
 
@@ -505,10 +515,7 @@ priv fn lsp_resolve_definition(
         }
         .None => .None
     }
-    let nav_hit: Option<LspNavSpan> = match be.nav_by_uri.get_view_str(doc.uri) {
-        .Some(nav) => lsp_doc_nav_lookup(nav, query_off)
-        .None => .None
-    }
+    let nav_hit = lsp_lookup_nav(be, doc.uri, query_off)
     let mut_cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
     match (expr_hit, nav_hit) {
         (.Some((esp, ti)), .Some(nh)) => {
@@ -535,6 +542,48 @@ priv fn lsp_resolve_definition(
     }
 }
 
+priv fn lsp_resolve_hover(
+    be: LspBackend,
+    doc: blood.lsp.OpenDoc,
+    byte_offset: u64,
+) -> Option<blood.lsp.Hover> {
+    let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
+    let is_live = snap.text == doc.text
+    let query_off = if is_live {
+        byte_offset
+    } else {
+        blood.lsp.map_unchanged_offset_to_old(snap.text, doc.text, byte_offset) ?? return .None
+    }
+    let expr_hit: Option<(blood.lsp.ByteSpan, u64)> = match snap.index.lookup(query_off) {
+        .Some(hit) => if hit.def_index < be.defs.len() {
+            match lsp_resolve_target(be, hit, true) {
+                .Some(ti) => .Some((hit.span, ti))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    let nav_hit: Option<(blood.lsp.ByteSpan, u64)> = match lsp_lookup_nav(be, doc.uri, query_off) {
+        .Some(nh) => match nh.target {
+            .Def { def_index } => if def_index < be.defs.len() { .Some((nh.span, def_index)) } else { .None }
+            .Local => .None
+        }
+        .None => .None
+    }
+    // Prefer a strictly tighter navigation definition span (such as an explicit type reference,
+    // `Self`, trait/impl header, or generic argument), matching `lsp_resolve_definition`.
+    let (span, ti) = match (expr_hit, nav_hit) {
+        (.Some((esp, eti)), .Some((nsp, nti))) => if nsp.len() < esp.len() { (nsp, nti) } else { (esp, eti) }
+        (.None, .Some(nh)) => nh
+        (.Some(eh), .None) => eh
+        (.None, .None) => return .None
+    }
+    let hover_span: Option<blood.lsp.ByteSpan> = if is_live { .Some(span) } else { .None }
+    blood.lsp.build_hover(be.defs[ti].sig, be.defs[ti].doc, "", hover_span, snap.line_index, snap.text, be.encoding)
+}
+
 priv fn lsp_handle_initialize(mut be: LspBackend, root_uri: Option<str>, root_path: Option<str>, encoding: blood.lsp.PositionEncoding) needs { std.os.Libc, std.sys.Fs } {
     be.encoding = encoding
     let cwd = blood.drive_core.call_cwd() ?? "/"
@@ -554,10 +603,13 @@ priv fn lsp_handle_initialize(mut be: LspBackend, root_uri: Option<str>, root_pa
     let canon_root = lsp_resolve_path(lsp_normalize_abs(cwd, discovered))
     be.cfg.root = canon_root.clone()
     be.client_root = lsp_client_root_for(abs_raw, canon_raw, canon_root)
-    if be.cfg.db.len() == 0u64 {
-        be.cfg.db = lsp_normalize_abs(be.cfg.root, DRIVE_DEFAULT_DB)
+    if be.cfg.db.len() == 0 {
+        let (resolved_db, lease) = lsp_resolve_default_db(be.cfg.root, be.cfg.slot, be.cfg.cache_root)
+        be.cfg.db = resolved_db
+        release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut be.store_lease, move lease))
     } else {
-        be.cfg.db = lsp_normalize_abs(cwd, be.cfg.db)
+        let abs_db = lsp_normalize_abs(cwd, be.cfg.db)
+        be.cfg.db = if be.cfg.db_from_env { lsp_check_env_db(be.cfg.root, abs_db) } else { abs_db }
     }
     be.roots_ready = true
 }
@@ -602,20 +654,7 @@ priv fn lsp_backend_handle(
             let result: Option<blood.lsp.Hover> = if !be.has_indexed {
                 .None
             } else {
-                match lsp_lookup_doc(be, doc, byte_offset) {
-                    .Some((snap, hit)) => match lsp_resolve_target(be, hit, true) {
-                        .Some(ti) => {
-                            let hover_span: Option<blood.lsp.ByteSpan> = if snap.text == doc.text {
-                                .Some(hit.span)
-                            } else {
-                                .None
-                            }
-                            blood.lsp.build_hover(be.defs[ti].sig, be.defs[ti].doc, "", hover_span, snap.line_index, snap.text, be.encoding)
-                        }
-                        .None => .None
-                    }
-                    .None => .None
-                }
+                lsp_resolve_hover(be, doc, byte_offset)
             }
             .Hover { id, result, token }
         }

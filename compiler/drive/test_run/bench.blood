@@ -25,14 +25,43 @@ priv struct BenchK2Discovered {
 /// K2 route never hands a V1 type to a reader.
 struct BenchK2Ask { targets: Vec<str>, filter: str, fmt: blood.diag.RenderFormat }
 
-/// Every definition discovery may pick, decoded once. A library mounted from the pack is not
-/// this checkout's code; a local `std/` member is, exactly as V1 reads its own files.
-priv fn bench_k2_rows(mut read: Qv2Read) -> Vec<BenchK2Row> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+/// Whether `dir` (already normalized via `cli_path_key(qv2_rel_key(...))`) contains at least one
+/// captured file in `observed`.
+priv fn bench_dir_has_file(observed: Map<str, blood_core.ContentDigest>, dir: str) -> bool {
+    for fp in observed.keys_view() { if lint_in_dir(fp, dir) { break true } } else { false }
+}
+
+/// Candidate definitions `req` can inspect, decoded once. Mounted `std` entries and definitions
+/// whose name cannot match any `bench_*` discovery or explicit target are skipped before calling
+/// `member_at`; a local `std/` member stays eligible, and explicit targets stay unfiltered by `-k`
+/// so signature and visibility refusals still fire before `-k`.
+priv fn bench_k2_rows(mut read: Qv2Read, req: BenchK2Ask, root: str) -> Vec<BenchK2Row> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let want_conv = req.targets.len() == 0
+    let explicit: Vec<str> = []
+    for raw in req.targets {
+        if raw.ends_with(".blood") || raw == "." || raw.ends_with("/") || raw.ends_with("\\") {
+            want_conv = true
+            continue
+        }
+        if !raw.contains(":") && bench_dir_has_file(read.observed, cli_path_key(qv2_rel_key(root, raw))) {
+            want_conv = true
+            continue
+        }
+        explicit.push(raw.clone())
+        let norm = normalize_raw_ident_path(raw)
+        if norm != raw { explicit.push(move norm) }
+    }
     let rows: Vec<BenchK2Row> = []
     for entry in read.entries.view_of() {
+        if read.mounted_std && entry.id.hi == blood.query.LIBRARY_WRITER { continue }
+        let name = blood.declared_join(entry.name.ns, entry.name.label)
+        let conv = want_conv && blood.runner.bench_is_convention_name(name) && bench_k2_matches_filter(name, req.filter)
+        let named = !conv && (for t in explicit {
+            if name == t || entry.name.label == t || name.ends_with(".$t") { break true }
+        } else { false })
+        if !conv && !named { continue }
         let input = match read.cs.member_at(entry.id)? { .Some(value) => value, .None => continue }
         if read.mounted_std && input.trust is .Std { continue }
-        let name = blood.declared_join(input.name.ns, input.name.label)
         let path = match read.sites.names.lookup(input.name) { .Some(site) => site.path.clone(), .None => "" }
         rows.push(BenchK2Row { name, path, input })
     }
@@ -276,7 +305,7 @@ priv fn bench_k2_discover_rows(
         let explicit_dir = raw == "." || raw.ends_with("/") || raw.ends_with("\\")
         if explicit_dir || !raw.contains(":") {
             let dir = cli_path_key(qv2_rel_key(root, raw))
-            let matched = for fp in observed.keys_view() { if lint_in_dir(fp, dir) { break true } } else { false }
+            let matched = bench_dir_has_file(observed, dir)
             if matched {
                 for i in 0..rows.len() { if lint_in_dir(rows[i].path, dir) { bench_k2_collect(i, rows[i], req.filter, bencher_lin, bencher_def, mut found) } }
                 continue
@@ -330,7 +359,7 @@ priv fn bench_k2_discover_rows(
 /// Every benchmark the targets name, delegating filtering and deferred service-name lookup to
 /// `bench_k2_discover_rows`.
 priv fn bench_k2_discover(mut read: Qv2Read, req: BenchK2Ask, bencher_lin: blood.ingest.Lineage, bencher_def: blood.Hash, root: str) -> Result<Vec<blood.runner.BenchPick>, blood.diag.Rendered> needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let rows = bench_k2_rows(mut read)?
+    let rows = bench_k2_rows(mut read, req, root)?
     bench_k2_discover_rows(mut read.cs, rows, read.observed, req, bencher_lin, bencher_def, root)
 }
 
@@ -494,7 +523,7 @@ fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blo
     let dest_dir = blood.drive_core.scratch_work_dir("blood-bench")?
     defer { let _ = try { std.os.remove_all(dest_dir)?; true } catch { std.os.Errno { .. } => false } }
     let bin = "$dest_dir/${blood.drive_core.runner_bin_name("bench", built.target)}"
-    let cache = qv2_artifacts_cache(inv.frozen, built.request.mode)
+    let cache = qv2_artifacts_cache(inv.read_only_store, built.request.mode)
     let scratch = cache is ArtifactsCache.Scratch
     let objs_dir = if scratch { "$dest_dir/k2-objects" } else { "${built.db}/k2-objects" }
     let build_cmd = Command.Build { entry: blood.runner.BENCH_DRIVER_ENTRY.clone(), out: bin.clone(), opt: Option.Some(blood.drive_core.OptLevel.O3) }
@@ -504,7 +533,7 @@ fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blo
         let bench_nom_labels = try { prof_nominal_names(prof_nominal_defs_from_session(mut built.cs, prog), prog)?.by_key } catch {
             gap => fail HostRefusal { text: "cannot label nominals: ${blood.drive_core.render_why_human(blood.drive.Why.Unsupported { gap })}" }
         }
-        qv2_binary_archived(mut disk, move prog, root2, identity.emitter, objs_dir, bin, build_cmd, sources, bench_nom_labels, [], qv2_host_obj_cache_dir(inv.frozen, scratch), qv2_host_cache_access(inv.frozen), scratch, Option<compiler.StateAbiHash>.None, Option<Vec<str>>.None, Option<(str, str)>.None, mut prof, mut phase, mut bench_product, Option<str>.None, Option<blood.emit.StdArchiveRef>.None)?
+        qv2_binary_archived(mut disk, move prog, root2, identity.emitter, objs_dir, bin, build_cmd, sources, bench_nom_labels, [], qv2_host_obj_cache_dir(inv.read_only_store, scratch), qv2_host_cache_access(inv.read_only_store), scratch, Option<compiler.StateAbiHash>.None, Option<Vec<str>>.None, Option<(str, str)>.None, mut prof, mut phase, mut bench_product, Option<str>.None, Option<blood.emit.StdArchiveRef>.None)?
     } catch {
         HostRefusal { text, .. } => return render_bench_error("build_failed", text, fmt)
     }
@@ -528,7 +557,7 @@ fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blo
         blood.runner.BenchJudgeOutcome.Done { rows: reports, verdict } => {
             if !judge_mode {
                 return match fmt {
-                    blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: blood.runner.bench_render_table(reports), code: 0u8 }
+                    .Tty | .Compact => blood.diag.Rendered { text: blood.runner.bench_render_table(reports), code: 0u8, doc: if fmt is .Tty { .Some(build_bench_table_doc(reports)) } else { .None } }
                     blood.diag.RenderFormat.Json => blood.diag.Rendered { text: blood.runner.bench_render_json(reports), code: 0u8 }
                 }
             }
@@ -542,7 +571,7 @@ fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blo
             }
             let code = verdict.code
             match fmt {
-                blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: blood.runner.bench_render_verdict_human(reports, verdict, saved_out), code }
+                .Tty | .Compact => blood.diag.Rendered { text: blood.runner.bench_render_verdict_human(reports, verdict, saved_out), code, doc: if fmt is .Tty || code != 0u8 { .Some(build_bench_verdict_doc(reports, verdict, saved_out)) } else { .None } }
                 blood.diag.RenderFormat.Json => blood.diag.Rendered { text: blood.runner.bench_render_verdict_json(verdict, saved_out), code }
             }
         }

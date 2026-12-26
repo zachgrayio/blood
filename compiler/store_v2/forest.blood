@@ -1,9 +1,9 @@
-namespace blood.store_v2;
+namespace blood.store_v2
 
 /// All addresses in a forest name immutable bytes. A miss here is *not* a
 /// negative query result. It is a demand on the host's page admission loop.
 @derive(Copy)
-pub struct Demand { address: blood_core.ContentDigest, damaged: bool = false, bulk: bool = false }
+pub struct Demand { pub address: blood_core.ContentDigest, pub damaged: bool = false }
 
 /// Sparse 64 x 64 radix directory. Routing uses a portable hash of the entire
 /// encoded key; collisions share a sorted leaf, never a logical identity.
@@ -18,7 +18,7 @@ pub struct Change { priv key: Vec<u8>, value: Option<Vec<u8>>, priv route: u64 }
 pub struct Difference { key: Vec<u8>, old: Option<Vec<u8>>, new: Option<Vec<u8>> }
 
 @derive(Eq, Copy)
-enum RouteSlot { Definitions, Bindings, Assets, Names, Candidates }
+pub enum RouteSlot { Definitions, Bindings, Assets, Names, Candidates }
 
 @derive(Copy)
 priv enum TopState { Empty, Pending, Ready, Damaged }
@@ -34,18 +34,50 @@ priv enum DirState {
 @derive(Copy)
 priv enum IndexState { Empty, Pending, Ready(Indexes), Damaged(blood_core.ContentDigest) }
 
+@derive(Copy, Eq)
+priv enum LeafState {
+    Empty
+    Pending
+    Ready { start: u64, count: u64 }
+    Damaged
+}
+
+/// Waiting slot for an absent leaf digest in `PinRoute.pending_leaves`.
+/// When two slots or trees share an absent digest, it degrades to `.Shared`
+/// and both stay `.Pending` (falling back to [[leaf_range]]).
+@derive(Copy, Eq)
+priv enum PendingLeaf {
+    One { slot: RouteSlot, index: u32 }
+    Shared
+}
+
+/// Packed byte bounds of one validated `(key, value)` cell inside a radix leaf.
+@derive(Copy)
+priv struct LeafSpan {
+    priv k_start: u32
+    priv k_end: u32
+    priv v_start: u32
+    priv v_end: u32
+}
+
 priv struct RootRoute {
     root: blood_core.ContentDigest = blood_core.ContentDigest.zero()
     top: TopState = .Empty
     pending_mids: u64 = 0
     mids: Vec<DirState> = []
     leaves: Vec<blood_core.ContentDigest> = []
+    priv leaf_states: Vec<LeafState> = []
+    priv leaf_heads: Vec<u64> = []
+    priv leaf_spans: Vec<LeafSpan> = []
+    priv indexed_leaves: std.BTreeMap<blood_core.ContentDigest, LeafState> = std.BTreeMap.new()
 }
 
 priv struct PinRoute {
     admit_gen: u64 = 0
+    priv leaves_indexed: bool = false
     indexes_at: blood_core.ContentDigest = blood_core.ContentDigest.zero()
     indexes_state: IndexState = .Empty
+    priv pending_leaves: std.BTreeMap<blood_core.ContentDigest, PendingLeaf> = std.BTreeMap.new()
     definitions: RootRoute = RootRoute {}
     bindings: RootRoute = RootRoute {}
     assets: RootRoute = RootRoute {}
@@ -57,6 +89,12 @@ priv struct PinRoute {
 pub struct Forest {
     priv objects: Map<blood_core.ContentDigest, Vec<u8>>
     priv pending: Vec<blood_core.ContentDigest>
+    /// Digests resident in `objects` only from lazy indexed `$dir/backing` reads (always a subset
+    /// of `objects`; only `stage_at` promotes an entry to local, as `admit` skips resident ones).
+    priv backing_admitted: Set<blood_core.ContentDigest> = Set.new()
+    /// Strictly increasing `pending` indices promoted from `backing_admitted`, restored in place
+    /// on `rewind` so aborted prepares keep monotonic residency unless backing was cleared.
+    priv promoted: Vec<u64> = []
     priv table: Vec<u8> = []
     priv table_at: Option<(u64, blood_core.SnapshotId)> = .None
     priv std_prefix: Option<StdIndex> = .None
@@ -73,14 +111,24 @@ pub fn Forest.mark(f: Forest) -> u64 { f.pending.len() }
 
 pub fn Forest.staged(f: Forest) -> [blood_core.ContentDigest] from { f } { f.pending.view_of() }
 
-pub fn Forest.saved(mut f: Forest) { f.pending.clear() }
+pub fn Forest.saved(mut f: Forest) {
+    f.pending.clear()
+    f.promoted.clear()
+}
 
 pub fn Forest.resident(f: Forest) -> u64 { f.objects.len() }
 
 pub fn Forest.rewind(mut f: Forest, mark: u64) {
     if f.pending.len() <= mark { return }
     while f.pending.len() > mark {
-        if (try f.pending.pop()).ok() is .Some(h) { let _ = f.objects.remove(h) }
+        let idx = f.pending.len() - 1
+        let h = f.pending.pop() ?? break
+        if f.promoted.len() != 0 && f.promoted[f.promoted.len() - 1] == idx {
+            let _ = f.promoted.pop() ?? break
+            let _ = f.backing_admitted.insert(h)
+        } else {
+            let _ = f.objects.remove(h)
+        }
     }
     f.route = PinRoute {}
     f.resident_gen += 1
@@ -92,7 +140,9 @@ pub fn Forest.bytes(f: Forest, h: blood_core.ContentDigest) -> [u8] from { f } f
     if f.objects.get_view(h) is .Some(bytes) { return bytes.view_of() }
     if f.ranges.get_cloned(h) is .Some((lo, hi)) { return f.backing.view_of()[lo..hi] }
     if f.std_prefix is .Some(g) {
-        if g.range(f.std_raw.view_of(), h)? is .Some((lo, hi)) { return f.std_raw.view_of()[lo..hi] }
+        if std_index_range(g, f.std_raw.view_of(), h)? is .Some((lo, hi)) {
+            return f.std_raw.view_of()[lo..hi]
+        }
     }
     fail Demand { address: h }
 }
@@ -105,6 +155,9 @@ pub fn Forest.admit(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<
 /// Package-private [[Forest.admit]] helper for bytes whose digest a caller already verified equals `h`.
 priv fn forest_admit_verified(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>) {
     if !f.has(h) {
+        if f.route.pending_leaves.len() != 0 {
+            forest_index_pending_leaf(mut f.route, h, bytes.view_of())
+        }
         f.objects.insert(h, move bytes)
         f.resident_gen += 1
     }
@@ -116,12 +169,21 @@ pub fn Forest.stage(mut f: Forest, move bytes: Vec<u8>) -> blood_core.ContentDig
 
 /// [[Forest.stage]] for bytes whose address a worker already hashed: `h` is
 /// `blob_id(bytes)`, so dedup and staging order stay exactly the serial ones.
-/// Deduplicate only against local `objects` (not attached backing or
-/// `std_prefix`) so a newly staged object matching an unreferenced backing
-/// page stays in `pending` until publication even if backing is later repacked.
-fn Forest.stage_at(mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>) -> blood_core.ContentDigest {
+/// Deduplicate only against local `objects` (not attached backing,
+/// `std_prefix`, or lazily loaded `backing_admitted` pages) so a newly staged
+/// object matching an unreferenced backing page is promoted into `pending`
+/// until publication and survives backing eviction or repacking.
+pub fn Forest.stage_at(
+    mut f: Forest, h: blood_core.ContentDigest, move bytes: Vec<u8>,
+) -> blood_core.ContentDigest {
     let before = f.objects.len()
-    if f.objects.ensure(h, move bytes) == before {
+    if f.route.pending_leaves.len() != 0 {
+        forest_index_pending_leaf(mut f.route, h, bytes.view_of())
+    }
+    let inserted = f.objects.ensure(h, move bytes) == before
+    let promoted = !inserted && f.backing_admitted.len() != 0 && f.backing_admitted.remove(h)
+    if inserted || promoted {
+        if promoted { f.promoted.push(f.pending.len()) }
         f.pending.push(h)
         f.resident_gen += 1
     }
@@ -135,7 +197,7 @@ priv fn Forest.page<T: bind.Pack>(f: Forest, h: blood_core.ContentDigest) -> Vec
 }
 
 /// The decoded link rows of a resident directory page; a zero root has none.
-fn forest_links(f: Forest, h: blood_core.ContentDigest) -> Vec<Link> fails { Demand } {
+priv fn forest_links(f: Forest, h: blood_core.ContentDigest) -> Vec<Link> fails { Demand } {
     let links: Vec<Link> = f.page(h)?
     links
 }
@@ -151,7 +213,7 @@ priv fn Forest.seal<T: bind.Pack>(mut f: Forest, rows: Vec<T>) -> blood_core.Con
     f.stage(move raw)
 }
 
-fn route(key: [u8]) -> u64 { blood_core.digest("k2.key.v1", key).a & 4095 }
+priv fn route(key: [u8]) -> u64 { blood_core.digest("k2.key.v1", key).a & 4095 }
 
 pub fn change(move key: Vec<u8>, move value: Option<Vec<u8>>) -> Change {
     let r = route(key)
@@ -179,7 +241,7 @@ priv fn Forest.patch_leaf(mut f: Forest, old: blood_core.ContentDigest, edits: [
 /// A leaf's sorted rows with one sorted run of changes applied: a change replaces the row with
 /// its key, a deletion drops it, and every untouched row keeps its place. Kept rows move into
 /// the result; only a change's own bytes are copied.
-fn merge_cells(move rows: Vec<Cell>, edits: [Change]) -> Vec<Cell> {
+priv fn merge_cells(move rows: Vec<Cell>, edits: [Change]) -> Vec<Cell> {
     let out = Vec.with_capacity<Cell>(rows.len() + edits.len)
     let j = 0u64
     for row in move rows {
@@ -245,7 +307,9 @@ pub fn Forest.patch(mut f: Forest, root: blood_core.ContentDigest, move edits: V
 
 /// [[Forest.patch]] with the cold-tree parallel threshold explicit, so a test
 /// can pin the serial and the parallel build of one batch to the same bytes.
-fn Forest.patch_with(mut f: Forest, root: blood_core.ContentDigest, move edits: Vec<Change>, par_min: u64) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
+pub fn Forest.patch_with(
+    mut f: Forest, root: blood_core.ContentDigest, move edits: Vec<Change>, par_min: u64,
+) -> blood_core.ContentDigest fails { Demand, blood_core.Conflict } {
     if edits.len() == 0 { return root }
     sort_patch_edits(root, mut edits, par_min)?
     if edits.len() >= par_min {
@@ -413,20 +477,22 @@ pub fn Forest.diff(f: Forest, a: blood_core.ContentDigest, b: blood_core.Content
     out
 }
 
-fn Forest.mounted(f: Forest) -> bool { f.std_prefix is .Some(_) || f.backing.len() != 0 }
+pub fn Forest.mounted(f: Forest) -> bool { f.std_prefix is .Some(_) || f.backing.len() != 0 }
 
-fn Forest.has(f: Forest, h: blood_core.ContentDigest) -> bool {
+pub fn Forest.has(f: Forest, h: blood_core.ContentDigest) -> bool {
     if f.objects.contains(h) || f.ranges.contains(h) { return true }
     let .Some(g) = f.std_prefix else { return false }
     // A damaged slot counts as held: the read that follows fails closed
     // instead of a miss sending the caller to admit the page elsewhere.
-    match (try g.range(f.std_raw.view_of(), h)) {
+    match (try std_index_range(g, f.std_raw.view_of(), h)) {
         .Ok(hit) => hit is .Some(_)
         .Err(_) => true
     }
 }
 
-fn Forest.attach(mut f: Forest, move bytes: Vec<u8>, move index: Map<blood_core.ContentDigest, (u64, u64)>) {
+pub fn Forest.attach(
+    mut f: Forest, move bytes: Vec<u8>, move index: Map<blood_core.ContentDigest, (u64, u64)>,
+) {
     f.backing = move bytes
     f.ranges = move index
     f.route = PinRoute {}

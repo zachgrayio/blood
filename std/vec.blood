@@ -46,7 +46,8 @@ pub fn std.buf.reserve<T: ?Discard>(mut b: buf<T>, spare: u64) {
 /// Removes and returns the last item. Traps `bounds_check` when `b` is empty.
 pub fn std.buf.pop<T: ?Discard>(mut b: buf<T>) -> T = @intrinsic("buf_pop");
 /// Sets every item to `x`, keeping `b`'s length: `seen_key.fill(0)` clears a reused table
-/// without allocating. On a `Vec`, call `v.items.fill(x)`.
+/// without allocating. On a `Vec`, call `v.items.fill(x)` today (`items` is not marked `pub`); on
+/// a slice, call [[std.slice.fill]].
 pub fn std.buf.fill<T: std.Clone>(mut b: buf<T>, x: T) {
     let n: u64 = b.len();
     for i: u64 in 0..n {
@@ -55,11 +56,13 @@ pub fn std.buf.fill<T: std.Clone>(mut b: buf<T>, x: T) {
 }
 /// Removes every item and keeps the block, as `truncate(0)` does, so a buffer cleared and
 /// refilled each round allocates once (assign `b = std.buf.new<T>()` to release backing memory).
+@inline
 pub fn std.buf.clear<T>(mut b: buf<T>) {
     b.truncate(0)
 }
-/// Keeps the first `len` items and drops the rest, in place and without allocating while `b` is
-/// the only copy (a shared buffer copies its kept prefix, as `pop` does). A `len` at or past the
+/// Keeps the first `len` items and drops the rest, in place and without allocating for heap
+/// buffers (a static `cap == 0` buffer of owning elements truncated to `len > 0` copies its kept
+/// prefix; `len == 0` resets to empty without allocating). A `len` at or past the
 /// current length changes nothing. This is how a frame reuses one buffer every render:
 /// `std.buf.truncate<ui.Node>(mut nodes, 0)` then push the new frame.
 pub fn std.buf.truncate<T>(mut b: buf<T>, len: u64) = @intrinsic("buf_truncate");
@@ -99,8 +102,8 @@ pub struct std.Vec<T> {
 
 priv fn vec_buf_drop_from<T: ?Discard>(move b: buf<T>, start: u64) = @intrinsic("buf_drop_from");
 /// Private `buf_slice_mut` for possibly-linear elements (`<T: ?Discard>`): used by `Vec.reverse`
-/// to unshare once before permuting elements in place via `slice.swap` without copying or dropping
-/// any item.
+/// and `remove_in_bounds` to unshare once before permuting elements in place via `slice.swap`
+/// without copying or dropping any item.
 priv fn vec_slice_mut_raw<T: ?Discard>(mut b: buf<T>, start: u64, end: u64) -> [T] = @intrinsic("buf_slice_mut");
 @overflow(trap) priv fn vec_hdr_addr<T: ?Discard>(v: std.Vec<T>) -> u64 = @intrinsic("atomic_addr");
 
@@ -212,7 +215,6 @@ pub fn std.Vec.len<T: ?Discard>(v: std.Vec<T>) -> u64 {
 /// empty vector with no backing allocation, and `v.len()` for static literals (whose header
 /// capacity is `0`) as well as under the BIR VM (`std.perf.steps() != 0`), where raw header
 /// loads are unavailable. Always satisfies `v.cap() >= v.len()`.
-@budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn std.Vec.cap<T: ?Discard>(v: std.Vec<T>) -> u64 {
     let len: u64 = v.items.len();
@@ -593,21 +595,21 @@ pub fn std.Vec.insert_copy<T: std.Copy>(mut v: std.Vec<T>, i: u64, move x: T) fa
     }
 }
 
-/// Shifts `b[i + 1..n]` down one slot in place via `buf.swap` and pops the displaced item.
+/// Shifts `b[i + 1..n]` down one slot in place after unsharing once, then pops the displaced item.
 /// Caller ensures `i < n` and `n == b.len()`.
 @inline
 priv fn remove_in_bounds<T: ?Discard>(mut b: buf<T>, i: u64, n: u64) -> T {
-    let tail: u64 = n - 1 - i;
+    let tail = n - 1 - i
     if tail > 0 {
-        for k: u64 in 0..tail {
-            b.swap(i + k, i + k + 1);
+        let s = vec_slice_mut_raw<T>(mut b, i, n)
+        for k in 0..tail {
+            s.swap(k, k + 1)
         }
-    };
+    }
     b.pop()
 }
 
-/// Removes item `i` and returns it, shifting the tail down in place via `buf.swap`, or
-/// `NotFound` past the end.
+/// Removes item `i` and returns it, shifting the tail down in place, or `NotFound` past the end.
 pub fn std.Vec.remove<T: ?Discard>(mut v: std.Vec<T>, i: u64) -> T fails { std.NotFound } {
     let n: u64 = v.len();
     if i >= n {
@@ -617,8 +619,8 @@ pub fn std.Vec.remove<T: ?Discard>(mut v: std.Vec<T>, i: u64) -> T fails { std.N
     }
 }
 
-/// Removes item `i` and returns it, shifting the tail down in place via `buf.swap`, or `None`
-/// past the end. Non-failing counterpart to [[std.Vec.remove]].
+/// Removes item `i` and returns it, shifting the tail down in place, or `None` past the end.
+/// Non-failing counterpart to [[std.Vec.remove]].
 pub fn std.Vec.try_remove<T: ?Discard>(mut v: std.Vec<T>, i: u64) -> std.Option<T> {
     let n: u64 = v.len();
     if i >= n {
@@ -667,6 +669,7 @@ pub fn std.Vec.swap_remove<T: ?Discard>(mut v: std.Vec<T>, i: u64) -> T fails { 
 
 /// Removes every item and keeps the block, as `truncate(0)` does, so a list cleared and refilled
 /// each round allocates once.
+@inline
 pub fn std.Vec.clear<T>(mut v: std.Vec<T>) {
     v.items.truncate(0)
 }
@@ -674,6 +677,7 @@ pub fn std.Vec.clear<T>(mut v: std.Vec<T>) {
 /// Keeps the first `len` items and drops the rest, in place and without allocating while `v` is
 /// the only copy: `std.buf.truncate` behind the list's own spelling, so a frame refills one
 /// list every render.
+@inline
 pub fn std.Vec.truncate<T>(mut v: std.Vec<T>, len: u64) {
     v.items.truncate(len)
 }
@@ -720,6 +724,7 @@ pub fn std.Vec.slice<T: std.Clone>(v: std.Vec<T>, from: u64, to: u64) -> std.Vec
 
 /// Borrows `v[from..to]` as a mutable slice, copying first when shared. Traps `bounds_check`
 /// when `from > to` or `to` is past the end.
+@inline
 pub fn std.Vec.slice_mut<T>(mut v: std.Vec<T>, from: u64, to: u64) -> [T] {
     std.buf.slice_mut<T>(mut v.items, from, to)
 }

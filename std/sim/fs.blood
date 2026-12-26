@@ -102,9 +102,23 @@ pub struct std.sim.SimBarrier {
     mtime: Option<i64> = Option.None,
 }
 
+/// Byte span where `files_by_id[id]` may differ from `synced[id]` and every durable alias of
+/// `id` in `disk.files`. Inodes absent from `SimFs.dirty_sync` copy in full on the next sync.
+@derive(Copy)
+priv enum std.sim.SimSyncDirty {
+    /// `synced[id]` and every durable alias match `files_by_id[id]` in length and bytes.
+    Clean,
+    /// Same length as `files_by_id[id]`; only `lo..hi` may differ (`lo <= hi <= len`).
+    Range { lo: u64, hi: u64 },
+    /// Prefix `0..lo` matches (`lo <= min(synced, live)`); `lo..` and length may differ.
+    From { lo: u64 },
+}
+
 /// The two tiers: `live` is what reads see and `disk` what a crash keeps. `ino` and `disk_ino`
 /// name the file id each path reaches in each tier; `synced` holds each id's last flushed bytes,
-/// so a name that lands later lands with what its file had flushed.
+/// so a name that lands later lands with what its file had flushed. Construct with `sim_fs` and
+/// mutate through `sim_fs_run`, `sim_fs_crash`, or `sim_fs_crash_from` so `dirty_sync` stays
+/// aligned with `files_by_id`, `synced`, and `disk.files`.
 pub struct std.sim.SimFs {
     live: std.sim.MemTree,
     disk: std.sim.MemTree,
@@ -124,6 +138,7 @@ pub struct std.sim.SimFs {
     fds: Vec<Option<std.sim.SimFd>>,
     free_fds: Vec<u64> = Vec.new<u64>(),
     diverged_inodes: Set<u64> = Set.new<u64>(),
+    priv dirty_sync: Map<u64, std.sim.SimSyncDirty> = Map.new<u64, std.sim.SimSyncDirty>(),
     has_unlinked_open: bool = false,
     ranges: Vec<std.sim.SimRangeLock> = Vec.new(),
     next_id: u64,
@@ -475,7 +490,7 @@ pub fn std.sim.sim_fs_run(mut fs: std.sim.SimFs, op: std.sim.SimOp) -> std.sim.S
             if from.len == 0 { fail std.sys.io(std.sys.IoKind.NotFound, from) };
             if to.len == 0 { fail std.sys.io(std.sys.IoKind.NotFound, to) };
             let f: str = std.sim.mem_tree_walk(fs.live, from, true)?;
-            if fs.live.dirs.contains(f) { fail std.sys.io(std.sys.IoKind.Denied, from) };
+            if fs.live.dirs.contains(f) { fail std.sys.io(.NotPermitted, from) }
             let was_file: bool = fs.live.files.contains(f);
             let was_link: bool = fs.live.links.contains(f);
             if !was_file && !was_link { fail std.sys.io(std.sys.IoKind.NotFound, from) };
@@ -658,7 +673,7 @@ pub fn std.sim.sim_fs_run(mut fs: std.sim.SimFs, op: std.sim.SimOp) -> std.sim.S
                     Option.None => std.sys.Stat { kind: std.sys.FileKind.Dir, len: 0, modified: std.sim.mem_tree_get_mtime(fs.mtime_by_id, d.id), inode: d.id },
                 }
             } else {
-                std.sys.Stat { kind: std.sys.FileKind.File, len: simfs_bytes_len(fs, d.id)?, modified: std.sim.mem_tree_get_mtime(fs.mtime_by_id, d.id), inode: d.id }
+                std.sys.Stat { kind: .File, len: simfs_bytes_len(fs, d.id)?, modified: std.sim.mem_tree_get_mtime(fs.mtime_by_id, d.id), inode: d.id, nlink: std.sim.mem_tree_nlink(fs.ino, d.id) }
             };
             std.sim.SimOut.Meta { stat }
         },
@@ -880,6 +895,15 @@ pub fn std.sim.mem_tree_bind(mut ino: Map<str, u64>, mut next_id: u64, p: str) -
     }
 }
 
+/// Counts the live names bound to an inode in a `MemFs` or `SimFs` volume.
+pub fn std.sim.mem_tree_nlink(ino: Map<str, u64>, id: u64) -> u64 {
+    let count: u64 = 0
+    for bound in ino.values_view() {
+        if bound == id { count += 1 }
+    }
+    count
+}
+
 /// Result of opening a path inside a `MemTree` via [[std.sim.mem_tree_open]].
 pub struct std.sim.MemTreeOpened {
     path: str,
@@ -974,11 +998,27 @@ priv fn simfs_store_aliases_view(mut files: Map<str, Vec<u8>>, ino: Map<str, u64
     }
 }
 
+/// Drops any tracked sync baseline for `id` so its next stable sync copies in full.
+priv fn std.sim.simfs_forget_dirty(mut fs: std.sim.SimFs, id: u64) {
+    if !fs.dirty_sync.is_empty() { let _ = fs.dirty_sync.remove(id) }
+}
+
+/// Keeps tracked sync baselines only for inodes in `held`.
+priv fn std.sim.simfs_retain_dirty(mut fs: std.sim.SimFs, held: Set<u64>) {
+    if !fs.dirty_sync.is_empty() { fs.dirty_sync.retain({ id, _ => held.contains(id) }) }
+}
+
+/// Clears every tracked sync baseline on crash reset.
+priv fn std.sim.simfs_clear_dirty(mut fs: std.sim.SimFs) {
+    if !fs.dirty_sync.is_empty() { fs.dirty_sync = Map.new<u64, std.sim.SimSyncDirty>() }
+}
+
 /// Writes `bytes` as inode `id`, and under every live regular-file name mapped to it.
 priv fn simfs_store(mut fs: std.sim.SimFs, id: u64, move bytes: Vec<u8>) {
     simfs_store_aliases_view(mut fs.live.files, fs.ino, id, bytes.view_of());
     fs.files_by_id.insert(id, move bytes);
     let _ = fs.diverged_inodes.remove(id)
+    std.sim.simfs_forget_dirty(mut fs, id)
 }
 
 /// What inode `id` holds, whether or not a name reaches it.
@@ -1303,7 +1343,7 @@ priv fn simfs_slice(fs: std.sim.SimFs, id: u64, at: u64, len: u64) -> Vec<u8> fa
 priv fn simfs_stat(mut fs: std.sim.SimFs, path: str) -> std.sys.Stat fails { std.sys.IoError } {
     let (st, key): (std.sys.Stat, str) = std.sim.mem_tree_stat_key(fs.live, path)?;
     let id: u64 = simfs_bind(mut fs, key);
-    std.sys.Stat { kind: st.kind, len: st.len, modified: std.sim.mem_tree_get_mtime(fs.mtime_by_id, id), inode: id }
+    std.sys.Stat { kind: st.kind, len: st.len, modified: std.sim.mem_tree_get_mtime(fs.mtime_by_id, id), inode: id, nlink: std.sim.mem_tree_nlink(fs.ino, id) }
 }
 
 /// Canonical byte length of bound inode `id` (`files_by_id` when present, else `fallback`).
@@ -1400,17 +1440,91 @@ priv fn simfs_reconcile_live(mut fs: std.sim.SimFs, id: u64) -> bool {
     changed
 }
 
+/// Dirty delta produced by writing `take` bytes at `at` over a file of length `old_len`.
+priv fn simfs_dirty_write(old_len: u64, at: u64, take: u64) -> std.sim.SimSyncDirty {
+    if take == 0 && at <= old_len { return .Clean }
+    let end = at + take
+    if end > old_len { .From { lo: simfs_min(at, old_len) } }
+    else { .Range { lo: at, hi: end } }
+}
+
+/// Dirty delta produced by resizing a file from `old_len` to `new_len`.
+priv fn simfs_dirty_truncate(old_len: u64, new_len: u64) -> std.sim.SimSyncDirty {
+    if new_len == old_len { .Clean } else { .From { lo: simfs_min(old_len, new_len) } }
+}
+
+/// Merges two dirty deltas for one inode into a sound enclosing span.
+priv fn simfs_dirty_merge(
+    cur: std.sim.SimSyncDirty,
+    delta: std.sim.SimSyncDirty,
+) -> std.sim.SimSyncDirty {
+    match (cur, delta) {
+        (.Clean, d) => d,
+        (d, .Clean) => d,
+        (.From { lo: a }, .From { lo: b }) => .From { lo: simfs_min(a, b) },
+        (.From { lo: a }, .Range { lo: b, .. }) => .From { lo: simfs_min(a, b) },
+        (.Range { lo: a, .. }, .From { lo: b }) => .From { lo: simfs_min(a, b) },
+        (.Range { lo: a, hi: ha }, .Range { lo: b, hi: hb }) => {
+            let hi = if ha > hb { ha } else { hb }
+            .Range { lo: simfs_min(a, b), hi }
+        },
+    }
+}
+
+/// Widens `id`'s tracked dirty span when it already has a verified sync baseline.
+priv fn std.sim.simfs_mark_dirty(mut fs: std.sim.SimFs, id: u64, delta: std.sim.SimSyncDirty) {
+    if delta is .Clean || fs.dirty_sync.is_empty() { return }
+    if fs.dirty_sync.index_of_opt(id) is .Some(idx) {
+        fs.dirty_sync.with_value_mut(idx, { mut slot =>
+            slot = simfs_dirty_merge(slot, delta)
+        })
+    }
+}
+
+/// Replaces `dst` bytes with `src`, reusing its allocation when possible.
+priv fn simfs_replace_bytes(mut dst: Vec<u8>, src: [u8]) {
+    dst.clear()
+    dst.push_bytes(src)
+}
+
+/// Patches `dst` in place to match `src` using a verified dirty span, falling back to full
+/// replacement if `dst`'s length disagrees with the baseline (for example after a direct edit).
+priv fn simfs_apply_dirty(mut dst: Vec<u8>, src: [u8], span: std.sim.SimSyncDirty) {
+    match span {
+        .Clean => (),
+        .Range { lo, hi } => {
+            if dst.len() != src.len() || hi > src.len() { simfs_replace_bytes(mut dst, src) }
+            else { dst.copy_from_slice(lo, src, lo, hi - lo) }
+        },
+        .From { lo } => {
+            if lo > dst.len() || lo > src.len() {
+                simfs_replace_bytes(mut dst, src)
+            } else {
+                let n = src.len()
+                if n < dst.len() { dst.truncate(n) }
+                if lo < n { simfs_patch_bytes(mut dst, lo, src[lo..]) }
+            }
+        },
+    }
+}
+
 priv fn simfs_short_write(mut fs: std.sim.SimFs, id: u64, at: u64, bytes: Vec<u8>, cur_len: u64, mut mutated: bool) -> bool {
     fs.write_ops = fs.write_ops + 1u64;
     let short: bool = bytes.len() > 0u64 && fs.faults.short_write_at != 0u64 && fs.write_ops == fs.faults.short_write_at;
     let take: u64 = if short { bytes.len() / 2u64 } else { bytes.len() };
     let chunk: [u8] = bytes.view_of()[0u64..take];
-    if fs.files_by_id.index_of_opt(id) is Option.Some(idx) {
-        fs.files_by_id.with_value_mut(idx, |mut cur: Vec<u8>| { simfs_patch_bytes(mut cur, at, chunk) })
+    if fs.files_by_id.index_of_opt(id) is .Some(idx) {
+        let old_len = cur_len
+        fs.files_by_id.with_value_mut(idx, { mut cur =>
+            old_len = cur.len()
+            simfs_patch_bytes(mut cur, at, chunk)
+        })
+        std.sim.simfs_mark_dirty(mut fs, id, simfs_dirty_write(old_len, at, take))
     } else {
         let fresh: Vec<u8> = Vec.new();
         simfs_patch_bytes(mut fresh, at, chunk);
         fs.files_by_id.insert(id, move fresh)
+        std.sim.simfs_forget_dirty(mut fs, id)
     };
     let reconciled_changed: bool = if fs.diverged_inodes.contains(id) {
         simfs_reconcile_live(mut fs, id)
@@ -1431,12 +1545,18 @@ priv fn simfs_short_write(mut fs: std.sim.SimFs, id: u64, at: u64, bytes: Vec<u8
 }
 
 priv fn simfs_truncate_inode(mut fs: std.sim.SimFs, id: u64, len: u64) {
-    if fs.files_by_id.index_of_opt(id) is Option.Some(idx) {
-        fs.files_by_id.with_value_mut(idx, |mut cur: Vec<u8>| { simfs_resize_bytes(mut cur, len) })
+    if fs.files_by_id.index_of_opt(id) is .Some(idx) {
+        let old_len: u64 = 0
+        fs.files_by_id.with_value_mut(idx, { mut cur =>
+            old_len = cur.len()
+            simfs_resize_bytes(mut cur, len)
+        })
+        std.sim.simfs_mark_dirty(mut fs, id, simfs_dirty_truncate(old_len, len))
     } else {
         let fresh: Vec<u8> = Vec.new();
         simfs_resize_bytes(mut fresh, len);
         fs.files_by_id.insert(id, move fresh)
+        std.sim.simfs_forget_dirty(mut fs, id)
     };
     if fs.diverged_inodes.contains(id) {
         let _ = simfs_reconcile_live(mut fs, id)
@@ -1646,6 +1766,7 @@ priv fn simfs_apply_barrier(mut fs: std.sim.SimFs, b: std.sim.SimBarrier) {
     } else if b.id != 0u64 {
         fs.synced.insert(b.id, b.bytes.clone());
         simfs_store_aliases(mut fs.disk.files, fs.disk_ino, b.id, b.bytes);
+        std.sim.simfs_forget_dirty(mut fs, b.id)
         simfs_apply_disk_mtime(mut fs, b.id, b.mtime)
     }
 }
@@ -1813,17 +1934,56 @@ priv fn simfs_sync(mut fs: std.sim.SimFs, fd: i32, mode: std.os.SyncMode, mut mu
             };
             simfs_prune(mut fs)
         } else {
-            let now: Vec<u8> = simfs_bytes_of(fs, d.id)?;
-            if fs.diverged_inodes.contains(d.id) {
-                simfs_store_aliases(mut fs.live.files, fs.ino, d.id, now);
-                let _ = fs.diverged_inodes.remove(d.id)
-            };
-            simfs_store_aliases(mut fs.disk.files, fs.disk_ino, d.id, now);
-            fs.synced.insert(d.id, move now);
+            std.sim.simfs_sync_file_stable(mut fs, d.id)?
             simfs_sync_mtime(mut fs, d.id)
         }
     };
     simfs_edge_done(mut fs)?
+}
+
+/// Flushes `files_by_id[id]` into `synced` and durable aliases in `disk.files`, patching only
+/// `dirty_sync[id]` in place when a verified baseline exists.
+priv fn std.sim.simfs_sync_file_stable(
+    mut fs: std.sim.SimFs,
+    id: u64,
+) fails { std.sys.IoError } {
+    let .Some(src_view) = fs.files_by_id.get_view(id) else {
+        fail std.sys.io(.Invalid, "")
+    }
+    let src = src_view.view_of()
+    let diverged = fs.diverged_inodes.contains(id)
+    if !diverged {
+        if fs.dirty_sync.index_of_opt(id) is .Some(didx) {
+            let span = fs.dirty_sync.values_view()[didx]
+            if fs.synced.index_of_opt(id) is .Some(sidx) {
+                if !(span is .Clean) {
+                    fs.synced.with_value_mut(sidx, { mut dst =>
+                        simfs_apply_dirty(mut dst, src, span)
+                    })
+                    let keys = fs.disk_ino.keys_view()
+                    let vals = fs.disk_ino.values_view()
+                    for i in 0..keys.len() {
+                        if vals[i] == id {
+                            if fs.disk.files.index_of_str_opt(keys[i]) is .Some(aidx) {
+                                fs.disk.files.with_value_mut(aidx, { mut dst =>
+                                    simfs_apply_dirty(mut dst, src, span)
+                                })
+                            }
+                        }
+                    }
+                    fs.dirty_sync.with_value_mut(didx, { mut slot => slot = .Clean })
+                }
+                return
+            }
+        }
+    }
+    if diverged {
+        simfs_store_aliases_view(mut fs.live.files, fs.ino, id, src)
+        let _ = fs.diverged_inodes.remove(id)
+    }
+    simfs_store_aliases_view(mut fs.disk.files, fs.disk_ino, id, src)
+    fs.synced.insert(id, std.slice.to_vec(src))
+    let _ = fs.dirty_sync.insert(id, .Clean)
 }
 
 priv fn simfs_dump(fs: std.sim.SimFs) -> std.sim.SimOut {
@@ -1895,6 +2055,7 @@ priv fn simfs_prune(mut fs: std.sim.SimFs) {
     fs.files_by_id.retain(|id, _v| held.contains(id));
     fs.synced.retain(|id, _v| held.contains(id));
     if !fs.diverged_inodes.is_empty() { fs.diverged_inodes.retain(|id| held.contains(id)) };
+    std.sim.simfs_retain_dirty(mut fs, held)
     if !fs.mtime_by_id.is_empty() { fs.mtime_by_id.retain(|id, _v| held.contains(id)) };
     if !fs.disk_dir_ino.is_empty() { fs.disk_dir_ino.retain(|k, _v| fs.disk.dirs.contains(k)) };
     if !fs.disk_mtime.is_empty() {
@@ -2274,6 +2435,7 @@ priv fn simfs_finish_crash(mut fs: std.sim.SimFs) {
     };
     fs.files_by_id = Map.new<u64, Vec<u8>>();
     fs.diverged_inodes = Set.new<u64>();
+    std.sim.simfs_clear_dirty(mut fs)
     for k in fs.ino.keys_view() {
         let id: u64 = match fs.ino.get_view(k) { Option.Some(v) => v.to_owned(), Option.None => 0 };
         if fs.files_by_id.contains(id) { let _ = fs.diverged_inodes.insert(id) };
@@ -3045,18 +3207,23 @@ priv fn memtree_slash(path: str) -> str {
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => path.clone() }
 }
 
+/// Keep relative keys under `.` and absolute keys under `/`. Both roots clamp `..`.
+priv fn memtree_normalize(path: str) -> str {
+    if std.path.is_abs(path) { std.path.normalize(path) } else { std.path.relative("/", path) }
+}
+
 /// Normalizes trailing and consecutive slashes (and `'\\'` -> `'/'`) on a non-empty `MemTree` path,
-/// failing `NotFound` when `path == ""` and `Invalid` when `path` carries an embedded NUL byte
-/// (matching `SystemFs`).
+/// clamping `..` at `.` for relative paths and `/` for absolute paths. Fails `NotFound` when
+/// `path == ""` and `Invalid` when `path` carries an embedded NUL byte (matching `SystemFs`).
 pub fn std.sim.mem_tree_norm(path: str) -> str fails { std.sys.IoError } {
     if path.len == 0 {
         fail std.sys.io(std.sys.IoKind.NotFound, path)
     } else if std.sim.mem_tree_has_nul(path) {
         fail std.sys.io(std.sys.IoKind.Invalid, path)
     } else if std.text.find_byte_in(path, 0u64, path.len, 92u8) == path.len {
-        std.path.normalize(path)
+        memtree_normalize(path)
     } else {
-        std.path.normalize(memtree_slash(path))
+        memtree_normalize(memtree_slash(path))
     }
 }
 
@@ -3122,6 +3289,18 @@ priv fn memtree_reject_dot_leaf(path: str) fails { std.sys.IoError } {
     }
 }
 
+/// Advances `w` by one component, clamping relative `..` at `.` just as `/` clamps absolute
+/// paths (`push_parts_rev_from` already drops `""` and `.`).
+priv fn memtree_resolve_next(mut w: std.path.ResolveWalk) -> Option<str> {
+    if !w.abs {
+        while resolve_next_is_parent(w) {
+            let _ = w.resolved.try_pop()
+            let _ = w.queue.try_pop()
+        }
+    }
+    std.path.resolve_next(mut w)
+}
+
 /// Follows one required directory component, including those inside a symlink target.
 priv fn memtree_walk_directory(fs: std.sim.MemTree, mut w: std.path.ResolveWalk, path: str, cand: str) fails { std.sys.IoError } {
     std.sim.mem_tree_require_parent(fs, path, cand)?
@@ -3158,7 +3337,7 @@ priv fn memtree_walk_links_info(
     let follow_last: bool = mode is .Follow || ends_dot
     let w: std.path.ResolveWalk = std.path.resolve_start("", norm_in)
     loop {
-        match std.path.resolve_next(mut w) {
+        match memtree_resolve_next(mut w) {
             .None => {
                 let fin: str = std.path.resolve_finish(w)
                 if need_existing_dir {
@@ -3587,10 +3766,10 @@ priv fn memtree_exchange_paths(fs: std.sim.MemTree, from: str, to: str) -> (str,
     if !memtree_has_entry(fs, t) {
         fail std.sys.io(std.sys.IoKind.NotFound, to)
     };
-    if std.path.is_root(f) || f == ".." {
+    if std.path.is_root(f) {
         fail std.sys.io(std.sys.IoKind.Invalid, from)
     };
-    if std.path.is_root(t) || t == ".." {
+    if std.path.is_root(t) {
         fail std.sys.io(std.sys.IoKind.Invalid, to)
     };
     if f != t {
@@ -3774,7 +3953,7 @@ pub fn std.sim.mem_tree_make_dir_all(mut fs: std.sim.MemTree, path: str) fails {
     let w = std.path.resolve_start("", norm)
     // The caller's remaining components sit below the expanded target on the queue.
     let remaining: Option<u64> = .None
-    while std.path.resolve_next(mut w) is .Some(cand) {
+    while memtree_resolve_next(mut w) is .Some(cand) {
         if remaining is .Some(base) && w.queue.len() >= base {
             memtree_walk_directory(fs, mut w, path, cand)?
             continue
@@ -3794,7 +3973,7 @@ pub fn std.sim.mem_tree_make_dir_all(mut fs: std.sim.MemTree, path: str) fails {
             fail std.sys.io(.Exists, cand)
         }
         std.sim.mem_tree_require_parent(fs, path, cand)?
-        fs.dirs.insert(cand)
+        let _ = fs.dirs.insert(cand)
     }
 }
 
@@ -3841,7 +4020,8 @@ pub fn std.sim.mem_tree_read_link(fs: std.sim.MemTree, path: str) -> str fails {
 }
 
 /// `std.sys.Fs.resolve` over `fs`: walks `.` and `..` and follows symlinks to the final path,
-/// failing `NotFound` or `NotDir` before folding `..` across a missing or non-directory component
+/// clamping `..` at `.` for relative keys and `/` for absolute keys. Fails
+/// `NotFound` or `NotDir` before folding `..` across a missing or non-directory component
 /// (matching POSIX path resolution while leaving missing trailing components folded).
 pub fn std.sim.mem_tree_resolve(fs: std.sim.MemTree, path: str) -> str fails { std.sys.IoError } {
     if path.len() == 0 {
@@ -3855,7 +4035,7 @@ pub fn std.sim.mem_tree_resolve(fs: std.sim.MemTree, path: str) -> str fails { s
     let need_dir = resolve_needs_dir_in(.Posix, norm_in)
     let missing = false
     loop {
-        match std.path.resolve_next(mut w) {
+        match memtree_resolve_next(mut w) {
             .None => {
                 let fin = std.path.resolve_finish(w)
                 if need_dir && !missing && fs.files.contains(fin) {

@@ -239,18 +239,6 @@ export function noise(x:number,y:number) {
        + ((1-u)*sample(i,j+1) + u*sample(i+1,j+1))*v
 }
 
-export function dust(c: Ink, count: number) {
-  const rand = seed(5417)
-  for (let i=0; i<count; i++) {
-    const x = rand()*400, y = rand()*244
-    const edge = Math.min(x,400-x,y,244-y)
-    const d = .58 + rand()**4 * 1.65
-    c.globalAlpha = (.22 + rand()*.64) * unit(edge/25)
-    c.fillRect(x,y,d,d)
-  }
-  c.globalAlpha = 1
-}
-
 // A small photographic point spread, with a fine diffraction cross.
 export function starlight() {
   const c = plate(64,64)
@@ -276,30 +264,5 @@ export function starlight() {
     c.fill()
   }
   disc(c,0,0,4.1)
-  return c.canvas
-}
-
-// Project a spiral disc at an inclination. The dust lanes absorb more light
-// on the near side, in front of the central bulge.
-export function galaxy() {
-  const c = plate(), rand = seed(1128)
-  dust(c,460)
-  c.translate(200,122)
-  screen(c,199,121,(x,y)=>{
-    const u = .94*x - .342*y, v = .342*x + .94*y
-    const r = Math.sqrt(sq(u/177) + sq(v/64))
-    const edge = unit((1.09-r)*3.2)
-    if (!edge) return 0
-    const mist = noise(u/23,v/13) - .5
-    const gas = noise(u/9,v/6) - .5
-    const grain = rand()-.5
-    const angle = Math.atan2(v/.36,u) + 2.72*Math.log(.18+r) + .32*mist + .12*gas
-    const ridge = .5+.5*Math.cos(2*angle)
-    const arm = ridge**3 + .44*sq(Math.sin(3*angle + r*5))
-    const disk = (.22 + .49*arm + .39*mist + .26*gas + .51*grain) * (1-.37*r)
-    const bulge = .73*Math.exp(-sq(u/37)-sq(v/17)) + .37*Math.exp(-sq(r/.5))
-    const lane = sq(.5+.5*Math.sin(4*angle-.6)) * (.48+.33*mist) * unit(v/14+.45)
-    return (disk+bulge-lane) * edge
-  })
   return c.canvas
 }

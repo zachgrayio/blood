@@ -20,10 +20,16 @@ export const Rust = memo(function Rust({source, mark}: {source:string, mark?:str
   return <pre className="rust-example">{source.split("\n").map((line,i)=>{
     const cells=inkCells(line,"rust").map((cell,j)=>/^'a\b/.test(line.slice(j)) || /^'a\b/.test(line.slice(j-1)) ? {...cell,cls:"rust-life"} : cell)
     const at=mark ? line.indexOf(mark) : -1
+    const end=at>=0 ? at+mark!.length : -1
     const ink=(a:number,b?:number)=><span dangerouslySetInnerHTML={{__html:cellsHtml(cells.slice(a,b))}}/>
+    const seg=(a:number,b=line.length)=>{
+      if (at<0 || end<=a || at>=b) return ink(a,b)
+      const lo=Math.max(a,at), hi=Math.min(b,end)
+      return <>{lo>a && ink(a,lo)}<mark>{line.slice(lo,hi)}</mark>{hi<b && ink(hi,b)}</>
+    }
     const tail=line.indexOf("-> &'a")
-    if (tail>=0) return <span key={i}>{ink(0,tail)}<span className="loan-tail">{ink(tail)}</span>{"\n"}</span>
-    return <span key={i}>{at<0 ? ink(0) : <>{ink(0,at)}<mark>{mark}</mark>{ink(at+mark!.length)}</>}{"\n"}</span>
+    if (tail>=0) return <span key={i}>{seg(0,tail)}<span className="loan-tail">{seg(tail)}</span>{"\n"}</span>
+    return <span key={i}>{seg(0)}{"\n"}</span>
   })}</pre>
 })
 
@@ -236,7 +242,7 @@ function Loan({p,q,visible}: {p:number, q:number, visible:boolean}) {
   const danced = useRef(false)
   const [kawaii, setKawaii] = useState(isKawaii)
   const [[w,h],size] = useState<[number,number]>([0,0])
-  const paint=useMemo(()=>visible && w ? engrave(w,h,kawaii) : null,[visible,w,h,kawaii])
+  const paint=useMemo(()=>visible && w>0 && h>0 ? engrave(w,h,kawaii) : null,[visible,w,h,kawaii])
   useEffect(()=>subscribeKawaii(setKawaii),[])
   useLayoutEffect(()=>{
     const observer = new ResizeObserver(([entry])=>{
@@ -250,7 +256,8 @@ function Loan({p,q,visible}: {p:number, q:number, visible:boolean}) {
     if (!paint) return
     const d = reducedMotion() ? REST_DANCE : sampleDance()
     danced.current = d.active
-    const c=canvas.current!.getContext("2d")!
+    const c=canvas.current?.getContext("2d")
+    if (!c) return
     c.setTransform(2,0,0,2,0,0)
     paint(c,p,q,d,spans.current)
   },[paint,p,q])

@@ -1,5 +1,6 @@
-/// Zero-C line-oriented syntax lexer (`namespace syntax`) for 13 languages (Blood, Rust,
-/// Swift, Kotlin, TypeScript/JS, Python, Shell, JSON, C, SQL, YAML/TOML, Diff, and plain text). The scanner itself
+/// Zero-C line-oriented syntax lexer (`namespace syntax`) for Blood, Rust, Swift, Kotlin,
+/// TypeScript/JS, Python, Shell, JSON, C, SQL, YAML/TOML, Diff, plain text, and the opt-in
+/// generic mode (`Lang.Generic`). The scanner itself
 /// allocates zero heap bytes; in `lex_line`, the caller-owned `out: Vec<Span>` grows only if the
 /// caller did not pre-reserve capacity for emitted spans.
 namespace syntax
@@ -310,8 +311,8 @@ priv struct WsCtx {
 /// **Checkpoint contract:** `State` alone is NOT a complete incremental checkpoint. To stay at
 /// 64 bytes, `Lexer` stores companion cross-line metadata in private fields (`ws`, `tpl_block`,
 /// `flags`, and suspended `Template` `.Decl` depths / `for`-header spill bits in `next_fp`/`next_at`).
-/// Incremental callers must copy and compare the full `Lexer` value rather than assigning
-/// `a.state = b.state` or treating `a.state == b.state` as full lexer equivalence.
+/// Incremental callers must copy and compare the full `Lexer` value: `a.state() == b.state()`
+/// doesn't mean that both lexers go on the same way.
 @derive(Copy, Eq)
 pub enum State {
     Normal,
@@ -440,13 +441,18 @@ pub struct Lexer {
     /// bitmask (starting at bit 8, after `State.Template.ctrl_mask` bits 24..31, before spilling
     /// further into `next_at[0..30]`) so `Lexer` stays 64 bytes without shrinking stacks.
     priv next_fp: u64 = 0u64
-    /// Inspectable summary of the active cross-line construct (sealed `priv` so callers cannot
-    /// assign `a.state = b.state` independently of companion metadata in `ws`, `tpl_block`,
-    /// `flags`, `next_fp`, and `next_at`). Copy the complete `Lexer` to checkpoint or call
-    /// `Lexer.reset` to restart.
+    /// Summary of the active cross-line construct, which `Lexer.state` reads (sealed `priv` so
+    /// callers cannot assign `a.state = b.state` independently of companion metadata in `ws`,
+    /// `tpl_block`, `flags`, `next_fp`, and `next_at`). Copy the complete `Lexer` to checkpoint or
+    /// call `Lexer.reset` to restart.
     priv state: State = .Normal
     priv ws: WsPacked = WsPacked {}
 }
+
+/// The cross-line construct the lexer is inside, such as a block comment. It's a summary, not a
+/// checkpoint: see [[State]].
+@inline
+pub fn Lexer.state(lexer: Lexer) -> State { lexer.state }
 
 /// The exclusive end of a scan and whether its closing delimiter was seen (64 bytes, `Copy`).
 @derive(Copy)
@@ -1006,6 +1012,7 @@ priv fn syntax_scan_c_block(mut lexer: Lexer, bytes: [u8], from: u64, n: u64, st
 }
 
 /// Map a language name or common alias to its lexer language, case-insensitively.
+/// `"generic"` selects the opt-in `Lang.Generic` mode; unknown names return `Lang.Plain`.
 /// Note: `jsonc` and `json5` intentionally alias strict `Lang.Json` (no comment syntax).
 pub fn lang_from_name(name: str) -> Lang {
     let (lo, hi) = syntax_trim_bounds(name)
@@ -2675,7 +2682,7 @@ priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64,
         while j < n && !syntax_is_space(bytes[j]) { j += 1u64 }
         return Run { end: j, tone: .Plain }
     }
-    if (lang is .Blood || lang is .Rust || lang is .Swift || lang is .Kotlin || lang is .Generic || lang is .WebScript || lang is .C)
+    if has_slash_comment(lang)
         && byte == 47u8 && at + 1u64 < n && bytes[at + 1u64] == 47u8 {
         let ce: u64 = if lang is .WebScript { syntax_ws_line_comment_end(bytes, at + 2u64, n) } else { n }
         if (lang is .C) && syntax_c_ends_with_splice(bytes, at + 2u64, n) {
@@ -2683,10 +2690,9 @@ priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64,
         }
         return Run { end: ce, tone: .Comment }
     }
-    if (lang is .Python || lang is .Config || lang is .Generic || lang is .Shell) && byte == 35u8 {
-        if lang is .Python || lang is .Config || lang is .Generic || (!shell_no_cmt && syntax_shell_comment_ok(bytes, at)) {
-            return Run { end: n, tone: .Comment }
-        }
+    if byte == 35u8 && has_hash_comment(lang)
+        && (!(lang is .Shell) || (!shell_no_cmt && syntax_shell_comment_ok(bytes, at))) {
+        return Run { end: n, tone: .Comment }
     }
     if lang is .Sql && byte == 45u8 && at + 1u64 < n && bytes[at + 1u64] == 45u8 {
         return Run { end: n, tone: .Comment }
@@ -2710,7 +2716,7 @@ priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64,
         while j < n && syntax_ident_cont(.C, bytes[j]) { j += 1u64 }
         return Run { end: j, tone: .Keyword }
     }
-    if (lang is .C || lang is .Blood || lang is .Swift || lang is .Kotlin) && byte == 64u8
+    if has_at_attribute(lang) && byte == 64u8
         && at + 1u64 < n && syntax_ident_start(lang, bytes[at + 1u64]) {
         return Run { end: syntax_scan_word(lang, bytes, at + 1u64, n), tone: .Keyword }
     }
@@ -2830,7 +2836,7 @@ priv fn syntax_normal(mut lexer: Lexer, bytes: [u8], line: str, at: u64, n: u64,
     if syntax_is_punctuation(byte) {
         let j = at + 1u64
         while j < n && syntax_is_punctuation(bytes[j]) {
-            if (lang is .C || lang is .Blood || lang is .Swift || lang is .Kotlin) && bytes[j] == 64u8 && j + 1u64 < n
+            if has_at_attribute(lang) && bytes[j] == 64u8 && j + 1u64 < n
                 && syntax_ident_start(lang, bytes[j + 1u64]) {
                 break
             }

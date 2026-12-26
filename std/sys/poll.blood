@@ -230,6 +230,12 @@ pub struct std.sys.Poller {
     priv win_cursor: u64 = 0u64,
     /// Whether the last kernel wait was cut short by a signal (`EINTR` / `WSAEINTR`).
     priv interrupted: bool = false,
+    /// Total nanoseconds of finite kernel-wait slices (or a Windows empty-set sleep) and completed
+    /// bounded stalled-clock naps in the last `Poll.Live.wait`, clamped to a finite `timeout_ns`
+    /// and retained only when the wait finishes cleanly with no events. Suppressed wakes and closed
+    /// sockets add no credit; `.None` when no slice or nap completed or the wait ended with events,
+    /// `EINTR`, an error, or a cancelled blocking wait.
+    priv timed_out_ns: Option<u64> = .None,
 }
 
 /// `Shareable` + `Portable` cross-thread wake handle for a [[std.sys.Poller]] (non-copy, non-discard via its sealed
@@ -593,6 +599,32 @@ pub fn std.sys.Poller.is_system(p: std.sys.Poller) -> bool {
     p.fd >= 0
 }
 
+/// Clears `p`'s per-wait completion status (`interrupted` and `timed_out_ns`). Kept in `std.sys`
+/// because the checker rejects direct writes to `Poller`'s `priv` fields from a `std.sync.*`
+/// function (`sealed_field_write`).
+@inline
+priv fn poll_clear_wait_status(mut p: std.sys.Poller) {
+    p.interrupted = false
+    p.timed_out_ns = .None
+}
+
+/// Clears the last per-wait status (`interrupted` and `timed_out_ns`) on `p` before calling
+/// [[std.sys.Poll.wait]], so a custom wrapper that returns `0` without calling
+/// [[std.sys.Poll.Live]] cannot reuse a stale `EINTR` or timeout credit.
+@inline
+priv fn std.sync.wait_poll_clear_status(mut p: std.sys.Poller) {
+    poll_clear_wait_status(mut p)
+}
+
+/// Total nanoseconds of finite OS timeout slices (or a Windows empty-set sleep) and completed
+/// bounded stalled-clock naps retained from the last clean, empty [[std.sys.Poll.Live]] wait on
+/// `p`, clamped to a finite `timeout_ns`; `.None` when no slice or nap completed or the wait ended
+/// with events, `EINTR`, an error, or a cancelled blocking wait.
+@inline
+priv fn std.sync.wait_poll_timed_out_ns(p: std.sys.Poller) -> Option<u64> {
+    p.timed_out_ns
+}
+
 /// Opens `p`'s wake channel under `token` and stores its cell in `p.wake_cell`, answering the cell
 /// with two references: `p`'s and the first [[std.sys.Waker]]'s.
 priv fn wake_attach(mut p: std.sys.Poller, token: std.sys.Token) -> u64 fails { std.sys.IoError } {
@@ -800,9 +832,10 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
     }
     /// A blocking wait inside a task scope also ends, early and like `EINTR` with whatever is
     /// ready (often nothing), once that scope or an enclosing one is cancelled, and in a scope
-    /// already cancelled it blocks at most 20 ms: see [[system_wait_cancellable]].
+    /// already cancelled it blocks at most 20 ms: see [[system_wait_rescued]].
     fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear();
+        p.timed_out_ns = .None
         if p.fd < 0 { fail std.sys.io(std.sys.IoKind.Invalid, "test poller") };
         let blocks: bool = match timeout_ns {
             std.Option.Some { value: ns } => ns != 0u64,
@@ -827,7 +860,7 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
             let cell: u64 = p.wake_cell;
             p.fd = std.sys.CLOSED_QUEUE;
             p.wake_cell = 0u64;
-            p.interrupted = false;
+            poll_clear_wait_status(mut p)
             if std.os.target() is .Windows {
                 p.win_fds.clear();
                 p.win_meta.clear();

@@ -717,6 +717,9 @@ priv fn ext_merge_files(opts: Options, mut sink: OutSink, watch: Option<std.sys.
     ext_merge_queue(move queue, opts, mut temps, mut sink, watch)?
 }
 
+/// Small spills below 8 MiB do not amortize pool dispatch or worker-local caches.
+priv const EXT_PAR_SPILL_MIN: u64 = 8_388_608
+
 /// `work` accounts for both source bytes and the line index. By default
 /// charge the two compact planes. For an explicit -S use GNU's larger
 /// LP64 charge (one and a half line descriptors for one worker, one per
@@ -725,14 +728,16 @@ priv fn ext_merge_files(opts: Options, mut sink: OutSink, watch: Option<std.sys.
 priv struct RunLimits {
     priv work: u64,
     priv per_line: u64,
-    priv workers: u64,
     priv delim: u8,
 }
 
-priv fn ext_limits(opts: Options, workers: u64) -> RunLimits {
+/// Computes the run byte budget and per-line charge, querying the task pool
+/// width only when an explicit `-S` buffer size needs it for `per_line`.
+priv fn ext_limits(opts: Options) -> RunLimits needs { std.tasks.Tasks } {
     let work = EXT_MAX_CHUNK
     let per_line = 2 * std.mem.size_of<LineRec>()
     if opts.buffer_size != 0 {
+        let workers = eng_effective_workers(opts)
         let levels: u64 = 1
         let width: u64 = 1
         while width < workers {
@@ -749,9 +754,17 @@ priv fn ext_limits(opts: Options, workers: u64) -> RunLimits {
         if aligned <= per_line + 2 { work = per_line + 1 }
         else { work = rdx_min(aligned - per_line - 2, EXT_MAX_CHUNK) }
     }
-    // Small spills don't amortize pool dispatch or worker-local caches.
-    let width: u64 = if work < 8_388_608 { 1 } else { workers }
-    RunLimits { work, per_line, workers: width, delim: types_delim(opts) }
+    RunLimits { work, per_line, delim: types_delim(opts) }
+}
+
+/// Resolves the worker count for a `data_len`-byte run or mapped scan under `limits`.
+priv fn ext_run_workers(
+    opts: Options,
+    limits: RunLimits,
+    data_len: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    if limits.work < EXT_PAR_SPILL_MIN { return 1 }
+    eng_sort_workers(opts, data_len)
 }
 
 priv struct RunWindow {
@@ -798,7 +811,8 @@ priv fn ext_feed(src: [u8], opts: Options, limits: RunLimits, mut chunk: RunWind
             // A nonzero line charge proves at least one delimiter exists.
             let cut = chunk.buf.len()
             while chunk.buf.byte(cut - 1) != limits.delim { cut -= 1 }
-            ext_write_run(chunk.buf.view_range(0, cut), opts, limits.workers, mut temps, watch)?
+            let workers = ext_run_workers(opts, limits, cut)
+            ext_write_run(chunk.buf.view_range(0, cut), opts, workers, mut temps, watch)?
             chunk.buf.consume(cut)
             if chunk.buf.len() == 0 && chunk.buf.cap() > limits.work * 2 {
                 chunk.buf = std.bytes.Bytes.with_capacity(rdx_min(limits.work, EXT_WINDOW))
@@ -843,11 +857,11 @@ priv fn ext_stream_file(move src: ExtIn, opts: Options, limits: RunLimits, mut c
 /// opening the tournament's input readers.
 priv fn ext_sort_external(opts: Options, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
     sig_check(watch)?
-    let limits = ext_limits(opts, eng_effective_workers(opts))
+    let limits = ext_limits(opts)
     let temps = ext_temp_set(opts)
     defer { ext_remove_files(temps) }
     {
-        let initial = if limits.work <= 8_388_608 { limits.work } else { EXT_WINDOW }
+        let initial = if limits.work <= EXT_PAR_SPILL_MIN { limits.work } else { EXT_WINDOW }
         let chunk = RunWindow { buf: std.bytes.Bytes.with_capacity(initial) }
         let count: u64 = if opts.files.len() == 0 { 1 } else { opts.files.len() }
         let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(EXT_WINDOW)
@@ -862,11 +876,12 @@ priv fn ext_sort_external(opts: Options, mut sink: OutSink, watch: Option<std.sy
         sig_check(watch)?
         if chunk.buf.len() != 0 {
             let data = chunk.buf.view_of()
+            let workers = ext_run_workers(opts, limits, data.len())
             if temps.names.len() == 0 {
-                ext_emit_chunk(data, opts, limits.workers, mut sink)?
+                ext_emit_chunk(data, opts, workers, mut sink)?
                 return
             }
-            ext_write_run(data, opts, limits.workers, mut temps, watch)?
+            ext_write_run(data, opts, workers, mut temps, watch)?
         }
     }
     let queue = temps.names.clone()

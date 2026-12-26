@@ -830,7 +830,7 @@ printf 'pub fn foo<T: std.Clone>(v: Vec<T>) -> T\n' > "$repo/std/foo.blood"
 git -C "$repo" add std/foo.blood
 if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #11 rejects unlisted silent-clone pub fn (expected failure, got exit 0)"
-elif grep -qF "std/foo.blood:1: foo" "$out" && grep -qF "docs/lexicon.md" "$out"; then
+elif grep -qF "std/foo.blood:1: foo" "$out" && grep -qF "docs/style.md" "$out"; then
     ok "Check #11 rejects unlisted silent-clone pub fn"
 else
     no "Check #11 rejects unlisted silent-clone pub fn (output mismatch)"
@@ -2453,21 +2453,20 @@ let f: str = "call void @_exit_helper(i32 1)\ncall void @__blood_arena_foreign_e
    /* nested */ call void @_exit(i32 1) */
 BLOOD
 printf 'let a: str = "call void @_exit(i32 1)\\ncall void @_exit(i32 2)\\n"\n' > "$repo/compiler/llvm/llvm_crash_unwind.blood"
-printf 'let a: str = "refuse:~r  call void @_exit(i32 2)~r"\n' > "$repo/compiler/llvm/llvm_entry.blood"
 _i=1
 while [ "$_i" -le 5 ]; do
     printf 'let p%s: str = "call void @_exit(i32 101)\\n"\n' "$_i"
     _i=$((_i + 1))
 done > "$repo/compiler/llvm/llvm_rt_prelude.blood"
 printf 'let g: str = "  call void @_exit(i32 101)\\n"\n' > "$repo/compiler/llvm/llvm_type_glue.blood"
-printf 'let u: str = "call void @_exit(i32 1)\\ncall void @_exit(i32 1)\\ncall void @_exit(i32 2)\\ncall void @_exit(i32 2)\\n"\n' > "$repo/compiler/llvm/llvm_unit_entry.blood"
+printf 'let u: str = "call void @_exit(i32 1)\\ncall void @_exit(i32 2)\\ncall void @_exit(i32 2)\\n"\n' > "$repo/compiler/llvm/llvm_unit_entry.blood"
 printf 'let w: str = "define weak void @_exit(i32 %%c) noreturn #0 {\\n"\n' > "$repo/compiler/llvm/llvm_wasm_rt.blood"
 printf 'let t: str = "call void @_exit(i32 1)"\n' > "$repo/compiler/llvm/llvm_foo_tests.blood"
 printf 'let s: str = "call void @_exit(i32 1)"\n' > "$repo/compiler/llvm/llvm_foo_spec.blood"
 printf 'let m: str = "call void @_exit(i32 1)"\n' > "$repo/compiler/llvm/llvm_foo_bench.blood"
 git -C "$repo" add compiler/llvm
-expect_ok_grep "Check #14 passes at exact 16/16 pinned baseline and ignores non-calls/comments/tests" \
-    "ok   compiler/llvm @_exit calls (16 / cap 16 across 6 pinned file(s))" --strict
+expect_ok_grep "Check #14 passes at exact 14/14 pinned baseline and ignores non-calls/comments/tests" \
+    "ok   compiler/llvm @_exit calls (14 / cap 14 across 5 pinned file(s))" --strict
 if grep -qF "warn stale compiler/llvm @_exit ratchet" "$out"; then
     no "Check #14 should not warn at exact baseline"
 else
@@ -2547,190 +2546,6 @@ if [ "$_kz_rc" -eq 2 ] && grep -qF "fake-git-grep: simulated error" "$out"; then
     ok "Check #14 fails closed with exit 2 under --warn-only when git grep fails"
 else
     no "Check #14 expected exit 2 on git grep failure (got rc=$_kz_rc)"
-fi
-
-# Check #15: base-src.v1 remap struct field-order pin.
-new_repo
-expect_ok_grep "Check #15 skips cleanly when base.blood and both target files are absent" \
-    "ok   base-src.v1 remap struct pins absent (skipped)" --strict
-
-write_el_base_pins() {
-    _r=$1
-    mkdir -p "$_r/compiler/bir" "$_r/compiler/llvm" "$_r/compiler/comptime/emit_lib_cache"
-    printf 'priv fn el_remap_stub() {}\n' > "$_r/compiler/comptime/emit_lib_cache/base.blood"
-    cat > "$_r/compiler/bir/types.blood" <<'BLOOD'
-// pub struct BirFnParam { wrong: u32 }
-/* pub struct BirField { /* nested */ wrong: u32 } */
-let decoy: str = "pub struct BirVariantDef { wrong: u32 }"
-let decoy_raw: str = r#"pub struct BirEnumDef { wrong: u32 }"#
-let decoy_blk: str = """
-pub struct BirFnParam { wrong: u32 }
-"""
-pub struct BirFnParamExtra { extra: u32 }
-priv fn ignored_inner() {
-    pub struct BirFnParam { inner_only: u32 }
-}
-pub struct BirFnParam { @compiler.BirIds(role: "type", access: "read") pub ty: u32, convention: ParamConvention }
-pub struct BirField { name: str, ty: u32, align: u32 = 0, priv private: bool = false }
-pub struct BirVariantDef { name: str, fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>> }
-pub struct BirEnumDef {
-    def: u32, // trailing comment with : and ,
-    /// doc comment with fake: u32,
-    variants: Vec<BirVariantDef>,
-    group: Vec<u32>,
-    repr: BirRepr = BirRepr.Default,
-    align: u32 = 0,
-    linear: bool = false,
-    copy: bool = false,
-}
-BLOOD
-    cat > "$_r/compiler/llvm/llvm_unit_input.blood" <<'BLOOD'
-pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false, switch_arm_inline: bool = false }
-pub struct UnitConstRef {
-    def: u32, const_sym: UnitSym, ty: u32, static_text: Option<str> = Option<str>.None,
-    baked_bufs: Vec<UnitBakedBuf> = [],
-    static_scalar: Option<u64> = Option<u64>.None,
-    backing: ConstBacking = ConstBacking.Unknown,
-}
-pub struct UnitStructDef { def: u32, hash: LayoutHash, fields: Vec<BirField>, field_ranges: Vec<Option<WrappingRange>>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, interior_mut: bool = false, copy: bool = false, label: str = "a: b, c } // /*" }
-pub struct UnitEnumDef { def: u32, hash: Option<LayoutHash>, group: Vec<u32>, variants: Vec<BirVariantDef>, repr: BirRepr = BirRepr.Default, align: u32 = 0, linear: bool = false, copy: bool = false, label: str = r#"x: y, }"# }
-BLOOD
-}
-
-new_repo
-write_el_base_pins "$repo"
-git -C "$repo" add compiler
-expect_ok_grep "Check #15 passes on pinned 8 structs (55 fields) with comments/strings/attrs/decoys" \
-    "ok   base-src.v1 remap struct pins (8 struct(s), 55 field(s) in declaration order)" --strict
-
-# Single target file without base.blood is checked independently.
-new_repo
-write_el_base_pins "$repo"
-rm -f "$repo/compiler/comptime/emit_lib_cache/base.blood" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_ok_grep "Check #15 checks a single present target file when base.blood is absent" \
-    "ok   base-src.v1 remap struct pins (4 struct(s), 16 field(s) in declaration order)" --strict
-
-# Added defaulted field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/copy: bool = false,/copy: bool = false, abi_tag: u8 = 0,/' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches added defaulted field" \
-    "compiler/bir/types.blood: BirEnumDef: expected [def,variants,group,repr,align,linear,copy], got [def,variants,group,repr,align,linear,copy,abi_tag]" --strict
-
-# Added required field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/caller_site: bool,/caller_site: bool, site_id: u32,/' "$repo/compiler/llvm/llvm_unit_input.blood" > "$repo/compiler/llvm/llvm_unit_input.blood.tmp"
-mv "$repo/compiler/llvm/llvm_unit_input.blood.tmp" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches added required field" \
-    "compiler/llvm/llvm_unit_input.blood: UnitCallee: expected [" --strict
-
-# Removed field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/, label: str = r#"x: y, }"#//' "$repo/compiler/llvm/llvm_unit_input.blood" > "$repo/compiler/llvm/llvm_unit_input.blood.tmp"
-mv "$repo/compiler/llvm/llvm_unit_input.blood.tmp" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches removed field" \
-    "compiler/llvm/llvm_unit_input.blood: UnitEnumDef: expected [def,hash,group,variants,repr,align,linear,copy,label], got [def,hash,group,variants,repr,align,linear,copy]" --strict
-
-# Renamed field is caught.
-new_repo
-write_el_base_pins "$repo"
-sed 's/backing: ConstBacking/kind: ConstBacking/' "$repo/compiler/llvm/llvm_unit_input.blood" > "$repo/compiler/llvm/llvm_unit_input.blood.tmp"
-mv "$repo/compiler/llvm/llvm_unit_input.blood.tmp" "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches renamed field" \
-    "compiler/llvm/llvm_unit_input.blood: UnitConstRef: expected [def,const_sym,ty,static_text,baked_bufs,static_scalar,backing], got [def,const_sym,ty,static_text,baked_bufs,static_scalar,kind]" --strict
-
-# Reordered fields are caught (bind.Pack packs in declaration order).
-new_repo
-write_el_base_pins "$repo"
-sed 's/@compiler.BirIds(role: "type", access: "read") pub ty: u32, convention: ParamConvention/convention: ParamConvention, ty: u32/' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 catches reordered fields" \
-    "compiler/bir/types.blood: BirFnParam: expected [ty,convention], got [convention,ty]" --strict
-
-# Missing pinned struct in present file (including 0-byte empty file) fails closed.
-new_repo
-write_el_base_pins "$repo"
-grep -v '^pub struct BirField ' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails when a present file is missing a pinned struct" \
-    "compiler/bir/types.blood: BirField: missing struct declaration" --strict
-
-new_repo
-mkdir -p "$repo/compiler/bir"
-: > "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on empty 0-byte target file" \
-    "compiler/bir/types.blood: BirFnParam: missing struct declaration" --strict
-
-# Missing target file when base.blood is present fails closed.
-new_repo
-write_el_base_pins "$repo"
-rm -f "$repo/compiler/llvm/llvm_unit_input.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails when base.blood exists and a target file is missing" \
-    "compiler/llvm/llvm_unit_input.blood: missing (required while compiler/comptime/emit_lib_cache/base.blood exists)" --strict
-
-# Duplicate struct declaration and non-record struct fail closed.
-new_repo
-write_el_base_pins "$repo"
-printf 'pub struct BirFnParam { ty: u32, convention: ParamConvention }\n' >> "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on duplicate pinned struct declaration" \
-    "compiler/bir/types.blood: BirFnParam: duplicate struct declaration (2 found)" --strict
-
-new_repo
-write_el_base_pins "$repo"
-sed 's/^pub struct BirField .*/pub struct BirField(str, u32)/' "$repo/compiler/bir/types.blood" > "$repo/compiler/bir/types.blood.tmp"
-mv "$repo/compiler/bir/types.blood.tmp" "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on non-record pinned struct" \
-    "compiler/bir/types.blood: BirField: expected [name,ty,align,private], got [<non-record>]" --strict
-
-# Symlink target file fails closed.
-new_repo
-write_el_base_pins "$repo"
-mv "$repo/compiler/bir/types.blood" "$repo/compiler/bir/real_types.blood"
-ln -s real_types.blood "$repo/compiler/bir/types.blood"
-git -C "$repo" add compiler
-expect_fail_grep "Check #15 fails on symlink target file" \
-    "compiler/bir/types.blood: expected regular file" --strict
-
-# awk failure exits 2 even under --warn-only.
-new_repo
-write_el_base_pins "$repo"
-git -C "$repo" add compiler
-fake_el_awk=$work/fakeelawk
-mkdir -p "$fake_el_awk"
-cat > "$fake_el_awk/awk" <<'AWKWRAP'
-#!/bin/sh
-for a in "$@"; do
-    case "$a" in
-        *el_base_scan.awk)
-            printf 'fake-awk: simulated error\n' >&2
-            exit 2
-            ;;
-    esac
-done
-exec "$REAL_AWK" "$@"
-AWKWRAP
-chmod 0755 "$fake_el_awk/awk"
-REAL_AWK=$(command -v awk)
-_kz_rc=0
-(cd "$repo" && REAL_AWK="$REAL_AWK" PATH="$fake_el_awk:$PATH" sh "$tool" --warn-only >"$out" 2>&1) || _kz_rc=$?
-if [ "$_kz_rc" -eq 2 ] && grep -qF "fake-awk: simulated error" "$out"; then
-    ok "Check #15 fails closed with exit 2 under --warn-only when awk fails"
-else
-    no "Check #15 expected exit 2 on awk failure (got rc=$_kz_rc)"
 fi
 
 # Check #16: inline test declarations in shipped std/ and compiler/.

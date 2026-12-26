@@ -467,8 +467,37 @@ priv fn search(m: Matcher, d: [u8], from: u64) -> Option<Span> {
     search_at(m, d, from, false)
 }
 
+/// First lazy match at or after `start`, gated by `m`'s flat membership DFA.
+/// Caller ensures `m.use_pike && has_match_dfa(m) && !needs_unicode_pike(m, d)` and
+/// `start <= d.len()` (scalar-aligned when `!raw && !m.prog.byte_mode`).
+priv fn lazy_pike_find(m: Matcher, d: [u8], start: u64, raw: bool, mut w: PikeWork) -> Option<Span> {
+    if d.len() - start < m.prog.min_bytes { return .None }
+    let floor: u64 = start
+    if m.anchored {
+        if start > 0 { return .None }
+        if d.len() <= 512u64 {
+            let slots: [u64; 16] = [PIKE_UNSET; 16]
+            if pike_try_onepass_slots(m.prog, m.alphabet, d, 0, 2, mut slots) {
+                return .Some(Span { lo: slots[0], hi: slots[1] })
+            }
+        }
+        if !lazy_skip_anc_dfa(m, d.len()) && !match_run_anchored(m, d) { return .None }
+    } else if !raw || m.prog.byte_mode || align_utf8_ceil(d, start) == start {
+        match str_un_window(m, d, start) {
+            .NoMatch => return .None,
+            .Match(pos) => floor = pos,
+            .Overflow => (),
+        }
+    }
+    if raw { pike_find_first_raw_bytes(m.prog, m.alphabet, mut w, d, floor) } else { pike_find_first_bytes(m.prog, m.alphabet, mut w, d, floor) }
+}
+
 priv fn pike_search_with(m: Matcher, d: [u8], from: u64, mut w: PikeWork) -> Option<Span> {
     if from > d.len() || (m.anchored && from > 0) || d.len() - from < m.prog.min_bytes { return .None }
+    if m.use_pike && has_match_dfa(m) && !needs_unicode_pike(m, d) {
+        let s0: u64 = if m.prog.byte_mode { from } else { align_utf8_ceil(d, from) }
+        return lazy_pike_find(m, d, s0, false, mut w)
+    }
     pike_find_first_bytes(m.prog, m.alphabet, mut w, d, from)
 }
 
@@ -485,7 +514,7 @@ priv fn search_at(m: Matcher, d: [u8], from: u64, raw: bool) -> Option<Span> {
     if from > d.len { return .None }
     if m.anchored {
         if from > 0 { return .None }
-        if m.fwd.trans.len() > 0 {
+        if !m.use_pike && m.fwd.trans.len() > 0 {
             return match str_fwd_longest(m, d, 0, std.u64.MAX) {
                 .NoMatch => .None,
                 .Overflow => bytes_search_slow(m, d, 0),
@@ -497,7 +526,10 @@ priv fn search_at(m: Matcher, d: [u8], from: u64, raw: bool) -> Option<Span> {
     if d.len - start < m.prog.min_bytes { return .None }
     // A wide literal alternation is one Aho–Corasick pass: no DFA, no per-arm stepping.
     if !m.anchored && m.wide is .Some(ac) {
-        return ac.find_at_mode(m, d, start, m.longest)
+        return match ac_find_checked(ac, m, d, start) {
+            .Exact(sp) => sp,
+            .NeedsPike(resume) => pike_search(m, d, resume),
+        }
     }
     if !m.anchored && !m.use_pike {
         if m.teddy is .Some(td) {
@@ -515,39 +547,53 @@ priv fn search_at(m: Matcher, d: [u8], from: u64, raw: bool) -> Option<Span> {
             }
         }
     }
-    if !m.anchored && m.fwd.trans.len() > 0 && m.un.trans.len() > 0 {
+    if !m.anchored && !m.use_pike && m.fwd.trans.len() > 0 && m.un.trans.len() > 0 {
         return search_fast(m, d, start)
     }
     if m.use_pike {
-        let w: PikeWork = pike_work_for(m.prog)
+        let w: PikeWork = pike_work_empty()
+        if has_match_dfa(m) { return lazy_pike_find(m, d, start, raw, mut w) }
         return if raw { pike_find_first_raw_bytes(m.prog, m.alphabet, mut w, d, start) } else { pike_find_first_bytes(m.prog, m.alphabet, mut w, d, start) }
     }
     if m.fwd.trans.len() > 0 { return search_forward_only(m, d, start) }
     bytes_search_slow(m, d, start)
 }
 
-/// A forward DFA can outlive its unanchored table. Try its first possible start once,
-/// using the same required bytes as Pike. After a miss use a single concurrent scan.
+/// A forward DFA can outlive its unanchored table. Probe up to 32 prefiltered starts with a
+/// bounded retry budget before falling back to a single concurrent scan.
 priv fn search_forward_only(m: Matcher, d: [u8], from: u64) -> Option<Span> {
     if m.accepts.len() <= 64 { return bytes_search_fwd64(m, d, from) }
     if m.prog.min_bytes == 0 { return bytes_search_slow(m, d, from) }
-    let lo = from
-    if inner_ready(m.prog.inner, d, from) {
-        let hit = inner_find_hit(m.prog.inner, d, from)
-        if hit >= d.len() { return .None }
-        lo = inner_start_floor(m.prog.inner, d, from, hit)
-    } else if !(m.prog.lead is .None) {
-        lo = lead_next(m.prog.lead, m.prog.lead_lit, d, from)
-    } else {
-        lo = skip_next(m.prog.skip, d, from)
+    let use_inner: bool = inner_ready(m.prog.inner, d, from)
+    let use_lead: bool = !use_inner && !(m.prog.lead is .None)
+    let min_b: u64 = if use_inner { inner_min_before(m.prog.inner) } else { 0u64 }
+    let (has_hit, next_hit, cur): (bool, u64, u64) = (false, 0u64, from)
+    let max_tries: u64 = if use_inner || use_lead { 32u64 } else { 1u64 }
+    for tries: u64 in 0..max_tries {
+        if cur >= d.len() || d.len() - cur < m.prog.min_bytes { return .None }
+        let lo: u64 = cur
+        if use_inner {
+            if !has_hit || next_hit < min_b || cur > next_hit - min_b {
+                let (floor, hit) = inner_next_window(m.prog.inner, m.prog, m.alphabet, d, cur)
+                if hit >= d.len() { return .None }
+                has_hit = true
+                next_hit = hit
+                lo = floor
+            }
+        } else if use_lead {
+            lo = lead_next(m.prog.lead, m.prog.lead_lit, d, cur)
+        } else {
+            lo = skip_next(m.prog.skip, d, cur)
+        }
+        if lo >= d.len() || d.len() - lo < m.prog.min_bytes { return .None }
+        match str_fwd_longest(m, d, lo, if tries == 0u64 { std.u64.MAX } else { 256u64 }) {
+            .Overflow => return bytes_search_slow(m, d, lo),
+            .Match(hi) => return .Some(Span { lo, hi }),
+            .NoMatch => (),
+        }
+        cur = lo + std.num.max(1, match_utf8(d, lo))
     }
-    if lo >= d.len() || d.len() - lo < m.prog.min_bytes { return .None }
-    match str_fwd_longest(m, d, lo, std.u64.MAX) {
-        .Overflow => return bytes_search_slow(m, d, lo),
-        .Match(hi) => return .Some(Span { lo, hi }),
-        .NoMatch => (),
-    }
-    bytes_search_slow(m, d, lo + std.num.max(1, match_utf8(d, lo)))
+    bytes_search_slow(m, d, cur)
 }
 
 @derive(Copy)
@@ -664,6 +710,7 @@ priv fn bytes_search_slow_with(
             live.set(count, LiveStart { state: init, lo: at })
             count += 1
         }
+        let mid = at + 1
         at += step.width
         let kept: u64 = 0
         for i in 0..count {
@@ -678,6 +725,9 @@ priv fn bytes_search_slow_with(
                 // Later starts can no longer win. Keep this one to extend it greedily.
                 break
             }
+        }
+        if hit is .None && accepts_interior_byte(m, step.width) {
+            hit = .Some(Span { lo: mid, hi: mid })
         }
         count = kept
         if count == 0 && (m.anchored || hit is .Some) { return hit }
@@ -695,6 +745,18 @@ priv fn bytes_search_slow_with(
 /// Single-allocation `find_all` loop for oversized forward-only DFAs (`states > 64`).
 @overflow(wrap)
 priv fn find_all_slow_into(m: Matcher, d: [u8], byte_step: bool, mut out: buf<Span>) {
+    let use_inner: bool = !m.anchored && m.prog.min_bytes > 0u64 && inner_ready(m.prog.inner, d, 0u64)
+    let min_b: u64 = if use_inner { inner_min_before(m.prog.inner) } else { 0u64 }
+    let has_hit: bool = false
+    let next_hit: u64 = 0u64
+    let init_at: u64 = 0u64
+    if use_inner {
+        let (floor, hit) = inner_next_window(m.prog.inner, m.prog, m.alphabet, d, 0u64)
+        if hit >= d.len() { return }
+        has_hit = true
+        next_hit = hit
+        init_at = floor
+    }
     let states: u64 = m.accepts.len()
     let live: buf<LiveStart> = std.buf.filled<LiveStart>(states, LiveStart { state: 0, lo: 0 })
     let seen: buf<u64> = std.buf.filled<u64>(states, 0)
@@ -714,9 +776,16 @@ priv fn find_all_slow_into(m: Matcher, d: [u8], byte_step: bool, mut out: buf<Sp
     }
     let bs: bool = (byte_step && !m.alphabet.raw_ill) || m.prog.byte_mode
     let step_bs: bool = byte_step || m.prog.byte_mode
-    let at: u64 = 0u64; let seen_base: u64 = 1u64; let last_end: Option<u64> = .None; let span_w: u64 = d.len() + 1u64
+    let at: u64 = init_at; let seen_base: u64 = 1u64; let last_end: Option<u64> = .None; let span_w: u64 = d.len() + 1u64
     while at <= d.len() {
         let start: u64 = if bs { at } else { align_utf8_ceil(d, at) }
+        if use_inner && (!has_hit || next_hit < min_b || start > next_hit - min_b) {
+            let (floor, hit) = inner_next_window(m.prog.inner, m.prog, m.alphabet, d, start)
+            if hit >= d.len() { break }
+            has_hit = true
+            next_hit = hit
+            start = if bs { floor } else { align_utf8_ceil(d, floor) }
+        }
         if d.len() - start < m.prog.min_bytes { break }
         let fsl: [u32] = if use_f128 { first128[0..128] } else { first128[0..0] }
         let res = bytes_search_slow_with(m, d, start, seen_base, mut live, mut seen, use_nib, nib_lo, wb, fsl)

@@ -163,6 +163,16 @@ export class Ticker {
     }
   }
 
+  /** Whether the reel or any current or leaving run track is still in motion. */
+  moving(): boolean {
+    const busy = (id: number) => id >= 0 && this.bank.moving(id)
+    if (busy(this.reel)) return true
+    for (const r of this.runs()) {
+      if (busy(r.wheel) || busy(r.xTrack) || busy(r.alpha) || busy(r.lift)) return true
+    }
+    return false
+  }
+
   update(next: NumVal | string, dir: 1 | -1, delay: number, m: MotionTokens): void {
     const shape = shapeOf(next, this.align)
     const cur = this.current()

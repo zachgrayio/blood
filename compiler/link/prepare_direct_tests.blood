@@ -1,16 +1,19 @@
-/// `direct_env_build_rt_index`: runtime type dependencies are the declaration table's own whole
-/// `%` tokens, never substrings of its text.
+/// `direct_env_build_rt_index`: runtime type dependencies come from `UnitRtDecl.type_deps`,
+/// never by scanning emitted declaration text.
 namespace blood.link;
 
-priv fn pd_rt(sym: str, line: str) -> compiler.UnitRtDecl { let kind = if sym.starts_with("%") { compiler.UnitRtKind.NamedType } else { compiler.UnitRtKind.ExternalGlobal }; compiler.UnitRtDecl { sym: sym.clone(), line: line.clone(), kind } }
+priv fn pd_rt(sym: str, line: str, type_deps: Vec<str> = []) -> compiler.UnitRtDecl {
+    let kind = if sym.starts_with("%") { compiler.UnitRtKind.NamedType } else { compiler.UnitRtKind.ExternalGlobal }
+    compiler.UnitRtDecl { sym: sym.clone(), line: line.clone(), kind, type_deps: type_deps.clone() }
+}
 
-test "runtime type deps are whole tokens, not substrings, literals or comments" {
+test "runtime type deps come from type_deps, ignoring line text, self, duplicates and non-types" {
     let table: Vec<compiler.UnitRtDecl> = [
-        pd_rt("%S_1", "%S_1 = type { i64 }"),
+        pd_rt("%S_1", "%S_1 = type { i64 }", ["%S_1"]),
         pd_rt("%S_10", "%S_10 = type { i8 }"),
         pd_rt("@.lit", "@.lit = external hidden unnamed_addr constant [6 x i8] c\"%S_10\""),
         pd_rt("@.cmt", "@.cmt = external hidden global i64 ; mentions %S_10"),
-        pd_rt("@b", "@b = external hidden global %S_10"),
+        pd_rt("@b", "@b = external hidden global %S_10", ["%S_10", "%S_10", "@.cmt", "%Missing"]),
     ]
     let (idx, deps) = direct_env_build_rt_index(table)
     let .Some(s1) = idx.lookup("%S_1") else { assert false; return }
@@ -27,10 +30,10 @@ test "runtime type deps are whole tokens, not substrings, literals or comments" 
 
 test "runtime type deps close transitively at every depth" {
     let table: Vec<compiler.UnitRtDecl> = [
-        pd_rt("%A", "%A = type { %B }"),
-        pd_rt("%B", "%B = type { %C }"),
+        pd_rt("%A", "%A = type { %B }", ["%B"]),
+        pd_rt("%B", "%B = type { %C }", ["%C"]),
         pd_rt("%C", "%C = type { i64 }"),
-        pd_rt("@d", "@d = external hidden global %A"),
+        pd_rt("@d", "@d = external hidden global %A", ["%A"]),
     ]
     let (idx, deps) = direct_env_build_rt_index(table)
     let .Some(a) = idx.lookup("%A") else { assert false; return }
@@ -282,7 +285,7 @@ test "direct_leaf_eligible allows BlackBox only on always_inline leaves" {
     assert !direct_leaf_eligible(plain, u64_ty)
 }
 
-test "direct_acyclic_leaf_ids drops mutual cycles while keeping wrappers and diamonds" {
+test "direct_acyclic_leaf_ids_indexed drops mutual cycles while keeping wrappers and leaves" {
     let u64_ty: Vec<compiler.BirTypeNode> = [compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }]
     let a = unit_id_name(fixture_symbol(blood.Hash { a: 401, b: 0, c: 0, d: 0 }))
     let b = unit_id_name(fixture_symbol(blood.Hash { a: 402, b: 0, c: 0, d: 0 }))
@@ -294,7 +297,9 @@ test "direct_acyclic_leaf_ids drops mutual cycles while keeping wrappers and dia
         DirectLeafCandidate { id: wrap, function: pd_call_fn(0, 1, false), refs: [handoff_uref(wrap), handoff_uref(a)], types: u64_ty.clone() },
         DirectLeafCandidate { id: leaf, function: pd_tiny_fn(0, 99, false), refs: [handoff_uref(leaf)], types: u64_ty },
     ]
-    let clean = direct_acyclic_leaf_ids(cands)
+    let targets = [direct_fn_call_targets(item.function, item.refs) for item in cands]
+    let indices = [index for index in 0..cands.len()]
+    let clean = direct_acyclic_leaf_ids_indexed(cands, targets, indices)
     assert !clean.contains(a) && !clean.contains(b)
     assert clean.contains(wrap) && clean.contains(leaf)
 }
@@ -1392,7 +1397,7 @@ test "DbDefs, DbTyLookup epoch wrap, cached vs fallback finish, and structural h
     // db_mark_rt_syms allocates lazily, marks transitive type deps once, and rejects missing syms.
     let rt_rows: Vec<compiler.UnitRtDecl> = [
         pd_rt("%T", "%T = type { i64 }"),
-        pd_rt("@fn_a", "declare void @fn_a(ptr %T)"),
+        pd_rt("@fn_a", "declare void @fn_a(ptr %T)", ["%T"]),
     ]
     let (ridx, rdeps) = direct_env_build_rt_index(rt_rows)
     let renv = DirectEmitEnv { rt_index: ridx, rt_type_deps: rdeps }

@@ -318,6 +318,28 @@ test "dm_notif_ingest rejects oversized IDs and decodes UTF-8 split across base6
     assert ready == .Post(DmReadyNotif { title: "\u{2603}", body: "", identifier: .Some("u8") })
 }
 
+test "simple_notification normalizes OSC 9 and 777 payloads and caps UTF-8 safely" {
+    assert simple_notification("", "") is .None
+    assert simple_notification("", "done") == .Post(DmReadyNotif { title: "bterm", body: "done", identifier: .None })
+    assert simple_notification("Build", "ok") == .Post(DmReadyNotif { title: "Build", body: "ok", identifier: .None })
+    let big = std.text.repeat("\u{2603}", 1500)
+    let .Post(ready) = simple_notification(big, big) else { assert false; return }
+    assert ready.title.len() == 4095
+    assert ready.body.len() == 4095
+    assert ready.identifier is .None
+    provide { ui.desktop.Host.Memory, std.Log.Null } {
+        let buf: Vec<DmNotifPending> = []
+        dm_handle_osc_ext(.Notification { title: "", body: "osc9" }, mut buf)
+        dm_handle_osc_ext(.Notification { title: "CI", body: "passed" }, mut buf)
+        let posted = ui.desktop.MemoryDesktopCtrl.notifications()
+        assert posted.len() == 2
+        assert posted[0].title == "bterm"
+        assert posted[0].body == "osc9"
+        assert posted[1].title == "CI"
+        assert posted[1].body == "passed"
+    }
+}
+
 test "dm_allows_local_reveal and dm_normalize_reveal_path follow startup locality and Windows OSC 7 drive paths" {
     assert dm_allows_local_reveal(dm_parse_args(Vec.new<str>()))
     assert dm_allows_local_reveal(dm_parse_args(["--demo"]))
@@ -400,57 +422,39 @@ test "bterm macOS titlebar inset geometry and title sanitization" {
     assert dm_parse_trace_interval(.Some("99999")) == 1000u64
 }
 
-priv fn dmt_list_var(vars: Vec<(str, str)>, name: str) -> Option<str> {
-    for pair in vars {
-        if pair.0 == name { return .Some(pair.1.clone()) }
-    }
-    .None
-}
-
-
-priv layer DmtShellEnv(vars: Vec<(str, str)>): std.sys.Env {
-    fn var(name: str) -> Option<str> { dmt_list_var(vars, name) }
-    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
-        match dmt_list_var(vars, name) {
-            .Some(v) => .Some(dmt_str_bytes(v)),
-            .None => .None,
-        }
-    }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
-        let out: Vec<std.sys.EnvEntryBytes> = Vec.with_capacity(vars.len())
-        for pair in vars {
-            out.push(std.sys.EnvEntryBytes { key: dmt_str_bytes(pair.0), value: dmt_str_bytes(pair.1) })
-        }
-        out
-    }
-    fn arg(_i: u64) -> Option<str> { .None }
-    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
-    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
-}
-priv fn dmt_shell_with(vars: Vec<(str, str)>, is_windows: bool) -> str {
-    provide { DmtShellEnv(vars.clone()) } { dm_resolve_local_shell(is_windows) }
+priv fn dmt_shell_with(vars: Vec<(str, str)>, is_windows: bool) -> str fails { std.Malformed } {
+    let env = std.sys.EnvMap.from_in(.Exact, vars.view_of())?
+    provide { std.sys.Env.Fixed(move env) } { dm_resolve_local_shell(is_windows) }
 }
 
 test "dm_resolve_local_shell uses SHELL, ComSpec, SystemRoot, and platform defaults" {
-    assert dmt_shell_with([], false) == "/bin/sh"
-    assert dmt_shell_with([], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SHELL", "")], false) == "/bin/sh"
-    assert dmt_shell_with([("SHELL", "")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SHELL", "   \t  ")], false) == "/bin/sh"
-    assert dmt_shell_with([("SHELL", "   \t  ")], true) == "C:\\Windows\\System32\\cmd.exe"
+    assert dmt_shell_with([], false)? == "/bin/sh"
+    assert dmt_shell_with([], true)? == "C:\\Windows\\System32\\cmd.exe"
+    assert dmt_shell_with([("SHELL", "")], false)? == "/bin/sh"
+    assert dmt_shell_with([("SHELL", "")], true)? == "C:\\Windows\\System32\\cmd.exe"
+    assert dmt_shell_with([("SHELL", "   \t  ")], false)? == "/bin/sh"
+    assert dmt_shell_with([("SHELL", "   \t  ")], true)? == "C:\\Windows\\System32\\cmd.exe"
     // Bare-rooted POSIX and relative SHELL paths fall back on Windows.
-    assert dmt_shell_with([("SHELL", "/usr/bin/bash")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SHELL", "pwsh.exe")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SystemRoot", "D:\\Win")], true) == "D:\\Win\\System32\\cmd.exe"
-    assert dmt_shell_with([("ComSpec", "C:\\Custom\\cmd.exe"), ("SystemRoot", "D:\\Win")], true) == "C:\\Custom\\cmd.exe"
-    assert dmt_shell_with([("COMSPEC", "E:\\Win\\cmd.exe")], true) == "E:\\Win\\cmd.exe"
+    assert dmt_shell_with([("SHELL", "/usr/bin/bash")], true)? == "C:\\Windows\\System32\\cmd.exe"
+    assert dmt_shell_with([("SHELL", "pwsh.exe")], true)? == "C:\\Windows\\System32\\cmd.exe"
+    assert dmt_shell_with([("SystemRoot", "D:\\Win")], true)? == "D:\\Win\\System32\\cmd.exe"
+    assert dmt_shell_with([
+        ("ComSpec", "C:\\Custom\\cmd.exe"),
+        ("SystemRoot", "D:\\Win"),
+    ], true)? == "C:\\Custom\\cmd.exe"
+    assert dmt_shell_with([("COMSPEC", "E:\\Win\\cmd.exe")], true)? == "E:\\Win\\cmd.exe"
     // Empty, whitespace, and relative ComSpec are ignored (matching std.sys.shell_command_for).
-    assert dmt_shell_with([("ComSpec", "")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("ComSpec", "   ")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("ComSpec", "cmd.exe")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SHELL", "C:\\Program Files\\PowerShell\\7\\pwsh.exe"), ("ComSpec", "C:\\Windows\\System32\\cmd.exe")], true) == "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
-    assert dmt_shell_with([("SHELL", "C:/Program Files/Git/bin/bash.exe")], true) == "C:/Program Files/Git/bin/bash.exe"
-    assert dmt_shell_with([("SHELL", "/bin/zsh")], false) == "/bin/zsh"
+    assert dmt_shell_with([("ComSpec", "")], true)? == "C:\\Windows\\System32\\cmd.exe"
+    assert dmt_shell_with([("ComSpec", "   ")], true)? == "C:\\Windows\\System32\\cmd.exe"
+    assert dmt_shell_with([("ComSpec", "cmd.exe")], true)? == "C:\\Windows\\System32\\cmd.exe"
+    assert dmt_shell_with([
+        ("SHELL", "C:\\Program Files\\PowerShell\\7\\pwsh.exe"),
+        ("ComSpec", "C:\\Windows\\System32\\cmd.exe"),
+    ], true)? == "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
+    assert dmt_shell_with([
+        ("SHELL", "C:/Program Files/Git/bin/bash.exe"),
+    ], true)? == "C:/Program Files/Git/bin/bash.exe"
+    assert dmt_shell_with([("SHELL", "/bin/zsh")], false)? == "/bin/zsh"
 }
 
 test "dm_local_shell_command selects cmd raw_win_args, PowerShell, and POSIX switches" {
@@ -522,4 +526,119 @@ test "dm_parse_args handles version, dark/light override, config, dir, headless-
     assert dm_parse_args(["--headless-mode"]).error is .Some(_)
     assert dm_parse_args(["--headless-mode", "nope"]).error is .Some(_)
     assert VERSION_TRIPLE == "0.1.0" && VERSION == "bterm 0.1.0"
+}
+
+priv fn bt_test_env_entry(k: str, v: str) -> std.sys.EnvEntryBytes {
+    std.sys.EnvEntryBytes { key: dmt_str_bytes(k), value: dmt_str_bytes(v) }
+}
+
+priv fn bt_test_env_map(pairs: [(str, str)]) -> std.sys.EnvMap {
+    (try std.sys.EnvMap.from_in(.Exact, pairs)).ok() ?? std.sys.EnvMap.empty_in(.Exact)
+}
+
+test "bterm scrubs inherited agent env vars and defaults root cwd to HOME" {
+    let agent_entries: Vec<std.sys.EnvEntryBytes> = [
+        bt_test_env_entry("PATH", "/usr/bin"),
+        bt_test_env_entry("HOME", "/home/dev"),
+        bt_test_env_entry("OPENCODE", "1"),
+        bt_test_env_entry("OPENCODE_SESSION_ID", "s1"),
+        bt_test_env_entry("OPENCODE_TERMINAL", "1"),
+        bt_test_env_entry("OPENCODE_RG_BIN", "/usr/local/bin/bgrep"),
+        bt_test_env_entry("OPENCODE_API_KEY", "k"),
+        bt_test_env_entry("AGENT", "true"),
+        bt_test_env_entry("AI_AGENT", "opencode"),
+        bt_test_env_entry("BLOOD_AGENT", "1"),
+        bt_test_env_entry("CLAUDECODE", "1"),
+        bt_test_env_entry("CLAUDE_CODE", "1"),
+        bt_test_env_entry("CODEX_CI", "1"),
+        bt_test_env_entry("CODEX_SANDBOX", "1"),
+        bt_test_env_entry("CODEX_THREAD_ID", "t1"),
+        bt_test_env_entry("CODEX_HOME", "/home/dev/.codex"),
+        bt_test_env_entry("CODEX_API_KEY", "k2"),
+        bt_test_env_entry("CURSOR_AGENT", "1"),
+        bt_test_env_entry("NO_COLOR", "1"),
+        bt_test_env_entry("=C:", "C:\\"),
+        bt_test_env_entry("", "empty"),
+    ]
+    let scrubbed = bt_scrubbed_shell_env_keys(agent_entries.view_of(), .Exact)
+    assert scrubbed.len() == 13u64
+    for k in ["OPENCODE", "OPENCODE_SESSION_ID", "OPENCODE_TERMINAL", "AGENT", "AI_AGENT", "BLOOD_AGENT", "CLAUDECODE", "CLAUDE_CODE", "CODEX_CI", "CODEX_SANDBOX", "CODEX_THREAD_ID", "CURSOR_AGENT", "NO_COLOR"] {
+        assert scrubbed.contains(k)
+    }
+    for kept in ["PATH", "HOME", "OPENCODE_RG_BIN", "OPENCODE_API_KEY", "CODEX_HOME", "CODEX_API_KEY"] {
+        assert !scrubbed.contains(kept)
+    }
+
+    // Config/credential keys, empty/falsy values, and non-boolean AGENT values are kept and do not
+    // strip an intentional NO_COLOR when BLOOD_AGENT is unset.
+    let human_entries: Vec<std.sys.EnvEntryBytes> = [
+        bt_test_env_entry("OPENCODE_RG_BIN", "/usr/local/bin/bgrep"),
+        bt_test_env_entry("OPENCODE_CONFIG_DIR", "/home/dev/.config/opencode"),
+        bt_test_env_entry("CODEX_HOME", "/home/dev/.codex"),
+        bt_test_env_entry("OPENCODE", ""),
+        bt_test_env_entry("CLAUDECODE", "0"),
+        bt_test_env_entry("CURSOR_AGENT", "false"),
+        bt_test_env_entry("GEMINI_CLI", "FALSE"),
+        bt_test_env_entry("AGENT", "build-node"),
+        bt_test_env_entry("NO_COLOR", "1"),
+        bt_test_env_entry("opencode", "1"),
+    ]
+    assert bt_scrubbed_shell_env_keys(human_entries.view_of(), .Exact).is_empty()
+
+    // Authoritative BLOOD_AGENT=0/false/FALSE preserves BLOOD_AGENT and NO_COLOR even alongside
+    // truthy OPENCODE=1; empty BLOOD_AGENT is treated as unset.
+    for off in ["0", "false", "FALSE"] {
+        let opt_out: Vec<std.sys.EnvEntryBytes> = [
+            bt_test_env_entry("OPENCODE", "1"),
+            bt_test_env_entry("BLOOD_AGENT", off),
+            bt_test_env_entry("NO_COLOR", "1"),
+        ]
+        let got = bt_scrubbed_shell_env_keys(opt_out.view_of(), .Exact)
+        assert got.len() == 1u64 && got.contains("OPENCODE")
+    }
+    let empty_ba: Vec<std.sys.EnvEntryBytes> = [
+        bt_test_env_entry("OPENCODE", "1"),
+        bt_test_env_entry("BLOOD_AGENT", ""),
+        bt_test_env_entry("NO_COLOR", "1"),
+    ]
+    let got_empty = bt_scrubbed_shell_env_keys(empty_ba.view_of(), .Exact)
+    assert got_empty.len() == 2u64 && got_empty.contains("OPENCODE") && got_empty.contains("NO_COLOR")
+
+    // Windows (AsciiFold) matches exact session keys and NO_COLOR case-insensitively.
+    let win_entries: Vec<std.sys.EnvEntryBytes> = [
+        bt_test_env_entry("opencode_session_id", "s1"),
+        bt_test_env_entry("Codex_Thread_Id", "t1"),
+        bt_test_env_entry("codex_home", "C:\\codex"),
+        bt_test_env_entry("no_color", "1"),
+        bt_test_env_entry("=C:", "C:\\"),
+    ]
+    let win_scrubbed = bt_scrubbed_shell_env_keys(win_entries.view_of(), .AsciiFold)
+    assert win_scrubbed.len() == 3u64
+    assert win_scrubbed.contains("opencode_session_id") && win_scrubbed.contains("Codex_Thread_Id") && win_scrubbed.contains("no_color")
+
+    // Default root cwd through real Env + MemFs (dir, symlink-to-dir, file, missing, relative).
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/dev")?
+        std.sys.Fs.make_dir_all("tmp")?
+        std.sys.Fs.symlink("/home/dev", "/home/link")?
+        let fd = std.sys.Fs.open("/home/file", std.sys.OpenHow.CreateNew)?
+        std.sys.Fs.close(fd)?
+
+        let e_dir = bt_test_env_map([("HOME", "/home/dev")])
+        provide { std.sys.Env.Fixed(move e_dir) } {
+            assert bt_default_root_cwd("/", .Posix) == "/home/dev"
+            assert bt_default_root_cwd("/work", .Posix) == ""
+            assert bt_default_root_cwd("/", .Windows) == ""
+        }
+        let e_link = bt_test_env_map([("HOME", "/home/link")])
+        provide { std.sys.Env.Fixed(move e_link) } {
+            assert bt_default_root_cwd("/", .Posix) == "/home/link"
+        }
+        for bad_home in ["/home/file", "/home/missing", "tmp", ""] {
+            let e_bad = bt_test_env_map([("HOME", bad_home.clone())])
+            provide { std.sys.Env.Fixed(move e_bad) } {
+                assert bt_default_root_cwd("/", .Posix) == ""
+            }
+        }
+    }
 }

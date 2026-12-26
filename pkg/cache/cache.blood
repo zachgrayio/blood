@@ -272,79 +272,14 @@ pub fn Cache.clear<K, V>(mut c: Cache<K, V>) {
 
 // ---- Internal direct-tagged table helpers ----
 
-@cold
-@overflow(wrap)
-priv fn cache_ensure_table_space<K, V>(mut c: Cache<K, V>) {
-    let cur_cap: u64 = c.table.len()
-    if cur_cap == 0u64 {
-        let init_cap: u64 = if c.config.max_entries > 0u64 && c.config.max_entries <= 256u64 {
-            tagged_table_cap_for(c.config.max_entries)
-        } else {
-            16u64
-        }
-        c.table = std.buf.filled<u64>(init_cap, 0u64)
-        c.max_load = tagged_table_max_load(init_cap)
-        return
-    }
-    let next_cap: u64 = cur_cap << 1
-    c.table = tagged_table_grow(c.table, next_cap)
-    c.max_load = tagged_table_max_load(next_cap)
-}
-
-@cold
-@overflow(wrap)
-priv fn cache_probe_slow<K: Eq + Hash, V>(c: Cache<K, V>, k: K, m32: u64, start_ti: u64) -> u32 {
-    let tlen: u64 = c.table.len()
-    let mask: u64 = tlen - 1u64
-    let tbl: [u64] = c.table.slice(0u64, tlen)
-    let slots_v: [CacheSlot<K, V>] = c.slots.slice(0u64, c.slots.len())
-    let ti: u64 = start_ti
-    loop {
-        let e: u64 = tbl[ti]
-        if e == 0u64 {
-            return NO_SLOT
-        }
-        if (e >> 32) == m32 {
-            let slot: u32 = e.to_u32() - 1u32
-            if std.Eq.eq(slots_v[slot.to_u64()].key, k) {
-                return slot
-            }
-        }
-        ti = (ti + 1u64) & mask
-    }
+priv impl<K: Eq, V> SlotKey<K> for CacheSlot<K, V> {
+    @inline(always)
+    fn key_eq(s: CacheSlot<K, V>, k: K) -> bool { std.Eq.eq(s.key, k) }
 }
 
 @inline(always)
-@overflow(wrap)
 priv fn cache_probe<K: Eq + Hash, V>(c: Cache<K, V>, k: K, m32: u64) -> u32 {
-    let tlen: u64 = c.table.len()
-    if tlen == 0u64 {
-        return NO_SLOT
-    }
-    let mask: u64 = tlen - 1u64
-    let ti: u64 = m32 & mask
-    let e0: u64 = c.table.get(ti)
-    if e0 == 0u64 {
-        return NO_SLOT
-    }
-    if (e0 >> 32) == m32 {
-        let s0: u32 = e0.to_u32() - 1u32
-        if std.Eq.eq(c.slots.get(s0.to_u64()).key, k) {
-            return s0
-        }
-    }
-    let ti1: u64 = (ti + 1u64) & mask
-    let e1: u64 = c.table.get(ti1)
-    if e1 == 0u64 {
-        return NO_SLOT
-    }
-    if (e1 >> 32) == m32 {
-        let s1: u32 = e1.to_u32() - 1u32
-        if std.Eq.eq(c.slots.get(s1.to_u64()).key, k) {
-            return s1
-        }
-    }
-    cache_probe_slow<K, V>(c, k, m32, (ti1 + 1u64) & mask)
+    tagged_table_probe<K, CacheSlot<K, V>>(c.table, c.slots, k, m32)
 }
 
 @inline
@@ -1450,7 +1385,7 @@ priv fn cache_put_hashed_into<K: Eq + Hash, V>(
     }
     let cur_n: u64 = c.slots.len()
     if cur_n >= c.max_load {
-        cache_ensure_table_space<K, V>(mut c)
+        c.max_load = tagged_table_ensure_space(mut c.table, c.config.max_entries)
     }
     if use_custom_ttl && custom_ttl_ns <= std.u64.MAX - now_ns {
         cache_enable_custom_ttl<K, V>(mut c)

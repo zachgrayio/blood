@@ -538,3 +538,118 @@ test "Fast-path value decode grows arrays and maps past VALUE_PREALLOC_CAP" {
         _ => fail Error.Protocol(.InvalidTypePrefix('@')),
     }
 }
+
+priv fn parity_value(raw: [u8], limits: Limits) -> Result<Option<Value>, Error> {
+    let res: Result<Option<(Value, u64)>, Error> = try { .Ok(decode_one_with(raw, limits)?) } catch { e => .Err(e) }
+    match res {
+        .Err(e) => .Err(e),
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some((v, _))) => .Ok(.Some(v)),
+    }
+}
+
+priv fn parity_tape(raw: [u8], chunk_in: u64, limits: Limits) -> Result<Option<Value>, Error> {
+    let dec = Decoder.with_limits(limits)
+    let tape = RespTape.new()
+    let off: u64 = 0
+    let chunk = if chunk_in == 0 { if raw.len() == 0 { 1 } else { raw.len() } } else { chunk_in }
+    while off < raw.len() {
+        let end = std.num.min<u64>(off + chunk, raw.len())
+        let pos: u64 = 0
+        let step = dec.decode_tape(raw[off..end], mut pos, mut tape) catch { e => return .Err(e) }
+        match step {
+            .Complete(root) => {
+                let v = tape.to_value(root) catch { e => return .Err(e) }
+                return .Ok(.Some(v))
+            }
+            .NeedMore => off = end,
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn parity_check(raw: [u8], limits: Limits) {
+    let whole = parity_value(raw, limits)
+    assert parity_tape(raw, 0, limits) == whole
+    assert parity_tape(raw, 1, limits) == whole
+    assert parity_tape(raw, 2, limits) == whole
+}
+
+test "Fast-path and incremental RESP decoders agree on malformed and bounded frames" {
+    let inputs: [str] = [
+        "+OK\r\n", "+12345\n", "-12345\n", "+a\nb\r\n", "+OK\rX",
+        ":1\r\n", ":+42\r\n", ":1234567890123456789\r\n",
+        ":12345678901234567890\r\n", ":-1234567890123456789\r\n",
+        ":\r", "$\r", ":x", ":x\r\n", ":\rX", ":x\n", ":1x\n", ":12\rX", ":12\r\n",
+        "$3\r\nabc\r\n", "$-1\r\n", "$-0\r\n", "$\rX", "$$x\n", "$5\r\nhello\r\n",
+        "!1\r\na\r\n", "!\rX", "!x\n", "=4\r\ntxt:\r\n", "=3\r\ntxt\r\n",
+        "=\rX", "=x\n", "=4\r\ntxtx\r\n",
+        "_\r\n", "_\rX", "_\n", "_x\r\n", "_x", "_xx",
+        "#t\r\n", "#x\r\n", "#true\r\n", ".\r\n", ".x\r\n", "?\r\n", "@\r\n",
+        ",1.5\r\n", ",1.5\rX", ",1.5\n", ",12345\n", ",12\n", ",12\rX",
+        "(123\r\n", "(123\n", "(123\rX",
+        "*0\r\n", "*1\r\n_\r\n", "*1\r\n.\r\n", "*\rX", "*x\n", "*1\n",
+        "%0\r\n", "%1\r\n+a\r\n:1\r\n", "%\rX", "%x\n",
+        "~0\r\n", "~\rX", "~x\n", ">0\r\n", ">\rX", ">x\n",
+        "|0\r\n", "|\rX", "|x\n",
+        "$?\r\n;\rX", "$?\r\n;x\n", "$?\r\n;12\rX", "$?\r\n;123\n",
+        "$?\r\n;1\r\na\r\n;0\r\n", "$?\r\n;-1\r\n", "$?\r\n;-0\r\n",
+        "$?\r\n;+2\r\nhi\r\n;0\r\n", "$?\r\n;1\r\na\r\n",
+    ]
+    for raw_s in inputs {
+        let raw: [u8] = raw_s
+        parity_check(raw, Limits.default())
+    }
+    let lines: [u64] = [0, 1, 2, 3, 64, std.u64.MAX]
+    let frames: [u64] = [0, 1, 2, 3, 4, 5, 64]
+    let edges: [str] = [
+        ":x\r\n", ":12\rX", ":12345678901234567890\r\n", "+12345\n", "-12345\n",
+        ",12\n", ",12\rX", ",12345\n", "$5\r\nhello\r\n", "!1\r\na\r\n", "!-1\r\n",
+        "=-1\r\n", "=3\r\ntxt\r\n", "=5\r\ntxt:a\r\n", "_x\r\n", "_\rX", "_\n",
+        "?\r\n", "$?\r\n;12\rX", "$?\r\n;123\n", "$?\r\n;-1\r\n", "*1\r\n_\r\n",
+        "*1\r\n?\r\n",
+    ]
+    for raw_s in edges {
+        let raw: [u8] = raw_s
+        for ml in lines {
+            for fb in frames {
+                parity_check(raw, Limits { max_line_len: ml, max_frame_bytes: fb })
+            }
+        }
+    }
+    for raw_s in ["$5\r\nhello\r\n", "!5\r\nhello\r\n", "=5\r\ntxt:a\r\n"] {
+        let raw: [u8] = raw_s
+        for fb in frames {
+            parity_check(raw, Limits { max_bulk_len: 2, max_frame_bytes: fb })
+        }
+    }
+    let bad_utf8_plus: [u8; 4] = [43u8, 255, 13, 10]
+    let bad_utf8_minus: [u8; 4] = [45u8, 255, 13, 10]
+    for fb in frames {
+        let lim = Limits { max_line_len: 64, max_frame_bytes: fb }
+        parity_check(bad_utf8_plus, lim)
+        parity_check(bad_utf8_minus, lim)
+    }
+    parity_check(bad_utf8_plus, Limits { max_line_len: std.u64.MAX, max_frame_bytes: 5 })
+    parity_check(bad_utf8_minus, Limits { max_line_len: std.u64.MAX, max_frame_bytes: 5 })
+    let long_lf: [u8] = "+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+    let long_bad = std.bytes.Bytes.new()
+    long_bad.push_bytes(b"+")
+    for _ in 0..35 { long_bad.push_byte(97u8) }
+    long_bad.push_byte(255u8)
+    long_bad.push_bytes(b"\r\n")
+    let long_bad_raw = long_bad.view_of()
+    for ml in [33u64, 64u64] {
+        for fb in [34u64, 35, 36, 64] {
+            let lim = Limits { max_line_len: ml, max_frame_bytes: fb }
+            parity_check(long_lf, lim)
+            parity_check(long_bad_raw, lim)
+        }
+    }
+    let r_over: Result<Option<(Value, u64)>, Error> = try { .Ok(decode_one_with(",12345\n", Limits { max_line_len: 2 })?) } catch { e => .Err(e) }
+    assert r_over == .Err(.Protocol(.MaxLineLenExceeded))
+    let r_lf: Result<Option<(Value, u64)>, Error> = try { .Ok(decode_one_with(",12\n", Limits { max_line_len: 2 })?) } catch { e => .Err(e) }
+    assert r_lf == .Err(.Protocol(.InvalidLineEnding))
+    let r_cr: Result<Option<(Value, u64)>, Error> = try { .Ok(decode_one_with(":12\rX", Limits { max_line_len: 1 })?) } catch { e => .Err(e) }
+    assert r_cr == .Err(.Protocol(.MaxLineLenExceeded))
+}

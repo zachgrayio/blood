@@ -166,25 +166,9 @@ priv fn push_extract_field(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut m
 }
 
 priv fn place_inst_pos(c: FnCtx, fe: FnEmitter) -> Option<(u64, u64)> {
-    let .Some(pos) = fe.at else { return .None }
-    let idx: Option<u64> = if fe.cycles.ids is BlockIdMap.Identity { len: 0 } {
-        let dense = pos.block.to_u64()
-        if dense < c.f.blocks.len() && c.f.blocks[dense].id == pos.block {
-            .Some(dense)
-        } else {
-            for b in 0..c.f.blocks.len() {
-                if c.f.blocks[b].id == pos.block { break .Some(b) }
-            } else { .None }
-        }
-    } else {
-        match block_dense_index(fe.cycles.ids, pos.block) {
-            .Some(i) if i < c.f.blocks.len() && c.f.blocks[i].id == pos.block => .Some(i)
-            _ => .None
-        }
-    }
-    let .Some(bi) = idx else { return .None }
-    if pos.index >= c.f.blocks[bi].insts.len() { return .None }
-    .Some((bi, pos.index))
+    let .Some((bi, ii)) = inst_block_pos(c, fe) else { return .None }
+    if ii >= c.f.blocks[bi].insts.len() { return .None }
+    .Some((bi, ii))
 }
 
 priv fn place_with_proved_leaf_index(p: BirPlace) -> BirPlace {
@@ -224,6 +208,20 @@ priv fn push_check_bounds(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut me
     bounds_branch(mut out, mut fe, idx, len)
 }
 
+/// Storage size and alignment of one `SwapPlaces` operand, honoring compact 32-bit C handle
+/// storage (`count * 4` bytes at `align 4`). Shared with [[fn_allocas]] frame accounting.
+priv fn swap_storage_layout(
+    m: BirModule, mut abi: AbiMemo, ty: u32, compact: Option<u64>,
+) -> SizeAlign fails { BodyGap } {
+    match compact {
+        .Some(count) => {
+            let size = checked_mul(count, 4) ?? fail BodyGap { reason: "swap temporary: stack frame size overflow" }
+            SizeAlign { size, align: 4 }
+        }
+        .None => layout_or_gap(m, mut abi, ty, "swap temporary")?
+    }
+}
+
 priv fn push_swap_places(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, a: BirPlace, b: BirPlace) fails { BodyGap } {
     invalidate_union_caps(mut out, fe, a)
     invalidate_union_caps(mut out, fe, b)
@@ -236,14 +234,31 @@ priv fn push_swap_places(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut mem
     let (pa, ty_a, ca) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, wa, true)?
     let (pb, _, cb) = walk_storage(mut out, mut fe, ctx.c, ctx.m, mut memo, wb, true)?
     if ca != cb { fail BodyGap { reason: "cannot swap C pointer storage with a Blood handle; use a local copy" } }
-    let (sa, lty) = match ca {
-        .Some(count) => (SizeAlign { size: count * 4, align: 4 }, "[$count x i32]")
-        .None => (type_size_align(ctx.m, mut memo.abi, ty_a), mem_ty(ctx.m, mut memo, ty_a))
-    }
+    let sa = swap_storage_layout(ctx.m, mut memo.abi, ty_a, ca)?
     if sa.size == 0 { return }
     let n = fresh_tmp(mut fe)
     let fa = place_has_union_field(a) || place_targets_union_slice(fe, a)
     let fb = place_has_union_field(b) || place_targets_union_slice(fe, b)
+    if !fa && !fb && uses_reg_cell(ctx.m, mut memo.abi, ty_a) {
+        // Byte-copy aggregates through a lifetime-scoped entry-block temp so pointer provenance
+        // (such as tagged-enum `[N x i64]` carriers) and padding stay intact, and use `memmove`
+        // for `pb -> pa` so self-swaps (`pa == pb`) stay defined.
+        let tmp = ir_id("%swtmp_", n)
+        let bytes = ir_id("", sa.size)
+        let align = ir_id("", sa.align)
+        c_push_entry_alloca(mut fe, tmp, "[$bytes x i8]", sa.align)
+        push_lifetime_decls(mut fe.traps.sites)
+        emit_ir2(mut out, fe, "  call void @llvm.lifetime.start.p0(i64 ~0, ptr ~1)\n", n, bytes, tmp)
+        push_memcpy(mut out, fe, tmp, sa.align, pa, sa.align, sa.size)
+        emit_ir4(mut out, fe, "  call void @llvm.memmove.p0.p0.i64(ptr nonnull align ~3 ~0, ptr nonnull align ~3 ~1, i64 ~2, i1 false)\n", n, pa, pb, bytes, align)
+        push_memcpy(mut out, fe, pb, sa.align, tmp, sa.align, sa.size)
+        emit_ir2(mut out, fe, "  call void @llvm.lifetime.end.p0(i64 ~0, ptr ~1)\n", n, bytes, tmp)
+        return
+    }
+    let lty = match ca {
+        .Some(count) => "[$count x i32]"
+        .None => mem_ty(ctx.m, mut memo, ty_a)
+    }
     if !fa && !fb {
         emit_ir4(mut out, fe, "  %swa_~n = load ~0, ptr ~1, align ~3\n  %swb_~n = load ~0, ptr ~2, align ~3\n  store ~0 %swb_~n, ptr ~1, align ~3\n  store ~0 %swa_~n, ptr ~2, align ~3\n", n, lty, pa, pb, ir_id("", sa.align))
     } else if ctx.m.types[ty_a.to_u64()] is BirTypeNode.Bool {

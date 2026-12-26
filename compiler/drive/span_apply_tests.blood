@@ -240,6 +240,45 @@ test "check_edit_path confines edits to normalized non-manifest .blood files" {
     assert check_edit_path("WORKSPACE.blood") is .Err(.ManifestDenied)
 }
 
+test "span_apply denies nested workspace manifests and bounds snapshot and reopen reads" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
+        let root = blood.drive_core.scratch_work_dir("blood-span-apply-test")?
+        defer { run_remove_tree_quiet(root) }
+        std.os.mkdir_all("$root/src")?
+        std.os.mkdir_all("$root/nested")?
+        b2b_put(root, "src/workspace.blood", "namespace demo\n")
+        b2b_put(root, "nested/workspace.blood", "Workspace { members: [] }\n")
+        let disk = blood.drive_core.system_disk()
+
+        assert read_checkout_snapshot(mut disk, root, "src/workspace.blood") is .Ready
+        assert read_checkout_snapshot(
+            mut disk, root, "nested/workspace.blood",
+        ) is .PathDenied { reason: .ManifestDenied }
+        assert read_checkout_snapshot(
+            mut disk, root, "src/workspace.blood", .Some(4),
+        ) is .TooBig
+
+        let denied = commit_file_edits_hooked(mut disk, root, [FileEditPlan {
+            path: "nested/workspace.blood",
+            base: "Workspace { members: [] }\n",
+            next: "Workspace { members: [\".\"] }\n",
+        }], ".blood-rewrite")
+        assert denied is .Aborted { abort: .PathDenied { reason: .ManifestDenied, .. }, .. }
+
+        let stale_big = commit_file_edits_hooked(mut disk, root, [FileEditPlan {
+            path: "src/workspace.blood",
+            base: "short",
+            next: "other",
+        }], ".blood-rewrite")
+        assert stale_big is .Aborted { abort: .Stale { path: "src/workspace.blood" }, .. }
+
+        let mem = blood.drive_core.mem_files()
+        blood.drive_core.disk_replace(mut mem, "src/m.blood", std.bytes.of_str("0123456789"))?
+        assert read_checkout_snapshot(mut mem, "", "src/m.blood", .Some(5)) is .TooBig
+    }
+}
+
 test "commit_file_edits_hooked writes atomically, preserves mode, leaves no temp files, and skips no-ops" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, NoFileReplaceHook } {
@@ -661,9 +700,9 @@ test "ambiguous renameat EIO reconciles via staged identity without overwriting 
 test "lint_render_fix avoids trailing blank list when every committed change is a no-op" {
     let report = blood.lint.LintReport.empty()
     let ctx = Map.new<str, blood.diag.DiagSpanContext>()
-    let plan = LintFixPlan { edits: [], unmarked: [] }
-    let tty = lint_render_fix(report, ctx, plan, 0, [], .Some([]), .Tty)
+    let plan = LintFixPlan { edits: [] }
+    let tty = lint_render_fix(report, ctx, LintFixOutcome { plan: plan.clone(), remaining: 0, unported: [] }, .Some([]), .Tty)
     assert tty.text.contains("no files changed\n") && !tty.text.contains("committed: wrote ")
-    let js = lint_render_fix(report, ctx, plan, 0, [], .Some([]), .Json)
+    let js = lint_render_fix(report, ctx, LintFixOutcome { plan, remaining: 0, unported: [] }, .Some([]), .Json)
     assert js.text.contains("\"written\": false")
 }

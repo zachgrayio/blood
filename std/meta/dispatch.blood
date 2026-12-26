@@ -68,32 +68,38 @@ priv fn dispatch_self_borrow(s: std.meta.Schema, t: std.meta.Ty) -> bool {
 }
 
 /// Enqueues `id` when it names an unvisited slot in `0..n`, allocating `seen` lazily so every
-/// arena node enters `work` at most once even on cyclic or heavily shared type graphs.
-priv fn dispatch_push_ty(id: u64, n: u64, mut seen: buf<u8>, mut work: buf<u64>) {
-    if id >= n { return }
+/// arena node enters `work` at most once even on cyclic or heavily shared type graphs. Returns
+/// `true` when `id >= n` (out-of-bounds) so `want_param` callers can fail closed.
+priv fn dispatch_push_ty(id: u64, n: u64, mut seen: buf<u8>, mut work: buf<u64>) -> bool {
+    if id >= n { return true }
     if seen.len() != n {
         seen = std.buf.filled<u8>(n, 0u8)
     }
-    if seen.get(id) != 0u8 { return }
+    if seen.get(id) != 0u8 { return false }
     seen.set(id, 1u8)
     work.push(id)
+    false
 }
 
-priv fn dispatch_push_tys(ts: std.Vec<std.meta.Ty>, n: u64, mut seen: buf<u8>, mut work: buf<u64>) {
+priv fn dispatch_push_tys(ts: std.Vec<std.meta.Ty>, n: u64, mut seen: buf<u8>, mut work: buf<u64>) -> bool {
+    let oob: bool = false
     for i: u64 in 0..ts.len() {
-        dispatch_push_ty(ts[i].id, n, mut seen, mut work)
+        if dispatch_push_ty(ts[i].id, n, mut seen, mut work) { oob = true }
     }
+    oob
 }
 
-priv fn dispatch_push_binders(bs: std.Vec<std.meta.Binder>, n: u64, mut seen: buf<u8>, mut work: buf<u64>) {
+priv fn dispatch_push_binders(bs: std.Vec<std.meta.Binder>, n: u64, mut seen: buf<u8>, mut work: buf<u64>) -> bool {
+    let oob: bool = false
     for i: u64 in 0..bs.len() {
         let t: std.meta.Ty = match bs[i] {
             std.meta.Binder.View { ty } => ty,
             std.meta.Binder.Mut { ty } => ty,
             std.meta.Binder.Move { ty } => ty,
         }
-        dispatch_push_ty(t.id, n, mut seen, mut work)
+        if dispatch_push_ty(t.id, n, mut seen, mut work) { oob = true }
     }
+    oob
 }
 
 priv fn dispatch_step_ty(
@@ -107,32 +113,23 @@ priv fn dispatch_step_ty(
     match s.types[id] {
         std.meta.TyNode.SelfType => !want_param,
         std.meta.TyNode.Param { .. } => want_param,
-        std.meta.TyNode.Named { args, .. } => {
-            dispatch_push_tys(args, n, mut seen, mut work)
-            false
-        },
+        std.meta.TyNode.Named { args, .. } => dispatch_push_tys(args, n, mut seen, mut work) && want_param,
         std.meta.TyNode.Slice { elem }
         | std.meta.TyNode.Array { elem, .. }
         | std.meta.TyNode.Buf { elem }
         | std.meta.TyNode.View { elem }
-        | std.meta.TyNode.Mut { elem } => {
-            dispatch_push_ty(elem.id, n, mut seen, mut work)
-            false
-        },
-        std.meta.TyNode.Tuple { items } => {
-            dispatch_push_tys(items, n, mut seen, mut work)
-            false
-        },
+        | std.meta.TyNode.Mut { elem } => dispatch_push_ty(elem.id, n, mut seen, mut work) && want_param,
+        std.meta.TyNode.Tuple { items } => dispatch_push_tys(items, n, mut seen, mut work) && want_param,
         std.meta.TyNode.Closure { ty }
         | std.meta.TyNode.ClosureFrom { ty, .. } => {
-            dispatch_push_binders(ty.params, n, mut seen, mut work)
-            dispatch_push_ty(ty.ret.id, n, mut seen, mut work)
-            false
+            let p_oob = dispatch_push_binders(ty.params, n, mut seen, mut work)
+            let r_oob = dispatch_push_ty(ty.ret.id, n, mut seen, mut work)
+            (p_oob || r_oob) && want_param
         },
         std.meta.TyNode.Fn { ty } => {
-            dispatch_push_binders(ty.params, n, mut seen, mut work)
-            dispatch_push_ty(ty.ret.id, n, mut seen, mut work)
-            false
+            let p_oob = dispatch_push_binders(ty.params, n, mut seen, mut work)
+            let r_oob = dispatch_push_ty(ty.ret.id, n, mut seen, mut work)
+            (p_oob || r_oob) && want_param
         },
         _ => false,
     }
@@ -140,8 +137,10 @@ priv fn dispatch_step_ty(
 
 /// Whether `t` names `Self` (when `!want_param`) or a generic type parameter (when `want_param`)
 /// anywhere inside `s.types`, walked iteratively with a cycle-aware worklist so deep nesting is
-/// never truncated and cycles terminate in linear time. `seen` and `work` may be reused across
-/// calls on the same `s` and `want_param` only while prior calls returned `false`.
+/// never truncated and cycles terminate in linear time. When `want_param` is true, an
+/// out-of-bounds root or reachable `Ty.id` returns `true` so callers fail closed. `seen` and
+/// `work` may be reused across calls on the same `s` and `want_param` only while prior calls
+/// returned `false`.
 priv fn dispatch_mentions_ty(
     s: std.meta.Schema,
     t: std.meta.Ty,
@@ -150,7 +149,7 @@ priv fn dispatch_mentions_ty(
     mut work: buf<u64>,
 ) -> bool {
     let n: u64 = s.types.len()
-    if t.id >= n { return false }
+    if t.id >= n { return want_param }
     if t.id < seen.len() && seen.get(t.id) != 0u8 { return false }
     // Check `t` directly so leaf types never allocate `seen`.
     if dispatch_step_ty(s, t.id, n, want_param, mut seen, mut work) { return true }

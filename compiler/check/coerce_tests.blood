@@ -106,6 +106,7 @@ test "auto-borrow coerces Vec<u64> to [u64] via buf_slice and rejects mismatched
     let fields: Vec<blood.SigField> = match sig.node { blood.SigNode.Struct { fields, .. } => fields.clone(), _ => [] }
     sig.node = blood.SigNode.Struct { fields, origin: blood.STD_VEC_ORIGIN, ownership: blood.DeclOwnership.Affine }
     let env = fx_env([std.meta.ExprNode.Param { index: 0 }], sig)
+    fx_vouch_std(mut env, [0])?
     let s = fx_state(env)
     let word = ty(mut s, blood.TyNode.Int { bits: 64, signed: false }, blood.Site.Whole)?
     let vec_ty = ty(mut s, blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [word] }, blood.Site.Whole)?
@@ -336,6 +337,9 @@ priv fn coerce_std_bytes_sig(ns: str) -> blood.Sig {
 test "auto-borrow coerces std.bytes.Bytes to [u8] and mut [u8] via 0..len and skips rvalue Mut, non-u8, and spoofed structs" {
     let bsig = coerce_std_bytes_sig("std.bytes")
     let env = fx_env([std.meta.ExprNode.Param { index: 0 }], bsig.clone())
+    env.own_pkg = .Some(blood.PackageId.of_root("app"))
+    env.row_pkgs = [blood.PackageId.of_root("std")]
+    env.row_trusts = [.Std]
     let s = fx_state(env)
     let byte = ty(mut s, blood.TyNode.Int { signed: false, bits: 8 }, blood.Site.Whole)?
     let word = ty(mut s, blood.TyNode.Int { signed: false, bits: 64 }, blood.Site.Whole)?
@@ -369,6 +373,13 @@ test "auto-borrow coerces std.bytes.Bytes to [u8] and mut [u8] via 0..len and sk
     assert coerce_view(env, mut sm, rval_v, sl_m, blood.Binder.Mut, fx_e(0))? == rval_v
     let raw_w = v_local_use(mut s, 0, [], bytes_ty, fx_e(0))
     assert coerce_view(env, mut s, raw_w, u64_slice, blood.Binder.View, fx_e(0))? == raw_w
+    let unvouched = env.clone()
+    unvouched.row_trusts[0] = .User
+    assert coerce_view(unvouched, mut s, raw_w, u8_slice, blood.Binder.View, fx_e(0))? == raw_w
+    unvouched.own_pkg = .None
+    unvouched.row_pkgs = []
+    unvouched.row_trusts = []
+    assert coerce_view(unvouched, mut s, raw_w, u8_slice, blood.Binder.View, fx_e(0))? == raw_w
     let spoof_env = fx_env([std.meta.ExprNode.Param { index: 0 }], coerce_std_bytes_sig("app"))
     let sp = fx_state(spoof_env)
     let b_p = ty(mut sp, blood.TyNode.Int { signed: false, bits: 8 }, blood.Site.Whole)?
@@ -721,6 +732,7 @@ priv fn coerce_seal_own_verdict(
     let names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
     let rows = blood.resolve.resolve_items_at(tree, ids, names, "std/own_probe.blood")?
     let env = blood.Sigs.empty()
+    let std_rows: Vec<u64> = []
     let summaries: Vec<Option<blood.FactsSig>> = []
     let last = rows.len() - 1
     for i in 0..last {
@@ -731,7 +743,7 @@ priv fn coerce_seal_own_verdict(
         let h = blood.resolve.group_plain_hash(d, tree.items[i].span)?
         let summary = Option<blood.FactsSig>.None
         if d.kind is .Fn { .. } {
-            let checked_dep = check_draft(rows[i].draft, fill_restore_dot_slots(rows[i].draft, env))?
+            let checked_dep = check_draft(rows[i].draft, fill_restore_dot_slots(rows[i].draft, env), std_rows)?
             if checked_dep.cfg.blocks.rows.len() != 0 {
                 let dep_env = seal_relink_slots(env, checked_dep.def)?
                 let dep_callees: Vec<Option<blood.FactsSig>> = [
@@ -741,16 +753,17 @@ priv fn coerce_seal_own_verdict(
                 summary = .Some(blood.own.check_body_full(checked_dep.cfg, dep_env, dep_callees, .None)?.facts.sig)
             }
         }
+        if blood.resolve.realm_name(tree.items[i].ns) { std_rows.push(env.sig_count()) }
         blood.Sigs.push_instance(mut env, h, sig, edges)
         summaries.push(summary)
     }
     let draft = rows[last].draft.clone()
     env.slot = gt_slots(env, draft.def)?
-    let checked = check_draft(draft, fill_restore_dot_slots(draft, env))?
+    let checked = check_draft(draft, fill_restore_dot_slots(draft, env), std_rows)?
     let bytes = blood.codec.encode(checked.def)?
     let decoded = blood.codec.decode(bytes.view_of())?
     let reenv = seal_relink_slots(env, decoded)?
-    let rechecked = check(blood.Draft { def: decoded, open: [] }, reenv)?
+    let rechecked = check(blood.Draft { def: decoded, open: [] }, reenv, std_rows)?
     if rechecked.cfg.ops.rows.len() != checked.cfg.ops.rows.len() {
         return "ops_mismatch:${rechecked.cfg.ops.rows.len()}!=${checked.cfg.ops.rows.len()}"
     }
@@ -850,6 +863,7 @@ test "flow_open_tail_mode and flow_mode_borrows_vec resolve already-bound infere
         sigs: [new_sig, vec_sig],
         edges: [[.Some(1)], []],
     }
+    fx_vouch_std(mut env, [1])?
     let s = fx_state(env)
     let word = ty(mut s, .Int { signed: false, bits: 64 }, .Whole)?
     let vec_u64 = ty(mut s, .Named { slot: blood.SlotPath { slots: [1] }, args: [word] }, .Whole)?
@@ -1266,6 +1280,9 @@ test "mut Vec<T> and mut Bytes -> mut [T] enforce mutability, rvalue rejection, 
 
 test "a view of Bytes infers a slice element before the first byte type is interned" {
     let env = fx_env([], coerce_std_bytes_sig("std.bytes"))
+    env.own_pkg = .Some(blood.PackageId.of_root("app"))
+    env.row_pkgs = [blood.PackageId.of_root("std")]
+    env.row_trusts = [.Std]
     let s = fx_state(env)
     let at = blood.Site.Whole
     let bytes = ty(mut s, blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [] }, at)?
@@ -1621,6 +1638,7 @@ test "coerce_named_slice SliceMode.View and SliceMode.Mut emit buf_slice and buf
     let fields: Vec<blood.SigField> = match sig.node { blood.SigNode.Struct { fields: f, .. } => f.clone(), _ => [] }
     sig.node = blood.SigNode.Struct { fields, origin: blood.STD_VEC_ORIGIN, ownership: blood.DeclOwnership.Affine }
     let env = fx_env([std.meta.ExprNode.Param { index: 0 }], sig)
+    fx_vouch_std(mut env, [0])?
     let s = fx_state(env)
     let word = ty(mut s, blood.TyNode.Int { bits: 64, signed: false }, blood.Site.Whole)?
     let vec_ty = ty(mut s, blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [word] }, blood.Site.Whole)?
@@ -1667,4 +1685,71 @@ test "for_body truncates its turn scope when the body tail fails" {
         blood.Unsupported { .. } => false
     }
     assert failed && s.b.unwinds.len() == before
+}
+
+test "failure operators keep call failure rows across slice and view coercions" {
+    let src = """
+namespace rp
+struct E {}
+struct S { s: [u8] }
+struct Item { n: u64 }
+fn mk_vec(bad: bool) -> Vec<u8> fails { E } {
+    if bad { fail E {} }
+    let v = Vec.new<u8>(); v.push(1u8); v.push(2u8); v.push(3u8); v
+}
+fn mk_str(bad: bool) -> str fails { E } { if bad { fail E {} }; "hi" }
+fn mk_item(bad: bool) -> Item fails { E } { if bad { fail E {} }; Item { n: 7u64 } }
+fn boom(bad: bool) -> bool fails { E } { if bad { fail E {} }; false }
+fn take_slice(s: [u8]) -> u64 { s.len }
+fn q_slice(bad: bool) -> u64 fails { E } { let s: [u8] = mk_vec(bad)?; s.len }
+fn q_view(bad: bool) -> u64 fails { E } { let v: view str = mk_str(bad)?; v.len }
+fn q_item(bad: bool) -> u64 fails { E } { let v: view Item = mk_item(bad)?; v.n }
+fn q_field() -> u64 fails { E } { let h = S { s: mk_vec(false)? }; h.s.len }
+fn q_arg() -> u64 fails { E } {
+    let s: [u8] = if true { mk_vec(false)? } else { b"x" }
+    take_slice(s) + take_slice(mk_vec(false)?)
+}
+fn try_arg_escapes() -> u64 fails { E } {
+    let r: Result<[u8], E> = try mk_vec(boom(true)?)
+    match r { .Ok(s) => s.len, .Err(_) => 99u64 }
+}
+pub fn entry() -> u64 {
+    let r1: Result<[u8], E> = try mk_vec(false)
+    let r2: Result<[u8], E> = try mk_vec(true)
+    let o1: Option<[u8]> = try mk_vec(false)
+    let o2: Option<[u8]> = try mk_vec(true)
+    let rv: Result<view str, E> = try mk_str(false)
+    let rve: Result<view str, E> = try mk_str(true)
+    let ri: Result<view Item, E> = try mk_item(false)
+    let rie: Result<view Item, E> = try mk_item(true)
+    let oi: Option<view Item> = try mk_item(false)
+    let sc: [u8] = mk_vec(true) catch { E {} => b"xy" }
+    (q_slice(false) ?? 0u64) + (q_slice(true) ?? 10u64)
+        + (q_view(false) ?? 0u64) + (q_view(true) ?? 20u64)
+        + (q_item(false) ?? 0u64) + (q_item(true) ?? 50u64)
+        + (q_field() ?? 0u64) + (q_arg() ?? 0u64) + sc.len
+        + match r1 { .Ok(s) => s.len, .Err(_) => 0u64 }
+        + match r2 { .Ok(_) => 0u64, .Err(_) => 100u64 }
+        + match o1 { .Some(s) => s.len, .None => 0u64 }
+        + match o2 { .Some(_) => 0u64, .None => 200u64 }
+        + match rv { .Ok(v) => v.len, .Err(_) => 0u64 }
+        + match rve { .Ok(_) => 0u64, .Err(_) => 400u64 }
+        + match ri { .Ok(v) => v.n, .Err(_) => 0u64 }
+        + match rie { .Ok(_) => 0u64, .Err(_) => 800u64 }
+        + match oi { .Some(v) => v.n, .None => 0u64 }
+        + (try_arg_escapes() ?? 1000u64)
+}
+"""
+    let stds: Vec<(str, str)> = [
+        ("core.blood", RP_STD), ("vec.blood", RP_VEC_STD), ("rt.blood", OSL_RT),
+    ]
+    assert check_k2_run(stds, src, "rp.entry", 200000)? == 2625
+    let esc = """
+namespace rp
+struct E {}
+fn mk() -> Vec<u8> fails { E } { Vec.new<u8>() }
+fn f() -> Result<[u8], E> { try mk() }
+pub fn entry() -> u64 { match f() { .Ok(s) => s.len, .Err(_) => 0u64 } }
+"""
+    assert rp_run_owned(esc) == "rejected view_escapes in rp.f"
 }

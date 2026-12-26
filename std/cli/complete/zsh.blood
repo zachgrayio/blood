@@ -37,16 +37,26 @@ priv fn zsh_words(words: Vec<str>) -> str {
     out
 }
 
-/// Every zsh spelling for `a` in order (`-s`, `--long`, then aliases), de-duplicated.
-priv fn zsh_spellings(short: Option<str>, long: str, aliases: Vec<str>) -> Vec<str> {
+/// Every owned zsh spelling for `ai` in order (`-s`, `--long`, then aliases), de-duplicated.
+priv fn zsh_spellings(
+    s: cli.Spec,
+    path: Vec<u64>,
+    ai: u64,
+    short: Option<str>,
+    long: str,
+    aliases: Vec<str>,
+) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(aliases.len() + 2)
-    if short is .Some(value) { cmpl_push(mut out, "-$value") }
-    cmpl_push(mut out, "--$long")
+    if short is .Some(value) && value.len() > 0 && arg_owns_positive(s, path, ai, "-$value") {
+        cmpl_push(mut out, "-$value")
+    }
+    if long.len() > 0 && arg_owns_positive(s, path, ai, "--$long") {
+        cmpl_push(mut out, "--$long")
+    }
     for alias in aliases {
-        if cli.internal.is_exact_alias(alias) {
-            cmpl_push(mut out, alias)
-        } else {
-            cmpl_push(mut out, "--$alias")
+        let tok = cmpl_alias_token(alias)
+        if arg_owns_positive(s, path, ai, tok) {
+            cmpl_push(mut out, tok)
         }
     }
     out
@@ -83,16 +93,21 @@ priv fn zsh_builtin_spec(short_flag: str, has_short: bool, long_flag: str, has_l
     zsh_flags(names, .Once, cmpl_zdesc(label))
 }
 
-priv fn zsh_spec(a: cli.Arg) -> str {
+priv fn zsh_spec(s: cli.Spec, path: Vec<u64>, ai: u64) -> str {
+    let a = s.args[ai]
     let desc = cmpl_zdesc(cli.internal.first_line(a.help))
     match a.form {
         .Positional => zsh_pos_spec(a, 0),
         .Flag { short, long, aliases, count, .. } => {
             let repeat: ZshRepeat = if count { .Many } else { .Once }
-            zsh_flags(zsh_spellings(short, long, aliases), repeat, desc)
+            let names = zsh_spellings(s, path, ai, short, long, aliases)
+            for neg in cmpl_negated_names(s, path, ai) { cmpl_push(mut names, "--$neg") }
+            if names.is_empty() { return "" }
+            zsh_flags(names, repeat, desc)
         },
         .Option { short, long, aliases, last_wins, .. } => {
-            let names = zsh_spellings(short, long, aliases)
+            let names = zsh_spellings(s, path, ai, short, long, aliases)
+            if names.is_empty() { return "" }
             let optional = cmpl_option_arity(a) == 0
             let arity = cli.internal.arg_arity(a)
             let values = std.text.repeat(zsh_action(a), arity)
@@ -160,14 +175,18 @@ priv fn zsh_cmd_func(s: cli.Spec, cmd: u64) -> str {
     }
     let arg_specs: Vec<str> = []
     let pos_args: Vec<u64> = []
+    let path = cmd_path_ids(s, cmd)
     let chain: Vec<u64> = cmd_default_chain(s, cmd)
     for scope in chain {
         for idx in 0..s.args.len() {
             let a = s.args[idx]
             if a.cmd == scope {
                 match a.form {
-                    ArgForm.Positional => pos_args.push(idx),
-                    ArgForm.Flag { .. } | ArgForm.Option { .. } => arg_specs.push(zsh_spec(a)),
+                    .Positional => pos_args.push(idx),
+                    .Flag | .Option => {
+                        let spec = zsh_spec(s, path, idx)
+                        if spec.len() > 0 { arg_specs.push(spec) }
+                    },
                 }
             }
         }

@@ -1464,3 +1464,416 @@ int main(void) {
         }
     }
 }
+
+test "POSIX executable runtime reserves closed stdio descriptors before startup checks" {
+    let posix: Vec<(str, str, str)> = [
+        ("x86_64-unknown-linux-gnu", "__errno_location", "@getauxval(i64 23)"),
+        ("aarch64-unknown-linux-gnu", "__errno_location", "@getauxval(i64 23)"),
+        ("aarch64-unknown-linux-android28", "__errno", "@getauxval(i64 23)"),
+        ("aarch64-apple-darwin", "__error", "@issetugid()"),
+        ("x86_64-apple-darwin", "__error", "@issetugid()"),
+    ]
+    for (triple, errno_fn, secure_call) in posix {
+        let ir = unit_rt_ir(RtInput {
+            target: triple.clone(),
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+        })?
+        let san = extract_ir_fn(ir, "define private void @__blood_reserve_stdio_fds()")
+        assert san.contains("cold noinline #0")
+        assert san.contains("call ptr @${errno_fn}()")
+        assert san.contains("call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 1)")
+        assert san.contains("call i32 (ptr, i32, ...) @open(ptr nonnull @.rt_dev_null, i32 %mode)")
+        assert san.contains("call i32 @pipe(ptr nonnull %pfds)")
+        assert san.contains("call i32 @close(i32 %got)")
+        assert san.contains("call void @llvm.trap()")
+        assert std.text.count(ir, "declare i32 @open(") == 1
+        assert std.text.count(ir, "declare i32 @close(") == 1
+        assert std.text.count(ir, "declare i32 @pipe(") == 1
+        assert std.text.count(ir, "declare i32 @dup2(") == 1
+        assert std.text.count(ir, "declare i32 @fcntl(") == 1
+        assert std.text.count(ir, "declare void @llvm.trap(") == 1
+        let init_fn = extract_ir_fn(ir, "define hidden void @__blood_rt_init()")
+        let alloca_at = init_fn.find("%sa = alloca ")?
+        let san_at = init_fn.find("call void @__blood_reserve_stdio_fds()")?
+        let sec_at = init_fn.find(secure_call)?
+        let env_at = init_fn.find("call ptr @getenv(")?
+        assert alloca_at < san_at
+        assert san_at < sec_at
+        assert san_at < env_at
+
+        let lib_ir = unit_rt_ir(RtInput {
+            target: triple.clone(),
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+            mode: .Library,
+        })?
+        assert !lib_ir.contains("@__blood_reserve_stdio_fds")
+        assert !lib_ir.contains("@.rt_dev_null")
+        assert !lib_ir.contains("@fcntl")
+        assert !lib_ir.contains("@pipe(")
+        assert !lib_ir.contains("@llvm.global_ctors")
+    }
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        let host_ir = unit_rt_ir(RtInput {
+            target: triple.clone(),
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+            mode: .HostExport,
+        })?
+        let init_fn = extract_ir_fn(host_ir, "define void @__blood_rt_init()")
+        assert init_fn.contains("call void @__blood_reserve_stdio_fds()")
+    }
+    let dev_lx = dev_program_rt_ir(RtInput {
+        target: "x86_64-unknown-linux-gnu",
+        arena_capacity_bytes: 65536,
+        unchecked_bounds: false,
+        mode: .Resident,
+    })?
+    assert !dev_lx.contains("@llvm.global_ctors")
+    let dev_lx_init = extract_ir_fn(dev_lx, "define hidden void @__blood_rt_init()")
+    assert dev_lx_init.contains("call void @__blood_reserve_stdio_fds()")
+    let dev_ma = dev_program_rt_ir(RtInput {
+        target: "aarch64-apple-darwin",
+        arena_capacity_bytes: 65536,
+        unchecked_bounds: false,
+        mode: .Program,
+    })?
+    let dev_ma_init = extract_ir_fn(dev_ma, "define hidden void @__blood_rt_init()")
+    assert dev_ma_init.contains("call void @__blood_reserve_stdio_fds()")
+    let non_posix = [
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "wasm32-unknown-unknown",
+        "wasm32-wasip1",
+    ]
+    for triple in non_posix {
+        let ir = unit_rt_ir(RtInput {
+            target: triple.clone(),
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+        })?
+        assert !ir.contains("@__blood_reserve_stdio_fds")
+        assert !ir.contains("@.rt_dev_null")
+        assert !ir.contains("@fcntl")
+    }
+}
+
+test "POSIX startup opens /dev/null on closed stdio fds while library mode leaves them closed" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let is_mac = std.os.target_os() == 1
+    let is_x64 = std.os.host_cpu() is .X86_64
+    let is_arm64 = std.os.host_cpu() is .Aarch64
+    let host_target = if std.os.linux() && is_x64 {
+        "x86_64-unknown-linux-gnu"
+    } else if std.os.linux() && is_arm64 {
+        "aarch64-unknown-linux-gnu"
+    } else if is_mac && is_arm64 {
+        "aarch64-apple-darwin"
+    } else if is_mac && is_x64 {
+        "x86_64-apple-darwin"
+    } else {
+        return
+    }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let td = std.r#test.TempDir.with_prefix("blood-stdio-reserve")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let prog_ir = unit_rt_ir(RtInput {
+            target: host_target.clone(),
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+        })?
+        let lib_ir = unit_rt_ir(RtInput {
+            target: host_target,
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+            mode: .Library,
+        })?
+        let an_ir = unit_rt_ir(RtInput {
+            target: "aarch64-unknown-linux-android28",
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+        })?
+        std.sys.write_text("$dir/rt_prog.ll", prog_ir)?
+        std.sys.write_text("$dir/rt_lib.ll", lib_ir)?
+        std.sys.write_text("$dir/rt_an.ll", an_ir)?
+        let probe_c = """
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    const char *path = argv[1];
+    const char *closed = argv[2];
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 3) return 10 + (fd < 0 ? 9 : fd);
+    if (write(fd, "record\\n", 7) != 7) return 20;
+    if (write(1, "progress: saved\\n", 16) != 16) return 21;
+    if (write(2, "warning: something\\n", 19) != 19) return 22;
+    char ch = 0;
+    if (strchr(closed, '0')) {
+        if (read(0, &ch, 1) != 0) return 30;
+        int fl = fcntl(0, F_GETFL);
+        if (fl < 0 || (fl & O_ACCMODE) != O_RDONLY) return 31;
+        int fdf = fcntl(0, F_GETFD);
+        if (fdf < 0 || (fdf & FD_CLOEXEC) != 0) return 32;
+        errno = 0;
+        if (write(0, "x", 1) != -1 || errno != EBADF) return 33;
+    } else {
+        if (read(0, &ch, 1) != 1 || ch != 'Z') return 34;
+    }
+    if (strchr(closed, '1')) {
+        int fl = fcntl(1, F_GETFL);
+        if (fl < 0 || (fl & O_ACCMODE) != O_WRONLY) return 41;
+        int fdf = fcntl(1, F_GETFD);
+        if (fdf < 0 || (fdf & FD_CLOEXEC) != 0) return 42;
+        errno = 0;
+        if (read(1, &ch, 1) != -1 || errno != EBADF) return 43;
+    }
+    if (strchr(closed, '2')) {
+        int fl = fcntl(2, F_GETFL);
+        if (fl < 0 || (fl & O_ACCMODE) != O_WRONLY) return 51;
+        int fdf = fcntl(2, F_GETFD);
+        if (fdf < 0 || (fdf & FD_CLOEXEC) != 0) return 52;
+        errno = 0;
+        if (read(2, &ch, 1) != -1 || errno != EBADF) return 53;
+    }
+    if (close(fd) != 0) return 60;
+    return 0;
+}
+"""
+        let lib_c = """
+#include <errno.h>
+#include <fcntl.h>
+
+extern void __blood_rt_init(void);
+
+static int is_closed(int fd) {
+    errno = 0;
+    return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+}
+
+int main(void) {
+    if (!is_closed(0) || !is_closed(1) || !is_closed(2)) return 1;
+    __blood_rt_init();
+    if (!is_closed(0) || !is_closed(1) || !is_closed(2)) return 2;
+    return 0;
+}
+"""
+        let mock_c = """
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+extern void __blood_reserve_stdio_fds(void);
+
+static int g_open_calls = 0;
+static int g_pipe_calls = 0;
+static int g_extra_fd = -1;
+
+int fake_open(const char *path, int oflag, ...) {
+    if (strcmp(path, "/dev/null") != 0) return open(path, oflag);
+    const char *m = getenv("FAKE_OPEN_MODE");
+    g_open_calls++;
+    if (m && (strcmp(m, "enoent") == 0 || strcmp(m, "revpipe") == 0
+              || strcmp(m, "closefail") == 0)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (m && strcmp(m, "emfile") == 0) {
+        errno = EMFILE;
+        return -1;
+    }
+    if (m && strcmp(m, "eintr") == 0 && g_open_calls == 1) {
+        errno = EINTR;
+        return -1;
+    }
+    if (m && strcmp(m, "extra") == 0) {
+        int f = open(path, oflag);
+        if (f < 0) return -1;
+        int hi = fcntl(f, F_DUPFD, 10);
+        close(f);
+        g_extra_fd = hi;
+        return hi;
+    }
+    return open(path, oflag);
+}
+
+int fake_fcntl(int fd, int cmd, ...) {
+    const char *m = getenv("FAKE_OPEN_MODE");
+    if (m && strcmp(m, "revpipe") == 0 && cmd == F_GETFD) {
+        errno = EPERM;
+        return -1;
+    }
+    return fcntl(fd, cmd);
+}
+
+int fake_close(int fd) {
+    const char *m = getenv("FAKE_OPEN_MODE");
+    if (m && strcmp(m, "closefail") == 0) {
+        errno = EPERM;
+        return -1;
+    }
+    return close(fd);
+}
+
+int fake_pipe(int fds[2]) {
+    const char *m = getenv("FAKE_OPEN_MODE");
+    g_pipe_calls++;
+    if (m && strcmp(m, "emfile") == 0) {
+        errno = EMFILE;
+        return -1;
+    }
+    if (pipe(fds) != 0) return -1;
+    if (m && strcmp(m, "revpipe") == 0 && fds[0] < fds[1]) {
+        int tmp = fds[0];
+        int hi = fcntl(fds[0], F_DUPFD, 10);
+        if (hi < 0) return -1;
+        if (dup2(fds[1], tmp) < 0) return -1;
+        close(fds[1]);
+        fds[0] = hi;
+        fds[1] = tmp;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *m = getenv("FAKE_OPEN_MODE");
+    if (!m) return 99;
+    errno = 77;
+    __blood_reserve_stdio_fds();
+    int after_err = errno;
+    if (after_err != 77) return 10;
+    if (strcmp(m, "ok") == 0) {
+        if (g_open_calls != 1 || g_pipe_calls != 0) return 11;
+        if (fcntl(0, F_GETFD) < 0) return 12;
+        return 0;
+    }
+    if (strcmp(m, "enoent") == 0) {
+        if (argc < 2) return 13;
+        if (g_open_calls != 3 || g_pipe_calls != 3) return 14;
+        int fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 3) return 15;
+        if (write(fd, "record\\n", 7) != 7) return 16;
+        char ch = 0;
+        if (read(0, &ch, 1) != 0) return 17;
+        errno = 0;
+        if (write(1, "x", 1) != -1 || errno != EBADF) return 18;
+        errno = 0;
+        if (write(2, "y", 1) != -1 || errno != EBADF) return 19;
+        if (close(fd) != 0) return 20;
+        return 0;
+    }
+    if (strcmp(m, "eintr") == 0) {
+        if (g_open_calls != 2 || g_pipe_calls != 0) return 21;
+        if (fcntl(0, F_GETFD) < 0) return 22;
+        return 0;
+    }
+    if (strcmp(m, "extra") == 0) {
+        if (g_extra_fd < 10) return 31;
+        errno = 0;
+        if (fcntl(g_extra_fd, F_GETFD) != -1 || errno != EBADF) return 32;
+        return 0;
+    }
+    if (strcmp(m, "revpipe") == 0) {
+        if (fcntl(1, F_GETFD) < 0) return 41;
+        errno = 0;
+        if (write(1, "x", 1) != -1 || errno != EBADF) return 42;
+        char ch = 0;
+        if (read(1, &ch, 1) != 0) return 43;
+        return 0;
+    }
+    return 98;
+}
+"""
+        std.sys.write_text("$dir/probe.c", probe_c)?
+        std.sys.write_text("$dir/lib_host.c", lib_c)?
+        std.sys.write_text("$dir/mock_host.c", mock_c)?
+        let build_sh = """
+set -eu
+cd "$$1"
+cc="$$2"
+"$$cc" -Wno-override-module -O2 -c rt_prog.ll -o rt_prog.o
+"$$cc" -Wno-override-module -O2 -c rt_lib.ll -o rt_lib.o
+"$$cc" -Wno-override-module -O2 -target aarch64-unknown-linux-android28 -c rt_an.ll -o rt_an.o
+"$$cc" -O2 rt_prog.o probe.c -o probe_bin
+"$$cc" -O2 rt_lib.o lib_host.c -o lib_bin
+sym="@__blood_reserve_stdio_fds"
+sed -e '/^@llvm\\.global_ctors /d' \\
+    -e "s/define private void $$sym(/define void $$sym(/" \\
+    -e 's/@open(/@fake_open(/g' \\
+    -e 's/@pipe(/@fake_pipe(/g' \\
+    -e 's/@fcntl(/@fake_fcntl(/g' \\
+    -e 's/@close(/@fake_close(/g' \\
+    rt_prog.ll > rt_mock.ll
+"$$cc" -Wno-override-module -O2 -c rt_mock.ll -o rt_mock.o
+"$$cc" -O2 rt_mock.o mock_host.c -o mock_bin
+"""
+        let bcmd = std.sys.command("sh")
+        std.sys.arg(mut bcmd, "-c")
+        std.sys.arg(mut bcmd, build_sh)
+        std.sys.arg(mut bcmd, "sh")
+        std.sys.arg(mut bcmd, dir)
+        std.sys.arg(mut bcmd, cc)
+        let bld = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
+        assert bld.status is .Code { code: 0 }
+        let run_sh = """
+set -eu
+cd "$$1"
+printf 'Z' > in.txt
+printf 'record\\n' > want_data
+printf 'progress: saved\\n' > want_out
+printf 'warning: something\\n' > want_err
+check_case() {
+    tag="$$1"
+    rm -f data out.txt err.txt
+    case "$$tag" in
+        none) ./probe_bin data "" <in.txt >out.txt 2>err.txt ;;
+        0) ./probe_bin data "0" 0<&- >out.txt 2>err.txt ;;
+        1) ./probe_bin data "1" <in.txt 1>&- 2>err.txt ;;
+        2) ./probe_bin data "2" <in.txt >out.txt 2>&- ;;
+        01) ./probe_bin data "01" 0<&- 1>&- 2>err.txt ;;
+        02) ./probe_bin data "02" 0<&- >out.txt 2>&- ;;
+        12) ./probe_bin data "12" <in.txt 1>&- 2>&- ;;
+        012) ./probe_bin data "012" 0<&- 1>&- 2>&- ;;
+        nobt) BLOOD_BACKTRACE=0 ./probe_bin data "012" 0<&- 1>&- 2>&- ;;
+    esac
+    cmp -s data want_data
+    case "$$tag" in
+        none|0|2|02) cmp -s out.txt want_out ;;
+    esac
+    case "$$tag" in
+        none|0|1|01) cmp -s err.txt want_err ;;
+    esac
+}
+for tag in none 0 1 2 01 02 12 012 nobt; do
+    check_case "$$tag"
+done
+./lib_bin 0<&- 1>&- 2>&-
+FAKE_OPEN_MODE=ok ./mock_bin 0<&- >/dev/null 2>/dev/null
+rm -f data_fb
+FAKE_OPEN_MODE=enoent ./mock_bin data_fb 0<&- 1>&- 2>&-
+cmp -s data_fb want_data
+FAKE_OPEN_MODE=eintr ./mock_bin 0<&- >/dev/null 2>/dev/null
+FAKE_OPEN_MODE=extra ./mock_bin 0<&- >/dev/null 2>/dev/null
+set +e
+FAKE_OPEN_MODE=emfile ./mock_bin 0<&- >/dev/null 2>/dev/null
+rc=$$?
+FAKE_OPEN_MODE=closefail ./mock_bin 0<&- >/dev/null 2>/dev/null
+rc_cl=$$?
+set -e
+test "$$rc" -gt 128
+test "$$rc_cl" -gt 128
+FAKE_OPEN_MODE=revpipe ./mock_bin </dev/null 1>&- 2>/dev/null
+"""
+        let ran = crash_test_run(run_sh, dir)?
+        assert ran.status is .Code { code: 0 }
+    }
+}

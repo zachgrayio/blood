@@ -269,3 +269,53 @@ test "ALTER TABLE ADD COLUMN with expression defaults matches SQLite empty-table
         assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad6 TEXT DEFAULT (uuid() + ) DEFAULT 'ok'")) is .Err(_)
     }
 }
+
+test "ALTER TABLE accepts trailing line and block comments and rejects unclosed comments" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-alter-comment", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a INT); INSERT INTO t VALUES (1)")?
+        for stmt in [
+            "ALTER TABLE t ADD COLUMN b INT -- line",
+            "ALTER TABLE t ADD COLUMN c INT -- line\n",
+            "ALTER TABLE t ADD COLUMN d INT -- line\n;",
+            "ALTER TABLE t ADD COLUMN e INT; -- after semi",
+            "ALTER TABLE t ADD COLUMN f INT /* block */",
+            "ALTER TABLE t ADD COLUMN g INT /* a */ -- b",
+            "ALTER TABLE t ADD COLUMN h TEXT DEFAULT '--x' -- trailing",
+            "ALTER TABLE t ADD COLUMN i TEXT DEFAULT '/*x' /* trailing */",
+            "ALTER TABLE t ADD COLUMN j INT -- mid\n DEFAULT 2 -- end",
+            "ALTER TABLE t ADD CHECK(a > 0) -- check",
+            "ALTER TABLE t ADD CONSTRAINT ck CHECK(a < 9) -- named",
+            "ALTER TABLE t ALTER COLUMN a SET NOT NULL -- nn",
+            "ALTER TABLE t ALTER COLUMN a SET NOT NULL ON CONFLICT ABORT -- abort",
+            "ALTER TABLE t RENAME COLUMN b TO b2 -- rename col",
+            "ALTER TABLE t DROP COLUMN c -- drop col",
+            "ALTER TABLE t DROP CONSTRAINT ck -- drop ck",
+            "ALTER TABLE t ALTER COLUMN a DROP NOT NULL -- drop nn",
+            "ALTER TABLE t RENAME TO t2 -- rename tbl",
+        ] {
+            let _ = db.exec(stmt)?
+        }
+        assert statement_run(mut db, "ALTER TABLE t2 ADD COLUMN k INT -- prepared")? == .Done
+        let want = "CREATE TABLE \"t2\"(a INT, b2 INT, d INT, e INT, f INT, g INT, "
+        want.push("h TEXT DEFAULT '--x', i TEXT DEFAULT '/*x', j INT -- mid\n DEFAULT 2, ")
+        want.push("k INT, CHECK(a > 0))")
+        let st = db.prepare("SELECT sql FROM sqlite_schema WHERE name='t2'")?
+        let check = try {
+            assert st.step(mut db)? == .Row
+            assert text_is(st.column(0)?, want)
+        }
+        checked_finish(move st, mut db)?
+        if check is .Err(e) { fail e }
+        for bad in [
+            "ALTER TABLE t2 ADD COLUMN bad INT /* unclosed",
+            "ALTER TABLE t2 ADD COLUMN -- missing",
+            "ALTER TABLE t2 ALTER COLUMN a SET NOT NULL bogus",
+        ] {
+            assert (try db.exec(bad)) is .Err(.Sql)
+        }
+        assert (try run_alter_direct(mut db, "ALTER TABLE t2 ADD COLUMN bad INT /*")) is .Err(.Sql)
+        assert (try run_alter_direct(mut db, "ALTER TABLE t2 ADD CHECK(a > 0) /*")) is .Err(.Sql)
+    }
+}

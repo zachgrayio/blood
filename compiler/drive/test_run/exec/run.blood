@@ -2,7 +2,7 @@ namespace blood.drive;
 
 priv fn k2_resolve_direct_step(disk: blood.drive_core.Disk, h: K2TestHost, remembered_cut: Option<str>, mut t: blood.runner.SelectedTest) -> (Option<str>, K2DirectStep) needs { std.os.Libc } fails { HostRefusal } {
     let cut: Option<str> = .None
-    let auto = h.policy.engine is .Auto && h.policy.source is .Default && !h.policy.trace && !t.abi.vm_only()
+    let auto = blood.runner.may_cutover_native(t, h.policy)
     if t.engine is .Vm && auto && remembered_cut is .Some(why) {
         cut = .Some(why.clone())
         t.engine = .Native
@@ -38,19 +38,21 @@ priv enum VerdictBypass {
     SkipAll
 }
 
-priv fn k2_prepare_probe(mut disk: blood.drive_core.Disk, mut h: K2TestHost, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, id: blood_core.DefId, t: blood.runner.SelectedTest, path: str, listing: bool, mut c: K2Choice, bypass: VerdictBypass = VerdictBypass.None) -> Option<K2VerdictProbe> needs { std.os.Libc, std.sys.Fs } {
+priv fn k2_prepare_probe(mut disk: blood.drive_core.Disk, mut h: K2TestHost, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, id: blood_core.DefId, t: blood.runner.SelectedTest, path: str, listing: bool, mut c: K2Choice, bypass: VerdictBypass = VerdictBypass.None, proof_override: Option<NativeProofMode> = .None) -> Option<K2VerdictProbe> needs { std.os.Libc, std.sys.Fs } {
     k2_fill_choice(mut c, t)
+    c.max_attempts = if t.prop is .Some && h.policy.source is .Default && !h.policy.trace {
+        .Some(blood.runner.prop_attempt_limit(c.cases))
+    } else {
+        .None
+    }
     if listing { return .None }
     if bypass is .SkipAll {
         c.recallable = false
         return .Some(K2VerdictProbe {})
     }
-    let remembered = k2_verdict_probe(mut disk, mut h, mut native_memo, id, t, path)
-    c.recallable = remembered.key is .Some(_)
-    if bypass is .SkipRead {
-        remembered.hit = .None
-        remembered.cut = .None
-    }
+    let read_mode: VerdictReadMode = if bypass is .SkipRead { .Skip } else { .Allow }
+    let remembered = k2_verdict_probe(mut disk, mut h, mut native_memo, id, t, path, read_mode, proof_override)
+    c.recallable = remembered.key is .Some && remembered.settle_mode is .Immediate
     if remembered.hit is .Some(_) {
         c.observation = std.mem.replace<Option<blood.runner.TestObservation>>(mut remembered.hit, .None)
         c.cached = true
@@ -67,32 +69,44 @@ priv struct K2FailedReplay {
 priv fn k2_decode_failed_replays(targets: Vec<K2ExactTarget>, raw: Map<str, TestRunReplay>) -> Map<str, K2FailedReplay> {
     let out = Map.new<str, K2FailedReplay>()
     if raw.len() == 0u64 { return out }
+    let remaining: u64 = TEST_RUN_LOG_MAX_REPLAY_DRAWS
     for et in targets {
+        if et.name == "" { continue }
         let key = test_run_log_failure_key(et.id, et.name)
         if out.contains(key) { continue }
         let .Some(entry) = raw.get_cloned(key) else { continue }
         if entry.token == "" { continue }
-        let decoded: Option<std.tape.Replay> = try std.tape.decode_token(entry.token)
-        let .Some(w) = decoded else { continue }
-        if w.suite == "" || w.suite != et.name { continue }
-        out.insert(move key, K2FailedReplay { witness: move w, prefer_native: entry.engine == "native" })
+        match test_run_log_decode_replay_budgeted(entry.token, mut remaining) {
+            .Exhausted => break
+            .Invalid => continue
+            .Decoded(w) => {
+                if w.suite != et.name { continue }
+                out.insert(move key, K2FailedReplay { witness: move w, prefer_native: entry.engine == "native" })
+            }
+        }
     }
     out
 }
 
-priv fn k2_failed_replay_for(h: K2TestHost, id: blood_core.DefId, name: str) -> Option<(str, K2FailedReplay)> {
+priv fn k2_failed_replay_key(h: K2TestHost, id: blood_core.DefId, name: str) -> Option<str> {
     if h.failed_replays.len() == 0u64 || !(h.policy.source is .Default) || h.policy.trace { return .None }
     let id_text = "${id.hi}:${id.lo}"
     if h.failed_replay_tried.contains(id_text) { return .None }
     let id_key = "id:$id_text"
-    if h.failed_replays.get_cloned(id_key) is .Some(fr) {
-        return if fr.witness.suite == name { .Some((id_key, move fr)) } else { .None }
+    if h.failed_replays.get_view(id_key) is .Some(fr) {
+        return if fr.witness.suite == name { .Some(id_key) } else { .None }
     }
     let name_key = "name:$name"
-    if h.failed_replays.get_cloned(name_key) is .Some(fr) {
-        return if fr.witness.suite == name { .Some((name_key, move fr)) } else { .None }
+    if h.failed_replays.get_view(name_key) is .Some(fr) {
+        return if fr.witness.suite == name { .Some(name_key) } else { .None }
     }
     .None
+}
+
+priv fn k2_failed_replay_for(h: K2TestHost, id: blood_core.DefId, name: str) -> Option<(str, K2FailedReplay)> {
+    let .Some(key) = k2_failed_replay_key(h, id, name) else { return .None }
+    let .Some(fr) = h.failed_replays.get_cloned(key) else { return .None }
+    .Some((key, move fr))
 }
 
 priv fn k2_witness_scope(h: K2TestHost, id: blood_core.DefId) -> TestWitnessScope {
@@ -109,15 +123,28 @@ priv struct PendingWitness {
     prefer_native: bool
 }
 
-priv fn k2_saved_witness_for(mut h: K2TestHost, id: blood_core.DefId, name: str) -> Option<PendingWitness> needs { std.os.Libc } {
+@derive(Copy, Eq)
+priv enum WitnessFilter {
+    All
+    SkipStrict
+}
+
+priv fn k2_saved_witness_for(mut h: K2TestHost, id: blood_core.DefId, name: str, filter: WitnessFilter = .All) -> Option<PendingWitness> needs { std.os.Libc, std.sys.Fs } {
     if h.frozen || !h.system_fs || h.db == "" || h.policy.trace || !(h.policy.source is .Default | .Search) {
         return .None
     }
     let id_text = "${id.hi}:${id.lo}"
+    let skipped_strict = false
     if h.witness_native_pending.get_cloned(id_text) is .Some(pending) {
-        return .Some(PendingWitness { witness: pending, prefer_native: true })
+        if !(filter is .SkipStrict && pending.kind is .StrictDraws) {
+            return .Some(PendingWitness { witness: pending, prefer_native: true })
+        }
+        skipped_strict = true
     }
-    if (h.witness_attempts.lookup(id_text) ?? 0u64) >= TEST_WITNESS_MAX_ATTEMPTS { return .None }
+    if (h.witness_attempts.lookup(id_text) ?? 0u64) >= TEST_WITNESS_MAX_ATTEMPTS {
+        if skipped_strict { let _ = h.witness_force_fresh.insert(move id_text) }
+        return .None
+    }
     let scope = k2_witness_scope(h, id)
     let loaded = test_witness_load_indexed(h.db, h.witness_index, scope)
     let TestWitnessLoad { witnesses, unreadable, corrupt } = loaded
@@ -131,16 +158,83 @@ priv fn k2_saved_witness_for(mut h: K2TestHost, id: blood_core.DefId, name: str)
     }
     for sw in witnesses {
         if h.witness_tried.contains("${id_text}#${sw.hash}") { continue }
+        if filter is .SkipStrict && sw.kind is .StrictDraws {
+            skipped_strict = true
+            continue
+        }
         let pn = k2_failed_replay_prefers_native(h, id, name, sw)
         return .Some(PendingWitness { witness: sw.clone(), prefer_native: pn })
     }
+    if skipped_strict {
+        let _ = h.witness_force_fresh.insert(move id_text)
+    }
     .None
+}
+
+priv struct ImplicitWitnessChoice {
+    priv saved_source: Option<blood.runner.CaseSource> = .None
+    priv saved_engine: Option<blood.runner.TestEngine> = .None
+    priv replay_witness: Option<SavedTestWitness> = .None
+    priv replay_key: Option<str> = .None
+}
+
+priv fn select_implicit_witness(
+    mut h: K2TestHost,
+    id: blood_core.DefId,
+    name: str,
+    tier: blood.query.TestTier,
+    process: bool,
+    plan: blood.query.TestCasePlan,
+    prop: Option<blood.PropMeta>,
+) -> ImplicitWitnessChoice needs { std.os.Libc, std.sys.Fs } {
+    let has_tape = plan.has_tape
+    let vm_only = blood.runner.plan_vm_only(plan, prop)
+    let base_engine = h.policy.engine
+    let filter: WitnessFilter = if has_tape && blood.runner.must_run_native(h.policy, tier, process, plan) {
+        .SkipStrict
+    } else {
+        .All
+    }
+    if k2_saved_witness_for(mut h, id, name, filter) is .Some(pw) {
+        let PendingWitness { witness, prefer_native } = pw
+        let prev_source = std.mem.replace<blood.runner.CaseSource>(mut h.policy.source, k2_witness_case_source(name, witness))
+        let prev_engine: Option<blood.runner.TestEngine> = if prefer_native && !vm_only && !(has_tape && h.policy.source is .Replay(_)) && base_engine is .Auto {
+            h.policy.engine = .Native
+            .Some(base_engine)
+        } else {
+            .None
+        }
+        return ImplicitWitnessChoice {
+            saved_source: .Some(move prev_source),
+            saved_engine: prev_engine,
+            replay_witness: .Some(move witness),
+        }
+    }
+    if k2_failed_replay_for(h, id, name) is .Some((rk, fr)) {
+        if filter is .SkipStrict {
+            let _ = h.witness_force_fresh.insert("${id.hi}:${id.lo}")
+            return ImplicitWitnessChoice {}
+        }
+        let prev_source = std.mem.replace<blood.runner.CaseSource>(mut h.policy.source, .Replay(move fr.witness))
+        let prev_engine: Option<blood.runner.TestEngine> = if fr.prefer_native && !vm_only && !has_tape && base_engine is .Auto {
+            h.policy.engine = .Native
+            .Some(base_engine)
+        } else {
+            .None
+        }
+        return ImplicitWitnessChoice {
+            saved_source: .Some(move prev_source),
+            saved_engine: prev_engine,
+            replay_key: .Some(move rk),
+        }
+    }
+    ImplicitWitnessChoice {}
 }
 
 /// Retire a stale witness key when a previously seeded test is now Single: only on a writable
 /// system store during execution, and only when the pre-scanned index names this key and the
 /// key directory was fully cleared.
-priv fn k2_retire_orphan_witnesses(mut h: K2TestHost, id: blood_core.DefId, is_single: bool, listing: bool) needs { std.os.Libc } {
+priv fn k2_retire_orphan_witnesses(mut h: K2TestHost, id: blood_core.DefId, is_single: bool, listing: bool) needs { std.os.Libc, std.sys.Fs } {
     if !is_single || listing || h.frozen || !h.system_fs || h.db == "" { return }
     let db = h.db.clone()
     let scope = k2_witness_scope(h, id)
@@ -189,7 +283,7 @@ priv fn k2_witness_case_source(name: str, sw: SavedTestWitness) -> blood.runner.
     }
 }
 
-priv fn k2_witness_finish_attempt(mut h: K2TestHost, id: blood_core.DefId, name: str, sw: SavedTestWitness, obs: blood.runner.TestObservation, base_engine: blood.runner.TestEngine, vm_only: bool, cacheable: bool) -> bool needs { std.os.Libc } {
+priv fn k2_witness_finish_attempt(mut h: K2TestHost, id: blood_core.DefId, name: str, sw: SavedTestWitness, obs: blood.runner.TestObservation, base_engine: blood.runner.TestEngine, vm_only: bool, cacheable: bool) -> bool needs { std.os.Libc, std.sys.Fs } {
     let id_text = "${id.hi}:${id.lo}"
     let tried_key = "${id_text}#${sw.hash}"
     let _ = h.witness_native_pending.remove(id_text)
@@ -224,6 +318,21 @@ priv fn k2_witness_finish_attempt(mut h: K2TestHost, id: blood_core.DefId, name:
                 if cacheable { h.extra_revoke_choices.push((id_text, name.clone())) }
                 false
             }
+        }
+        .Skipped => {
+            // A runtime skip did not exercise the test; keep the saved witness for a later run.
+            // Revoke any stale cached pass on writable stores (matching non-witness skips and
+            // `extra_revoke_choices`); `RevokeOnly` only revokes `Failed`/`Crash`/`Timeout`.
+            let revoke = cacheable && match h.verdicts {
+                .On(store) => match store.access {
+                    .ReadWrite | .WriteOnly => true
+                    .RevokeOnly { .. } | .ReadOnly => false
+                }
+                .Off => false
+            }
+            if revoke { h.extra_revoke_choices.push((id_text.clone(), name.clone())) }
+            let _ = h.witness_kept.insert(id_text)
+            false
         }
         .Complete => {
             let _ = test_witness_remove(h.db, k2_witness_scope(h, id), sw.hash)
@@ -322,8 +431,9 @@ priv fn k2_save_failed_witnesses(h: K2TestHost, choices: Vec<K2Choice>) needs { 
             .None => ()
         }
         if c.tape && o.seed is .Some(seed) {
-            let unconfirmed_search = (h.policy.source is .Search) && seed == 0u64 && o.stop_note is blood.runner.TestStopNote.UnconfirmedGuided
-            if !unconfirmed_search {
+            let skip_seed = o.stop_note is .NonReproducing ||
+                (h.policy.source is .Search(_) && seed == 0 && o.stop_note is .UnconfirmedGuided)
+            if !skip_seed {
                 let _ = test_witness_save(h.db, scope, .SeedOnly, seed, [], h.held_lock_ids)
             }
         }
@@ -339,15 +449,15 @@ priv fn k2_implicit_replay_should_fallback(obs: blood.runner.TestObservation, ba
         .Complete | .Drift | .Gap => true
         .Timeout => base_engine is .Auto && !vm_only && obs.engine is .Vm
         .Failed => obs.stop_note is blood.runner.TestStopNote.AllRejected
-        .Crash => false
+        .Crash | .Skipped => false
     }
 }
 
-priv fn k2_link_seed_flags(link: blood.query.LinkInputs, id: blood_core.DefId) -> (bool, bool) {
+priv fn k2_link_seed_flags(link: blood.query.LinkInputs, id: blood_core.DefId) -> (bool, bool, bool) {
     let lin = blood.query.as_lineage(id)
     for row in link.cases {
-        if row.test_def == lin { break (row.plan.kind is .SeedRing { .. }, row.plan.vm_only()) }
-    } else { (false, false) }
+        if row.test_def == lin { break (row.plan.kind is .SeedRing, row.plan.has_tape, row.plan.vm_only()) }
+    } else { (false, false, false) }
 }
 
 /// Refuse to prepare or dispatch a test from a `QuerySession` carrying diagnostics.
@@ -373,6 +483,7 @@ fn k2_prepare_choice_cohort(
 ) -> bool needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
     k2_require_clean_session(cs)?
     let vm_only = env.row.plan.vm_only()
+    let has_tape = env.row.plan.has_tape
     let base_engine = h.policy.engine
     let replay_key: Option<str> = .None
     let replay_witness: Option<SavedTestWitness> = .None
@@ -387,26 +498,17 @@ fn k2_prepare_choice_cohort(
         }
     }
     let is_seeded = env.row.plan.kind is .SeedRing { .. }
+    let prop = k2_prop_meta_for(env.owner, env.hit.id, env.hit.name, env.row.plan)?
+    let non_native = blood.runner.plan_vm_only(env.row.plan, prop)
     if !env.listing && is_seeded {
-        if k2_saved_witness_for(mut h, env.hit.id, env.hit.name) is .Some(pw) {
-            let PendingWitness { witness, prefer_native } = pw
-            saved_source = .Some(std.mem.replace<blood.runner.CaseSource>(mut h.policy.source, k2_witness_case_source(env.hit.name, witness)))
-            if prefer_native && !vm_only && base_engine is .Auto {
-                saved_engine = .Some(base_engine)
-                h.policy.engine = .Native
-            }
-            replay_witness = .Some(move witness)
-        } else if k2_failed_replay_for(h, env.hit.id, env.hit.name) is .Some((rk, fr)) {
-            saved_source = .Some(std.mem.replace<blood.runner.CaseSource>(mut h.policy.source, .Replay(move fr.witness)))
-            if fr.prefer_native && !vm_only && base_engine is .Auto {
-                saved_engine = .Some(base_engine)
-                h.policy.engine = .Native
-            }
-            replay_key = .Some(move rk)
-        }
+        let ImplicitWitnessChoice { saved_source: ss, saved_engine: se, replay_witness: rw, replay_key: rk } =
+            select_implicit_witness(mut h, env.hit.id, env.hit.name, env.row.cone.tier, env.row.process, env.row.plan, prop)
+        saved_source = move ss
+        saved_engine = se
+        replay_witness = move rw
+        replay_key = move rk
     }
     let prev_slowest: Vec<K2SlowTest> = if (replay_key is .Some || replay_witness is .Some) && h.slowest_limit > 0u64 { h.slowest.clone() } else { [] }
-    let prop = k2_prop_meta_for(env.owner, env.hit.id, env.hit.name, env.row.plan)?
     let t = try { blood.runner.resolve_selected_test_row(env.hit.name, env.hit.id, h.target, env.manifest_target, env.row, h.policy, k2_limit_for(h.limits, h.decl_timeouts, env.hit.id, env.hit.name), prop)? } catch {
         blood.runner.TestUnavailable { why } => fail HostRefusal { text: why }
     }
@@ -439,10 +541,25 @@ fn k2_prepare_choice_cohort(
             let (snap_dir, dest) = k2_cohort_snapshot_dest(tests_dir, digest, h.target) ?? fail HostRefusal { text: "cannot create direct native scratch" }
             cohorts.scratch_dirs.push(snap_dir)
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Emit)
-            let assembled = qv2_host_batch_image(mut cs, mut disk, h.identity, move sub_batch, .Test, native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), t.name)?
+            let capture: NativeProofCapture = if env.cold { .Off } else { k2_verdicts_proof_capture(disk, h, native, env.hit.id) }
+            let (assembled, link_obs) = try {
+                qv2_host_batch_image(mut cs, mut disk, h.identity, move sub_batch, .Test, native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), t.name, capture)?
+            } catch {
+                f => {
+                    k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
+                    fail f
+                }
+            }
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
+            if assembled is .None || link_obs is .Missing {
+                k2_verdicts_invalidate_direct_native(mut h.verdicts, backend, native, link_obs)
+            }
             let accepted = k2_accept_assembled(h.policy, move assembled, move native)?
-            if accepted is .None { direct_sources = .Some(sources) }
+            if accepted is .Some(_) {
+                k2_verdicts_record_observed_native(mut h.verdicts, env.hit.id, move link_obs)
+            } else {
+                direct_sources = .Some(sources)
+            }
             accepted
         } else { Option<(blood.emit.DevImage, blood.emit.NativeLinkSpec)>.None }
         match move image {
@@ -454,7 +571,7 @@ fn k2_prepare_choice_cohort(
                         K2BundleSources.Ready(sources),
                         Option<blood.query.LinkInputs>.None,
                     )
-                    .None => if !(t.engine is .Vm) || k2_may_cutover_native(t, h.policy) {
+                    .None => if !(t.engine is .Vm) || blood.runner.may_cutover_native(t, h.policy) {
                         let sub_batch = try { cs.selected_test_batch(env.prod, [env.hit.id])? } catch { f => fail HostRefusal { text: qv2_query_fault_text(f) } }
                         let closed = try { cs.closed_test_batch(sub_batch)? } catch { f => fail HostRefusal { text: qv2_query_fault_text(f) } }
                         let pairs = k2_unit_source_pairs(sub_batch.link.units)
@@ -487,7 +604,7 @@ fn k2_prepare_choice_cohort(
     let obs = k2_observe(mut disk, env.owner, env.pin, mut h, env.cold, mut native_memo, env.path, move exec, move t, cut, mut prof, mut phase)?
     if !cacheable { c.executed_unreplayable = true }
     if move replay_witness is .Some(sw) {
-        if k2_witness_finish_attempt(mut h, env.hit.id, env.hit.name, sw, obs, base_engine, vm_only, cacheable) {
+        if k2_witness_finish_attempt(mut h, env.hit.id, env.hit.name, sw, obs, base_engine, non_native || (has_tape && sw.kind is .StrictDraws), cacheable) {
             if h.slowest_limit > 0u64 { h.slowest = move prev_slowest }
             if std.mem.replace<Option<blood.runner.CaseSource>>(mut saved_source, .None) is .Some(prev) {
                 h.policy.source = move prev
@@ -500,7 +617,7 @@ fn k2_prepare_choice_cohort(
         c.observation = .Some(move obs)
         return true
     }
-    if replay_key is .Some(rk) && k2_implicit_replay_should_fallback(obs, base_engine, vm_only) {
+    if replay_key is .Some(rk) && k2_implicit_replay_should_fallback(obs, base_engine, vm_only || has_tape) {
         let _ = h.failed_replay_tried.insert("${env.hit.id.hi}:${env.hit.id.lo}")
         let _ = h.failed_replays.remove(rk)
         if h.slowest_limit > 0u64 { h.slowest = move prev_slowest }
@@ -517,7 +634,7 @@ fn k2_prepare_choice_cohort(
     if revoke_skip_all {
         h.extra_revoke_choices.push(("${env.hit.id.hi}:${env.hit.id.lo}", env.hit.name.clone()))
     }
-    k2_verdict_settle(h, remembered, c)
+    verdict_finish_choice(mut h, remembered, mut c)
     true
 }
 
@@ -527,7 +644,7 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
     k2_require_clean_session(cs)?
     let product = blood.query.member_product(hit.id, .Test)
     let link = try { cs.selected_link(product)? } catch { f => fail HostRefusal { text: qv2_query_fault_text(f) } }
-    let (is_seeded, vm_only) = k2_link_seed_flags(link, hit.id)
+    let (is_seeded, has_tape, vm_only) = k2_link_seed_flags(link, hit.id)
     let base_engine = h.policy.engine
     let replay_key: Option<str> = .None
     let replay_witness: Option<SavedTestWitness> = .None
@@ -541,26 +658,18 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
             h.policy.engine = prev_e
         }
     }
-    if !listing && is_seeded {
-        if k2_saved_witness_for(mut h, hit.id, hit.name) is .Some(pw) {
-            let PendingWitness { witness, prefer_native } = pw
-            saved_source = .Some(std.mem.replace<blood.runner.CaseSource>(mut h.policy.source, k2_witness_case_source(hit.name, witness)))
-            if prefer_native && !vm_only && base_engine is .Auto {
-                saved_engine = .Some(base_engine)
-                h.policy.engine = .Native
-            }
-            replay_witness = .Some(move witness)
-        } else if k2_failed_replay_for(h, hit.id, hit.name) is .Some((rk, fr)) {
-            saved_source = .Some(std.mem.replace<blood.runner.CaseSource>(mut h.policy.source, .Replay(move fr.witness)))
-            if fr.prefer_native && !vm_only && base_engine is .Auto {
-                saved_engine = .Some(base_engine)
-                h.policy.engine = .Native
-            }
-            replay_key = .Some(move rk)
-        }
+    let prop: Option<blood.PropMeta> = if is_seeded && has_tape { k2_link_prop_meta(owner, hit.id, hit.name, link)? } else { .None }
+    let non_native = if link.cases.len() == 1 { blood.runner.plan_vm_only(link.cases[0].plan, prop) } else { vm_only }
+    if !listing && is_seeded && link.cones.len() == 1 && link.cases.len() == 1 {
+        let process = if has_tape { blood.query.link_reads_process(link) } else { false }
+        let ImplicitWitnessChoice { saved_source: ss, saved_engine: se, replay_witness: rw, replay_key: rk } =
+            select_implicit_witness(mut h, hit.id, hit.name, link.cones[0].tier, process, link.cases[0].plan, prop)
+        saved_source = move ss
+        saved_engine = se
+        replay_witness = move rw
+        replay_key = move rk
     }
     let prev_slowest: Vec<K2SlowTest> = if (replay_key is .Some || replay_witness is .Some) && h.slowest_limit > 0u64 { h.slowest.clone() } else { [] }
-    let prop: Option<blood.PropMeta> = if is_seeded && vm_only { k2_link_prop_meta(owner, hit.id, hit.name, link)? } else { .None }
     let t = try { blood.runner.resolve_selected_test(hit.name, hit.id, h.target, link, h.policy, k2_limit_for(h.limits, h.decl_timeouts, hit.id, hit.name), prop)? } catch {
         blood.runner.TestUnavailable { why } => fail HostRefusal { text: why }
     }
@@ -579,10 +688,25 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
         scratch_c = owned_scratch
         let dest = "$tests_dir/${blood.drive_core.runner_bin_name(t.cone.cone_obj_digest.hex(), t.target)}"
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Emit)
-        let assembled = qv2_host_image(mut cs, mut disk, h.identity, product, link, .Test, native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), t.name)?
+        let capture: NativeProofCapture = if ctx.cold { .Off } else { k2_verdicts_proof_capture(disk, h, native, hit.id) }
+        let (assembled, link_obs) = try {
+            qv2_host_image(mut cs, mut disk, h.identity, product, link, .Test, native, sources, dev_cache, dest, Option<blood.emit.DevBackend>.Some(backend), t.name, capture)?
+        } catch {
+            f => {
+                k2_verdicts_invalidate_native_routes(mut h.verdicts, native, .Declined)
+                fail f
+            }
+        }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
+        if assembled is .None || link_obs is .Missing {
+            k2_verdicts_invalidate_direct_native(mut h.verdicts, backend, native, link_obs)
+        }
         let accepted = k2_accept_assembled(h.policy, move assembled, move native)?
-        if accepted is .None { direct_sources = .Some(sources) }
+        if accepted is .Some(_) {
+            k2_verdicts_record_observed_native(mut h.verdicts, hit.id, move link_obs)
+        } else {
+            direct_sources = .Some(sources)
+        }
         accepted
     } else { Option<(blood.emit.DevImage, blood.emit.NativeLinkSpec)>.None }
     let exec = match move image {
@@ -595,7 +719,7 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
             if t.effective_release() { release_dbg_collect(mut h.release_dbg, link, closed) }
             let bundle_sources = match move direct_sources {
                 .Some(sources) => K2BundleSources.Ready(sources)
-                .None => if !(t.engine is .Vm) || k2_may_cutover_native(t, h.policy) {
+                .None => if !(t.engine is .Vm) || blood.runner.may_cutover_native(t, h.policy) {
                     K2BundleSources.Deferred(k2_unit_source_pairs(link.units))
                 } else {
                     K2BundleSources.Empty
@@ -614,7 +738,7 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
     let obs = k2_observe(mut disk, owner, pin, mut h, ctx.cold, mut native_memo, path, move exec, move t, cut, mut prof, mut phase)?
     if !cacheable { c.executed_unreplayable = true }
     if move replay_witness is .Some(sw) {
-        if k2_witness_finish_attempt(mut h, hit.id, hit.name, sw, obs, base_engine, vm_only, cacheable) {
+        if k2_witness_finish_attempt(mut h, hit.id, hit.name, sw, obs, base_engine, non_native || (has_tape && sw.kind is .StrictDraws), cacheable) {
             if h.slowest_limit > 0u64 { h.slowest = move prev_slowest }
             if std.mem.replace<Option<blood.runner.CaseSource>>(mut saved_source, .None) is .Some(prev) {
                 h.policy.source = move prev
@@ -628,7 +752,7 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
         c.observation = .Some(move obs)
         return
     }
-    if replay_key is .Some(rk) && k2_implicit_replay_should_fallback(obs, base_engine, vm_only) {
+    if replay_key is .Some(rk) && k2_implicit_replay_should_fallback(obs, base_engine, vm_only || has_tape) {
         let _ = h.failed_replay_tried.insert("${hit.id.hi}:${hit.id.lo}")
         let _ = h.failed_replays.remove(rk)
         if h.slowest_limit > 0u64 { h.slowest = move prev_slowest }
@@ -646,7 +770,7 @@ fn k2_prepare_choice(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Sess
     if revoke_skip_all {
         h.extra_revoke_choices.push(("${hit.id.hi}:${hit.id.lo}", hit.name.clone()))
     }
-    k2_verdict_settle(h, remembered, c)
+    verdict_finish_choice(mut h, remembered, mut c)
 }
 
 /// Recover presentation spans lazily when a warm checkout omitted unchanged files
@@ -656,7 +780,8 @@ fn k2_ensure_issue_sites(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
     let missing = Set.new<blood_core.DefName>()
     for i in 0..cs.result.issues.len() {
         if cs.result.issues[i].member_id() is .Some(id) {
-            if cs.binding(id) is .Some(name) && name.pkg != "std" && query_context(h.sites, name) is .None {
+            if cs.binding(id) is .Some(name) && needs_host_site(h, name) &&
+                query_context(h.sites, name) is .None {
                 let _ = missing.insert(name.clone())
             }
         }
@@ -734,14 +859,16 @@ fn k2_run_cohort_session(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
         let queued: Vec<K2QueuedNative> = Vec.with_capacity(g.picks.len())
         let row_by_lin = Map.with_capacity<blood.ingest.Lineage, blood.query.TestManifestRow>(manifest.rows.len())
         for row in move manifest.rows { row_by_lin.insert(row.test_def, move row) }
-        let release_mode = h.policy.effective_release()
+        // Cohort builds read `picked_ids` both for release debug warnings and to capture
+        // a native link proof when a later picked sibling is cacheable.
+        let need_picked_ids = h.policy.effective_release() || (!r.listing && !cold && k2_verdicts_can_capture_native(disk, h))
         let need_pick_ids = is_last_group && !r.listing
-        let picked_ids = Set.with_capacity<blood_core.DefId>(if release_mode { g.picks.len() } else { 0u64 })
+        let picked_ids = Set.with_capacity<blood_core.DefId>(if need_picked_ids { g.picks.len() } else { 0u64 })
         let pick_ids: Vec<Option<blood_core.DefId>> = Vec.with_capacity(if need_pick_ids { g.picks.len() } else { 0u64 })
-        if release_mode || need_pick_ids {
+        if need_picked_ids || need_pick_ids {
             for j in g.picks {
                 let uncached: Option<blood_core.DefId> = if r.choices[j].cached { .None } else { .Some(selection.plan.picks[j].id) }
-                if release_mode {
+                if need_picked_ids {
                     if uncached is .Some(id) { let _ = picked_ids.insert(id) }
                 }
                 if need_pick_ids { pick_ids.push(uncached) }
@@ -2187,7 +2314,7 @@ priv fn k2_wide_seeded_blocked(h: K2TestHost, id: blood_core.DefId, name: str) -
         h.witness_force_fresh.contains(id_text) {
         return true
     }
-    k2_failed_replay_for(h, id, name) is .Some(_)
+    k2_failed_replay_key(h, id, name) is .Some(_)
 }
 
 /// Probe one wide-lift cohort manifest read-only against remembered verdicts, keeping the
@@ -2204,6 +2331,7 @@ priv fn k2_probe_wide_manifest(
     mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>,
     cap: u64,
     uncached: u64,
+    proof_mode: NativeProofMode,
 ) -> Option<(u64, Vec<(u64, K2Choice)>, Vec<blood_core.DefId>)> needs { std.os.Libc, std.sys.Fs } {
     let manifest_target = manifest.target.clone()
     let row_by_lin = Map.with_capacity<blood.ingest.Lineage, blood.query.TestManifestRow>(manifest.rows.len())
@@ -2243,7 +2371,7 @@ priv fn k2_probe_wide_manifest(
         let probe_choice = r.choices[i].clone()
         // `k2_wide_seeded_blocked` and the initial `!h.frozen` guarantee no witness replay or
         // forced-fresh bypass applies, so this probe reads cached verdicts normally.
-        if k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, info.path, false, mut probe_choice, VerdictBypass.None) is .None {
+        if k2_prepare_probe(mut disk, mut h, mut native_memo, hit.id, t, info.path, false, mut probe_choice, .None, .Some(proof_mode)) is .None {
             hits.push((i, move probe_choice))
             if !(t.abi.kind is .SeedRing { .. }) { retire_ids.push(hit.id) }
         } else {
@@ -2286,11 +2414,12 @@ priv fn k2_partial_still_valid(
     db: str,
     partial: K2PartialReplay,
     expect_runs_dir: str,
+    proof_mode: NativeProofMode,
 ) -> bool needs { std.os.Libc, std.sys.Fs } {
     if !k2_partial_revocation_ok(partial, expect_runs_dir) { return false }
     if partial.natives.len() == 0 { return true }
     let fresh_memo = K2NativeMemo {}
-    if !k2_native_rows_current(disk, db, partial.natives.view_of(), mut fresh_memo) { return false }
+    if !k2_native_rows_current(disk, db, partial.target, partial.natives.view_of(), mut fresh_memo, proof_mode) { return false }
     k2_partial_revocation_ok(partial, expect_runs_dir)
 }
 
@@ -2328,9 +2457,12 @@ priv fn k2_try_lift_wide_partial(
 }
 
 /// Lift a wide refusal when a sealed cohort cache at the live pin can answer all but `cap`
-/// picks from remembered verdicts. Probing and rollback perform read-only inspections and zero
-/// disk writes; only a successful commit may call `k2_retire_orphan_witnesses` to delete stale
-/// orphan witness files once `h.frozen` is restored.
+/// picks from remembered verdicts. Probing and rollback never write verdicts, `native-memo`,
+/// `ffi-symbols`, or witness files (only a successful commit calls `k2_retire_orphan_witnesses`
+/// once `h.frozen` is restored). When the caller's store is `ReadWrite`, checking a non-empty
+/// native package passes `NativeProofMode.Writable` (matching `k2_partial_still_valid`) so
+/// `prove_native_inputs` may refresh `#b2-hdr5:` or shared toolchain-cache entries on a probe
+/// miss; a `ReadOnly` store stays strictly read-only and declines non-empty native rows.
 priv fn k2_try_lift_wide_with_verdicts(
     mut disk: blood.drive_core.Disk,
     owner: blood.store_v2.Session,
@@ -2395,6 +2527,7 @@ priv fn k2_try_lift_wide_with_verdicts(
     let checks: u64 = 0
     let hits: Vec<(u64, K2Choice)> = []
     let retire_ids: Vec<blood_core.DefId> = []
+    let wide_proof_mode = native_proof_mode_for(orig_access)
     for bucket in move buckets {
         let cache_mode: K2BucketCacheMode = if bucket.native_callbacks.len() != 0 { .Isolated } else { .Shared }
         let part_cache = k2_callback_bucket_cache(cohort_cache, bucket.key, cache_mode)
@@ -2425,7 +2558,7 @@ priv fn k2_try_lift_wide_with_verdicts(
         manifests.reverse()
         for g in bucket.items {
             let .Some(manifest) = (try manifests.pop()).ok() else { return false }
-            let .Some((next_uncached, group_hits, group_retire)) = k2_probe_wide_manifest(mut disk, owner, selection, move manifest, g, root_info, mut h, r, mut native_memo, cap, uncached) else { return false }
+            let .Some((next_uncached, group_hits, group_retire)) = k2_probe_wide_manifest(mut disk, owner, selection, move manifest, g, root_info, mut h, r, mut native_memo, cap, uncached, wide_proof_mode) else { return false }
             uncached = next_uncached
             if uncached > cap { return false }
             hits.append_move(move group_hits)
@@ -2440,14 +2573,22 @@ priv fn k2_try_lift_wide_with_verdicts(
         },
     }
     if hits.len() == 0u64 || uncached > cap || !k2_live(owner, pin) || !rev_ok { return false }
-    let kept_native = match std.mem.replace<K2Verdicts>(mut saved_verdicts, .Off) {
-        .Off => Map.new<str, Option<blood.Hash>>(),
-        .On(orig) => move orig.native,
+    let (kept_native, kept_routes) = match std.mem.replace<K2Verdicts>(mut saved_verdicts, .Off) {
+        .Off => (Map.new<str, Option<blood.Hash>>(), Map.new<(str, NativeCcRoute), NativeRouteEntry>()),
+        .On(orig) => {
+            let K2VerdictStore { native, native_routes, .. } = move orig
+            (move native, move native_routes)
+        }
     }
     let current = std.mem.replace<K2Verdicts>(mut h.verdicts, .Off)
     match move current {
         .Off => ()
-        .On(store) => { h.verdicts = .On(K2VerdictStore { access: orig_access, native: move kept_native, ..move store }) },
+        .On(store) => {
+            h.verdicts = .On(K2VerdictStore {
+                access: orig_access, native: move kept_native, native_routes: move kept_routes,
+                ..move store
+            })
+        }
     }
     committed = true
     h.frozen = false
@@ -2479,7 +2620,7 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
         .Search { budget } => { r.source = .Search; if budget is .Seconds { secs } { r.search_seconds = secs } }
     }
     for hit in selection.plan.picks {
-        r.choices.push(K2Choice { name: hit.name.clone(), id: "${hit.id.hi}:${hit.id.lo}", depth: hit.depth, reason: hit.why })
+        r.choices.push(K2Choice { name: hit.name.clone(), id: k2_def_id_text(hit.id), depth: hit.depth, reason: hit.why })
     }
     let other_valid = true
     let domains = qv2_domains(h.identity, h.target)
@@ -2506,10 +2647,6 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
             }
         }
     }
-    if other_valid && !r.listing && blood.runner.selected_run_blocker(mut disk, h.db) is .Some(why) {
-        k2_notice(mut r, "execution", why)
-        other_valid = false
-    }
     let valid = other_valid && !selection.plan.wide
     let partial_natives: Vec<K2NativeRow> = []
     if other_valid && !r.listing {
@@ -2529,13 +2666,14 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
             ""
         }
         let held = std.mem.replace<Option<K2PartialReplay>>(mut h.partial, .None)
+        let partial_mode = native_proof_mode_for_host(h)
         if valid {
-            if move held is .Some(partial) && k2_partial_still_valid(disk, h.db, partial, expect_runs_dir) && !test_witness_blocks_partial(h.witness_index, h.branch, partial.target, h.witness_mode, partial.recalled) && k2_apply_partial_replay(partial, mut r) {
+            if move held is .Some(partial) && k2_partial_still_valid(disk, h.db, partial, expect_runs_dir, partial_mode) && !test_witness_blocks_partial(h.witness_index, h.branch, partial.target, h.witness_mode, partial.recalled) && k2_apply_partial_replay(partial, mut r) {
                 partial_natives = partial.natives
             }
         } else if selection.plan.wide && wide_refused {
             let lifted = false
-            if move held is .Some(partial) && k2_partial_still_valid(disk, h.db, partial, expect_runs_dir) {
+            if move held is .Some(partial) && k2_partial_still_valid(disk, h.db, partial, expect_runs_dir, partial_mode) {
                 if k2_try_lift_wide_partial_validated(partial, h.witness_index, h.branch, h.witness_mode, WIDE_TEST_RUN_CAP, mut r) is .Some(natives) {
                     partial_natives = move natives
                     lifted = true
@@ -2552,12 +2690,10 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
     if valid {
         k2_execute(mut disk, owner, selection, selection.query.clone(), mut h, mut r, mut prof, mut phase)
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
-        if !r.listing && blood.runner.selected_run_blocker(mut disk, h.db) is .Some(why) {
-            k2_notice(mut r, "execution", why)
-        }
         if !r.listing && !req.update && !h.frozen && h.system_fs && h.db != "" && (h.policy.source is .Default | .Seeds | .Search) {
             k2_save_failed_witnesses(h, r.choices)
         }
+        k2_verdict_settle_pending_native(disk, mut h, mut r)
         if h.verdicts is .On(store) {
             match store.access {
                 .RevokeOnly { no_cache } => k2_verdict_revoke_failed_choices(store.dir, store.runs_dir, r.choices, h.extra_revoke_choices, no_cache)

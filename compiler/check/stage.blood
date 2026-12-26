@@ -11,6 +11,7 @@ pub fn stage_default(env: Env, mut s: State, field: blood.DefField, signed: bloo
         if e.id != value.id { visit_expr(mut s, value)? }
         let t = annotation(env, mut s, field.ty, site(e))?
         let from = stage_mark(s)
+        let patch_from = s.elab.patches.len()
         if e.id < env.d.exprs.len() { v_at(mut s, e.id.to_u32()) }
         try {
             s.elab.managed = true
@@ -63,6 +64,15 @@ pub fn stage_default(env: Env, mut s: State, field: blood.DefField, signed: bloo
             let at = stage_expr_site(env.d, e)
             stage_constant(s, from, at)?
             if signed.has_default { fail missing(at, blood.Construct.FieldDefault) }
+        } else {
+            // A `[]` lowered only by `list_collection_call` (e.g. nested inside `.Some([])` or
+            // `Inner { m: [] }`) was signed as `SigValue.List` without a constructor slot, so
+            // `agg_default_list` cannot materialize it at callers. Refuse it at the declaration.
+            for pi in patch_from..s.elab.patches.len() {
+                if s.elab.patches[pi] is .Collection { expr: eid, .. } {
+                    fail missing(stage_expr_site(env.d, std.meta.Expr { id: eid.to_u64() }), .FieldDefault)
+                }
+            }
         }
     }
 }
@@ -331,7 +341,9 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
                 if ie.id < ctx.d.exprs.len() { v_at(mut s, ie.id.to_u32()) }
                 if stage_is_unit_fn(ctx, s) && (func.pre.len() != 0 || func.post.len() != 0) {
                     try { requires_body(ctx, mut s, func)? } catch {
-                        blood.Rejected { diags } => fail blood.Rejected { diags: stage_enrich_unit_return_diags(ctx.d, func.body, diags) },
+                        blood.Rejected { diags } => fail blood.Rejected {
+                            diags: stage_enrich_unit_return_diags(ctx, func.body, diags),
+                        },
                         _ => ?,
                     }
                 } else {

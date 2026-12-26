@@ -249,6 +249,7 @@ priv enum CheckoutOpenError {
     NonDirAncestor
     ReadOnly
     Changed
+    TooBig { limit: u64 }
     Invalid { why: str }
     Io { why: str }
 }
@@ -262,6 +263,7 @@ priv fn CheckoutOpenError.message(move err: CheckoutOpenError) -> str {
         .NonDirAncestor => "refused to write (has a non-directory ancestor)"
         .ReadOnly => "refused to write (not a writable regular file)"
         .Changed => "changed while it was read"
+        .TooBig { limit } => checkout_too_big_msg(limit)
         .Invalid { why } | .Io { why } => why
     }
 }
@@ -316,24 +318,23 @@ priv fn checkout_too_big_msg(limit: u64) -> str {
     }
 }
 
-priv fn checkout_open_parent(
+priv fn checkout_open_dir(
     root: str,
     parts: [str],
+    invalid_msg: str = "invalid path segment",
 ) -> Result<std.os.DirFd, CheckoutOpenError> needs { std.os.Libc } {
     if std.os.target() is .Windows | .Wasm { return .Err(.Io { why: CHECKOUT_UNSUPPORTED_MSG }) }
-    if parts.len() == 0 { return .Err(.Invalid { why: "empty path" }) }
-    for i in 0..parts.len() {
-        if !checkout_leaf_valid(parts[i]) {
-            return .Err(.Invalid { why: "refused to write (invalid path segment)" })
+    for seg in parts {
+        if !checkout_leaf_valid(seg) {
+            return .Err(.Invalid { why: invalid_msg.clone() })
         }
     }
     let root_path = if root == "" { "." } else { root }
     let cur = try { std.os.DirFd.open_dir(root_path)? } catch {
         std.os.Errno { code } => return .Err(checkout_dir_open_err(code))
     }
-    let last = parts.len() - 1
-    for i in 0..last {
-        let next = try { cur.open_dir_at_nofollow(parts[i])? } catch {
+    for seg in parts {
+        let next = try { cur.open_dir_at_nofollow(seg)? } catch {
             std.os.Errno { code } => {
                 std.os.DirFd.close_quiet(move cur)
                 return .Err(checkout_dir_open_err(code))
@@ -343,6 +344,19 @@ priv fn checkout_open_parent(
         cur = next
     }
     .Ok(move cur)
+}
+
+priv fn checkout_open_parent(
+    root: str,
+    parts: [str],
+) -> Result<std.os.DirFd, CheckoutOpenError> needs { std.os.Libc } {
+    if parts.len() == 0 { return .Err(.Invalid { why: "empty path" }) }
+    let last = parts.len() - 1
+    let bad = "refused to write (invalid path segment)"
+    if !checkout_leaf_valid(parts[last]) {
+        return .Err(.Invalid { why: bad })
+    }
+    checkout_open_dir(root, parts[0..last], bad)
 }
 
 /// Opens the parent directory for `parts` under `root`, refusing any invalid segment before
@@ -394,7 +408,7 @@ priv fn checkout_read_at(
         return .Err(.ReadOnly)
     }
     if max_bytes is .Some(limit) && st.len > limit {
-        return .Err(.Invalid { why: checkout_too_big_msg(limit) })
+        return .Err(.TooBig { limit })
     }
     if st.len >= std.sys.MAX_FILE_LEN {
         return .Err(.Invalid { why: "is too large to read" })
@@ -410,7 +424,7 @@ priv fn checkout_read_at(
         }
         if n == 0 { break }
         if max_bytes is .Some(limit) && buf.len() > limit {
-            return .Err(.Invalid { why: checkout_too_big_msg(limit) })
+            return .Err(.TooBig { limit })
         }
         if buf.len() > st.len { return .Err(.Changed) }
     }

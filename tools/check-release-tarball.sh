@@ -37,8 +37,10 @@
 #   glibc     POSIX only: the highest GLIBC symbol version in `readelf -V` is <= 2.34 by default, or
 #             <= the numeric --max-glibc value (2.27 for the compiler release). A readelf -V
 #             failure or an unreadable/empty version set on a dynamically linked ELF fails closed
-#   isa       POSIX only: linux-x86_64 declares `x86-64-v3` in `readelf -n`; linux-x86_64-baseline
-#             has zero AVX/AVX-512/VEX and BMI1/BMI2 instructions in `objdump -d`, declares no
+#   isa       linux-x86_64 declares `x86-64-v3` in `readelf -n`; linux-x86_64-baseline and
+#             windows-x86_64 compiler archives (`blood`, covering both `blood.exe` and `bdev.exe`)
+#             have zero AVX/AVX-512/VEX, BMI1/BMI2, `lzcnt`, `movbe`, or `popcnt` instructions in
+#             `objdump -d` (`tzcnt` is allowed as `rep bsf`). linux-x86_64-baseline also declares no
 #             x86-64-v3, and, when qemu-x86_64 (or qemu-x86_64-static) is installed, boots under
 #             `-cpu Nehalem` and `-cpu qemu64`; linux-arm64 is `ARM aarch64` with the aarch64
 #             interpreter and, when qemu-aarch64 (or qemu-aarch64-static) is installed, runs under
@@ -974,8 +976,9 @@ isa_awk='
         for (i in t) nonvex[t[i]] = 1
         # tzcnt (F3 0F BC) is intentionally omitted: it encodes rep bsf, which LLVM emits under
         # -march=x86-64 / BLOOD_CPU=generic for non-zero cttz; pre-BMI1 CPUs run bsf with the same
-        # result on non-zero operands (matches apps/bdev/release_check.blood:1010).
-        split("mulx bzhi shlx shrx sarx rorx pext pdep andn lzcnt blsi blsr blsmsk bextr adcx adox", t, " ")
+        # result on non-zero operands (matches apps/bdev/release/check.blood).
+        # movbe and popcnt match pkg/binfmt/x86_isa_scan.blood baseline checks.
+        split("mulx bzhi shlx shrx sarx rorx pext pdep andn lzcnt blsi blsr blsmsk bextr adcx adox movbe popcnt", t, " ")
         for (i in t) bmiset[t[i]] = 1
     }
     {
@@ -1263,11 +1266,43 @@ check_store() {
             return 0
             ;;
     esac
+    # Collect every raw archive member whose normalized path lies under std-store so mixed
+    # ./ prefixes (e.g. std-store/ alongside ./std-store/x.so) are all extracted on GNU tar.
+    if ! LC_ALL=C awk "$norm_path_awk"'
+        {
+            c = norm_path($0)
+            if (c == "std-store" || c ~ /^std-store\//) print $0
+        }
+    ' "$tb_work/names" > "$tb_work/store.list" 2>"$tb_work/store.err"; then
+        bad store "cannot list std-store members: $(head -n 1 "$tb_work/store.err")"
+        return 0
+    fi
     mkdir -p "$tb_work/store-x"
-    if ! tar -xf "$tb_asset" -C "$tb_work/store-x" "$_store" 2>"$tb_work/store.err"; then
+    if ! tar_extract_list "$tb_work/store-x" "$tb_work/store.list" "$tb_work/store.err" --no-recursion; then
         bad store "cannot unpack $_store: $(head -n 1 "$tb_work/store.err")"
         return 0
     fi
+    # Stage any bundled std-store shared libraries before removing the unpacked store so
+    # check_store_shared_libs can gate them once tb_target is resolved without re-extracting.
+    : > "$tb_work/store-so.list"
+    if ! find "$tb_work/store-x/std-store" -type f -name '*.so' > "$tb_work/store-so.unsorted" 2>"$tb_work/store.err"; then
+        bad store "cannot scan unpacked std-store for shared libraries: $(head -n 1 "$tb_work/store.err")"
+        return 0
+    fi
+    if ! LC_ALL=C sort "$tb_work/store-so.unsorted" > "$tb_work/store-so.raw" 2>"$tb_work/store.err"; then
+        bad store "cannot sort std-store shared libraries: $(head -n 1 "$tb_work/store.err")"
+        return 0
+    fi
+    while IFS= read -r _so_src; do
+        [ -n "$_so_src" ] || continue
+        _so_rel=${_so_src#"$tb_work/store-x/"}
+        _so_dst=$tb_work/store-so/$_so_rel
+        if ! mkdir -p "${_so_dst%/*}" || ! cp "$_so_src" "$_so_dst"; then
+            bad store "cannot stage $_so_rel for ELF inspection"
+            return 0
+        fi
+        printf '%s\n' "$_so_rel" >> "$tb_work/store-so.list"
+    done < "$tb_work/store-so.raw"
     rm -rf "$tb_work/store-x/std-store" 2>/dev/null
     if [ -e "$tb_work/store-x/std-store" ]; then
         bad store "an unpacked std-store/ survives a plain rm -rf"
@@ -1301,17 +1336,38 @@ readelf_cmd() {
     return 1
 }
 
-# The offending AVX/VEX/BMI instructions of $tb_bin_path, one "address<TAB>mnemonic" per line.
-# Returns 1 when the binary cannot be disassembled at all.
+# The offending AVX/VEX/BMI/MOVBE/POPCNT instructions of $tb_bin_path, one "address<TAB>mnemonic" per line.
+# Returns non-zero when disassembly or scanning fails.
 isa_scan() {
     if ! objdump -d "$tb_bin_path" > "$tb_work/dis" 2>"$tb_work/objdump.err"; then
+        rm -f "$tb_work/dis"
         return 1
     fi
-    awk "$isa_awk" "$tb_work/dis" > "$1"
-    return 0
+    awk "$isa_awk" "$tb_work/dis" > "$1" 2>>"$tb_work/objdump.err"
+    _isa_rc=$?
+    rm -f "$tb_work/dis"
+    return "$_isa_rc"
+}
+
+check_baseline_isa() { # subject, hint
+    if ! isa_scan "$tb_work/isa.bad"; then
+        bad isa "objdump cannot disassemble it: $(head -n 1 "$tb_work/objdump.err")"
+        return
+    fi
+    _vex=$(wc -l < "$tb_work/isa.bad" | tr -d ' ')
+    if [ "$_vex" -eq 0 ]; then
+        ok isa "zero AVX/VEX/BMI/MOVBE/POPCNT instructions"
+    else
+        bad isa "$_vex AVX/VEX/BMI/MOVBE/POPCNT instruction(s) in $1"
+        head -n 5 "$tb_work/isa.bad" | while IFS="$tab" read -r _addr _mn; do
+            more "$_mn at 0x$_addr"
+        done
+        more "$2"
+    fi
 }
 
 check_elf() {
+    _role=${1:-exe}
     if ! _re=$(readelf_cmd); then
         bad elf "readelf, greadelf and llvm-readelf are all missing, so this asset's ABI cannot be checked"
         return
@@ -1357,7 +1413,7 @@ check_elf() {
             linux-arm64) _loader=ld-linux-aarch64.so.1 ;;
         esac
         case $_interp in
-            "") ok interp "statically linked" ;;
+            "") if [ "$_role" = so ]; then ok interp "shared library (no PT_INTERP)"; else ok interp "statically linked"; fi ;;
             */"$_loader") ok interp "$_interp" ;;
             *) bad interp "a $tb_target asset asks for $_interp, not $_loader" ;;
         esac
@@ -1412,64 +1468,64 @@ check_elf() {
 
     case $tb_target in
         linux-x86_64)
-            "$_re" -n "$tb_bin_path" > "$tb_work/en" 2>/dev/null || :
-            if grep -q 'x86-64-v3' "$tb_work/en"; then
-                ok isa "declares x86-64-v3"
+            # ld.lld -shared omits the executable-only x86-64-v3 .note.gnu.property note.
+            if [ "$_role" = so ]; then
+                if ! "$_re" -n "$tb_bin_path" > "$tb_work/en" 2>"$tb_work/en.err"; then
+                    _n_err=$(head -n 1 "$tb_work/en.err")
+                    bad isa "$_re -n failed on it: ${_n_err:-no diagnostic}"
+                fi
             else
-                bad isa "$_re -n does not declare x86-64-v3"
-                more "link with -Wl,-z,x86-64-v3 (gcc) or -z x86-64-v3 (ld/lld) so the note matches the code"
-                if grep -q 'x86-64-baseline' "$tb_work/en" && isa_scan "$tb_work/isa.bad"; then
-                    _vex=$(wc -l < "$tb_work/isa.bad" | tr -d ' ')
-                    if [ "$_vex" -gt 0 ]; then
-                        more "worse: it declares x86-64-baseline and carries $_vex VEX/BMI instruction(s), so it lies about the CPUs it needs"
+                "$_re" -n "$tb_bin_path" > "$tb_work/en" 2>/dev/null || :
+                if grep -q 'x86-64-v3' "$tb_work/en"; then
+                    ok isa "declares x86-64-v3"
+                else
+                    bad isa "$_re -n does not declare x86-64-v3"
+                    more "link with -Wl,-z,x86-64-v3 (gcc) or -z x86-64-v3 (ld/lld) so the note matches the code"
+                    if grep -q 'x86-64-baseline' "$tb_work/en" && isa_scan "$tb_work/isa.bad"; then
+                        _vex=$(wc -l < "$tb_work/isa.bad" | tr -d ' ')
+                        if [ "$_vex" -gt 0 ]; then
+                            more "worse: it declares x86-64-baseline and carries $_vex VEX/BMI instruction(s), so it lies about the CPUs it needs"
+                        fi
                     fi
                 fi
             fi
             ;;
         linux-x86_64-baseline)
-            if ! isa_scan "$tb_work/isa.bad"; then
-                bad isa "objdump cannot disassemble it: $(head -n 1 "$tb_work/objdump.err")"
-            else
-                _vex=$(wc -l < "$tb_work/isa.bad" | tr -d ' ')
-                if [ "$_vex" -eq 0 ]; then
-                    ok isa "zero AVX/VEX/BMI instructions"
-                else
-                    bad isa "$_vex AVX/VEX/BMI instruction(s) in a -baseline asset"
-                    head -n 5 "$tb_work/isa.bad" | while IFS="$tab" read -r _addr _mn; do
-                        more "$_mn at 0x$_addr"
-                    done
-                    more "build with -march=x86-64 (no -mavx, no -mbmi2) or ship the linux-x86_64 (v3) asset"
-                fi
-            fi
+            check_baseline_isa "a -baseline asset" \
+                "build with -march=x86-64 (no -mavx, no -mbmi2) or ship the linux-x86_64 (v3) asset"
             if ! "$_re" -n "$tb_bin_path" > "$tb_work/en" 2>"$tb_work/en.err"; then
                 _n_err=$(head -n 1 "$tb_work/en.err")
                 bad isa "$_re -n failed on it: ${_n_err:-no diagnostic}"
             elif grep -q 'x86-64-v3' "$tb_work/en"; then
                 bad isa "declares x86-64-v3: that note promises CPUs a -baseline asset must not need"
             fi
-            if _qemu=$(qemu_cmd qemu-x86_64); then
-                for _cpu in Nehalem qemu64; do
-                    if "$_qemu" -cpu "$_cpu" "$tb_bin_path" --version > "$tb_work/qemu" 2>&1; then
-                        ok cpu "boots under $_qemu -cpu $_cpu"
-                    else
-                        bad cpu "$_qemu -cpu $_cpu exited $?"
-                        head -n 2 "$tb_work/qemu" | while IFS= read -r _line; do more "$_line"; done
-                    fi
-                done
-            else
-                skip cpu "qemu-x86_64 is not installed; the Nehalem/qemu64 boots were not re-run"
+            if [ "$_role" = exe ]; then
+                if _qemu=$(qemu_cmd qemu-x86_64); then
+                    for _cpu in Nehalem qemu64; do
+                        if "$_qemu" -cpu "$_cpu" "$tb_bin_path" --version > "$tb_work/qemu" 2>&1; then
+                            ok cpu "boots under $_qemu -cpu $_cpu"
+                        else
+                            bad cpu "$_qemu -cpu $_cpu exited $?"
+                            head -n 2 "$tb_work/qemu" | while IFS= read -r _line; do more "$_line"; done
+                        fi
+                    done
+                else
+                    skip cpu "qemu-x86_64 is not installed; the Nehalem/qemu64 boots were not re-run"
+                fi
             fi
             ;;
         linux-arm64)
-            if _qemu=$(qemu_cmd qemu-aarch64); then
-                if "$_qemu" -L "$aarch64_sysroot" "$tb_bin_path" --version > "$tb_work/qemu" 2>&1; then
-                    ok cpu "runs under $_qemu -L $aarch64_sysroot"
+            if [ "$_role" = exe ]; then
+                if _qemu=$(qemu_cmd qemu-aarch64); then
+                    if "$_qemu" -L "$aarch64_sysroot" "$tb_bin_path" --version > "$tb_work/qemu" 2>&1; then
+                        ok cpu "runs under $_qemu -L $aarch64_sysroot"
+                    else
+                        bad cpu "$_qemu -L $aarch64_sysroot exited $?"
+                        head -n 2 "$tb_work/qemu" | while IFS= read -r _line; do more "$_line"; done
+                    fi
                 else
-                    bad cpu "$_qemu -L $aarch64_sysroot exited $?"
-                    head -n 2 "$tb_work/qemu" | while IFS= read -r _line; do more "$_line"; done
+                    skip cpu "qemu-aarch64 is not installed; the cross run was not re-done"
                 fi
-            else
-                skip cpu "qemu-aarch64 is not installed; the cross run was not re-done"
             fi
             ;;
     esac
@@ -1552,9 +1608,13 @@ check_pe() {
         *) bad arch "a $tb_target asset that is not PE32+ $_want_arch: $_f" ;;
     esac
 
+    _pe_hdr_ok=0
     _hdr=$(od -An -v -tu1 -N 4096 "$tb_bin_path" 2>/dev/null | awk "$pe_awk")
     case $_hdr in
-        "machine=$_want_machine magic=0x20b") ok pe "MZ, PE\\0\\0, PE32+, machine $_want_hex" ;;
+        "machine=$_want_machine magic=0x20b")
+            ok pe "MZ, PE\\0\\0, PE32+, machine $_want_hex"
+            _pe_hdr_ok=1
+            ;;
         short) bad pe "too small to hold a PE32+ header" ;;
         nomz) bad pe "no MZ DOS signature" ;;
         nosig) bad pe "no PE\\0\\0 signature at e_lfanew" ;;
@@ -1571,6 +1631,15 @@ check_pe() {
             ;;
         *) bad pe "cannot read the PE header ($_hdr)" ;;
     esac
+
+    if [ "$_pe_hdr_ok" = 1 ] && [ "$tb_target" = windows-x86_64 ] && [ "$tb_name" = blood ]; then
+        if ! command -v objdump >/dev/null 2>&1 || ! objdump -i 2>/dev/null | grep -q 'pei-x86-64'; then
+            skip isa "no pei-x86-64 objdump; the Windows compiler ISA scan was not run"
+        else
+            check_baseline_isa "a Windows compiler asset ($tb_member)" \
+                "build with BLOOD_CPU=x86-64 (no -mavx, no -mbmi2)"
+        fi
+    fi
 
     _pe_rc=0
     _dlls=$(pe_imports "$tb_bin_path") || _pe_rc=$?
@@ -2060,6 +2129,11 @@ check_leak() {
             list_add "$tb_work/leak.seen" "$_f"
         done < "$tb_work/docs"
     fi
+    scan_bin_strings_leak || return 1
+    finish_leak_report "$_scanned" "$_missing"
+}
+
+scan_bin_strings_leak() {
     if command -v strings >/dev/null 2>&1; then
         if [ -L "$tb_bin_path" ] || [ ! -f "$tb_bin_path" ]; then
             bad manifest "$tb_bin is not a regular file"
@@ -2075,16 +2149,39 @@ check_leak() {
     else
         skip leak-strings "strings is not installed; the binary's own strings were not scanned"
     fi
+}
+
+finish_leak_report() {
     if [ -s "$tb_work/leaks" ]; then
         bad leak "$(wc -l < "$tb_work/leaks" | tr -d ' ') private reference(s) inside a public asset"
         head -n 5 "$tb_work/leaks" | while IFS= read -r _line; do more "$_line"; done
         more "a release asset names only blood-lang.org and the public anomalyco repos (blood, homebrew-tap, opencode, opentui); strip build paths and private repo URLs"
         return 1
-    elif [ "$_missing" -eq 0 ]; then
-        ok leak "no private reference in $_scanned scanned source(s)"
+    elif [ "$2" -eq 0 ]; then
+        ok leak "no private reference in $1 scanned source(s)"
     else
         return 1
     fi
+}
+
+check_store_shared_libs() {
+    [ -s "$tb_work/store-so.list" ] || return 0
+    case $tb_target in
+        linux-*) ;;
+        *) return 0 ;;
+    esac
+    while IFS= read -r _so_rel; do
+        [ -n "$_so_rel" ] || continue
+        tb_member=$_so_rel
+        tb_bin=$_so_rel
+        tb_bin_path=$tb_work/store-so/$_so_rel
+        : > "$tb_work/leaks"
+        _scanned=0
+        if scan_bin_strings_leak </dev/null && [ "$_scanned" -gt 0 ]; then
+            finish_leak_report "$_scanned" 0 </dev/null || :
+        fi
+        check_elf so </dev/null
+    done < "$tb_work/store-so.list"
 }
 
 check_tar() {
@@ -2109,6 +2206,32 @@ check_tar() {
         tb_member=blood-dev
         check_manifest "$tb_work/names" || return
         check_tar_member || return
+        check_store_shared_libs
+    fi
+}
+
+# Extracts the exact raw member names in $2 from $tb_asset into $1, writing stderr to $3.
+# Optional $4 (e.g. --no-recursion) is forwarded to GNU and BSD tar.
+tar_extract_list() {
+    _te_dir=$1
+    _te_list=$2
+    _te_err=$3
+    _te_flag=${4:-}
+    if [ "$tar_is_gnu" -eq 1 ]; then
+        if [ -n "$_te_flag" ]; then
+            tar -xf "$tb_asset" -C "$_te_dir" "$_te_flag" --verbatim-files-from --no-wildcards -T "$_te_list" </dev/null 2>"$_te_err"
+        else
+            tar -xf "$tb_asset" -C "$_te_dir" --verbatim-files-from --no-wildcards -T "$_te_list" </dev/null 2>"$_te_err"
+        fi
+    elif [ "$tar_is_bsd" -eq 1 ]; then
+        escape_member_glob < "$_te_list" > "$_te_list.tar" 2>"$_te_err" || return 1
+        if [ -n "$_te_flag" ]; then
+            tar -xf "$tb_asset" -C "$_te_dir" "$_te_flag" -T "$_te_list.tar" </dev/null 2>"$_te_err"
+        else
+            tar -xf "$tb_asset" -C "$_te_dir" -T "$_te_list.tar" </dev/null 2>"$_te_err"
+        fi
+    else
+        tar -xf "$tb_asset" -C "$_te_dir" -T "$_te_list" </dev/null 2>"$_te_err"
     fi
 }
 
@@ -2123,18 +2246,7 @@ check_tar_member() {
     _xdir=$tb_work/x-$tb_member
     mkdir -p "$_xdir"
     build_extract_list || return 1
-    _tar_ok=0
-    if [ "$tar_is_gnu" -eq 1 ]; then
-        tar -xf "$tb_asset" -C "$_xdir" --verbatim-files-from --no-wildcards -T "$tb_work/extract.list" </dev/null 2>"$tb_work/x.err" && _tar_ok=1
-    elif [ "$tar_is_bsd" -eq 1 ]; then
-        if escape_member_glob < "$tb_work/extract.list" > "$tb_work/extract.tar.list" 2>"$tb_work/x.err" &&
-            tar -xf "$tb_asset" -C "$_xdir" -T "$tb_work/extract.tar.list" </dev/null 2>"$tb_work/x.err"; then
-            _tar_ok=1
-        fi
-    else
-        tar -xf "$tb_asset" -C "$_xdir" -T "$tb_work/extract.list" </dev/null 2>"$tb_work/x.err" && _tar_ok=1
-    fi
-    if [ "$_tar_ok" -ne 1 ]; then
+    if ! tar_extract_list "$_xdir" "$tb_work/extract.list" "$tb_work/x.err"; then
         _mlist=$(tr '\n' ' ' < "$tb_work/extract.list")
         bad manifest "cannot unpack ${_mlist% }: $(head -n 1 "$tb_work/x.err")"
         return 1

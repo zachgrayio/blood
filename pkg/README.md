@@ -11,6 +11,7 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 - `config`: settings merged from `.env` and TOML, with secrets kept out of errors
 - `csv`: CSV and TSV reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
+- `html` (early): entities and escaping
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
@@ -49,6 +50,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `http.tls`: HTTPS for `http` clients
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
+- `mcp`, `mcp.stdio` (early): MCP server and stdio
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets
 

@@ -81,7 +81,7 @@ export const Syntax = memo(function Syntax({code, mark, choices}: Pick<NeoLineSp
   if (start < 0 || !mark) return part(0)
   if (choices) {
     const index = choices.indexOf(mark)
-    return <>{part(0,start)}<Stamp size={mark.length} tail={code.slice(start+mark.length)}>
+    if (index >= 0) return <>{part(0,start)}<Stamp size={mark.length} tail={code.slice(start+mark.length)}>
       {choices.map((word,i)=><Word key={word} offset={i-index}>{word}</Word>)}
     </Stamp></>
   }

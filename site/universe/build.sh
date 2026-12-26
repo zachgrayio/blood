@@ -2,8 +2,10 @@
 # A standalone package. Sync this directory to a worker with wasm-ld.
 set -eu
 if [ "${1:-}" = stage ]; then
-    mkdir -p ../dist/universe-build
-    cp universe/*.blood universe/build.sh ../dist/universe-build/
+    site_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+    dir="$site_dir/dist/universe-build"
+    mkdir -p "$dir"
+    cp "$site_dir"/universe/*.blood "$site_dir/universe/build.sh" "$dir/"
     exit
 fi
 blood="${BLOOD:-blood}"

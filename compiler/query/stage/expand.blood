@@ -1,4 +1,4 @@
-namespace blood.query;
+namespace blood.query
 
 // Stratum 0 of the query spine: `@derive` expansion, the deriver program a trait publishes, and
 // the two membership questions. A producer observes its own `Binding` and `Form` first, on this
@@ -10,8 +10,6 @@ namespace blood.query;
 pub struct DeriverProgram {
     label: str
     wire: Vec<u8>
-    /// The linked symbols of its trusted `std` units (`CloseCone.std_syms`), for a native run.
-    std_syms: Vec<compiler.SymbolHash>
 }
 
 /// Expand, Behavior and Members are questions about one member.
@@ -249,7 +247,7 @@ priv fn reflect_docs(own: MemberInput, d: blood.Def) -> Vec<blood.eval.MemberDoc
     out
 }
 
-priv fn generated_def_content(visibility: Visibility, trust: blood.PackageTrust, owner: ImplOwnership, move derived: blood.eval.Derived, move buckets: Vec<blood_core.ContentDigest>) -> blood_core.DefContent fails { blood_core.ReadFault } {
+priv fn generated_def_content(visibility: Visibility, trust: blood.PackageTrust, batch: FormBatch, owner: ImplOwnership, move derived: blood.eval.Derived, move buckets: Vec<blood_core.ContentDigest>) -> blood_core.DefContent fails { blood_core.ReadFault } {
     let shown = blood.eval.names_decode(derived.def, derived.names) ?? fail blood_core.ReadFault.Inconsistent
     let sealed = blood.ingest.seal_bound_draft(blood.Draft { def: derived.def, open: [] }) ?? fail blood_core.ReadFault.Inconsistent
     let slots: Vec<blood_core.DefId> = []
@@ -266,13 +264,13 @@ priv fn generated_def_content(visibility: Visibility, trust: blood.PackageTrust,
     let sidecar = FormSidecar {
         owner, kinds, locals: shown.locals, type_params: shown.type_params, op_params: shown.params
     }
-    let encoded = encode_form(visibility, trust, sealed.slot_form, sidecar) ?? fail blood_core.ReadFault.Inconsistent
+    let encoded = encode_form(visibility, trust, batch, sealed.slot_form, sidecar) ?? fail blood_core.ReadFault.Inconsistent
     let form = blood.store_v2.indexed_form(move encoded, move buckets) ?? fail blood_core.ReadFault.Inconsistent
     blood_core.DefContent { form, slots }
 }
 
 priv fn generated_content(stub: MemberInput, move derived: blood.eval.Derived, move buckets: Vec<blood_core.ContentDigest>) -> Vec<u8> fails { blood_core.ReadFault } {
-    blood_core.packed(generated_def_content(stub.visibility, stub.trust, stub.sidecar.owner, move derived, move buckets)?)
+    blood_core.packed(generated_def_content(stub.visibility, stub.trust, stub.batch, stub.sidecar.owner, move derived, move buckets)?)
 }
 
 priv fn expand_ref_hash(d: blood.Def, own_h: blood.Hash, r: std.meta.Def) -> Option<blood.Hash> {
@@ -510,10 +508,10 @@ priv fn expand_pack_batch<R: blood_core.Reads + FrontReads>(
         if origins[i] is .Some(orig) { expand_set_nominal_origin(mut derived.def, orig) }
         if is_default[i] {
             let pb = std.mem.replace(mut buckets, [])
-            primary = .Some(generated_def_content(stub.visibility, stub.trust, stub.sidecar.owner, move derived, move pb)?)
+            primary = .Some(generated_def_content(stub.visibility, stub.trust, stub.batch, stub.sidecar.owner, move derived, move pb)?)
         } else {
             let owner: ImplOwnership = if item.out_kind is blood.OutKind.Impl { .Marker } else { .Ordinary }
-            let content = generated_def_content(stub.visibility, stub.trust, owner, move derived, [])?
+            let content = generated_def_content(stub.visibility, stub.trust, stub.batch, owner, move derived, [])?
             entries.push(GeneratedEntry { index: out_indices[i], content })
         }
     }
@@ -523,6 +521,12 @@ priv fn expand_pack_batch<R: blood_core.Reads + FrontReads>(
     entries.sort_unstable_by(|a: GeneratedEntry, b: GeneratedEntry| -> Ordering { a.index.cmp(b.index) })
     let encoded = encode_generated_batch(GeneratedBatch { primary, entries })?
     [blood_core.Output { facet: .Generated, answer: .Ready(encoded) }]
+}
+
+/// Whether `Contract(stub)` reads `Expand(stub)` for a derive attached to `target`.
+/// Shared with `front_run_sig` so `derive_impl` never reads `Contract(stub)` back into a cycle.
+priv fn derive_contract_reads_expand(target: blood.SigNode) -> bool {
+    target is .Fn | .Service
 }
 
 priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, stub: MemberInput, move self_def: blood.Def, trait_id: blood_core.DefId, target_id: blood_core.DefId, move buckets: Vec<blood_core.ContentDigest>) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
@@ -537,12 +541,21 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
     try { tr_got = .Some(inst_front_contract(mut ctx, trait_id)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     try { let _ = required(mut ctx, .Output(output_key(member_product(trait_id, .Contract), .Effects)))? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     try { host_got = .Some(host_triple(mut ctx)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
-    try { comptime_mode_read(mut ctx)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     try { label_got = .Some(inst_binding(mut ctx, target_id)?) } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     try { raw = required(mut ctx, .Input(blood.store_v2.member(target_id, .Form)))? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     if waiting is .Some(fault) { fail fault }
     let tr = tr_got ?? fail blood_core.ReadFault.Inconsistent
-    let .Trait { origin, .. } = tr.sig.node else { return expand_refuse(stub.name.label, "the derive claim does not name a trait") }
+    let .Trait { origin, .. } = tr.sig.node else {
+        // A warm wave can schedule a memoized `Expand(stub)` eagerly (via `wave_roots` or
+        // `wake_task`) before `Check(stub)` demands `Contract(stub)`. Yield to a refused
+        // `Contract(stub)` instead of reporting a second `[expand]` error, except where
+        // `front_run_sig` reads `Expand(stub)` itself.
+        let target_row = inst_front_contract(mut ctx, target_id)?
+        if !derive_contract_reads_expand(target_row.sig.node) {
+            let _ = inst_front_contract(mut ctx, id)?
+        }
+        return expand_refuse(stub.name.label, "the derive claim does not name a trait")
+    }
     let host = host_got ?? fail blood_core.ReadFault.Inconsistent
     let world = eval_world(host.triple)
     let target_h = sig_identity(target_id)
@@ -572,6 +585,16 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
     let primary_site: Option<blood.ingest.PrimaryOutputsSite> = match self_def.kind {
         .Impl { derive_site: .Some(site), .. } => blood.ingest.parse_primary_derive_site(site)
         _ => .None
+    }
+    let stub_bound_deps: Vec<blood_core.DefId> = []
+    if self_def.kind is .Impl { type_params, .. } {
+        for tp in type_params {
+            for b in tp.bounds {
+                if b.args.len() == 0 && expand_ref_id(self_def, b.target, stub.targets) is .Some(dep) && dep != id {
+                    stub_bound_deps.push(dep)
+                }
+            }
+        }
     }
     let self_row = try { reflect_declaration(stub, move self_def)? }
         catch { blood.eval.Gap { what } => return expand_refuse(stub.name.label, what) }
@@ -627,6 +650,19 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         if !world.defs.contains(sig_identity(dep)) {
             try { reflect_member_cached(mut ctx, mut world, dep)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
         }
+    }
+    // Reflect only non-generic trait bounds so non-traits (e.g. tests) still reach Check for
+    // type_mismatch and generic traits stay out of world.defs (avoiding `generic instance` in
+    // schema_impl_ensure_state while failing closed symmetrically with Contract).
+    let seen_bounds = Set.new<blood_core.DefId>()
+    for dep in stub_bound_deps {
+        if !seen_bounds.insert(dep) || world.defs.contains(sig_identity(dep)) { continue }
+        try {
+            let row = expand_signature(mut ctx, dep)?
+            if row.sig.node is .Trait && row.sig.generics.len() == 0 {
+                reflect_member_cached(mut ctx, mut world, dep)?
+            }
+        } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     }
     if waiting is .Some(fault) { fail fault }
     let _ = heads.insert(ImplHead.Wildcard)
@@ -727,8 +763,6 @@ pub fn stage_deriver<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
             catch { blood.eval.Gap { what } => return expand_refuse(own.name.label, what) }
         return [blood_core.Output { facet: .Behavior, answer: .Ready(blood_core.packed(header)) }]
     }
-    // A mode links a different program (`deriver_build_wire_for`), so the program answers one mode.
-    comptime_mode_read(mut ctx)?
     let program = match def.kind {
         .Trait { deriver_fn: .Some(df), .. } => {
             let source = expand_ref_id(def, df, own.targets) ?? fail blood_core.ReadFault.Inconsistent
@@ -742,15 +776,24 @@ pub fn stage_deriver<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
                 blood_core.ReadFault.Need(p) => fail blood_core.ReadFault.Need(p)
                 blood_core.ReadFault.Unavailable => fail blood_core.ReadFault.Unavailable
                 blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
-                InstBudgetExceeded { call, budget } => return expand_refuse(close_budget_item(mut ctx, call)?, close_budget_reason(budget))
+                InstLimit.Budget { call, budget } => {
+                    return expand_refuse(
+                        close_budget_item(mut ctx, call)?, close_budget_reason(budget),
+                    )
+                }
+                InstLimit.ProviderCycle { call } => {
+                    return expand_refuse(
+                        close_budget_item(mut ctx, call)?, provider_cycle_reason(),
+                    )
+                }
             }
             let name = display_name(own.name)
             let wire = try {
-                deriver_build_wire_for(blood.comptime.comptime_mode(), cone.units, cone.sigs, cone.constants, cone.bindings, target.triple, .Some(close_identity(id)), name)?
+                deriver_build_wire(cone.units, cone.sigs, cone.constants, cone.bindings, target.triple, .Some(close_identity(id)), name)?
             } catch {
                 error => return [blood_core.Output { facet: .Diagnostics, answer: .Failed(blood_core.packed(expand_fault_to_fault(error))) }]
             }
-            DeriverProgram { label: name, wire, std_syms: move cone.std_syms }
+            DeriverProgram { label: name, wire }
         }
         _ => return expand_refuse(own.name.label, "expected a trait with a deriver function")
     }

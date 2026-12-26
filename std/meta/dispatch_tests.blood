@@ -659,3 +659,95 @@ test "derive_dispatch supports phantom-generic enums and structs" {
     Fx.fx_process(mut solo, mut extra)
     assert extra == 5 && Fx.fx_finish(move solo) == 5
 }
+
+test "std.meta.has_type_param walks closures, fns, deep chains, cycles, and fails closed on OOB" {
+    let types: Vec<std.meta.TyNode> = probe_types()
+    let param_ty = std.meta.Ty { id: types.len() }
+    types.push(std.meta.TyNode.Param { index: 0u32 })
+    let closure_param = std.meta.Ty { id: types.len() }
+    types.push(std.meta.TyNode.Closure {
+        ty: std.meta.ClosureType { params: [std.meta.Binder.View { ty: param_ty }], ret: probe_unit_ty(), forwards_fails: false },
+    })
+    let fn_ret = std.meta.Ty { id: types.len() }
+    types.push(std.meta.TyNode.Fn {
+        ty: std.meta.FnType { from: std.meta.FromClause { rows: [] }, params: [std.meta.Binder.Move { ty: probe_u64_ty() }], ret: param_ty },
+    })
+    let cycle_ty = std.meta.Ty { id: types.len() }
+    types.push(std.meta.TyNode.Slice { elem: cycle_ty })
+    let oob_ty = std.meta.Ty { id: 9999u64 }
+    let oob_child = std.meta.Ty { id: types.len() }
+    types.push(std.meta.TyNode.Tuple { items: [oob_ty, probe_self_ty()] })
+    let deep = param_ty
+    for _ in 0u64..140u64 {
+        let next = std.meta.Ty { id: types.len() }
+        types.push(std.meta.TyNode.View { elem: deep })
+        deep = next
+    }
+    let s = probe_schema_with(std.meta.DefShape.Other, [], types)
+    assert !std.meta.has_type_param(s, probe_u64_ty())
+    assert !std.meta.has_type_param(s, probe_self_ty())
+    assert !std.meta.has_type_param(s, cycle_ty)
+    assert std.meta.has_type_param(s, param_ty)
+    assert std.meta.has_type_param(s, closure_param)
+    assert std.meta.has_type_param(s, fn_ret)
+    assert std.meta.has_type_param(s, deep)
+    assert std.meta.has_type_param(s, oob_ty)
+    assert std.meta.has_type_param(s, oob_child)
+
+    // Non-param (`Self`) mode still ignores OOB ids and visits later valid siblings.
+    let seen: buf<u8> = std.buf.new<u8>()
+    let work: buf<u64> = std.buf.new<u64>()
+    assert !dispatch_mentions_ty(s, oob_ty, false, mut seen, mut work)
+    assert dispatch_mentions_ty(s, oob_child, false, mut seen, mut work)
+}
+
+test "std.meta.check_target_non_generic rejects generic targets and leaves other shapes alone" {
+    let types: Vec<std.meta.TyNode> = probe_types()
+    let param_ty = std.meta.Ty { id: types.len() }
+    types.push(std.meta.TyNode.Param { index: 0u32 })
+    let oob_ty = std.meta.Ty { id: 9999u64 }
+
+    let ok_struct = probe_schema_with(std.meta.DefShape.Struct { linear: false, fields: [probe_field("x")] }, [], types)
+    std.meta.check_target_non_generic(ok_struct, "demo.T")?
+
+    let ok_other = probe_schema_with(std.meta.DefShape.Other, [], types)
+    std.meta.check_target_non_generic(ok_other, "demo.T")?
+
+    let oob_target = probe_schema_with(std.meta.DefShape.Other, [], types)
+    oob_target.target = std.meta.Def { id: 99u64 }
+    std.meta.check_target_non_generic(oob_target, "demo.T")?
+
+    let with_args = probe_schema_with(std.meta.DefShape.Struct { linear: false, fields: [] }, [], types)
+    with_args.defs[0u64].type_args = [probe_u64_ty()]
+    match (try std.meta.check_target_non_generic(with_args, "demo.T")) {
+        .Err(r) => assert r.field == "" && r.reason == "`demo.T` does not support generic types",
+        .Ok(_) => assert false,
+    }
+
+    let with_gpath = probe_schema_with(std.meta.DefShape.Struct { linear: false, fields: [] }, [], types)
+    with_gpath.defs[0u64].generic_path = "demo.Box"
+    match (try std.meta.check_target_non_generic(with_gpath, "demo.T")) {
+        .Err(r) => assert r.field == "" && r.reason == "`demo.T` does not support generic types",
+        .Ok(_) => assert false,
+    }
+
+    let bad_struct = probe_schema_with(
+        std.meta.DefShape.Struct { linear: false, fields: [probe_field("ok"), probe_field_ty("bad", param_ty)] },
+        [],
+        types,
+    )
+    match (try std.meta.check_target_non_generic(bad_struct, "demo.T")) {
+        .Err(r) => assert r.field == "bad" && r.reason == "`demo.T` does not support generic types",
+        .Ok(_) => assert false,
+    }
+
+    let bad_enum = probe_enum_with(
+        [probe_variant("A", [probe_field("ok")]), probe_variant("B", [probe_field_ty("oob", oob_ty)])],
+        [],
+        types,
+    )
+    match (try std.meta.check_target_non_generic(bad_enum, "demo.T")) {
+        .Err(r) => assert r.field == "oob" && r.reason == "`demo.T` does not support generic types",
+        .Ok(_) => assert false,
+    }
+}

@@ -46,7 +46,8 @@
 #                      blood-dev natively for linux-arm64 instead of running under qemu-aarch64.
 #   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary passed to stage-compiler-share.sh
 #                      for linux-arm64 instead of running the aarch64 blood-dev under qemu-aarch64.
-#   SOURCE_DATE_EPOCH  mtime of every file (default: 0).
+#   SOURCE_DATE_EPOCH  mtime of every file: canonical decimal integer in 0..8589934591
+#                      (ustar mtime limit enforced by stage-compiler-share.sh; default: 0).
 #
 # Zero Python. POSIX sh.
 set -eu
@@ -154,6 +155,15 @@ case $require_upgrade in
     0 | 1) ;;
     *) die "BLOOD_REQUIRE_UPGRADE must be '0' or '1': '$require_upgrade'" ;;
 esac
+epoch=${SOURCE_DATE_EPOCH:-0}
+case $epoch in
+    0) ;;
+    '' | 0* | *[!0-9]*) die "SOURCE_DATE_EPOCH must be a canonical non-negative integer (no leading zeros): '$epoch'" ;;
+esac
+# Cap at 8589934591 (2^33 - 1, ustar's 11-octal-digit mtime limit), matching stage-compiler-share.sh.
+if [ "${#epoch}" -gt 10 ] || ! awk -v e="$epoch" 'BEGIN { exit (e + 0 <= 8589934591) ? 0 : 1 }'; then
+    die "SOURCE_DATE_EPOCH must be at most 8589934591 (ustar mtime limit): '$epoch'"
+fi
 nl='
 '
 cr=$(printf '\r')
@@ -469,10 +479,6 @@ case $jobs in
     '' | *[!0-9]*) die "BLOOD_JOBS must be a positive integer: '$jobs'" ;;
 esac
 [ "$jobs" -ge 1 ] || die "BLOOD_JOBS must be a positive integer: '$jobs'"
-epoch=${SOURCE_DATE_EPOCH:-0}
-case $epoch in
-    '' | *[!0-9]*) die "SOURCE_DATE_EPOCH must be an integer: '$epoch'" ;;
-esac
 
 mkdir -p "$out" || die "cannot create output directory: $out"
 out=$(CDPATH='' cd "$out" && pwd) || die "cannot enter output directory: $out"
@@ -496,7 +502,7 @@ sh "$root/tools/stage-bootstrap-ws.sh" "$work/src" "$root" || die "cannot stage 
 compat_src=$root/tools/linux-glibc228-compat.c
 compat_obj=$work/cc/linux-glibc228-compat.o
 if ! "$clang" --target="$target_triple" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" \
-    -O2 -fPIC -fno-stack-protector -std=gnu11 -Wall -Wextra -c "$compat_src" -o "$compat_obj" \
+    -O2 -fPIC -fvisibility=hidden -fno-stack-protector -std=gnu11 -Wall -Wextra -c "$compat_src" -o "$compat_obj" \
     > "$work/logs/compat-build.log" 2>&1; then
     cat "$work/logs/compat-build.log" >&2
     die "cannot compile tools/linux-glibc228-compat.c against the sysroot"
@@ -559,11 +565,27 @@ set -eu
 real=$BLOOD_RELEASE_CLANG
 sysroot=$BLOOD_RELEASE_SYSROOT
 compat=$BLOOD_RELEASE_COMPAT
+probe_v=0
+probe_only=1
+skip_next=0
 for a in "$@"; do
+  if [ "$skip_next" = 1 ]; then
+    skip_next=0
+    continue
+  fi
   case $a in
     --version|-dumpmachine|-print-*|-###) exec "$real" "$@" ;;
+    -v) probe_v=1 ;;
+    --target=*) ;;
+    --target|-target) skip_next=1 ;;
+    *) probe_only=0 ;;
   esac
 done
+# Forward standalone `-v` (with optional target) for Clang default-config probes without appending
+# link objects; verbose compiles and links still take the sysroot branches below.
+if [ "$probe_v" = 1 ] && [ "$probe_only" = 1 ]; then
+  exec "$real" "$@"
+fi
 if [ -n "${BLOOD_RELEASE_FLAG_DIR:-}" ]; then
   for a in "$@"; do
     case $a in
@@ -581,7 +603,7 @@ for a in "$@"; do
     -shared) shared=1 ;;
   esac
 done
-if [ "$shared" = 0 ] && [ -n "${BLOOD_RELEASE_TARGET:-}" ]; then
+if [ -n "${BLOOD_RELEASE_TARGET:-}" ]; then
   has_target=0
   for a in "$@"; do
     case $a in
@@ -595,11 +617,6 @@ fi
 if [ "$compile" = 1 ]; then
   exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
 fi
-if [ "$shared" = 1 ]; then
-  # Transient in-process native comptime shared libraries run on the builder host and have no
-  # .note.ABI-tag for the executable ISA linker script.
-  exec "$real" "$@"
-fi
 if [ "${BLOOD_RELEASE_USE_LLD:-0}" = 1 ]; then
   n=$#; i=0
   while [ $i -lt $n ]; do
@@ -610,7 +627,8 @@ if [ "${BLOOD_RELEASE_USE_LLD:-0}" = 1 ]; then
     esac
     i=$((i+1))
   done
-  if [ -n "${BLOOD_RELEASE_ISA_OBJ:-}" ]; then
+  # Shared libraries have no .note.ABI-tag for the executable ISA linker script.
+  if [ "$shared" = 0 ] && [ -n "${BLOOD_RELEASE_ISA_OBJ:-}" ]; then
     exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" \
       --ld-path="$BLOOD_RELEASE_LLD" \
       -Wl,--wrap=posix_spawn_file_actions_addchdir_np \
@@ -633,25 +651,22 @@ while [ $i -lt $n ]; do
   i=$((i+1))
 done
 exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" -fuse-ld=bfd \
-  -Wl,-z,x86-64-v3 -Wl,-z,nopack-relative-relocs \
+  -Wl,-z,x86-64-v3 \
   -Wl,--wrap=posix_spawn_file_actions_addchdir_np \
-  "$@" "$compat" -ldl -lpthread
+  "$@" -Wl,-z,nopack-relative-relocs "$compat" -ldl -lpthread
 WRAPPER
 chmod 0755 "$wrapper"
 
-unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
-unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE BLOOD_COMPTIME_NATIVE BLOOD_COMPTIME_DIFF BLOOD_COMPTIME_OPT 2>/dev/null || true
+unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
+unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
 unset B2_LTO B2_NO_LTO B2_PGO_GENERATE B2_PGO_USE B2_RELEASE_CC B2_DIRECT_LD 2>/dev/null || true
 unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
+unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
 export HOME="$work/home" TMPDIR="$work/tmp"
 export BLOOD_CALLS=off BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
 export BLOOD_CC="$wrapper" BLOOD_JOBS="$jobs"
 # Disable direct ld.lld dispatch so a wrapper named 'clang' is never bypassed on non-LTO links (e.g. blood-dev).
 export BLOOD_CPU="$blood_cpu" BLOOD_NO_RELR=1 BLOOD_DIRECT_LD=0
-if [ "$cross" = 1 ]; then
-    # Keep host comptime on the BIR VM so the host compiler never invokes the cross BLOOD_CC wrapper for host code.
-    export BLOOD_COMPTIME_NATIVE=0
-fi
 
 run_target() {
     if [ "$cross" = 1 ]; then
@@ -692,6 +707,11 @@ printf '  jobs       %s\n' "$jobs"
 printf '%s\n' "  probe      wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
 printf '%s\n' '#include <stdio.h>' 'int main(void) { return 0; }' > "$work/tmp/probe.c"
 : > "$work/logs/preflight.log"
+if ! "$wrapper" -v >> "$work/logs/preflight.log" 2>&1 || \
+   ! "$wrapper" -v --target="$target_triple" >> "$work/logs/preflight.log" 2>&1; then
+    tail -n 20 "$work/logs/preflight.log" >&2
+    die "wrapper -v default-config probe failed (log: $work/logs/preflight.log)"
+fi
 probe_lto_flag=
 if [ "$release_lto" = thin ]; then
     probe_lto_flag=-flto=thin
@@ -757,7 +777,21 @@ readelf -V "$work/tmp/probe" > "$work/tmp/probe.ver" 2>/dev/null || :
 if grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver"; then
     die "sysroot probe binary carries GLIBC_ABI_DT_RELR"
 fi
-rm -rf "$work/tmp/probe" "$work/tmp/probe-in" "$work/tmp/probe-gen" "$work/tmp/probe.c" "$work/tmp/probe.profdata" "$work/tmp/probe-profraw" "$work/tmp/probe.notes" "$work/tmp/probe.dyn" "$work/tmp/probe.ver"
+printf '%s\n' 'extern int posix_spawn_file_actions_addchdir_np(void *, const char *);' \
+    'int blood_probe_so(void) { return posix_spawn_file_actions_addchdir_np(0, "/") != 0; }' > "$work/tmp/probe_so.c"
+if ! "$wrapper" -shared -fPIC -Wl,-soname,libprobe.so -Wl,-Bsymbolic -Wl,-z,defs -Wl,-z,noexecstack \
+    "$work/tmp/probe_so.c" -o "$work/tmp/probe.so" >> "$work/logs/preflight.log" 2>&1; then
+    tail -n 20 "$work/logs/preflight.log" >&2
+    die "sysroot shared-library probe link failed (log: $work/logs/preflight.log)"
+fi
+[ "$cross" = 0 ] || file -b "$work/tmp/probe.so" | grep -q 'ARM aarch64' || die "sysroot shared-library probe is not ARM aarch64"
+readelf -d "$work/tmp/probe.so" > "$work/tmp/probe.dyn" 2>/dev/null || die "readelf -d failed on sysroot shared-library probe"
+! grep -q '(RELR)' "$work/tmp/probe.dyn" || die "sysroot shared-library probe carries DT_RELR"
+readelf -V "$work/tmp/probe.so" > "$work/tmp/probe.ver" 2>/dev/null || die "readelf -V failed on sysroot shared-library probe"
+! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver" || die "sysroot shared-library probe carries GLIBC_ABI_DT_RELR"
+readelf -Ws "$work/tmp/probe.so" > "$work/tmp/probe.syms" 2>/dev/null || die "readelf -Ws failed on sysroot shared-library probe"
+! grep -q 'UND.*posix_spawn_file_actions_addchdir_np' "$work/tmp/probe.syms" || die "sysroot shared-library probe left posix_spawn_file_actions_addchdir_np unwrapped"
+rm -rf "$work/tmp/probe" "$work/tmp/probe-in" "$work/tmp/probe-gen" "$work/tmp/probe.c" "$work/tmp/probe_so.c" "$work/tmp/probe.so" "$work/tmp/probe.profdata" "$work/tmp/probe-profraw" "$work/tmp/probe.notes" "$work/tmp/probe.dyn" "$work/tmp/probe.ver" "$work/tmp/probe.syms"
 
 run_seed_build() {
     _log=$1

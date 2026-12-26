@@ -771,7 +771,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/blood-apt
-          key: blood-apt-llvm23-ubuntu2404-v1
+          key: blood-apt-llvm23-ubuntu2404-v2
       - name: Install clang-23 (native comptime)
         env:
           APT_OUTCOME: ${{ steps.restore-apt.outcome }}
@@ -1212,7 +1212,7 @@ jobs:
           sh tools/stage-bootstrap-ws.sh "$boot_ws"
           (cd "$boot_ws" && BLOOD_STD_STORE=0 BLOOD_LTO=thin BLOOD_PGO_GENERATE="$profraw" blood --db "$rel_db" build blood.drive.main -o "$pgo_gen")
           codesign --force --sign - --timestamp=none "$pgo_gen"
-          (cd "$boot_ws" && BLOOD_STD_STORE=0 BLOOD_CALLS=off LLVM_PROFILE_FILE="$profraw/blood-%p-%m.profraw" "$pgo_gen" --db "$train_db" check .)
+          (cd "$boot_ws" && BLOOD_STD_STORE=0 BLOOD_CALLS=off BLOOD_CACHE_DIR="$train_db" LLVM_PROFILE_FILE="$profraw/blood-%p-%m.profraw" "$pgo_gen" check .)
           profraw_count=$(find "$profraw" -maxdepth 1 -type f -name '*.profraw' -size +0c | wc -l | tr -d ' ')
           test "$profraw_count" -ge 1
           xcrun llvm-profdata merge -o "$profdata" "$profraw"/*.profraw
@@ -1249,7 +1249,7 @@ jobs:
           cp -R pkg/binfmt pkg/tar "$bdev_src/pkg/"
           cp -R apps/bdev "$bdev_src/apps/bdev"
           printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$bdev_src/workspace.blood"
-          (cd "$bdev_src" && BLOOD_STD_STORE=0 "$stage/blood" --db "$bdev_db" build bdev.main -o "$stage/blood-dev")
+          (cd "$bdev_src" && BLOOD_STD_STORE=0 BLOOD_CACHE_DIR="$bdev_db" "$stage/blood" build bdev.main -o "$stage/blood-dev")
           chmod 0755 "$stage/blood-dev"
           strip -x "$stage/blood-dev"
           codesign --force --sign - --timestamp=none "$stage/blood-dev"
@@ -1397,7 +1397,7 @@ jobs:
         run: |
           set -euo pipefail
           blood="$RUNNER_TEMP/shipping-blood/blood"
-          rm -rf "$RUNNER_TEMP/binsec-bin" "$RUNNER_TEMP/binsec-out" "$RUNNER_TEMP/binsec-db" "$RUNNER_TEMP/docker-pull.log"
+          rm -rf "$RUNNER_TEMP/binsec-bin" "$RUNNER_TEMP/binsec-out" "$RUNNER_TEMP/binsec-cache" "$RUNNER_TEMP/docker-pull.log"
           mkdir -p "$RUNNER_TEMP/binsec-bin" "$RUNNER_TEMP/binsec-out"
           # Overlap `docker pull` (~25s) with compiling `blood-binsec` and the harness inside this step.
           (
@@ -1417,9 +1417,9 @@ jobs:
           trap cleanup_pull EXIT
           # Run `blood-binsec` unit tests once (on shard 1); every shard runs `check-spec` and harness build/smoke.
           if [ "$SHARD_INDEX" = "1" ]; then
-            (cd tools/binsec && "$blood" --db "$RUNNER_TEMP/binsec-db" test && "$blood" --db "$RUNNER_TEMP/binsec-db" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
+            (cd tools/binsec && BLOOD_CACHE_DIR="$RUNNER_TEMP/binsec-cache" "$blood" test && BLOOD_CACHE_DIR="$RUNNER_TEMP/binsec-cache" "$blood" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
           else
-            (cd tools/binsec && "$blood" --db "$RUNNER_TEMP/binsec-db" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
+            (cd tools/binsec && BLOOD_CACHE_DIR="$RUNNER_TEMP/binsec-cache" "$blood" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
           fi
           chmod +x "$RUNNER_TEMP/binsec-bin/blood-binsec"
           "$RUNNER_TEMP/binsec-bin/blood-binsec" check-spec
@@ -1808,8 +1808,8 @@ jobs:
       - name: Build ctgrind driver with shipping compiler
         run: |
           set -eu
-          rm -rf "$RUNNER_TEMP/ctgrind-driver-db" "$RUNNER_TEMP/ctgrind-logs" "$RUNNER_TEMP/ctgrind"
-          (cd tools/ctgrind && BLOOD_LTO=off BLOOD_OBJ_CACHE=0 "$RUNNER_TEMP/shipping-blood/blood" --db "$RUNNER_TEMP/ctgrind-driver-db" build ctgrind.main -o "$RUNNER_TEMP/ctgrind")
+          rm -rf "$RUNNER_TEMP/ctgrind-driver-cache" "$RUNNER_TEMP/ctgrind-logs" "$RUNNER_TEMP/ctgrind"
+          (cd tools/ctgrind && BLOOD_LTO=off BLOOD_OBJ_CACHE=0 BLOOD_CACHE_DIR="$RUNNER_TEMP/ctgrind-driver-cache" "$RUNNER_TEMP/shipping-blood/blood" build ctgrind.main -o "$RUNNER_TEMP/ctgrind")
       - name: Run ctgrind
         id: verify
         env:
@@ -1915,7 +1915,8 @@ jobs:
           set -eu
           blood="$RUNNER_TEMP/shipping-blood/blood"
           WORK="$RUNNER_TEMP/wycheproof-ws"
-          rm -rf "$WORK"
+          CACHE="$RUNNER_TEMP/wycheproof-cache"
+          rm -rf "$WORK" "$CACHE"
           mkdir -p "$WORK/pkg" "$WORK/tools"
           cp -R std "$WORK/std"
           cp -R pkg/verify "$WORK/pkg/verify"
@@ -1926,11 +1927,12 @@ jobs:
             cd "$WORK"
             export BLOOD_STD_STORE=0
             export BLOOD_OBJ_CACHE=0
-            "$blood" load --db .db .
-            "$blood" check --db .db --all-errors tools/wycheproof/
-            "$blood" lint --db .db tools/wycheproof/
-            BLOOD_RT_SCRUB=1 "$blood" test --db .db tools/wycheproof/
-            "$blood" build --db .db wycheproof.main -o wycheproof
+            export BLOOD_CACHE_DIR="$CACHE"
+            "$blood" load .
+            "$blood" check --all-errors tools/wycheproof/
+            "$blood" lint tools/wycheproof/
+            BLOOD_RT_SCRUB=1 "$blood" test tools/wycheproof/
+            "$blood" build wycheproof.main -o wycheproof
           )
           "$WORK/wycheproof" --vectors-dir "$RUNNER_TEMP/wycheproof-vectors/testvectors_v1"
 
@@ -2020,7 +2022,8 @@ jobs:
           set -eu
           blood="$RUNNER_TEMP/shipping-blood/blood"
           WORK="$RUNNER_TEMP/tls-limbo-ws"
-          rm -rf "$WORK"
+          CACHE="$RUNNER_TEMP/tls-limbo-cache"
+          rm -rf "$WORK" "$CACHE"
           mkdir -p "$WORK/pkg" "$WORK/tools"
           cp -R std "$WORK/std"
           cp -R pkg/verify "$WORK/pkg/verify"
@@ -2031,11 +2034,12 @@ jobs:
             cd "$WORK"
             export BLOOD_STD_STORE=0
             export BLOOD_OBJ_CACHE=0
-            "$blood" load --db .db .
-            "$blood" check --db .db --all-errors tools/tls-limbo/
-            "$blood" lint --db .db tools/tls-limbo/
-            BLOOD_RT_SCRUB=1 "$blood" test --db .db tools/tls-limbo/
-            "$blood" build --db .db tls_limbo.main -o tls-limbo
+            export BLOOD_CACHE_DIR="$CACHE"
+            "$blood" load .
+            "$blood" check --all-errors tools/tls-limbo/
+            "$blood" lint tools/tls-limbo/
+            BLOOD_RT_SCRUB=1 "$blood" test tools/tls-limbo/
+            "$blood" build tls_limbo.main -o tls-limbo
           )
           tools/tls-limbo/run.sh \
             --limbo "$RUNNER_TEMP/limbo-${LIMBO_REV}.json" \

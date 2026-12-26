@@ -507,9 +507,9 @@ test "--all --case scans every manifest and diff suite and fails only on zero ma
             .set("BCONFORM_ROOT", dir)?
             .unset("PATH")
         provide { std.sys.Env.Overlay(move env_patch) } {
-            // Process --all --case skips alpha (lacking version) and runs beta's case.
+            // Process --all --case skips alpha (lacking version), records beta's SKIP, and fails closed (exit 2) when 0 cases ran.
             let rep_proc: str = std.path.join(dir, "proc.json")
-            assert run_cli(["--all", "--case", "version", "--json", rep_proc.clone()]) == 0
+            assert run_cli(["--all", "--case", "version", "--json", rep_proc.clone()]) == 2
             let proc_json: str = std.text.from_utf8_lossy(std.sys.Fs.read(rep_proc)?)
             assert proc_json.contains("\"SKIP\": 1") && proc_json.contains("\"version@beta\"") && !proc_json.contains("\"help@alpha\"")
 
@@ -523,9 +523,16 @@ test "--all --case scans every manifest and diff suite and fails only on zero ma
             assert run_cli(["alpha", "--case", "version", "--json", rep_single.clone()]) == 2
             assert !path_exists(rep_single)
 
-            // Diff --all --case skips earlier suites (bdiff/bfd/bgrep) to reach bjq.
+            // Zero-match --filter exits 2 and writes no report across single, --all, and --diff.
+            let rep_fmiss: str = std.path.join(dir, "fmiss.json")
+            assert run_cli(["alpha", "--filter", "no-such-substr", "--json", rep_fmiss.clone()]) == 2
+            assert run_cli(["--all", "--filter", "no-such-substr", "--json", rep_fmiss.clone()]) == 2
+            assert run_cli(["--diff", "bjq", "--filter", "no-such-substr", "--json", rep_fmiss.clone()]) == 2
+            assert !path_exists(rep_fmiss)
+
+            // Diff --all --case skips earlier suites (bdiff/bfd/bgrep) to reach bjq; all-SKIP exits 2 after writing the report.
             let rep_diff: str = std.path.join(dir, "diff.json")
-            assert run_cli(["--diff", "--all", "--case", "identity@jq", "--json", rep_diff.clone()]) == 0
+            assert run_cli(["--diff", "--all", "--case", "identity@jq", "--json", rep_diff.clone()]) == 2
             let diff_json: str = std.text.from_utf8_lossy(std.sys.Fs.read(rep_diff)?)
             assert diff_json.contains("\"SKIP\": 1") && diff_json.contains("\"identity@jq\"")
 
@@ -534,11 +541,25 @@ test "--all --case scans every manifest and diff suite and fails only on zero ma
             assert run_cli(["--diff", "--all", "--case", "no-such-case", "--json", rep_diff_miss.clone()]) == 2
             assert !path_exists(rep_diff_miss)
 
-            // --suite all --all --case succeeds when only one side contains the case.
+            // --suite all --all --case matches when only one side contains the case; all-SKIP exits 2 after writing the report.
             let rep_all: str = std.path.join(dir, "all.json")
-            assert run_cli(["--suite", "all", "--all", "--case", "version@beta", "--json", rep_all.clone()]) == 0
+            assert run_cli(["--suite", "all", "--all", "--case", "version@beta", "--json", rep_all.clone()]) == 2
             let all_json: str = std.text.from_utf8_lossy(std.sys.Fs.read(rep_all)?)
             assert all_json.contains("\"SKIP\": 1") && all_json.contains("\"version@beta\"")
+
+            // At least one PASS (including mixed 1 PASS + 1 SKIP) exits 0.
+            if !std.os.windows() {
+                let beta_bin: str = make_script(dir, "beta.sh", "exit 0")?
+                let ok_patch: std.sys.EnvPatch = std.sys.EnvPatch.new().set("BCONFORM_BETA", beta_bin)?
+                provide { std.sys.Env.Overlay(move ok_patch) } {
+                    let rep_ok: str = std.path.join(dir, "ok.json")
+                    assert run_cli(["--all", "--filter", "vers", "--json", rep_ok.clone()]) == 0
+                    let rep_mix: str = std.path.join(dir, "mix.json")
+                    assert run_cli(["--all", "--json", rep_mix.clone()]) == 0
+                    let mix_json: str = std.text.from_utf8_lossy(std.sys.Fs.read(rep_mix)?)
+                    assert mix_json.contains("\"PASS\": 1") && mix_json.contains("\"SKIP\": 1")
+                }
+            }
         }
     }
 }
@@ -556,6 +577,16 @@ test "spawn_argv preserves trailing newlines and non-UTF-8 bytes in raw args" {
         assert r.code() == .Some(0) && r.stdout.eq(want)
         let r_empty: RunOut = spawn_diff(dump, [.Raw { bytes: [] }], dir, [], .None, "", 5000)
         assert r_empty.code() == .Some(0) && r_empty.stdout.len() == 0
+
+        // Positional parameters >= 10 must be braced (${10}, ${11}) so /bin/sh does not expand $1 + "0".
+        let many: Vec<DiffArg> = [.Raw { bytes: [0x72u8] }]
+        for i in 1..11 { many.push(.Text { s: "t$i" }) }
+        let (_, many_argv) = spawn_argv("/bin/echo", many.clone())
+        assert many_argv[1].contains("\"$${10}\"") && many_argv[1].contains("\"$${11}\"")
+        let dump_all: str = make_script(dir, "dump-all.sh", "printf '%s\n' \"$$@\"")?
+        let r_many: RunOut = spawn_diff(dump_all, many, dir, [], .None, "", 5000)
+        assert r_many.code() == .Some(0)
+        assert std.text.from_utf8_lossy(r_many.stdout) == "r\nt1\nt2\nt3\nt4\nt5\nt6\nt7\nt8\nt9\nt10\n"
     }
 }
 

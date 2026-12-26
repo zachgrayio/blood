@@ -92,7 +92,7 @@ priv layer TestHeadGateStore(): TestHeadGate {
                     s.opens >= s.trip_at && (s.opens - s.trip_at) % s.repeat_stride == 0
                 }
                 if tripped {
-                    if s.action is .AdvanceRealHead | .AdvanceQueueHead {
+                    if s.action is .AdvanceRealHead {
                         s.swaps += 1
                     }
                     s.action
@@ -129,6 +129,7 @@ priv layer TestHeadGateStore(): TestHeadGate {
             if s.queue_pos < s.queue_dirs.len() {
                 let idx = s.queue_pos
                 s.queue_pos += 1
+                s.swaps += 1
                 out = .Some((s.live_store_dir.clone(), s.queue_dirs[idx].clone(), "${s.retired_store_dir}-$idx"))
             }
         })
@@ -174,7 +175,6 @@ priv layer TestHeadGateStore(): TestHeadGate {
 }
 
 priv layer TestHeadGateFs: std.sys.Fs needs { std.sys.Fs, TestHeadGate } {
-    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         let req_file = TestHeadGate.required_file()
         let ready = req_file == "" || (std.sys.Fs.exists(req_file) ?? false)
@@ -514,8 +514,8 @@ test "issue 467: test store lock enforces confinement, hard-link guard, ancestor
     assert k2_strip_trailing_dot_segs(.Posix, "/tmp/db\\.") == "/tmp/db\\."
     assert k2_strip_trailing_dot_segs(.Posix, "/tmp/db/.") == "/tmp/db"
     // Ancestor lock propagation env vars are excluded from pure-verdict and run-cache keys.
-    assert k2_verdict_quiet_env(blood.runner.WS_TEST_LOCKED_STORES_ENV)
-    assert k2_verdict_quiet_env(blood.runner.WS_TEST_LOCKED_IDS_ENV)
+    assert verdict_blood_env(blood.runner.WS_TEST_LOCKED_STORES_ENV) == .Some(.Ignored)
+    assert verdict_blood_env(blood.runner.WS_TEST_LOCKED_IDS_ENV) == .Some(.Ignored)
 
     let clean_r = k2_reduce(K2Receipt { choices: [trl_pass_choice("app.ok", "1:1")] })
     assert !k2_receipt_was_superseded(clean_r)
@@ -997,7 +997,7 @@ test "issue 467: test store lock enforces confinement, hard-link guard, ancestor
             let dev_lock_refused = provide { K2TestLockGuardFs([wit_lid]) } {
                 try {
                     let dl = blood.emit.dev_lock(dev_stream)?
-                    std.sys.close_quiet(move dl)
+                    blood.host.Lock.release(move dl)
                     false
                 } catch {
                     std.sys.IoError { kind: .Invalid, .. } => true
@@ -1237,7 +1237,7 @@ test "issue 467: checkout retries strict forward HEAD advances and fails closed 
             // Cold stage opens HEAD during genesis open (#1), pre-publish check (#2), publish (#3),
             // and catalog seal (#4) while committing gen 1 (updating `observed_fence`); open #5 is
             // `k2_ensure_selection_current` (fed `$db/k2/HEAD`, gen 2 != gen 1), and open #6 is
-            // `k2_external_fence_advanced` (reading real gen 1 == `observed_fence`, zero retries).
+            // `k2_external_head_advanced` (reading real gen 1 == `observed_anchor`, zero retries).
             TestHeadGate.arm(HeadGateArm {
                 target_head: "$db_cold_fixed/k2/HEAD",
                 trip_at: 5,
@@ -1386,11 +1386,40 @@ test "issue 467: checkout retries strict forward HEAD advances and fails closed 
             && f_sg.generation.value == f1_sg.generation.value
             && f_sg.head != f1_sg.head
 
-        assert k2_external_fence_advanced("$db/k2", gen1_fence)
-        assert !k2_external_fence_advanced("$db/k2-retired", gen2_fence)
-        assert !k2_external_fence_advanced("$db_same_gen/k2", gen1_fence)
-        assert !k2_external_fence_advanced("$db_other_branch/k2", gen1_fence)
-        assert !k2_external_fence_advanced("$db/k2", .None)
+        let a1 = blood.store_v2.disk_anchor("$db/k2-retired")?
+        let a2 = blood.store_v2.disk_anchor("$db/k2")?
+        let f1_anc = a1.fence
+        let f2_anc = a2.fence
+        assert k2_external_head_advanced("$db/k2", .Some(a1))
+        assert !k2_external_head_advanced("$db/k2-retired", .Some(a2))
+        assert !k2_external_head_advanced("$db_same_gen/k2", .Some(a1))
+        assert !k2_external_head_advanced("$db_other_branch/k2", .Some(a1))
+        assert !k2_external_head_advanced("$db/k2", .None)
+        let rotated_gen0 = blood.store_v2.Anchor {
+            format: blood.store_v2.BASE_FORMAT + 1,
+            fence: blood_core.PublishFence {
+                generation: blood_core.CheckoutGen { value: 0 },
+                ..f1_anc
+            },
+            ..a1
+        }
+        // Cross-incarnation rollback (newer format gen 0 -> older format gen 2) must fail closed.
+        assert !k2_external_head_advanced("$db/k2", .Some(rotated_gen0))
+        let older_fmt_hi_gen = blood.store_v2.Anchor {
+            format: blood.store_v2.WAL_FORMAT,
+            fence: blood_core.PublishFence {
+                generation: blood_core.CheckoutGen { value: 99 },
+                ..f2_anc
+            },
+            ..a2
+        }
+        let db_rot = "$dir/db-rotated"
+        copy_k2_store_files("$db/k2-retired", "$db_rot/k2")?
+        let rot_s = blood.store_v2.recover_tip("$db_rot/k2")?
+        let rot_cuts = blood.store_v2.Cuts {}
+        rot_s.compact(mut rot_cuts)?
+        assert rot_s.anchor().format == blood.store_v2.BASE_FORMAT + 1
+        assert k2_external_head_advanced("$db_rot/k2", .Some(older_fmt_hi_gen))
 
         // 7. Monotonic retry-limit exhaustion: 5 strictly increasing same-scope generations
         //    (gen 1 -> 2 -> 3 -> 4 -> 5 -> 6) stop cleanly after `K2_TEST_SUPERSEDED_MAX_RETRIES`
@@ -1988,10 +2017,44 @@ test "issue 467: concurrent POSIX blood test processes and --update lock path su
         provide { RevokeNativeStore } {
             RevokeNativeGate.arm("mix.h", partial_runs_dir)
             let still_ok = provide { RevokeDuringNativeFs } {
-                k2_partial_still_valid(det_disk, db_partial, rot_partial, partial_runs_dir)
+                k2_partial_still_valid(det_disk, db_partial, rot_partial, partial_runs_dir, .Writable)
             }
             assert RevokeNativeGate.fired()
             assert !still_ok
         }
+    }
+}
+
+/// Hides `native_fd` and fails `lock` with `.Denied` so any host-fd leak into `Fs.lock` is distinct
+/// from the `ENOTSUP` pre-lock guard.
+priv layer K2HideNativeLockFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, K2_TEST_STORE_LOCK_LEAF)
+    }
+    ..
+}
+
+test "k2_acquire_test_store_lock routes through Fs.lock and rejects missing native_fd" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-k2-fslock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = "${std.r#test.TempDir.path(tmp)}/db"
+        let disk = blood.drive_core.system_disk()
+
+        // Create and immediately release k2-test.lock so we have its FileId while unlocked.
+        let first = k2_acquire_test_store_lock(disk, db, .AcquireWritable)?
+        let lid_opt: Option<std.sys.FileId> = if first is .Some(h) { .Some(h.lock_id) } else { .None }
+        k2_close_held_lock(move first)
+        let .Some(lid) = lid_opt else { assert false; return }
+
+        // Enclosing K2TestLockGuardFs rejects the unlocked inode with EINVAL via Fs.lock.
+        let guarded = provide { K2TestLockGuardFs([lid]) } { lock_acquire_errno(disk, db) }
+        assert guarded == .Some(std.os.EINVAL)
+
+        // A virtual Fs returning native_fd == None fails closed with ENOTSUP before calling Fs.lock.
+        let hidden = provide { K2HideNativeLockFs } { lock_acquire_errno(disk, db) }
+        assert hidden == .Some(std.os.ENOTSUP)
     }
 }

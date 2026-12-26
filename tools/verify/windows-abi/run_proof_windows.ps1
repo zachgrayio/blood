@@ -54,6 +54,7 @@ $HostTarget = if ($HostIsArm64) { "aarch64-pc-windows-msvc" } else { "x86_64-pc-
 if ([string]::IsNullOrWhiteSpace($Target)) {
     $Target = $HostTarget
 }
+$Target = $Target.ToLowerInvariant()
 switch ($Target) {
     "x86_64-pc-windows-msvc" {
         $TargetLibArch = "x64"
@@ -307,9 +308,8 @@ if ($HasBloodExe) {
         if ($LASTEXITCODE -ne 0) { throw "blood check exe failed" }
         & $BloodExe lint src/
         if ($LASTEXITCODE -ne 0) { throw "blood lint exe failed" }
-        $exeBuildArgs = @("build", "win_m1_exe.main", "-o", $exePath)
-        if ($Target -ne $HostTarget) { $exeBuildArgs += @("--target", $Target) }
-        & $BloodExe @exeBuildArgs
+        # Always name the target: the x64 blood.exe builds for x64 on an ARM64 machine too.
+        & $BloodExe build win_m1_exe.main -o $exePath --target $Target
         if ($LASTEXITCODE -ne 0) { throw "blood build win_m1_exe failed" }
     } finally { Pop-Location }
 
@@ -322,9 +322,7 @@ if ($HasBloodExe) {
         if ($LASTEXITCODE -ne 0) { throw "blood check dll failed" }
         & $BloodExe lint src/
         if ($LASTEXITCODE -ne 0) { throw "blood lint dll failed" }
-        $dllBuildArgs = @("build", "win_m1_dll", "--cdylib", "--emit-header", $hdrPath, "-o", $dllPath)
-        if ($Target -ne $HostTarget) { $dllBuildArgs += @("--target", $Target) }
-        & $BloodExe @dllBuildArgs
+        & $BloodExe build win_m1_dll --cdylib --emit-header $hdrPath -o $dllPath --target $Target
         if ($LASTEXITCODE -ne 0) { throw "blood build win_m1_dll failed" }
     } finally { Pop-Location }
 } else {

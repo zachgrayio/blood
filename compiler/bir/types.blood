@@ -157,6 +157,35 @@ pub fn is_std_box_struct(fields: Vec<BirField>, field_ranges: Vec<Option<Wrappin
     std_box_fields_elem(fields, field_ranges, types) is Option.Some
 }
 
+/// Marker range stamped onto `std.ffi.Ctx`'s private `ffi_ctx: u64` field by
+/// `nominal_struct_def_origin` when `origin == blood.STD_FFI_CTX_ORIGIN`. Every other
+/// `@repr(transparent)` struct keeps `field_ranges` cleared (and `refined_range` never emits
+/// `0..=u64.MAX`), while `0..=u64.MAX` stays zeroable and yields a zero-count `complement` (no
+/// niche). Keeps `BirStructDef` / `WIRE_VERSION` unchanged while authenticating `std.ffi.Ctx`
+/// across layout hashing, codegen, and BIR verification.
+pub const STD_FFI_CTX_FIELD_RANGE: WrappingRange = WrappingRange {
+    start: 0,
+    end: 0xFFFF_FFFF_FFFF_FFFF,
+}
+
+/// Whether `s` is an authenticated `std.ffi.Ctx` struct definition (`@repr(transparent)`,
+/// non-linear, non-interior-mut, default-aligned, single private `ffi_ctx: u64` field stamped with
+/// `STD_FFI_CTX_FIELD_RANGE`).
+pub fn is_std_ffi_ctx_struct(s: BirStructDef, types: Vec<BirTypeNode>) -> bool {
+    if !(s.repr is .Transparent) || s.linear || s.interior_mut || s.align != 0 {
+        return false
+    }
+    if s.fields.len() != 1 || s.field_ranges.len() != 1 { return false }
+    let f = s.fields[0]
+    if !f.private || f.align != 0 || f.name != "ffi_ctx" { return false }
+    let .Some(r) = s.field_ranges[0] else { return false }
+    if r.start != STD_FFI_CTX_FIELD_RANGE.start || r.end != STD_FFI_CTX_FIELD_RANGE.end {
+        return false
+    }
+    let fty = f.ty.to_u64()
+    fty < types.len() && node_has_scalar(types[fty], .U64)
+}
+
 /// One of the 8 `std.Box<T>` primitive functions in `std/mem/box.blood` that access `priv slot: buf<T>`
 /// and are lowered directly to tagged-pointer LLVM IR instead of 24-byte `buf<T>` operations.
 @derive(Eq, Copy)
@@ -511,7 +540,7 @@ pub struct BirBranchWeights { @compiler.BirIds(role: "plain") then_ppm: u32, @co
 @derive(bind.Pack, Copy, compiler.BirIds)
 pub struct BirSwitchCase { @compiler.BirIds(role: "plain") case: u64, @compiler.BirIds(role: "block") block: u32 }
 
-@derive(bind.Pack, Copy, compiler.BirIds)
+@derive(Eq, bind.Pack, Copy, compiler.BirIds)
 pub enum Bounds { Checked, Proved, IndexMax { @compiler.BirIds(role: "plain") max: u64 } }
 
 @derive(bind.Pack, Copy)
@@ -534,7 +563,7 @@ pub fn scalar_class(s: BirScalar) -> ScalarClass {
     else { ScalarClass.Unsigned }
 }
 
-@derive(bind.Pack, Copy, compiler.BirIds)
+@derive(Eq, bind.Pack, Copy, compiler.BirIds)
 pub enum BirProj {
     Variant { @compiler.BirIds(role: "plain") variant_idx: u32, @compiler.BirIds(role: "plain") field_idx: u64, @compiler.BirIds(role: "type") field_ty: u32 },
     Field { @compiler.BirIds(role: "plain") field_idx: u64, @compiler.BirIds(role: "type") field_ty: u32 },
@@ -543,7 +572,7 @@ pub enum BirProj {
     UnionField { @compiler.BirIds(role: "plain") field_idx: u64, @compiler.BirIds(role: "type") field_ty: u32 },
 }
 
-@derive(bind.Pack, compiler.BirIds)
+@derive(Eq, bind.Pack, compiler.BirIds)
 pub struct BirPlace { @compiler.BirIds(role: "slot", access: "read") root: u32, projections: Vec<BirProj> }
 
 @derive(bind.Pack, compiler.BirIds)
@@ -1162,6 +1191,19 @@ pub fn c_param_variadic_ok(cp: CParam) -> bool {
     }
 }
 
+/// Number of C-level arguments one `CParam` expands to for a call of `kind`.
+/// `Slice` passes `(ptr, size_t)`, `IoVecs` passes `(ptr, int)`, and a `ClassAddMethod`
+/// callback also passes its type encoding; every other shape passes one C argument.
+@inline
+pub fn c_param_arg_count(cp: CParam, kind: FfiKind) -> u64 {
+    match cp {
+        .Slice | .IoVecs => 2
+        .Callback => if kind is .ClassAddMethod { 2 } else { 1 }
+        .Int | .Float | .ScalarPtr | .Handle | .CStr | .Argv | .StructVal
+        | .StructPtr | .HandlePtr | .Block | .TargetInt | .TargetIntPtr | .SlicePtr => 1
+    }
+}
+
 @inline
 pub fn ffi_kind_tag(kind: FfiKind) -> u8 {
     match kind { FfiKind.Plain => 0, FfiKind.RuntimeArg => 1, FfiKind.MsgSend => 2, FfiKind.ClassAddMethod => 3, FfiKind.Indirect => 4, FfiKind.Address => 5, FfiKind.Block => 6 }
@@ -1230,19 +1272,6 @@ pub fn place_ty(f: BirFunction, place: BirPlace) -> u32 {
     if place.projections.len() == 0 { f.slots[place.root.to_u64()].ty } else {
         proj_ty(place.projections[place.projections.len() - 1])
     }
-}
-
-/// The type of every projection prefix of `place`, linearly: `out[i]` is the type after `i`
-/// hops (the root slot's when `i == 0`). Every hop carries the type it produces, so reading a
-/// prefix never re-walks the path from the root.
-@overflow(wrap)
-pub fn place_prefix_tys(f: BirFunction, place: BirPlace) -> Vec<u32> {
-    let n = place.projections.len()
-    let out: Vec<u32> = Vec.with_capacity(n)
-    if n == 0 { return out }
-    out.push(f.slots[place.root.to_u64()].ty)
-    for i in 1..n { out.push(proj_ty(place.projections[i - 1])) }
-    out
 }
 
 @derive(Copy)

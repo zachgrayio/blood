@@ -410,7 +410,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         if own_head_sig.node is .Fn { intrinsic: .Some(op), .. } {
             return body_publish(lin, def_hash, .Intrinsic { sig_hash: own_hash, op: op.clone() }, BodyFactsSig {}, .None)
         }
-        if blood.check.sig_has_field_defaults(own_head_sig) { body_layouts_header(mut ctx, mut v, own_row)? }
+        if blood.check.sig_has_field_defaults(own_head_sig) || blood.sig_is_nopad_struct(own_head_sig) { body_layouts_header(mut ctx, mut v, own_row)? }
         let head_sig = v.env.sig_view(own_row.to_u64())
         if body_needs_op_from_check(head_sig) {
             SigsView.complete(mut v, mut ctx)?
@@ -765,11 +765,14 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     let cfg = move row.cfg
     match move judged {
         .Ok(checked) => {
+            body_mask_host_reach(mut ctx, id, mut checked.facts.sig)?
             if !check_caps {
-                body_mask_host_reach(mut ctx, id, mut checked.facts.sig)?
                 body_publish_summary(BodyFactsSig { sig: Option.Some { value: checked.facts.sig } }, move embedded)
             } else {
-                body_finish(mut ctx, id, def_hash, move cfg, move slot_lineages, move slot_hashes, move embedded, shape, move checked, row.env)?
+                match body_finish(id, def_hash, move cfg, move slot_lineages, move slot_hashes, move embedded, shape, move checked, row.env) {
+                    .Ok(outputs) => outputs
+                    .Err(error) => body_refuse(mut ctx, id, error)?
+                }
             }
         }
         .Err(error) => {
@@ -789,17 +792,20 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     }
 }
 
-priv fn body_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, def_hash: blood.Hash, move cfg: blood.cfg.Cfg, move slot_lineages: Vec<Option<blood.ingest.Lineage>>, move slot_hashes: Vec<blood.Hash>, move embedded: Option<EmbeddedBody>, shape: BodyShape, move checked: blood.own.CheckedBody, plan_env: blood.Sigs) -> Vec<blood_core.Output> from {} fails { blood_core.ReadFault } {
+/// Finish one checked body's `Access` facets without any store reads. Callers must already have
+/// masked `checked.facts.sig.host_reach`: the direct path calls `body_mask_host_reach`, and the
+/// grouped SCC path sets `SccMemberInput.host_reach_masked` before `solve_scc_sigs_with`. A
+/// lowering failure is returned unlabeled as `.Err(ConductFault)` for the caller to label.
+priv fn body_finish(id: blood_core.DefId, def_hash: blood.Hash, move cfg: blood.cfg.Cfg, move slot_lineages: Vec<Option<blood.ingest.Lineage>>, move slot_hashes: Vec<blood.Hash>, move embedded: Option<EmbeddedBody>, shape: BodyShape, move checked: blood.own.CheckedBody, plan_env: blood.Sigs) -> Result<Vec<blood_core.Output>, ConductFault> from {} {
     let lin = as_lineage(id)
     let BodyShape { is_template, has_closures, has_contract_bounds } = shape
     let root = body_root_site(cfg)
-    body_mask_host_reach(mut ctx, id, mut checked.facts.sig)?
     // An open body has no single plan to lower here: its arguments are not closed, so this
     // stage seals the checked graph and the signature of the facts it proved, and the stage
     // that specializes the body proves and plans its unit per closed argument list.
     if is_template {
         let facts_sig = BodyFactsSig { sig: Option.Some { value: checked.facts.sig } }
-        return body_publish(lin, def_hash, .Template { cfg, slot_lineages, has_contract_bounds }, move facts_sig, move embedded)
+        return .Ok(body_publish(lin, def_hash, .Template { cfg, slot_lineages, has_contract_bounds }, move facts_sig, move embedded))
     }
     // plan_unit translates layouts, even for an identity function. An erased
     // row is *not* a zero-field layout. Keep the checked CFG and loan proof;
@@ -807,7 +813,7 @@ priv fn body_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
     if plan_env.shells.len() != 0 {
         let loan = blood_core.packed(BodyFactsSig { sig: Option.Some { value: checked.facts.sig } })
         let unit = AccessUnit.Value(ValueBody { lin, def_hash, cfg, slot_lineages, slot_hashes })
-        return body_publish_access(move loan, move unit, move embedded)
+        return .Ok(body_publish_access(move loan, move unit, move embedded))
     }
     let keep_cfg = has_closures || blood.own.cfg_has_elided_nonplain_layer_state(cfg, plan_env)
     let kept = body_unit_cfg(move cfg, keep_cfg)
@@ -815,8 +821,8 @@ priv fn body_finish<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         .Ok(planned) => {
             let blood.link.PlanUnitResult { unit, .. } = move planned
             let facts_sig = BodyFactsSig { sig: Option.Some { value: checked.facts.sig } }
-            body_publish(lin, def_hash, BodyMemberKind.Concrete { cfg: kept, slot_lineages, unit }, move facts_sig, move embedded)
+            .Ok(body_publish(lin, def_hash, .Concrete { cfg: kept, slot_lineages, unit }, move facts_sig, move embedded))
         }
-        .Err(error) => body_refuse(mut ctx, id, error)?
+        .Err(error) => .Err(error)
     }
 }

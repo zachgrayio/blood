@@ -441,19 +441,26 @@ test "parse_expr keeps raw/byte/c strings, keywords, parens, type args, pins, an
     let (tl, _) = tagged_fn_body("let sql = \"hi\"\nsql")?
     for ex in tl.exprs { assert !(ex.kind is SurfaceExprKind.TaggedFormat) }
 
-    // Keywords and non-plain-word prefixes never produce TaggedFormat.
+    // Reserved keywords, operand heads, tuple indices, and non-path prefixes stay non-tagged.
     for src: str in [
         "return\"x\"",
         "else\"x\"",
-        "in\"x\"",
         "true\"x\"",
         "false\"x\"",
         "if\"x\"",
+        "self\"x\"",
+        "Self.x\"y\"",
+        "fail\"x\"",
+        "assert\"x\"",
+        "for x in\"abc\" {}",
+        "x is\"abc\"",
         "(sql)\"x\"",
-        "foo.in\"x\"",
+        "foo.0\"x\"",
         "sql@#1234\"x\"",
         "sql<u64>\"x\"",
         "sql \"hi\"",
+        "from \"x\"",
+        "sql.where \"x\"",
     ] {
         let parsed: Option<Surface> = try { Option.Some(parse("namespace t;\nfn f() {\n$src\n}")?) } catch { Rejected { .. } => Option.None }
         if parsed is Option.Some(tree) {
@@ -464,6 +471,56 @@ test "parse_expr keeps raw/byte/c strings, keywords, parens, type args, pins, an
     let (tret, eret) = tagged_fn_body("return\"x\"")?
     assert tret.exprs[eret.index()].kind is SurfaceExprKind.Return { value: Option.Some { value } }
         && tret.exprs[value.index()].kind is SurfaceExprKind.Lit
+}
+
+test "parse_expr accepts contextual, type-head, expr-head, and member-keyword tagged string tags" {
+    for (src, want_tag, want_text) in [
+        ("from\"users\"", "from", "users"),
+        ("sql.where\"x = 1\"", "sql.where", "x = 1"),
+        ("prop\"p\"", "prop", "p"),
+        ("in\"x\"", "in", "x"),
+        ("foo.in\"x\"", "foo.in", "x"),
+        ("where.from\"a\"", "where.from", "a"),
+        ("sql.type\"t\"", "sql.type", "t"),
+        ("buf\"b\"", "buf", "b"),
+        ("scope\"s\"", "scope", "s"),
+        ("view\"v\"", "view", "v"),
+        ("sql.if\"k\"", "sql.if", "k"),
+    ] {
+        let (tree, root) = tagged_fn_body(src)?
+        match tree.exprs[root.index()].kind {
+            SurfaceExprKind.TaggedFormat { tag, parts, .. } => {
+                assert tagged_path_str(tree, tag) == want_tag
+                assert parts.len() == 1
+                assert parts[0] is SurfaceStringPart.Text { decoded } && decoded == want_text
+            }
+            _ => assert false
+        }
+    }
+    let (ti, ei) = tagged_fn_body("sql.where\"id = $$x\"")?
+    assert ti.exprs[ei.index()].kind is SurfaceExprKind.TaggedFormat { tag, parts, .. }
+        && tagged_path_str(ti, tag) == "sql.where" && parts.len() == 3
+
+    // Adjacent `view"..."` is a tagged string in call-argument position, not a `view` modifier.
+    for (src, want_tag) in [
+        ("g(view\"v\")", "view"),
+        ("g(view\"v\".len())", "view"),
+        ("Some(view\"v\")", "view"),
+        ("xs.push(view\"v\")", "view"),
+        ("g(view\"\"\"\n    v\n    \"\"\")", "view"),
+        ("g(viewr\"v\")", "viewr"),
+    ] {
+        let (tc, _) = tagged_fn_body(src)?
+        let found = for ex in tc.exprs {
+            if ex.kind is SurfaceExprKind.TaggedFormat { tag, .. } && tagged_path_str(tc, tag) == want_tag {
+                break true
+            }
+        } else { false }
+        assert found
+    }
+    for bad in ["g(view \"v\")", "g(view r\"v\")"] {
+        assert (try parse("namespace t;\nfn f() {\n$bad\n}")) is .Err(_)
+    }
 }
 
 /// Verify `src` lexes as one quoted token and parses as a single-hole `Format`, returning the

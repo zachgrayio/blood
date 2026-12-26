@@ -239,7 +239,25 @@ priv fn str_handle_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
 /// The static literal a `StrConst` stores in `src`, when `src` is that register: a push of known
 /// bytes and length is one `memcpy` of that length behind the same room check, with no ladder.
 pub fn str_lit_at(fe: FnEmitter, src: u32) -> Option<StrLit> {
-    for lit in fe.frame.str_lits { if lit.reg == src { break Option<StrLit>.Some(lit.clone()) } } else { Option<StrLit>.None }
+    fe.frame.str_lits.get_cloned(src)
+}
+
+/// Compares text register `other` against static literal `lit` through [[text_parts]], skipping the
+/// literal's 24-byte header unpack and the runtime `len == 0` branch while keeping the shared
+/// `select`-based unpack so LLVM can CSE chained comparisons on the same string.
+priv fn emit_str_eq_lit(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, dst: u32, other: u32, lit: StrLit) {
+    let a = text_parts(mut out, mut fe, c, m, other)
+    let d = reg_ssa(fe, dst)
+    if lit.len == 0 {
+        emit_ir2(mut out, fe, "  ~0 = icmp eq i64 ~1, 0\n", 0, d, a.len)
+        return
+    }
+    let n = fresh_tmp(mut fe)
+    let len_s = "${lit.len}"
+    let len_ty = rt_c_ty_str(.Size, fe.ptr_width)
+    emit_ir2(mut out, fe, "  br label %veq_pre_~n\nveq_pre_~:  %veql_~n = icmp eq i64 ~0, ~1\n  br i1 %veql_~n, label %veq_cmp_~n, label %veq_done_~n\nveq_cmp_~:", n, a.len, len_s)
+    emit_ir4(mut out, fe, "  %veqm_~n = call i32 @memcmp(ptr ~0, ptr ~1, ~2 ~3)\n  %veqr_~n = icmp eq i32 %veqm_~n, 0\n  br label %veq_done_~n\nveq_done_~:", n, a.ptr, lit.sym, len_ty, len_s)
+    emit_ir1(mut out, fe, "  ~0 = phi i1 [ false, %veq_pre_~n ], [ %veqr_~n, %veq_cmp_~n ]\n", n, d)
 }
 
 /// Inline UTF-8 character-boundary check (`pos == len || (ptr[pos] & 0xC0) != 0x80`), zero calls.
@@ -294,25 +312,13 @@ priv fn place_is_stack_handle(m: BirModule, f: BirFunction, fe: FnEmitter, place
     true
 }
 
-/// Dense index of BIR block `id` in `c.f.blocks`, preferring `fe.cycles.ids` and falling back
-/// to an identity index check when a unit test leaves `fe.cycles` default-initialized.
-priv fn str_push_block_index(c: FnCtx, fe: FnEmitter, id: u32) -> Option<u64> {
-    match block_dense_index(fe.cycles.ids, id) {
-        Option.Some(bi) => if bi < c.f.blocks.len() && c.f.blocks[bi].id == id { Option.Some(bi) } else { Option.None }
-        Option.None => {
-            let bi = id.to_u64()
-            if bi < c.f.blocks.len() && c.f.blocks[bi].id == id { Option.Some(bi) } else { Option.None }
-        }
-    }
-}
-
 /// Look ahead up to 8 instructions in the same BIR block from a whole-slot literal `StrPush` for
 /// a single `OwnershipOp.Read` of the same slot feeding a non-view `BirOp.StrLen`, allowing only
 /// bookkeeping `OwnershipOp.End` rows in between and failing closed on anything else.
 priv fn find_forwarded_str_len(c: FnCtx, m: BirModule, fe: FnEmitter, place: BirPlace, tmp: u64) -> Option<ForwardedStrLen> {
     if place.projections.len() != 0 { return Option.None }
     let Option.Some(pos) = fe.at else { return Option.None }
-    let Option.Some(bi) = str_push_block_index(c, fe, pos.block) else { return Option.None }
+    let Option.Some((bi, _)) = inst_block_pos(c, fe) else { return Option.None }
     let insts = c.f.blocks[bi].insts
     if pos.index >= insts.len() { return Option.None }
     let cur = insts[pos.index]
@@ -419,7 +425,7 @@ priv fn emit_str_push_tail(mut out: str, mut fe: FnEmitter, n: u64, p: str, push
     emit_str_push_slow(mut out, mut fe, n, StrPushSlowOperands { p: p, sym: push, src_ptr: s.ptr, src_len: s.len })
 }
 
-/// A SliceSub over a str is text lending its bytes (b1948): the str's first two words are the slice.
+/// A SliceSub over a str is text lending its bytes: the str's first two words are the slice.
 /// A StrByte reads the str's own byte too, so a Proved index is one load and no call.
 /// A BufIntoStr whose buffer dies here hands its block to the str (an empty prefix frees it, so
 /// no `{ ptr, 0, cap > 0 }` str exists); a borrowed or live buffer has its prefix cloned instead.
@@ -459,7 +465,7 @@ pub fn push_rt_view(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
             // `rt_trap(TRAP_BOUNDS_CHECK, site)` with the caller site. Keep the caller-side check
             // only for inline `view str` slices, `signal_safe` bodies (which must emit
             // `@llvm.trap()`), and targets that compact trap sites in release:
-            // `compact_wasm_traps_in_fn` keeps `(fn_id, expr_id)` on direct trap calls but folds
+            // compact wasm32 emission keeps `(fn_id, expr_id)` on direct trap calls but folds
             // `rt_site` pointers to a function-only tag (`expr_id = -1`). `FnEmitter` does not
             // carry `LocateMode`, so query `wasm_compact_traps_on` conservatively with `.Off`.
             let check_here = (dst_view || fe.signal_safe || wasm_compact_traps_on(c.target, .Off)) && !(bounds is .Proved)
@@ -489,6 +495,23 @@ pub fn push_rt_view(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
         }
         BirOp.StrEq { dst, lhs, rhs } => {
             if is_text_operand(m, body_reg_ty(c, lhs)) && is_text_operand(m, body_reg_ty(c, rhs)) {
+                let ll = str_lit_at(fe, lhs)
+                let rl = str_lit_at(fe, rhs)
+                if ll is .Some(la) && rl is .Some(lb) {
+                    // `intern` deduplicates literals by content and `str_lit_insert` records that
+                    // symbol via `string_row`, so symbol equality is exact content equality.
+                    push_select(mut out, fe, reg_ssa(fe, dst), "i1", if la.sym == lb.sym { "true" } else { "false" })
+                    return
+                }
+                let max_len = max_type_bytes(fe.ptr_width)
+                if rl is .Some(lit) && lit.len <= max_len {
+                    emit_str_eq_lit(mut out, mut fe, c, m, dst, lhs, lit)
+                    return
+                }
+                if ll is .Some(lit) && lit.len <= max_len {
+                    emit_str_eq_lit(mut out, mut fe, c, m, dst, rhs, lit)
+                    return
+                }
                 let a = text_parts(mut out, mut fe, c, m, lhs)
                 let b = text_parts(mut out, mut fe, c, m, rhs)
                 let n = fresh_tmp(mut fe)
@@ -551,14 +574,8 @@ pub fn push_rt_view(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
                 Option.None => {
                     let src_ty = body_reg_ty(c, src)
                     let src_str = m.types[src_ty.to_u64()] is BirTypeNode.Str
-                    let src_moving = src_str && (match fe.at {
-                        Option.Some(pos) => {
-                            let bi = pos.block.to_u64()
-                            bi < c.ownership.blocks.len() && pos.index < c.ownership.blocks[bi].insts.len()
-                                && moving(fe, c, m, mut memo.abi, src)
-                        }
-                        Option.None => false
-                    })
+                    let src_moving = src_str && src.to_u64() < c.ownership.regs.len()
+                        && moving(fe, c, m, mut memo.abi, src)
                     let push = rt_symbol_in(m, memo, "std.rt.str_push_bytes")?
                     if src_moving {
                         let n = fresh_tmp(mut fe)

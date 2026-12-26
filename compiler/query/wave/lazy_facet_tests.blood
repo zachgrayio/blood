@@ -34,6 +34,9 @@ test "lazy_facet: LinkInputs, DevInput, and Instance payload facets remain lazy"
     assert lazy_facet(output_key(check, .TypedCore))
     assert !lazy_facet(output_key(check, .Diagnostics))
     assert !lazy_facet(output_key(access, .TypedCore))
+    assert lazy_facet(output_key(access, .CheckedUnit))
+    assert lazy_facet(output_key(access, .ControlFlowLoan))
+    assert lazy_facet(output_key(access, .EmbeddedBody))
     assert !lazy_facet(output_key(contract, .Signature))
     assert lazy_facet(output_key(unit, .DevInput))
     assert lazy_facet(output_key(counted, .DevInput))
@@ -328,6 +331,78 @@ test "may_retain_operands and retain_operands skip non-retaining products and ke
             let m_link = Memo { probe: blood_core.Probe { domain: wave.domains.at(.Link), product: link }, reads: [], peers: [], outputs: [] }
             retain_operands(mut cache, wave, .None, mut m_link, reads)?
             assert m_link.operands.len() == 1 && m_link.operands[0] == [20u8, 21u8]
+        }
+    }
+}
+
+test "lazy_facet: warm replay of Member Access keeps EmbeddedBody lazy and reads on demand" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            lf_setup()?
+            let src = "fn apply(f: u64 -> u64, x: u64) -> u64 { f(x) }\n"
+            let id_apply = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let access = member_product(id_apply, .Access)
+            let emb_key = output_key(access, .EmbeddedBody)
+            let req = cutoff_request()
+            req.scope = .Roots([access])
+            req.index = .Selection
+            req.copy_answers = true
+
+            let cold = real_check(src, req)?
+            defer cold.close()
+            assert cold.is_clean()
+            let rows = lf_find_outputs(cold.result.answers.view_of(), access) ?? fail NotFound {}
+            let cold_emb = for row in rows.view_of() {
+                if row.facet is .EmbeddedBody && row.answer is .Ready(b) { break b.clone() }
+            } else { fail NotFound {} }
+            let cold_obs = observed_facets(mut cold.reader, access, true)?
+
+            // copy_answers = true keeps EmbeddedBody eager so QueryResult.answers matches cold.
+            let warm = real_check(src, req)?
+            defer warm.close()
+            assert warm.is_clean()
+            assert warm.result.stats.seal_hit
+            assert warm.result.stats.producers == 0
+            assert !warm.reader.wave.lazy_facets.contains(emb_key)
+            assert answers_agree(warm.result, cold.result)
+
+            // copy_answers = false keeps all Access facets (including EmbeddedBody) lazy.
+            let no_copy = QueryRequest { copy_answers: false, ..req }
+            let warm_nc = real_check(src, no_copy)?
+            defer warm_nc.close()
+            assert warm_nc.is_clean()
+            assert warm_nc.result.stats.seal_hit
+            assert warm_nc.result.stats.producers == 0
+            assert warm_nc.ledger().work.blobs_read == 0
+            assert warm_nc.reader.wave.lazy_facets.contains(emb_key)
+            assert warm_nc.reader.wave.memo.digests.contains(emb_key)
+            let nc_rows = warm_nc.reader.wave.computed.get_view(access) ?? fail NotFound {}
+            assert nc_rows.len() == 0
+
+            // Absent-facet probe via supply must not open EmbeddedBody.
+            let rec = WaveRecorder {
+                at: warm_nc.result.evaluated.fence.head,
+                product: member_product(id_apply, .Instance),
+            }
+            let absent_key = output_key(access, .TestCones)
+            let miss = supply(
+                mut warm_nc.reader.cache, mut warm_nc.reader.wave, mut rec, absent_key, Set.new(),
+            )?
+            assert miss is .None
+            assert rec.outputs.get_cloned(absent_key) == .Some(.None)
+            assert warm_nc.reader.wave.lazy_facets.contains(emb_key)
+            assert warm_nc.ledger().work.blobs_read == 0
+
+            // output_nocache and observed_facets still read the exact EmbeddedBody on demand.
+            assert warm_nc.output_nocache(access, .EmbeddedBody)? == .Some(cold_emb)
+            assert observed_facets(mut warm_nc.reader, access, true)? == cold_obs
+            assert warm_nc.reader.wave.lazy_facets.contains(emb_key)
+
+            // open_facet materializes EmbeddedBody into wave.computed and clears lazy_facets.
+            open_facet(mut warm_nc.reader.cache, mut warm_nc.reader.wave, emb_key)?
+            assert !warm_nc.reader.wave.lazy_facets.contains(emb_key)
+            let after = warm_nc.reader.wave.computed.get_view(access) ?? fail NotFound {}
+            assert after.view_of().any({ r => r.facet is .EmbeddedBody })
         }
     }
 }

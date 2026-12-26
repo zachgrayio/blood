@@ -1085,12 +1085,14 @@ priv fn lsp_clear_overlapping_dot_calls(
 }
 
 priv fn lsp_apply_implicit_expr_targets(
-    mut defs: Vec<LspDefInfo>,
+    defs: [LspDefInfo],
+    mut expr_targets: Map<u64, Map<u32, u64>>,
     def_idx: u64,
     def_id_to_idx: Map<blood_core.DefId, u64>,
     expr_wants: Map<u32, LspImplicitWant>,
     hits: LspExprHits,
 ) {
+    let targets = expr_targets.remove(def_idx) ?? Map.new()
     let want_eids: Vec<u32> = [e for e in expr_wants.keys_view()]
     for eid in want_eids {
         let (want_name, want_kind): (str, LspImplicitKind) = match expr_wants.get_view(eid) {
@@ -1100,37 +1102,40 @@ priv fn lsp_apply_implicit_expr_targets(
         match hits.resolved_enums.get_cloned(eid) {
             .Some(.Some(target_id)) => {
                 if def_id_to_idx.get_cloned(target_id) is .Some(to_out) {
-                    defs[def_idx].expr_targets.insert(eid, to_out)
+                    targets.insert(eid, to_out)
                 } else if want_kind is .DotCall {
-                    let _ = defs[def_idx].expr_targets.remove(eid)
+                    let _ = targets.remove(eid)
                 }
             }
             .Some(.None) => {
                 if want_kind is .DotCall {
-                    let _ = defs[def_idx].expr_targets.remove(eid)
+                    let _ = targets.remove(eid)
                 }
             }
             .None if want_kind is .DotCall => match hits.resolved_calls.get_cloned(eid) {
                 .Some(.Some(callee_id)) => {
-                    match defs[def_idx].expr_targets.get_cloned(eid) {
+                    match targets.get_cloned(eid) {
                         .Some(prev_to) if prev_to < defs.len()
                             && defs[prev_to].id == callee_id => ()
                         _ => match def_id_to_idx.get_cloned(callee_id) {
                             .Some(to_out)
                                 if lsp_last_segment(defs[to_out].name) == want_name => {
-                                defs[def_idx].expr_targets.insert(eid, to_out)
+                                targets.insert(eid, to_out)
                             }
-                            _ => { let _ = defs[def_idx].expr_targets.remove(eid) }
+                            _ => { let _ = targets.remove(eid) }
                         }
                     }
                 }
-                .Some(.None) => { let _ = defs[def_idx].expr_targets.remove(eid) }
+                .Some(.None) => { let _ = targets.remove(eid) }
                 .None => if !hits.lowered_dots.contains(eid) {
-                    let _ = defs[def_idx].expr_targets.remove(eid)
+                    let _ = targets.remove(eid)
                 }
             }
             .None => ()
         }
+    }
+    if !targets.is_empty() {
+        expr_targets.insert(def_idx, move targets)
     }
 }
 
@@ -1266,14 +1271,18 @@ priv fn lsp_clear_candidate_on_missing_core(
     cand: LspImplicitCandidate,
 ) {
     if !lsp_has_dot_call_want(cand.expr_wants) { return }
+    let .Some(targets) = be.expr_targets.remove(cand.def_idx) else { return }
     let err_spans = lsp_error_spans_for_uri(
         be.open_docs, be.encoding, by_uri, cand.uri, mut err_cache,
     )
     let item_file_lo = be.defs[cand.def_idx].span.lo
     lsp_clear_overlapping_dot_calls(
-        mut be.defs[cand.def_idx].expr_targets, read.defs[cand.read_row], item_file_lo,
+        mut targets, read.defs[cand.read_row], item_file_lo,
         cand.expr_wants, err_spans,
     )
+    if !targets.is_empty() {
+        be.expr_targets.insert(cand.def_idx, move targets)
+    }
 }
 
 priv fn lsp_enrich_candidate(
@@ -1308,7 +1317,8 @@ priv fn lsp_enrich_candidate(
             lsp_cfg_collect_implicit_exprs(mut cs, mut ctx, sc, cand.expr_wants, mut hits, 0)
         }
         lsp_apply_implicit_expr_targets(
-            mut be.defs, cand.def_idx, def_id_to_idx, cand.expr_wants, hits,
+            be.defs.view_of(), mut be.expr_targets, cand.def_idx, def_id_to_idx,
+            cand.expr_wants, hits,
         )
     }
     if cand.pat_eids.len() > 0 {

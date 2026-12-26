@@ -8,6 +8,13 @@ priv layer ExecFailStdout(kind: std.sys.IoKind): std.sys.Stdio needs { std.sys.S
     ..
 }
 
+priv layer ExecFailStderr(kind: std.sys.IoKind): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(kind, "<stderr>")
+    }
+    ..
+}
+
 priv fn unwrap_exec(opt: Option<Exec>) -> Exec {
     match opt {
         .Some(e) => e.clone(),
@@ -19,7 +26,7 @@ priv fn unwrap_exec(opt: Option<Exec>) -> Exec {
 }
 
 test "forward_out distinguishes Ok, Epipe, and non-EPIPE stdout write errors" {
-    provide { std.os.Libc, std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture } {
         let sample: std.sys.BytesOutput = std.sys.BytesOutput {
             status: std.sys.Exit.Code { code: 0u8 },
             stdout: std.bytes.of_str("hello\n"),
@@ -50,6 +57,41 @@ test "forward_out distinguishes Ok, Epipe, and non-EPIPE stdout write errors" {
             stderr: Vec.new(),
         }
         assert provide { ExecFailStdout(enospc) } { forward_out(empty) } is ForwardOut.Ok
+    }
+}
+
+test "forward_out writes raw child stderr bytes through Stdio and ignores stderr write errors" {
+    provide { std.sys.Stdio.Capture } {
+        let sample = std.sys.BytesOutput {
+            status: .Code { code: 0 },
+            stdout: std.bytes.of_str("out\n"),
+            stderr: [0x65, 0x72, 0x72, 0xff, 0x00, 0x0a],
+        }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ok = forward_out(sample)
+        assert ok is .Ok
+        assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes().view_of(), b"out\n")
+        let got_err = std.sys.Stdio.Capture.stderr_bytes()
+        assert std.bytes.eq(got_err.view_of(), sample.stderr.view_of())
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ep = provide { ExecFailStdout(.BrokenPipe) } {
+            forward_out(sample)
+        }
+        assert ep is .Epipe
+        assert std.sys.Stdio.Capture.stderr_bytes().len() == 0
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let ignored = provide { ExecFailStderr(.Other { code: std.os.ENOSPC }) } {
+            forward_out(sample)
+        }
+        assert ignored is .Ok
+        assert std.bytes.eq(std.sys.Stdio.Capture.stdout_bytes().view_of(), b"out\n")
+        assert std.sys.Stdio.Capture.stderr_bytes().len() == 0
     }
 }
 
@@ -126,4 +168,59 @@ test "fast batch helpers: ExtFilter widths and SIMD cstr_end" {
     assert linux_cstr_end(nonul.view_of(), 5u64, 50u64) == 50u64
     assert linux_cstr_end(nonul.view_of(), 0u64, 48u64) == 48u64
     assert linux_cstr_end(b"abcdef", 0u64, 6u64) == 6u64
+}
+
+test "exec_setup clamps huge -j without overflow and Exec streams multiple windows in order" {
+    assert walk.compute_fd_plan_for_reserved(std.u64.MAX, 16, 16, EXEC_FD_RESERVE).workers == 3
+    assert walk.compute_fd_plan_for_reserved(std.u64.MAX, 16, 17, EXEC_FD_RESERVE).workers == 4
+    provide { std.os.Libc, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        assert exec_setup(b"", std.u64.MAX, .None) is .None
+        let want_max = walk.compute_fd_plan_reserved(std.u64.MAX, EXEC_FD_RESERVE).workers
+        for req in [0u64, 1u64, walk.MAX_WORKERS + 100u64, std.u64.MAX / 4u64, std.u64.MAX] {
+            let .Some((_, _, width, window)) = exec_setup(b"a\0b", req, .None) else { assert false; return }
+            assert width >= 1 && width <= walk.MAX_WORKERS
+            assert window == width * EXEC_WINDOW_WAVES
+            if req == 1 { assert width == 1 && window == EXEC_WINDOW_WAVES }
+            if req > walk.MAX_WORKERS { assert width == want_max }
+        }
+
+        let one = unwrap_exec(Exec.parse(["echo", "{}"], false))
+        let batch = unwrap_exec(Exec.parse(["echo", "{}"], true))
+        let stacked: [Exec; 2] = [
+            unwrap_exec(Exec.parse(["echo", "a:{}"], false)),
+            unwrap_exec(Exec.parse(["echo", "b:{}"], false)),
+        ]
+
+        // Huge -j runs cleanly across -x, -X, and stacked -x without overflowing width * 8 or start + window.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert Exec.run(one, b"alpha\0beta", std.u64.MAX, .None, 0) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "alpha\nbeta\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert Exec.run(batch, b"alpha\0beta", std.u64.MAX, .None, 0) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "alpha beta\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert Exec.run_many(stacked, b"alpha\0beta", std.u64.MAX, .None, 0) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "a:alpha\nb:alpha\na:beta\nb:beta\n"
+
+        // 10 paths with threads = 1 (window = 8) cross a window boundary (8 + 2) in exact order.
+        let ten = b"p0\0p1\0p2\0p3\0p4\0p5\0p6\0p7\0p8\0p9"
+        let want_lines = "p0\np1\np2\np3\np4\np5\np6\np7\np8\np9\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert Exec.run(one, ten, 1, .None, 0) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == want_lines
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert Exec.run(batch, ten, 1, .None, 1) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == want_lines
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert Exec.run(batch, ten, 1, .None, 2) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "p0 p1\np2 p3\np4 p5\np6 p7\np8 p9\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert Exec.run_many(stacked, ten, 1, .None, 0) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "a:p0\nb:p0\na:p1\nb:p1\na:p2\nb:p2\na:p3\nb:p3\na:p4\nb:p4\na:p5\nb:p5\na:p6\nb:p6\na:p7\nb:p7\na:p8\nb:p8\na:p9\nb:p9\n"
+    }
 }

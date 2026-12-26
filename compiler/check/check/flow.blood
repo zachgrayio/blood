@@ -493,6 +493,81 @@ pub fn flow_operand(env: Env, mut s: State, r: Request, e: std.meta.Expr, expect
     n
 }
 
+/// Whether `t` is `bool` or a `SigNode.Refined` chain whose unwrapped base is `bool`.
+/// `refine_unwrap` stops at `TyNode.View`, so `view bool` stays false.
+priv fn is_bool_or_refined(
+    env: Env,
+    mut s: State,
+    t: blood.TyId,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(t)
+    if i >= s.b.g.types.nodes.len() { return false }
+    if s.b.g.types.nodes[i] is .Bool { return true }
+    if !(s.b.g.types.nodes[i] is .Named) { return false }
+    let cut = ty_cut(s)
+    defer { ty_cut_back(mut s, cut) }
+    let base = refine_unwrap(env, mut s, t, at)?
+    let bi = blood.Ordinal.index(base)
+    bi < s.b.g.types.nodes.len() && s.b.g.types.nodes[bi] is .Bool
+}
+
+/// Peel leading `view` layers and unwrap a refined `bool` on a closed condition node.
+/// Non-`bool` and still-open types stay unchanged so `expect_node` reports the written type.
+priv fn peel_bool_condition(
+    env: Env,
+    mut s: State,
+    n: u32,
+    boolean: blood.TyId,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Unsupported } {
+    let at = site(origin)
+    let t = node_ty(mut s, n)?
+    if ty_open(mut s, t) { return n }
+    let .Some((inner, depth)) = ty_peel_views(s.b.g.types, t, at)? else { return n }
+    if !is_bool_or_refined(env, mut s, inner, at)? { return n }
+    // Deref to `inner` first so each `Step.Deref` matches its `view` element type, then retag.
+    let read = if depth == 0 {
+        n
+    } else {
+        let peeled = peel_index_view_layers(env, mut s, n, depth, inner, origin)?
+        if v_is_dead(s, peeled) { return v_dead(mut s, boolean, origin) }
+        peeled
+    }
+    if s.b.g.types.nodes[blood.Ordinal.index(inner)] is .Bool {
+        read
+    } else {
+        refine_project(mut s, read, boolean, origin)?
+    }
+}
+
+/// Check an elaborated boolean condition as a value read (`Rel.Read`), peeling leading `view`
+/// layers (including `view ?T` once settled) and unwrapping refined `bool` so `Term.Branch` and
+/// `Op.Assert` receive a plain `bool` value (or `Never` when diverging).
+priv fn expect_bool_condition(
+    env: Env,
+    mut s: State,
+    n: u32,
+    boolean: blood.TyId,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let peeled = peel_bool_condition(env, mut s, n, boolean, origin)?
+    let _ = expect_node(env, mut s, peeled, boolean, site(origin), .TypeMismatch)?
+    peel_bool_condition(env, mut s, peeled, boolean, origin)?
+}
+
+/// Elaborate and check a boolean condition expression through `expect_bool_condition`.
+priv fn flow_bool_operand(
+    env: Env,
+    mut s: State,
+    r: Request,
+    e: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let boolean = ty(mut s, .Bool, site(e))?
+    let n = expr(env, mut s, child(r, e, .Some(boolean)))?
+    expect_bool_condition(env, mut s, n, boolean, e)?
+}
+
 pub fn return_expr(env: Env, mut s: State, r: Request, value: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     if s.in_defer {
         fail reject(site(r.expr), blood.Code.JumpOutOfDefer, [blood.DiagArg.Word { text: "`return` cannot leave a `defer` action" }])

@@ -184,7 +184,7 @@ test "surface parser keeps struct generics, linear, private fields and variants,
     assert tree.items[1].from_clause is Option.None;
     assert match tree.members[0].from_clause { Option.Some(value) => value.len() == 2 && value[0] == "a" && value[1] == "b", Option.None => false };
     assert try { parse("fn f(s: S) -> G from place(s) { g() }")?; false } catch { Rejected { diags } => parse_offset(diags[0]) == 26 }
-    // A function's body writes the ceiling it is held to (Pain #105). An impl op's does not.
+    // A function's body writes the ceiling it is held to. An impl op's does not.
     assert match parse("fn f(s: S) -> G from s { s }")?.items[0].from_clause { Option.Some(value) => value.len() == 1 && value[0] == "s", Option.None => false }
     assert try { parse("impl T for u64 { fn a(x: Self) -> Self from x { x } }")?; false } catch { Rejected { diags } => parse_offset(diags[0]) == 39 }
 }
@@ -300,9 +300,9 @@ test "an unclosed delimiter at end of source refuses as unclosed_delimiter at it
     assert try { parse(balanced)?; false } catch { Rejected { diags } => !(diags[0].code is Code.UnclosedDelimiter) }
 }
 
-/// Pain #62: a bare `$name` hole stops at the dot, so `o$hex.o` keeps a literal
-/// extension and `text=$out.text` needs braces. Locked here because the row's
-/// "ideal" would silently rename every path built as `$dir/$name.o`.
+/// A bare `$name` hole stops at the dot, so `o$hex.o` keeps a literal
+/// extension and `text=$out.text` needs braces. Locked here because letting a
+/// bare hole cross `.` would silently rename every path built as `$dir/$name.o`.
 test "a bare $name interpolation keeps a following dot literal" {
     let tree = parse("fn f(hex: str) -> str { \"o$$hex.o\" }")?
     match tree.items[0].kind {
@@ -321,7 +321,7 @@ test "a bare $name interpolation keeps a following dot literal" {
     }
 }
 
-/// Pain #76: a struct literal is a legal `if` scrutinee before `is`.
+/// A struct literal is a legal `if` scrutinee before `is`.
 test "surface parser reads a struct literal as an if scrutinee" {
     let tree = parse("fn f(p: Pair) -> bool { if Pair { at: 2 } is Pair { .. } { true } else { false } }")?
     let is_conds: u32 = 0
@@ -508,6 +508,51 @@ test "x: mut T emits crisp mut-before-name hint while mut binders and closure ty
     assert match ok.items[4].kind { SurfaceItemKind.Fn { params, .. } => params[0].binder is Binder.Mut, _ => false }
 }
 
+priv fn expect_mut_type_refusal(src: str, want: str) {
+    let matched = try { let _ = parse(src)?; false } catch {
+        Rejected { diags } => diags.len() == 1
+            && diags[0].code is .Syntax
+            && src.matches_at(parse_offset(diags[0]).to_u64(), "mut")
+            && diags[0].args.len() == 1
+            && (diags[0].args[0] is .Word { text } && text == want)
+    }
+    assert matched
+}
+
+/// `mut` in a non-parameter type reports guidance for that position instead of the parameter hint.
+test "mut in field, local, result, and nested types reports position-aware guidance" {
+    let field_msg = "fields cannot be marked `mut`; drop `mut` (fields are mutable through a mutable binding)"
+    for src in ["struct Counter { hits: mut u64 }", "enum E { V { hits: mut u64 } }", "enum E { V(mut u64) }"] {
+        expect_mut_type_refusal(src, field_msg)
+    }
+    let local_msg = "local types cannot be marked `mut`; drop `mut` (locals are mutable until borrowed)"
+    for src in ["fn f() { let n: mut u64 = 1; n }", "fn f() -> u64 { loop (i: mut u64 = 0) { break i } }"] {
+        expect_mut_type_refusal(src, local_msg)
+    }
+    let result_msg = "a return type cannot be `mut`; drop `mut` (Blood has no `mut` return type)"
+    for src in [
+        "fn slot(mut c: Counter) -> mut u64 { 0 }",
+        "fn f() { let g = |x: u64| -> mut u64 { x }; g }",
+        "fn f(g: fn(u64) -> mut u64) { () }",
+        "fn f(g: (u64) -> mut u64) { () }",
+        "fn f(g: u64 -> mut u64) { () }",
+    ] {
+        expect_mut_type_refusal(src, result_msg)
+    }
+    let other_msg = "`mut` is not allowed in this type; it only marks a parameter (`mut x: T`) or a callable input (`(mut T) -> R`)"
+    for src in [
+        "fn f(xs: Vec<mut u64>) { () }",
+        "struct S { xs: Vec<mut u64> }",
+        "fn f() { let xs: [mut u64] = []; xs }",
+        "const X: mut u64 = 1",
+        "type A = mut u64",
+        "fn f(xs: [u64]) { for x: mut u64 in xs { () } }",
+        "layer L: S { let n: mut u64 = 0 }",
+    ] {
+        expect_mut_type_refusal(src, other_msg)
+    }
+}
+
 
 /// Natural `..$x` splices parse cleanly as upper bounds in byte slices (`$s[$lo..$hi]`) and as
 /// update bases in struct updates (`$t { a: $v, ..$base }`), while list splices stay intact in
@@ -573,7 +618,7 @@ test "quote omitted-lo byte slice accepts unambiguous bounds and gives slice hin
     }
 }
 
-/// Pain #200 & #192: a dotted pattern path continues only at an adjacent `.` (never across spaces
+/// A dotted pattern path continues only at an adjacent `.` (never across spaces
 /// or a line break), while non-pattern type, service, and namespace paths still allow multiline `.`
 /// continuations, and valid bracket lists (including struct constructors and multiline array
 /// literals) keep their AST shapes.
@@ -758,7 +803,7 @@ test "pain 200 and 192: newline-leading variant after is and valid bracket lists
     assert ns_tree.ns == "foo.bar"
 }
 
-/// Pain #200 in `quote`: single-line `match` splits a spaced leading-dot arm after `is` (for both
+/// In `quote`, single-line `match` splits a spaced leading-dot arm after `is` (for both
 /// `.Less` and `$p`), keeps an adjacent `$t.V` continuation, and still separates `..$arms`.
 test "pain 200: quoted single-line match splits spaced dot arm and keeps adjacent splice dot" {
     let q_var = parse("fn f(o: Option<Ordering>) { quote { match o { .Some(v) => v is .Less .None => false } } }")?

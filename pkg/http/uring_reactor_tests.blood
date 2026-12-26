@@ -71,18 +71,7 @@ priv layer UrTestApp: App {
 }
 
 priv fn ur_probe_available(listener: std.os.Fd) -> bool needs { std.sys.Net } {
-    if !std.os.linux() { return false }
-    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
-        .Some { value: nat } => std.sys.Uring.open(nat),
-        .None => Option.None,
-    }
-    match move opened {
-        .Some(r) => {
-            std.sys.Uring.close(move r)
-            true
-        },
-        .None => false,
-    }
+    probe_uring_backend(listener, .Plain) is .Uring
 }
 
 priv fn ur_compile_test_router() -> Router needs { App } {
@@ -269,14 +258,14 @@ test "uring: user_data packing, gen wraparound, stale filter, and CQE classifier
     assert !http.uring.accept_is_fatal(-std.os.EAGAIN, false)
 
     // Exit classification across all 8 states.
-    assert ur_classify_exit(false, false, false) == 0u8
-    assert ur_classify_exit(false, false, true) == 0u8
-    assert ur_classify_exit(false, true, false) == 1u8
-    assert ur_classify_exit(false, true, true) == 1u8
-    assert ur_classify_exit(true, true, false) == 1u8
-    assert ur_classify_exit(true, true, true) == 2u8
-    assert ur_classify_exit(true, false, true) == 2u8
-    assert ur_classify_exit(true, false, false) == 2u8
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: false, stopped: false, has_fatal: false }) == .Unavailable
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: false, stopped: false, has_fatal: true }) == .Unavailable
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: false, stopped: true, has_fatal: false }) == .Stopped
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: false, stopped: true, has_fatal: true }) == .Stopped
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: true, stopped: true, has_fatal: false }) == .Stopped
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: true, stopped: true, has_fatal: true }) == .Failed
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: true, stopped: false, has_fatal: true }) == .Failed
+    assert http.uring.classify_exit(http.uring.ExitState { ever_entered: true, stopped: false, has_fatal: false }) == .Failed
 
     // Optional minimum helper.
     assert min_opt_u64(Option.None, Option.None) is Option.None
@@ -1076,4 +1065,247 @@ test "uring: timeout cancel stays live until matching timeout CQE completes" {
     ur_on_timeout_cqe(mut st, 7u64)
     assert !st.timeout_armed && !st.timeout_cancel_pending && !ur_timeout_cancel_live(st, target)
     assert ur_request_timeout_cancel(mut st) is Option.None
+}
+
+priv fn serve_uring_until_stop(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    drain_ms: u64,
+    linger_ms: u64,
+) -> Result<(), std.sys.IoError> needs { std.sys.Net, std.sys.Clock } {
+    provide { UrTestApp } {
+        let router: Router = ur_compile_test_router()
+        let config = Config { idle_ms: 10_000, linger_ms }
+        let options = ServeOptions {
+            config,
+            max_conns: 16,
+            tick_ms: .Some(2),
+            drain_ms,
+        }
+        try {
+            let outcome = try_serve_router_uring(
+                listener,
+                router,
+                options,
+                { _ms =>
+                    if std.sync.Atomic.load(stop, .Acquire) { .Stop } else { .Continue }
+                },
+            )?
+            if outcome != .Stopped {
+                fail std.sys.io(.Invalid, "expected UringRunOutcome.Stopped")
+            }
+        }
+    }
+}
+
+test "uring: drain answers first request on accepted connections and closes idle keep-alive" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0)
+        let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        if !ur_probe_available(listener) { return }
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Atomic.new<bool>(false)
+        let idle_closed = std.sync.Atomic.new<bool>(false)
+        let fresh_ok = std.sync.Atomic.new<bool>(false)
+        let pipelined_ok = std.sync.Atomic.new<bool>(false)
+        let partial_ok = std.sync.Atomic.new<bool>(false)
+        let result: Result<(), std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(stop, true, .Release)
+                    let deadline: u64 = read_deadline(std.sys.Clock.now(), 5_000)
+                    // Connect unanswered sockets before keepalive so FIFO accept guarantees all
+                    // three are in slots once keepalive completes its first request.
+                    let fresh: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move fresh) ?? () }
+                    let pipelined: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move pipelined) ?? () }
+                    let partial: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move partial) ?? () }
+                    let keepalive: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move keepalive) ?? () }
+
+                    let warm = std.bytes.Bytes.new()
+                    std.sys.Net.send(keepalive, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                    let warmed = ur_test_read_until(keepalive, mut warm, "\r\n\r\nworld", deadline)?
+                    let draining = if warmed {
+                        std.sync.Atomic.store(stop, true, .Release)
+                        let close_deadline: u64 = read_deadline(std.sys.Clock.now(), 3_000)
+                        ur_test_expect_closed(keepalive, close_deadline)?
+                    } else {
+                        false
+                    }
+                    if draining {
+                        std.sync.Atomic.store(idle_closed, true, .Release)
+
+                        // Send the first half of partial before driving fresh and pipelined so the
+                        // reactor takes turns with partial incomplete, without sleeping.
+                        std.sys.Net.send(partial, b"GET /items/5 HTTP/1.1\r\n")?
+
+                        std.sys.Net.send(fresh, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                        let fresh_bytes = std.bytes.Bytes.new()
+                        if ur_test_read_to_eof(fresh, mut fresh_bytes, deadline)? {
+                            let text: str = std.bytes.to_str(fresh_bytes.view_of()) ?? ""
+                            if text.starts_with("HTTP/1.1 200 ")
+                                && text.contains("Connection: close\r\n")
+                                && text.ends_with("\r\n\r\nworld")
+                            {
+                                std.sync.Atomic.store(fresh_ok, true, .Release)
+                            }
+                        }
+
+                        let burst = std.bytes.Bytes.new()
+                        burst.push_str("GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+                        burst.push_str("GET /items/2 HTTP/1.1\r\nHost: x\r\n\r\n")
+                        std.sys.Net.send(pipelined, burst.view_of())?
+                        let pipe_bytes = std.bytes.Bytes.new()
+                        if ur_test_read_to_eof(pipelined, mut pipe_bytes, deadline)? {
+                            let text: str = std.bytes.to_str(pipe_bytes.view_of()) ?? ""
+                            if text.starts_with("HTTP/1.1 200 ")
+                                && text.contains("Connection: close\r\n")
+                                && text.ends_with("\r\n\r\nworld")
+                                && !text.contains("item:2")
+                            {
+                                std.sync.Atomic.store(pipelined_ok, true, .Release)
+                            }
+                        }
+
+                        std.sys.Net.send(partial, b"Host: x\r\n\r\n")?
+                        let part_bytes = std.bytes.Bytes.new()
+                        if ur_test_read_to_eof(partial, mut part_bytes, deadline)? {
+                            let text: str = std.bytes.to_str(part_bytes.view_of()) ?? ""
+                            if text.starts_with("HTTP/1.1 200 ")
+                                && text.contains("Connection: close\r\n")
+                                && text.ends_with("\r\n\r\nitem:5")
+                            {
+                                std.sync.Atomic.store(partial_ok, true, .Release)
+                            }
+                        }
+                    }
+                }
+                let server = serve_uring_until_stop(listener, stop, 5_000, 100)
+                let joined = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if server is .Err(error) { fail error }
+                if joined is .Err(error) { fail error }
+            }
+        }
+        let _ = std.sync.Atomic.into_inner<bool>(move stop)
+        let got_idle = std.sync.Atomic.into_inner<bool>(move idle_closed)
+        let got_fresh = std.sync.Atomic.into_inner<bool>(move fresh_ok)
+        let got_pipelined = std.sync.Atomic.into_inner<bool>(move pipelined_ok)
+        let got_partial = std.sync.Atomic.into_inner<bool>(move partial_ok)
+        if result is .Err(error) { fail error }
+        assert got_idle
+        assert got_fresh
+        assert got_pipelined
+        assert got_partial
+    }
+}
+
+test "uring: drain closes silent and stalled unanswered connections at drain_ms and on zero drain" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), 0)
+        let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        if !ur_probe_available(listener) { return }
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let stop = std.sync.Atomic.new<bool>(false)
+        let silent_closed = std.sync.Atomic.new<bool>(false)
+        let stalled_closed = std.sync.Atomic.new<bool>(false)
+        let result: Result<(), std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(stop, true, .Release)
+                    let deadline: u64 = read_deadline(std.sys.Clock.now(), 5_000)
+                    let silent: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move silent) ?? () }
+                    let stalled: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move stalled) ?? () }
+                    let keepalive: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move keepalive) ?? () }
+
+                    let warm = std.bytes.Bytes.new()
+                    std.sys.Net.send(keepalive, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                    let warmed = ur_test_read_until(keepalive, mut warm, "\r\n\r\nworld", deadline)?
+                    let close_deadline: u64 = read_deadline(std.sys.Clock.now(), 3_000)
+                    let draining = if warmed {
+                        std.sync.Atomic.store(stop, true, .Release)
+                        ur_test_expect_closed(keepalive, close_deadline)?
+                    } else {
+                        false
+                    }
+                    if draining {
+                        // A first byte mid-drain must not extend the 150 ms drain to idle_ms.
+                        if (try { std.sys.Net.send(stalled, b"G")? }) is .Err(error)
+                            && !ur_test_is_peer_closed(error)
+                        {
+                            fail error
+                        }
+                        if ur_test_expect_closed(silent, close_deadline)? {
+                            std.sync.Atomic.store(silent_closed, true, .Release)
+                        }
+                        if ur_test_expect_closed(stalled, close_deadline)? {
+                            std.sync.Atomic.store(stalled_closed, true, .Release)
+                        }
+                    }
+                }
+                let server = serve_uring_until_stop(listener, stop, 150, 50)
+                let joined = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if server is .Err(error) { fail error }
+                if joined is .Err(error) { fail error }
+            }
+        }
+        let _ = std.sync.Atomic.into_inner<bool>(move stop)
+        let got_silent = std.sync.Atomic.into_inner<bool>(move silent_closed)
+        let got_stalled = std.sync.Atomic.into_inner<bool>(move stalled_closed)
+        if result is .Err(error) { fail error }
+        assert got_silent
+        assert got_stalled
+
+        let zero_stop = std.sync.Atomic.new<bool>(false)
+        let zero_closed = std.sync.Atomic.new<bool>(false)
+        let zero_result: Result<(), std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(zero_stop, true, .Release)
+                    let deadline: u64 = read_deadline(std.sys.Clock.now(), 5_000)
+                    let fresh: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move fresh) ?? () }
+                    let keepalive: std.os.Fd = ur_test_connect(port)?
+                    defer { std.sys.Net.close(move keepalive) ?? () }
+
+                    let warm = std.bytes.Bytes.new()
+                    std.sys.Net.send(keepalive, b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n")?
+                    if ur_test_read_until(keepalive, mut warm, "\r\n\r\nworld", deadline)? {
+                        std.sync.Atomic.store(zero_stop, true, .Release)
+                        let close_deadline: u64 = read_deadline(std.sys.Clock.now(), 3_000)
+                        if ur_test_expect_closed(fresh, close_deadline)? {
+                            std.sync.Atomic.store(zero_closed, true, .Release)
+                        }
+                    }
+                }
+                let server = serve_uring_until_stop(listener, zero_stop, 0, 50)
+                let joined = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if server is .Err(error) { fail error }
+                if joined is .Err(error) { fail error }
+            }
+        }
+        let _ = std.sync.Atomic.into_inner<bool>(move zero_stop)
+        let got_zero = std.sync.Atomic.into_inner<bool>(move zero_closed)
+        if zero_result is .Err(error) { fail error }
+        assert got_zero
+    }
 }

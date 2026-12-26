@@ -79,6 +79,10 @@ pub fn subst_self(sub: Subst) -> Option<blood.TyId> {
 }
 
 pub fn import_inst(env: Env, mut s: State, source: blood.Types, prefix: blood.SlotPath, t: blood.TyId, sub: Subst, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    import_inst_in(env, mut s.b.g.types, mut s.ty_index, source, prefix, t, sub, at)?
+}
+
+priv fn import_inst_in(env: Env, mut types: blood.Types, mut ix: TypeInterner, source: blood.Types, prefix: blood.SlotPath, t: blood.TyId, sub: Subst, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
     let (params, self_opt) = match sub {
         Subst.Rigid { self_ty } => (TyParamMap.Rigid, self_ty)
         Subst.Concrete { args, self_ty } => {
@@ -91,7 +95,7 @@ pub fn import_inst(env: Env, mut s: State, source: blood.Types, prefix: blood.Sl
         Option.None => TySelfMap.Keep
     }
     let spec = TyImportSpec { params, self_map, paths: TyPathMap.Rebase, bounds: TyImportBounds.Strict, at }
-    sig_type_import(env.sigs, prefix, source, t, spec, mut s.b.g.types, mut s.ty_index)? ?? fail gap(at, blood.Feature.Generics)
+    sig_type_import(env.sigs, prefix, source, t, spec, mut types, mut ix)? ?? fail gap(at, blood.Feature.Generics)
 }
 
 pub fn nominal_subst(env: Env, s: State, ty: blood.TyId, at: blood.Site) -> Subst fails { blood.Unsupported } {
@@ -166,11 +170,40 @@ priv fn infer_self_cty(mut s: State, mut inf: Infer, sig: blood.Sig, p: blood.Ty
 
 /// Whether signature type `t` is or holds `Self`.
 priv fn sig_names_self(types: blood.Types, t: blood.TyId) -> bool {
-    let i = blood.Ordinal.index(t)
-    if i >= types.nodes.len() { return false }
+    let root = blood.Ordinal.index(t)
+    if root >= types.nodes.len() { return false }
+    let remaining = TY_SAME_INLINE_STEPS
+    if sig_names_self_probe(types, root, mut remaining) is .Some(found) { return found }
+    let seen = Set.new<u64>()
+    let stack: Vec<u64> = [root]
+    let _ = seen.insert(root)
+    loop {
+        let i = stack.pop() ?? break
+        let node = types.nodes[i]
+        if node is .Named { slot, args } && is_self_slot(slot) && args.len() == 0 { return true }
+        let ci: u64 = 0
+        while blood.ty_child_at(node, ci) is .Some(c) {
+            let k = blood.Ordinal.index(c)
+            if k < i && seen.insert(k) { stack.push(k) }
+            ci += 1
+        }
+    }
+    false
+}
+
+/// None means the inline step budget ran out before finding `Self`.
+priv fn sig_names_self_probe(types: blood.Types, i: u64, mut remaining: u64) -> Option<bool> {
     let node = types.nodes[i]
-    if node is blood.TyNode.Named { slot, args } && slot.slots.len() == 0 && args.len() == 0 { return true }
-    for c in blood.ty_children(node) { if blood.Ordinal.index(c) < i && sig_names_self(types, c) { break true } } else { false }
+    if node is .Named { slot, args } && is_self_slot(slot) && args.len() == 0 { return .Some(true) }
+    if remaining == 0 { return .None }
+    remaining -= 1
+    let ci: u64 = 0
+    while blood.ty_child_at(node, ci) is .Some(c) {
+        let k = blood.Ordinal.index(c)
+        if k < i && sig_names_self_probe(types, k, mut remaining)? { return .Some(true) }
+        ci += 1
+    }
+    .Some(false)
 }
 
 /// Import a callee parameter type with open generics as a `blood.TyId` for bidirectional `Mode.Check`.
@@ -194,21 +227,66 @@ pub struct MatchState { binds: Vec<Option<blood.TyId>>, self_ty: Option<blood.Ty
 @derive(Copy)
 pub struct InferBindPolicy { rel: Rel, origin: ExpectOrigin, array_slice: ArraySliceMatch = ArraySliceMatch.Reject }
 
+/// Per-hop width of the core window `infer_evidence_slot` scans before wider indices.
+priv const INFER_EVIDENCE_CORE_SLOTS: u64 = 256
+
+/// Total edge probes `infer_evidence_slot` performs before giving up on a diagnostic path.
+priv const INFER_EVIDENCE_MAX_PROBES: u64 = 65_536
+
+/// Probe edges of direct slot `i` from `start` up to `end` (when given), the row length, and the
+/// first index failing `blood.slot_index_fits`, advancing `probes` up to
+/// `INFER_EVIDENCE_MAX_PROBES`. Caller ensures `i < sigs.slot.len()` and
+/// `blood.slot_index_fits(i)`.
+priv fn infer_evidence_row(
+    sigs: blood.Sigs,
+    i: u64,
+    start: u64,
+    end: Option<u64>,
+    target: u32,
+    mut probes: u64,
+) -> Option<blood.SlotPath> {
+    let row = sigs.slot[i]
+    if row.to_u64() >= sigs.edges.len() { return .None }
+    let edges_len = sigs.edges[row].len()
+    let limit = if end is .Some(bound) { std.num.min(bound, edges_len) } else { edges_len }
+    if start >= limit { return .None }
+    for j in start..limit {
+        if !blood.slot_index_fits(j) || probes >= INFER_EVIDENCE_MAX_PROBES { break }
+        probes += 1
+        if blood.sig_hop(sigs, row, j) is .Some(r) && r == target {
+            return .Some(blood.SlotPath { slots: [i.to_u16(), j.to_u16()] })
+        }
+    }
+    .None
+}
+
 /// A call result can already have been shortened to a dot candidate by the time
-/// it becomes an argument. Recover a path through a written signature to the same
-/// row for the diagnostic only. Each hop of a deep diagnostic key fits in a byte.
+/// it becomes an argument. Recover a two-hop path through a written signature to
+/// the same row for the diagnostic only. Scans the `INFER_EVIDENCE_CORE_SLOTS`
+/// by `INFER_EVIDENCE_CORE_SLOTS` core in row-major order first, then spends any
+/// remaining budget up to `INFER_EVIDENCE_MAX_PROBES` edge probes on wider indices.
 priv fn infer_evidence_slot(env: Env, slot: blood.SlotPath) -> Option<blood.SlotPath> {
     let direct = env.d.slots.len()
     if slot.slots.len() != 1 || slot.slots[0].to_u64() < direct { return .None }
     let .Some(target) = blood.row_at(env.sigs, slot) else { return .None }
-    for i in 0..std.num.min(direct, 256u64) {
-        let row = env.sigs.slot[i]
-        if row.to_u64() >= env.sigs.edges.len() { continue }
-        for j in 0..std.num.min(env.sigs.edges[row].len(), 256u64) {
-            if blood.sig_hop(env.sigs, row, j) is .Some(r) && r == target {
-                return .Some(blood.SlotPath { slots: [i.to_u16(), j.to_u16()] })
-            }
-        }
+    let outer = std.num.min(direct, env.sigs.slot.len())
+    let core = std.num.min(outer, INFER_EVIDENCE_CORE_SLOTS)
+    let probes: u64 = 0
+    // Scan the 256 x 256 core first so wide earlier rows cannot starve paths
+    // inside it; 256 * 256 == INFER_EVIDENCE_MAX_PROBES, so every core edge fits.
+    for i in 0..core {
+        if !blood.slot_index_fits(i) { break }
+        let hit = infer_evidence_row(
+            env.sigs, i, 0, .Some(INFER_EVIDENCE_CORE_SLOTS), target, mut probes,
+        )
+        if hit is .Some { return hit }
+    }
+    // Spend only the remaining budget on wider indices without re-probing the core.
+    for i in 0..outer {
+        if !blood.slot_index_fits(i) || probes >= INFER_EVIDENCE_MAX_PROBES { break }
+        let start = if i < INFER_EVIDENCE_CORE_SLOTS { INFER_EVIDENCE_CORE_SLOTS } else { 0 }
+        let hit = infer_evidence_row(env.sigs, i, start, .None, target, mut probes)
+        if hit is .Some { return hit }
     }
     .None
 }
@@ -423,7 +501,10 @@ pub fn infer_sync_vars(mut s: State, mut inf: Infer) fails { blood.Unsupported }
         if bind is Bind.Var { var } && elab_try_zonk(mut s, InferTable.ty_of(s.elab.inf, var))? is Option.Some(ty) { bind = Bind.Fixed { ty } }
     }
     if inf.self_ty is Option.None && inf.self_var is Option.Some(var) && elab_try_zonk(mut s, InferTable.ty_of(s.elab.inf, var))? is Option.Some(ty) { inf.self_ty = Option.Some(ty) }
-    if s.cb_fail_slots.len() != 0 { callback_settle_open_vals(mut s)? }
+    // Skip under an open mark: settling retypes s.vals and temps outside InferTable.rollback.
+    if s.cb_fail_slots.len() != 0 && s.elab.inf.marks.len() == 0 {
+        callback_settle_open_vals(mut s)?
+    }
 }
 
 /// Try to close open generics in `inf` from the expected return `hint` and trait bounds
@@ -656,7 +737,7 @@ priv fn match_params_binders_same(p1: Vec<blood.SigParam>, p2: Vec<blood.SigPara
 }
 
 priv fn match_rebased_same(env: Env, prefix: blood.SlotPath, slot: blood.SlotPath, q: blood.SlotPath, at: blood.Site) -> bool fails { blood.Unsupported } {
-    if !prefix.forwarded && prefix.slots.len() == 0 && !slot.forwarded && (slot.slots.len() == 0 || q.slots.len() != 0) {
+    if is_self_slot(prefix) && !slot.forwarded && (slot.slots.len() == 0 || q.slots.len() != 0) {
         return same_path(env, slot, q, at)?
     }
     let p = sig_rebase_path(env.sigs, prefix, slot, at)?
@@ -820,9 +901,23 @@ priv fn vec_layout(sig: blood.Sig, fields: Vec<blood.SigField>, at: blood.Site) 
     }
 }
 
-priv fn std_vec_sig(sig: blood.Sig, nominal: blood.TyId, args: Vec<blood.TyId>, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
+/// Compiler projections of private standard-library storage require the row's canonical package
+/// and trust, even when the caller is unknown. A name-derived nominal origin is not authority.
+priv fn std_backing_vouched(env: Env, slot: blood.SlotPath) -> bool {
+    if slot.slots.len() != 0 {
+        let .Some(row) = blood.row_at(env.sigs, slot) else { return false }
+        return provide_row_vouched(env, row, .Std)
+    }
+    let .Some(own) = env_own_pkg_id(env) else { return false }
+    own == blood.PackageId.of_root("std") && provide_env_trust(env) is .Some(.Std) && provide_row_trusted(env, slot, true)
+}
+
+priv fn std_vec_sig(
+    env: Env, slot: blood.SlotPath, sig: blood.Sig, nominal: blood.TyId, args: Vec<blood.TyId>, at: blood.Site,
+) -> Option<blood.TyId> fails { blood.Unsupported } {
     match sig.node {
         blood.SigNode.Struct { origin, fields, ownership } if origin.a == blood.STD_VEC_ORIGIN.a && origin.b == blood.STD_VEC_ORIGIN.b => {
+            if !std_backing_vouched(env, slot) { return .None }
             if ownership.is_linear() || args.len() != 1 { fail missing(at, blood.Construct.Malformed) }
             vec_layout(sig, fields, at)?
             Option.Some(below(nominal, args[0], at)?)
@@ -843,7 +938,7 @@ priv fn find_u8_ty(types: blood.Types) -> Option<blood.TyId> {
 pub fn std_vec_in(env: Env, types: blood.Types, nominal: blood.TyId, at: blood.Site) -> Option<blood.TyId> fails { blood.Unsupported } {
     if blood.Ordinal.index(nominal) >= types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
     match types.nodes[blood.Ordinal.index(nominal)] {
-        blood.TyNode.Named { slot, args } => std_vec_sig(nominal_sig_view(env, slot, at)?, nominal, args, at)?
+        blood.TyNode.Named { slot, args } => std_vec_sig(env, slot, nominal_sig_view(env, slot, at)?, nominal, args, at)?
         _ => Option.None
     }
 }
@@ -871,20 +966,47 @@ pub fn std_vec_ret_in(
     if blood.Ordinal.index(ret) >= sig.types.nodes.len() { fail missing(at, .Malformed) }
     let .Named { slot, args } = sig.types.nodes[blood.Ordinal.index(ret)] else { return .None }
     let vec_slot = rebase(env, path, slot, at)?
-    let .Some(elem) = std_vec_sig(nominal_sig_view(env, vec_slot, at)?, ret, args, at)? else { return .None }
+    let .Some(elem) = std_vec_sig(env, vec_slot, nominal_sig_view(env, vec_slot, at)?, ret, args, at)? else { return .None }
     .Some(StdVecRet { slot: vec_slot, elem })
 }
 
 @derive(Copy)
 pub struct VecItems { buffer: u32, elem: blood.TyId }
 
+/// Field-0 (`items: buf<T>`) step for `std.Vec<T>`, shared by `vec_items` and `vec_items_place`.
+priv fn vec_items_field(
+    mut s: State,
+    elem: blood.TyId,
+    at: blood.Site,
+) -> (blood.TyId, VStep) fails { blood.Unsupported } {
+    let buf_ty = ty(mut s, .Buf(elem), at)?
+    (buf_ty, .Field { index: 0, ty: buf_ty })
+}
+
+/// Project field 0 (`items: buf<T>`) of a CFG `PlaceId` naming a `Vec<T>` or `view Vec<T>`;
+/// `v_step_one` inserts `Step.Deref` automatically for a `view Vec<T>` base.
+priv fn vec_items_place(
+    env: Env,
+    mut s: State,
+    vec_place: blood.cfg.PlaceId,
+    elem: blood.TyId,
+    at: blood.Site,
+) -> blood.cfg.PlaceId fails { blood.Unsupported } {
+    let (_, step) = vec_items_field(mut s, elem, at)?
+    v_step_one(env, mut s, vec_place, step)? ?? fail missing(at, .Malformed)
+}
+
+/// Project field 0 (`items: buf<T>`) of a `Vec<T>` or `view Vec<T>`. Peeling one `view` layer
+/// lets read-only `for` loops hold a `view Vec<T>` local without spilling the container;
+/// `v_step_one` inserts `Step.Deref` when lowering the field projection.
 pub fn vec_items(env: Env, mut s: State, base: u32, origin: std.meta.Expr) -> VecItems fails { blood.Rejected, blood.Unsupported } {
     let at = site(origin)
     if base.to_u64() >= s.vals.len() { fail missing(at, blood.Construct.Malformed) }
     let got = known_ty(mut s, base, at)?
-    let elem: blood.TyId = std_vec(env, s, got, at)? ?? fail not_indexable(env, s, got, at)?
-    let buf_ty = ty(mut s, blood.TyNode.Buf { elem }, at)?
-    VecItems { buffer: agg_project(mut s, base, VStep.Field { index: 0, ty: buf_ty }, buf_ty, origin), elem }
+    let vec_ty = ty_view_elem(s.b.g.types, got, at)? ?? got
+    let elem: blood.TyId = std_vec(env, s, vec_ty, at)? ?? fail not_indexable(env, s, got, at)?
+    let (buf_ty, step) = vec_items_field(mut s, elem, at)?
+    VecItems { buffer: agg_project(mut s, base, step, buf_ty, origin), elem }
 }
 
 pub fn vec_len(env: Env, mut s: State, base: u32, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -915,14 +1037,17 @@ pub struct ArenaTy { id: blood.TyId, elem: blood.TyId }
 pub fn std_arena(env: Env, s: State, nominal: blood.TyId, at: blood.Site) -> Option<ArenaTy> fails { blood.Unsupported } {
     if blood.Ordinal.index(nominal) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
     match s.b.g.types.nodes[blood.Ordinal.index(nominal)] {
-        blood.TyNode.Named { slot, args } => std_arena_sig(nominal_sig_view(env, slot, at)?, nominal, args, at)?
+        blood.TyNode.Named { slot, args } => std_arena_sig(env, slot, nominal_sig_view(env, slot, at)?, nominal, args, at)?
         _ => Option.None
     }
 }
 
-priv fn std_arena_sig(sig: blood.Sig, nominal: blood.TyId, args: Vec<blood.TyId>, at: blood.Site) -> Option<ArenaTy> fails { blood.Unsupported } {
+priv fn std_arena_sig(
+    env: Env, slot: blood.SlotPath, sig: blood.Sig, nominal: blood.TyId, args: Vec<blood.TyId>, at: blood.Site,
+) -> Option<ArenaTy> fails { blood.Unsupported } {
     match sig.node {
         blood.SigNode.Struct { origin, fields, ownership } if origin.a == blood.STD_ARENA_ORIGIN.a && origin.b == blood.STD_ARENA_ORIGIN.b => {
+            if !std_backing_vouched(env, slot) { return .None }
             if ownership.is_linear() || args.len() != 2 || fields.len() != 1 { fail missing(at, blood.Construct.Malformed) }
             Option.Some(ArenaTy { id: below(nominal, args[0], at)?, elem: below(nominal, args[1], at)? })
         }
@@ -930,20 +1055,31 @@ priv fn std_arena_sig(sig: blood.Sig, nominal: blood.TyId, args: Vec<blood.TyId>
     }
 }
 
-/// The width of an id's one unsigned word, when the id is a plain struct of exactly that.
-priv fn arena_id_bits(sig: blood.Sig) -> Option<u8> {
+/// The width of an id's one unsigned word, when the id is a plain struct of exactly that and the
+/// caller may read the field. Bracket indexing reads the raw word rather than calling `Ordinal`.
+priv fn arena_id_bits(
+    env: Env, slot: blood.SlotPath, sig: blood.Sig, at: blood.Site,
+) -> Option<u8> fails { blood.Rejected, blood.Unsupported } {
     match sig.node {
         blood.SigNode.Struct { fields, .. } if sig.generics.len() == 0 && fields.len() == 1 && blood.Ordinal.index(fields[0].ty) < sig.types.nodes.len() =>
-            match sig.types.nodes[blood.Ordinal.index(fields[0].ty)] { blood.TyNode.Int { signed: false, bits } => Option.Some(bits), _ => Option.None }
-        _ => Option.None
+            match sig.types.nodes[blood.Ordinal.index(fields[0].ty)] {
+                blood.TyNode.Int { signed: false, bits } => {
+                    agg_check_field_read(env, slot, fields[0], at)?
+                    .Some(bits)
+                }
+                _ => .None
+            }
+        _ => .None
     }
 }
 
-pub fn arena_id_word_bits(env: Env, s: State, id: blood.TyId, at: blood.Site) -> Option<u8> fails { blood.Unsupported } {
+pub fn arena_id_word_bits(
+    env: Env, s: State, id: blood.TyId, at: blood.Site,
+) -> Option<u8> fails { blood.Rejected, blood.Unsupported } {
     if blood.Ordinal.index(id) >= s.b.g.types.nodes.len() { return Option.None }
     match s.b.g.types.nodes[blood.Ordinal.index(id)] {
         blood.TyNode.Named { slot, args } if args.len() == 0 =>
-            arena_id_bits(nominal_sig_view(env, slot, at)?)
+            arena_id_bits(env, slot, nominal_sig_view(env, slot, at)?, at)?
         _ => Option.None
     }
 }
@@ -957,9 +1093,9 @@ pub fn arena_len(env: Env, mut s: State, base: u32, a: ArenaTy, origin: std.meta
 }
 
 /// The offset `arena[id]` reads: `id` checks as the arena's own `Id` (so a `LocalId` never indexes a
-/// `TyId` arena), then its one unsigned word zero-extends to the index word. That is the
-/// `Ordinal.index` every id in the tree writes (`id.raw.to_u64()`); an id of another shape is
-/// `invalid_index_type`.
+/// `TyId` arena), then its accessible unsigned field zero-extends to the index word. An id of
+/// another shape is `invalid_index_type`. For an opaque id or a custom `Ordinal.index`, use
+/// the public arena methods that call `Ordinal.index`.
 pub fn arena_offset(env: Env, mut s: State, r: Request, index: std.meta.Expr, id: blood.TyId) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(index)
     let n = expr(env, mut s, child(r, index, Option.Some(id)))?
@@ -1003,10 +1139,16 @@ pub fn fill_nominal_start(env: Env, mut s: State, owner: Target, written: Vec<st
     if written.len() > 0 && written.len() < owner.sig.generics.len() && owner.sig.generics[written.len()].default is Option.Some {
         let resolved: Vec<blood.TyId> = [annotation(env, mut s, a, at)? for a in written]
         let filled = sig_fill_sig_args(env.sigs, owner.path, owner.sig, move resolved, TySelfMap.Keep, mut s.b.g.types, mut s.ty_index)?
+        for a in filled { sig_ty_forbid_closure_at(env.sigs, s.b.g.types, a, at)? }
         let binds: Vec<Bind> = [Bind.Fixed { ty: a } for a in filled]
         return Infer { binds, self_ty: Option.None, self_mode: MatchSelf.Closed }
     }
     let inf = infer_start(env, mut s, owner.sig, written, MatchSelf.Closed, at)?
+    if written.len() != 0 {
+        for b in inf.binds {
+            if b is .Fixed(a) { sig_ty_forbid_closure_at(env.sigs, s.b.g.types, a, at)? }
+        }
+    }
     if written.len() == 0 && hint is Option.Some(value) {
         if blood.Ordinal.index(value) >= s.b.g.types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
         if s.b.g.types.nodes[blood.Ordinal.index(value)] is blood.TyNode.Named { slot, args } && same_path(env, owner.path, slot, at)? {
@@ -1017,9 +1159,10 @@ pub fn fill_nominal_start(env: Env, mut s: State, owner: Target, written: Vec<st
     inf
 }
 
-/// Seed `inf` from an open `Named` expectation matching `owner`: concrete arguments fix their
-/// parameter slots and bare `Infer` variables attach as `Bind.Var` so `infer_commit` propagates
-/// inferred payload types back to sibling branches sharing the expectation.
+/// Seed `inf` from an open `Named` type matching `owner`: existing `Bind.Fixed` slots stay
+/// untouched, `Bind.Open` slots take closed arguments or attach bare `Infer` variables as
+/// `Bind.Var`, and existing `Bind.Var` slots softly unify and sync so conflicts stay deferred to
+/// the caller's own compatibility check.
 pub fn fill_nominal_from_open(env: Env, mut s: State, owner: Target, mut inf: Infer, exp_cty: blood.TyId, at: blood.Site) fails { blood.Unsupported } {
     let resolved = elab_head(mut s, exp_cty)
     let head = refine_unwrap(env, mut s, resolved, at)?
@@ -1027,17 +1170,44 @@ pub fn fill_nominal_from_open(env: Env, mut s: State, owner: Target, mut inf: In
     let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[blood.Ordinal.index(head)].clone() else { return }
     if !same_path(env, owner.path, slot, at)? { return }
     if args.len() != inf.binds.len() { fail missing(at, blood.Construct.Malformed) }
+    let synced = false
     for i in 0..args.len() {
         let arg = below(head, args[i], at)?
-        match elab_try_zonk(mut s, arg)? {
-            Option.Some(closed) => { inf.binds[i] = Bind.Fixed { ty: closed } }
-            Option.None => {
-                let r = elab_head(mut s, arg)
-                if blood.Ordinal.index(r) < s.b.g.types.nodes.len() && s.b.g.types.nodes[blood.Ordinal.index(r)] is blood.TyNode.Infer { var } {
-                    inf.binds[i] = Bind.Var { var }
+        match inf.binds[i] {
+            .Fixed => ()
+            .Open => match elab_try_zonk(mut s, arg)? {
+                .Some(closed) => { inf.binds[i] = .Fixed { ty: closed } }
+                .None => {
+                    let r = elab_head(mut s, arg)
+                    let ridx = blood.Ordinal.index(r)
+                    if ridx < s.b.g.types.nodes.len()
+                        && s.b.g.types.nodes[ridx] is .Infer { var }
+                    {
+                        inf.binds[i] = .Var { var }
+                    }
+                }
+            }
+            .Var { var: cur } => {
+                let cur_ty = InferTable.ty_of(s.elab.inf, cur)
+                let rhs = (elab_try_zonk(mut s, arg)?) ?? elab_head(mut s, arg)
+                if (try elab_unify(env, mut s, cur_ty, rhs, .Exact)).ok() is .Some {
+                    synced = true
                 }
             }
         }
+    }
+    if synced { infer_sync_vars(mut s, mut inf)? }
+}
+
+/// Seed an all-open eager struct `inf` from an open `Named` expectation, leaving literal-kinded
+/// slots `Bind.Open` so unpinned defaulted parameters still take their declaration default before
+/// unifying back with the caller's literal variable.
+priv fn fill_struct_from_open(
+    env: Env, mut s: State, owner: Target, mut inf: Infer, exp_cty: blood.TyId, at: blood.Site,
+) fails { blood.Unsupported } {
+    fill_nominal_from_open(env, mut s, owner, mut inf, exp_cty, at)?
+    for bind in mut inf.binds {
+        if bind is .Var { var } && !infer_is_unbound_general(mut s, var) { bind = .Open }
     }
 }
 
@@ -1052,7 +1222,7 @@ priv fn infer_slot_accepts_open_lit(sig: blood.Sig, inf: Infer, slot_ty: blood.T
     if idx >= sig.types.nodes.len() { return false }
     match sig.types.nodes[idx] {
         .Param { index } => index.to_u64() < inf.binds.len() && !(inf.binds[index.to_u64()] is .Fixed { .. })
-        .Named { slot, args } => open_self && slot.slots.len() == 0 && args.len() == 0
+        .Named { slot, args } => open_self && is_self_slot(slot) && args.len() == 0
         _ => false
     }
 }
@@ -1112,11 +1282,7 @@ priv fn infer_record_open_lits(
     }
     for li in lit_from..s.elab.lits.len() {
         if s.elab.lits[li].body != s.cur { continue }
-        let lv = s.elab.lits[li].var
-        let .Some(lty) = elab_var_ty(s.elab.inf, lv) else { continue }
-        let .Some(lroot) = elab_open_head_var(mut s, lty) else { continue }
-        let linked: bool = for r in roots { if r == lroot { break true } } else { false }
-        if linked {
+        if elab_match_pending_lit(mut s, roots.view_of(), li) is .Some {
             let widen = value_is_scalar && (sparse_id_get(seen_reach, s.elab.lits[li].origin.id) ?? .Unseen) is .Done
             if widen || s.elab.lits[li].peer_expr is .None {
                 s.elab.lits[li].peer_expr = .Some(value)
@@ -1167,6 +1333,43 @@ pub fn fill_nominal_open_defaults(env: Env, mut s: State, owner: Target, args_ct
     fill_nominal_open_defaults_masked(env, mut s, owner, args_cty, Option.None, at)?
 }
 
+/// Whether an open `Mode.Check` expectation may fill its own nominal generic defaults: only a
+/// struct-update `..base` whose head is already `TyNode.Named` (after resolving inference links and
+/// peeling refined layers) before unifying with a callee's return type.
+priv fn open_expected_allows_defaults(
+    env: Env, mut s: State, exp_cty: blood.TyId, origin: ExpectOrigin, at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    if !(origin is .UpdateBase) { return false }
+    let resolved = elab_head(mut s, exp_cty)
+    let head = refine_unwrap(env, mut s, resolved, at)?
+    let hidx = blood.Ordinal.index(head)
+    if hidx >= s.b.g.types.nodes.len() { fail missing(at, .Malformed) }
+    s.b.g.types.nodes[hidx] is .Named
+}
+
+/// Default remaining unbound `General` generic slots of an open `Named` struct or enum `exp_cty`
+/// in place via `fill_nominal_open_defaults`. Returns `true` if any slot changed.
+priv fn fill_open_nominal_defaults(
+    env: Env, mut s: State, exp_cty: blood.TyId, at: blood.Site,
+) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let resolved = elab_head(mut s, exp_cty)
+    let head = refine_unwrap(env, mut s, resolved, at)?
+    let hidx = blood.Ordinal.index(head)
+    if hidx >= s.b.g.types.nodes.len() { fail missing(at, .Malformed) }
+    let blood.TyNode.Named { slot, args } = s.b.g.types.nodes[hidx].clone() else { return false }
+    let sig_v = nominal_sig_view(env, slot, at)?
+    if !(sig_v.node is .Struct || sig_v.node is .Enum) { return false }
+    if !sig_generics_have_defaults(sig_v.generics) { return false }
+    if args.len() != sig_v.generics.len() { fail missing(at, .Malformed) }
+    let callee: blood.Callee = if slot.slots.len() == 0 {
+        .SelfRef
+    } else {
+        .Slot { slot: slot.slots[0] }
+    }
+    let owner = Target { callee, path: slot, sig: sig_v.to_owned() }
+    fill_nominal_open_defaults(env, mut s, owner, args, at)?
+}
+
 priv fn fill_nominal_open_defaults_masked(env: Env, mut s: State, owner: Target, args_cty: Vec<blood.TyId>, mask: Option<Vec<bool>>, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
     let n = args_cty.len()
     let cur = Infer { binds: Vec.filled(n, Bind.Open), self_ty: Option.None, self_mode: MatchSelf.Closed }
@@ -1185,6 +1388,7 @@ priv fn fill_nominal_open_defaults_masked(env: Env, mut s: State, owner: Target,
                 if !infer_is_unbound_general(mut s, var) { continue }
                 let Option.Some(dty) = owner.sig.generics[k].default else { continue }
                 if infer_hint(env, mut s, owner.sig, owner.path, cur, dty, at)? is Option.Some(filled) {
+                    sig_ty_forbid_closure_at(env.sigs, s.b.g.types, filled, at)?
                     elab_unify_cty(env, mut s, cty, filled, Rel.Exact, ExpectOrigin.Slot { site: at }, blood.Code.TypeMismatch)?
                     if mask is Option.Some { return true }
                     cur.binds[k] = Bind.Fixed { ty: filled }
@@ -1211,6 +1415,7 @@ pub fn fill_nominal_defaults(env: Env, mut s: State, owner: Target, mut inf: Inf
                         if k < owner.sig.generics.len() && infer_is_unbound_general(mut s, var) {
                             if owner.sig.generics[k].default is Option.Some(dty) {
                                 if infer_hint(env, mut s, owner.sig, owner.path, inf, dty, at)? is Option.Some(filled) {
+                                    sig_ty_forbid_closure_at(env.sigs, s.b.g.types, filled, at)?
                                     elab_unify_cty(env, mut s, var_ty, filled, Rel.Exact, ExpectOrigin.Slot { site: at }, blood.Code.TypeMismatch)?
                                     inf.binds[k] = Bind.Fixed { ty: filled }
                                     infer_sync_vars(mut s, mut inf)?
@@ -1224,6 +1429,7 @@ pub fn fill_nominal_defaults(env: Env, mut s: State, owner: Target, mut inf: Inf
                 if k < owner.sig.generics.len() {
                     if owner.sig.generics[k].default is Option.Some(dty) {
                         if infer_hint(env, mut s, owner.sig, owner.path, inf, dty, at)? is Option.Some(filled) {
+                            sig_ty_forbid_closure_at(env.sigs, s.b.g.types, filled, at)?
                             inf.binds[k] = Bind.Fixed { ty: filled }
                         }
                     }
@@ -1242,6 +1448,9 @@ pub fn fill_nominal_close(env: Env, mut s: State, owner: Target, inf: Infer, at:
     } else {
         if inf.open() { infer_reject_own_open_lit(env, mut s, inf)? }
         infer_closed(inf, at)?
+    }
+    if sub is .Concrete { args, .. } {
+        for a in args { sig_ty_forbid_closure_at(env.sigs, s.b.g.types, a, at)? }
     }
     bound_evidence(env, mut s, owner.sig, owner.path, sub, at)?
     sub

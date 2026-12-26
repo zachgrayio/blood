@@ -39,7 +39,7 @@ priv fn pkg_cache_git_command(exe: str, args: Vec<str>, proto: PkgGitProto, inde
     let cmd = std.sys.command(exe)
     cmd.args = pkg_git_hardened_args_with(args, proto, extra_cfg.len() == 0u64)
     cmd.timeout_ns = PKG_GIT_TIMEOUT_NS
-    let env = pkg_git_isolated_env(index_file, proto is PkgGitProto.None)
+    let env = pkg_git_isolated_env(index_file)
     pkg_git_append_config_env(mut env, extra_cfg)
     cmd.env = .Some(env)
     cmd
@@ -154,15 +154,15 @@ priv fn pkg_git_ensure_root(cache: str, git_root: str, create: bool) needs { std
         }
         return
     }
-    let cache_clean = blood.drive_core.trim_trailing_seps(cache)
-    try { std.sys.Fs.make_dir_all(cache_clean)? } catch {
+    let cache_clean = std.path.trim_dir_in(std.path.host_flavor(), cache)
+    try { blood.host.make_cache_dir_all(cache_clean)? } catch {
         std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create package cache directory $path: $kind" }
     }
     if pkg_git_lstat_opt(git_root, "Git cache directory")? is .Some(st) {
         pkg_git_check_dir_not_symlink(st, git_root, "Git cache directory")?
         return
     }
-    try { std.sys.Fs.create_dir_mode(git_root, 493u32)? } catch {
+    try { std.sys.Fs.create_dir_mode(git_root, 0o700)? } catch {
         std.sys.IoError { kind, path } => {
             if !(kind is std.sys.IoKind.Exists) {
                 fail PkgFault { why: "cannot create Git cache directory $path: $kind" }
@@ -388,15 +388,42 @@ priv fn pkg_git_check_no_redirect_override(mirror: str, url: str) needs { std.os
     }
 }
 
+/// Persist only `HEAD`, `refs/heads/*`, and `refs/tags/*` in the shared bare mirror. Other full
+/// ref names (such as `refs/pull/*` or `refs/replace/*`) still resolve online without writing into
+/// the mirror's ref namespaces.
 priv fn pkg_git_update_cached_ref(mirror: str, fetch_ref: str, sha: str) needs { std.os.Libc } fails { PkgFault } {
     if fetch_ref == "HEAD" {
         let _ = pkg_cache_git(["--git-dir", mirror.clone(), "update-ref", "--no-deref", "HEAD", sha.clone()], PkgGitProto.None)?
         return
     }
-    if fetch_ref.starts_with("refs/") {
+    if fetch_ref.starts_with("refs/heads/") || fetch_ref.starts_with("refs/tags/") {
         if pkg_git_local_commit(mirror, fetch_ref) is .Some(cur) && cur == sha { return }
-        let _ = pkg_cache_git(["--git-dir", mirror.clone(), "update-ref", fetch_ref.clone(), sha.clone()], PkgGitProto.None)?
+        let _ = pkg_cache_git(["--git-dir", mirror.clone(), "update-ref", "--no-deref", fetch_ref.clone(), sha.clone()], .None)?
     }
+}
+
+/// Whether `rev` is 4..=40 ASCII hex digits (an abbreviated or non-lowercase commit SHA when
+/// [[pkg_git_is_commit_sha]] is false).
+priv fn pkg_git_looks_like_sha(rev: str) -> bool {
+    let n = rev.len()
+    if n < 4 || n > 40 { return false }
+    for i in 0..n {
+        let b = rev.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pkg_git_missing_rev_why(rev: str, url: str) -> str {
+    if pkg_git_looks_like_sha(rev) {
+        if rev.len() == 40 {
+            return "Git revision '$rev' not found as a ref in $url; commit SHAs must be 40 lowercase hexadecimal characters"
+        }
+        return "Git revision '$rev' not found as a ref in $url; if it is an abbreviated commit hash, pass the full 40-character lowercase commit SHA"
+    }
+    "Git revision '$rev' not found in $url"
 }
 
 /// Resolve `rev` (a 40-char commit SHA, tag, branch, `HEAD`, or `refs/...`) for `url` to an exact
@@ -454,7 +481,7 @@ priv fn pkg_git_resolve_rev(cache: str, url: str, rev: str, offline: bool, local
         if proto is PkgGitProto.Https { pkg_git_check_no_redirect_override(mirror, url)? }
         let ls_out = pkg_cache_git(ls_args, proto)?
         let .Some((fetch_ref, remote_sha)) = pkg_git_parse_ls_remote(ls_out, rev) else {
-            fail PkgFault { why: "Git revision '$rev' not found in $url" }
+            fail PkgFault { why: pkg_git_missing_rev_why(rev, url) }
         }
         if pkg_git_local_commit(mirror, remote_sha) is .Some(sha) && sha == remote_sha {
             pkg_git_update_cached_ref(mirror, fetch_ref, sha)?

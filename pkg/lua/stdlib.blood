@@ -61,7 +61,7 @@ priv fn table_sort(mut vm: VmState, tid: u32, comp: Option<Val>) needs { Host } 
         fail runtime_err("bad argument #1 to 'sort' (array too big)")
     }
     budget_charge_steps(mut vm.budget, n)?
-    let mem: u64 = sat_mul(n, 32)
+    let mem = std.u64.saturating_mul(n, 32)
     budget_charge_mem(mut vm.budget, mem)?
     let sort_res: Result<(), LuaErr> = try {
         let items: Vec<Val> = Vec.with_capacity(n)
@@ -223,7 +223,7 @@ priv fn bit_tohex(u: u32, n_in: i64) -> Vec<u8> {
 
 /// Bit-exact IEEE-754 binary64 remainder `x - trunc(x / y) * y` (handles huge magnitudes like
 /// `fmod(1e100, 3) == 1`, subnormals, signed zero, infinities, and NaN without float loss).
-priv fn math_fmod(x: f64, y: f64) -> f64 {
+priv fn math_fmod(mut budget: Budget, x: f64, y: f64) -> f64 fails { LuaErr } {
     let ux: u64 = x.to_bits()
     let uy: u64 = y.to_bits()
     let sign_mask: u64 = 1 << 63
@@ -245,25 +245,23 @@ priv fn math_fmod(x: f64, y: f64) -> f64 {
     let ex: i64 = ((uxi >> 52) & 0x7ffu64).to_i64()
     let mx: u64 = uxi & frac_mask
     if ex == 0 {
-        ex = 1
-        while mx < imp_bit {
-            mx = mx << 1
-            ex -= 1
-        }
+        let shift = mx.leading_zeros() - 11
+        mx = mx << shift
+        ex = 1 - shift.to_i64()
     } else {
         mx = mx | imp_bit
     }
     let ey: i64 = ((uyi >> 52) & 0x7ffu64).to_i64()
     let my: u64 = uyi & frac_mask
     if ey == 0 {
-        ey = 1
-        while my < imp_bit {
-            my = my << 1
-            ey -= 1
-        }
+        let shift = my.leading_zeros() - 11
+        my = my << shift
+        ey = 1 - shift.to_i64()
     } else {
         my = my | imp_bit
     }
+    let exponent_gap = (ex - ey).to_u64()
+    budget_charge_steps(mut budget, 1 + exponent_gap / STEP_BYTES_STRIDE)?
     while ex > ey {
         if mx >= my {
             mx -= my
@@ -280,9 +278,10 @@ priv fn math_fmod(x: f64, y: f64) -> f64 {
     if mx == 0 {
         return std.f64.from_bits(sx)
     }
-    while mx < imp_bit {
-        mx = mx << 1
-        ex -= 1
+    if mx < imp_bit {
+        let normalize_shift = mx.leading_zeros() - 11
+        mx = mx << normalize_shift
+        ex -= normalize_shift.to_i64()
     }
     if ex > 0 {
         std.f64.from_bits(sx | (ex.to_u64() << 52) | (mx & frac_mask))
@@ -299,7 +298,7 @@ priv fn empty_str_val(mut vm: VmState) -> Val fails { LuaErr } {
 
 priv fn prepend_ok(mut b: Budget, move cv: ChargedVals) -> ChargedVals fails { LuaErr } {
     let old_bytes: u64 = cv.bytes
-    let out_bytes: u64 = sat_mul(cv.vals.len() + 1, 16)
+    let out_bytes = std.u64.saturating_mul(cv.vals.len() + 1, 16)
     let r: Result<Vec<Val>, LuaErr> = try {
         budget_charge_mem(mut b, out_bytes)?
         let out: Vec<Val> = Vec.with_capacity(cv.vals.len() + 1)
@@ -322,7 +321,7 @@ priv fn call_pcall(
     }
     let callee: Val = args[0]
     let carg_n: u64 = args.len() - 1
-    let carg_bytes: u64 = sat_mul(carg_n, 16)
+    let carg_bytes = std.u64.saturating_mul(carg_n, 16)
     budget_charge_mem(mut vm.budget, carg_bytes)?
     let cargs: Vec<Val> = Vec.with_capacity(carg_n)
     for i in 1..args.len() {
@@ -373,7 +372,7 @@ priv fn call_select(mut vm: VmState, move args: Vec<Val>) -> ChargedVals fails {
     }
     let start: u64 = idx.to_u64()
     let out_len: u64 = if start < args.len() { args.len() - start } else { 0 }
-    let out_bytes: u64 = sat_mul(out_len, 16)
+    let out_bytes = std.u64.saturating_mul(out_len, 16)
     budget_charge_mem(mut vm.budget, out_bytes)?
     let out: Vec<Val> = Vec.with_capacity(out_len)
     while start < args.len() {
@@ -401,7 +400,7 @@ priv fn call_unpack(mut vm: VmState, move args: Vec<Val>) -> ChargedVals fails {
     }
     let count: u64 = (span + 1).to_u64()
     budget_charge_steps(mut vm.budget, count)?
-    let out_bytes: u64 = sat_mul(count, 16)
+    let out_bytes = std.u64.saturating_mul(count, 16)
     budget_charge_mem(mut vm.budget, out_bytes)?
     let res: Result<Vec<Val>, LuaErr> = try {
         let out: Vec<Val> = Vec.with_capacity(count)
@@ -442,7 +441,7 @@ priv fn call_str_byte(mut vm: VmState, move args: Vec<Val>) -> ChargedVals fails
     }
     let count: u64 = (span + 1).to_u64()
     budget_charge_steps(mut vm.budget, count)?
-    let out_bytes: u64 = sat_mul(count, 16)
+    let out_bytes = std.u64.saturating_mul(count, 16)
     budget_charge_mem(mut vm.budget, out_bytes)?
     let out: Vec<Val> = Vec.with_capacity(count)
     let k: i64 = s
@@ -468,7 +467,7 @@ priv fn call_host(
     let saved_mem: u64 = vm.budget.mem_bytes
     let pub_args_res: Result<Vec<Value>, LuaErr> = try {
         budget_charge_steps(mut vm.budget, 1 + args.len() / 16)?
-        budget_charge_mem(mut vm.budget, sat_mul(args.len(), 32))?
+        budget_charge_mem(mut vm.budget, std.u64.saturating_mul(args.len(), 32))?
         let tmp: Vec<Value> = Vec.with_capacity(args.len())
         for i in 0..args.len() {
             let visiting: Vec<u32> = []
@@ -482,16 +481,12 @@ priv fn call_host(
     let raw_vals: Vec<Value> = match host_res {
         .Ok(vs) => vs,
         .Err(Error { kind, message }) => {
-            if kind is .Limit {
-                vm.error_val = .None
-                fail LuaErr { kind, msg: message }
-            }
-            vm.error_val = .Some(intern_text(mut vm, message)?)
+            vm.error_val = .None
             fail LuaErr { kind, msg: message }
         },
     }
     budget_charge_steps(mut vm.budget, 1 + raw_vals.len() / 16)?
-    let ret_bytes: u64 = sat_mul(raw_vals.len(), 16)
+    let ret_bytes = std.u64.saturating_mul(raw_vals.len(), 16)
     budget_charge_mem(mut vm.budget, ret_bytes)?
     let out_res: Result<Vec<Val>, LuaErr> = try {
         let out_vals: Vec<Val> = Vec.with_capacity(raw_vals.len())
@@ -525,7 +520,7 @@ priv fn call_base(
             if args.len() == 0 {
                 fail runtime_err("bad argument #1 to 'tostring' (value expected)")
             }
-            [.Str(lua_tostring(mut vm, args[0])?)]
+            [lua_tostring_value(mut vm, args[0])?]
         },
         .ToNumber => {
             if args.len() == 0 {
@@ -573,7 +568,8 @@ priv fn call_base(
         .IpairsAux => {
             let tid: u32 = need_table(args, 0, "ipairs")?
             let cur: i64 = need_int(mut vm, args, 1, "ipairs")?
-            if cur == std.i64.MAX {
+            let max_exact_index: i64 = 1 << 53
+            if cur < -max_exact_index || cur >= max_exact_index {
                 return [.Nil]
             }
             let idx: i64 = cur + 1
@@ -641,7 +637,7 @@ priv fn call_base(
                     vm.error_val = .Some(args[1])
                     fail LuaErr { kind: .Runtime, msg: "" }
                 }
-                vm.error_val = .Some(intern_text(mut vm, "assertion failed!")?)
+                vm.error_val = .None
                 fail runtime_err("assertion failed!")
             }
             args
@@ -669,10 +665,10 @@ priv fn call_base(
                 let max_exp: u64 = if std.bytes.is_valid_utf8(out.bytes) {
                     olen
                 } else {
-                    sat_mul(olen, 3)
+                    std.u64.saturating_mul(olen, 3)
                 }
                 budget_charge_byte_steps(mut vm.budget, olen)?
-                let exp_charge: u64 = sat_add(24, max_exp)
+                let exp_charge = std.u64.saturating_add(24, max_exp)
                 budget_charge_mem(mut vm.budget, exp_charge)?
                 (bytes_to_str(out.bytes), exp_charge)
             }
@@ -681,7 +677,7 @@ priv fn call_base(
             budget_release_mem(mut vm.budget, raw_charged)
             match res {
                 .Ok((line, exp_charge)) => {
-                    let charge: u64 = sat_add(24, line.len())
+                    let charge = std.u64.saturating_add(24, line.len())
                     if exp_charge > charge {
                         budget_release_mem(mut vm.budget, exp_charge - charge)
                     } else if charge > exp_charge {
@@ -874,7 +870,7 @@ priv fn call_string(
         .Char => {
             let n: u64 = args.len()
             budget_charge_steps(mut vm.budget, 1 + n)?
-            let cbytes: u64 = sat_add(32, n)
+            let cbytes = std.u64.saturating_add(32, n)
             budget_charge_mem(mut vm.budget, cbytes)?
             let cres: Result<Vec<u8>, LuaErr> = try {
                 let out: Vec<u8> = Vec.with_capacity(n)
@@ -902,14 +898,7 @@ priv fn call_string(
             }
             let from: u64 = (s - 1).to_u64()
             let to: u64 = e.to_u64()
-            if from == 0 && to == len {
-                return [.Str(sid)]
-            }
-            let sub_len: u64 = to - from
-            budget_check_mem(vm.budget, sat_add(32, sub_len))?
-            budget_charge_byte_steps(mut vm.budget, sub_len)?
-            let res: Vec<u8> = slice_bytes(vm.strings[sid.to_u64()], from, to)
-            [.Str(intern_vec(mut vm, move res)?)]
+            [intern_span(mut vm, sid, from, to)?]
         },
         .Rep => {
             let sid: u32 = need_str(mut vm, args, 0, "rep")?
@@ -941,7 +930,7 @@ priv fn call_string(
             if n <= 1 {
                 return [.Str(sid)]
             }
-            budget_check_mem(vm.budget, sat_add(32, n))?
+            budget_check_mem(vm.budget, std.u64.saturating_add(32, n))?
             budget_charge_byte_steps(mut vm.budget, n)?
             let out: Vec<u8> = Vec.with_capacity(n)
             let i: u64 = n
@@ -954,7 +943,7 @@ priv fn call_string(
         .Lower => {
             let sid: u32 = need_str(mut vm, args, 0, "lower")?
             let n: u64 = vm.strings[sid.to_u64()].len()
-            budget_check_mem(vm.budget, sat_add(32, n))?
+            budget_check_mem(vm.budget, std.u64.saturating_add(32, n))?
             budget_charge_byte_steps(mut vm.budget, n)?
             let out: Vec<u8> = Vec.with_capacity(n)
             for i in 0..n {
@@ -966,7 +955,7 @@ priv fn call_string(
         .Upper => {
             let sid: u32 = need_str(mut vm, args, 0, "upper")?
             let n: u64 = vm.strings[sid.to_u64()].len()
-            budget_check_mem(vm.budget, sat_add(32, n))?
+            budget_check_mem(vm.budget, std.u64.saturating_add(32, n))?
             budget_charge_byte_steps(mut vm.budget, n)?
             let out: Vec<u8> = Vec.with_capacity(n)
             for i in 0..n {
@@ -977,7 +966,7 @@ priv fn call_string(
         },
         .Format => {
             let fmt_id: u32 = need_str(mut vm, args, 0, "format")?
-            let farg_bytes: u64 = sat_mul(args.len() - 1, 16u64)
+            let farg_bytes = std.u64.saturating_mul(args.len() - 1, 16)
             budget_charge_mem(mut vm.budget, farg_bytes)?
             let fargs: Vec<Val> = Vec.with_capacity(args.len() - 1)
             for i in 1..args.len() {
@@ -1048,12 +1037,10 @@ priv fn call_string(
         .Gsub => {
             let src_id: u32 = need_str(mut vm, args, 0, "gsub")?
             let pat_id: u32 = need_str(mut vm, args, 1, "gsub")?
-            if args.len() < 3 {
-                fail runtime_err("bad argument #3 to 'gsub' (string/function/table expected)")
-            }
+            let replacement = arg_at(args, 2)
             let def_max: i64 = (vm.strings[src_id.to_u64()].len() + 1).to_i64()
             let max_n: i64 = opt_int(mut vm, args, 3, def_max, "gsub")?
-            let (res_id, count) = pattern_gsub(mut vm, src_id, pat_id, args[2], max_n)?
+            let (res_id, count) = pattern_gsub(mut vm, src_id, pat_id, replacement, max_n)?
             [.Str(res_id), .Num(count.to_f64())]
         },
     }
@@ -1109,7 +1096,7 @@ priv fn call_math(
         .Fmod => {
             let x: f64 = need_num(mut vm, args, 0, "fmod")?
             let y: f64 = need_num(mut vm, args, 1, "fmod")?
-            [.Num(math_fmod(x, y))]
+            [.Num(math_fmod(mut vm.budget, x, y)?)]
         },
         .Modf => {
             let x: f64 = need_num(mut vm, args, 0, "modf")?
@@ -1120,7 +1107,7 @@ priv fn call_math(
                 return [.Num(x), .Num(std.f64.copysign(0.0, x))]
             }
             let ip: f64 = std.f64.trunc(x)
-            [.Num(ip), .Num(x - ip)]
+            [.Num(ip), .Num(std.f64.copysign(x - ip, x))]
         },
         .Frexp => {
             let (m, e) = math_frexp(need_num(mut vm, args, 0, "frexp")?)

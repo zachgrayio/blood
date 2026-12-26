@@ -5,6 +5,10 @@ namespace blood.emit;
 @derive(Eq, bind.Pack, Copy)
 pub enum CcBackend { Clang, LibLlvm }
 
+/// Whether a probed compiler's default configuration files were fully verified for caching.
+@derive(Eq, bind.Pack, Copy)
+pub enum CcTrust { Verified, Unverified }
+
 /// The compiler identity folded into every object key.
 @derive(Eq, bind.Pack)
 pub struct CcIdentity {
@@ -12,10 +16,13 @@ pub struct CcIdentity {
     target: str
     flags: Vec<str>
     backend: CcBackend = CcBackend.Clang
+    /// Whether the compiler's default configuration files were verified for caching.
+    pub trust: CcTrust = CcTrust.Verified
 }
 
-/// How a build may use the host `.o` cache (`EmitConfig.host_cache`): `ReadOnly` (`--frozen`)
-/// links its hits but never publishes a miss into it or makes a directory inside it.
+/// How a build may use the host `.o` cache (`EmitConfig.host_cache`): `ReadOnly` reads and
+/// direct-links verified hits in place without publishing misses, touching `mtime`, or creating
+/// directories inside it.
 @derive(Eq, Copy)
 pub enum HostCacheAccess { ReadWrite, ReadOnly }
 
@@ -25,9 +32,10 @@ pub struct EmitConfig {
     emitter: compiler.UnitEmitterId
     cc: CcIdentity
     cc_path: str
-    /// Where `compile_objects` may reuse (and publish) a compiled `.o`; `None` compiles every
-    /// unit. Only the CLI resolves this from `BLOOD_OBJ_CACHE` / `HOME`, so a test's
-    /// `EmitConfig` never reads the machine's cache behind the test's back.
+    /// Where `compile_objects` may reuse and direct-publish compiled `.o` files in place; `None`
+    /// keeps every unit in `objs_dir`. Callers sharing a pruned cache must hold the shared `objs/`
+    /// reader lease across emit, link, and `dsymutil`. Only the CLI resolves this from
+    /// `BLOOD_OBJ_CACHE` / `HOME`, so a test's `EmitConfig` never reads the machine's cache.
     host_cache: Option<str> = Option<str>.None
     host_cache_access: HostCacheAccess = HostCacheAccess.ReadWrite
     /// `blood profile`: also ask clang for its optimization records, one `<obj>.opt.yaml` per unit.
@@ -140,16 +148,14 @@ priv struct RtContext {
     priv failures: Vec<blood.link.CalleeFailure>
 }
 
-/// Certified identity of the executing compiler binary, resolved once at CLI entry. `query` and
-/// `comptime` are the embedded record's K2 `query` and native-`comptime` closure digests
-/// (`StageCodeHashes.{query,comptime}`); a binary that embeds no current record answers `image`
-/// there, as its `stages` are `StageIds.whole_image`.
+/// Certified identity of the executing compiler binary, resolved once at CLI entry. `query` is
+/// the embedded record's K2 `query` closure digest (`StageCodeHashes.query`); a binary that embeds
+/// no current record answers `image` there, as its `stages` are `StageIds.whole_image`.
 pub struct BinaryIdentity {
     image: blood.Hash
     stages: blood.drive_core.StageIds
     emitter: compiler.UnitEmitterId
     query: blood.Hash
-    comptime: blood.Hash
 }
 
 pub fn BinaryIdentity.from_bytes(move bytes: Vec<u8>, tool_flags: str) -> BinaryIdentity fails { EmitFault } {
@@ -460,12 +466,13 @@ pub fn cc_identity_from_digest(info: CcDigestInfo) -> CcIdentity {
         target: info.target.clone(),
         flags: info.flags.clone(),
         backend: info.backend,
+        trust: info.trust,
     }
 }
 
-/// Digest of a `CcIdentity` (version, target, flags).
+/// Digest of a `CcIdentity` (version, target, flags, backend, trust).
 pub fn cc_identity_digest(cc: CcIdentity) -> blood.Hash {
     let out: Vec<u8> = []
     bind.Pack.pack(cc, mut out.items)
-    blood.digest("b2.cc.identity.v1", out.view_of())
+    blood.digest("blood.cc.identity.v3", out.view_of())
 }

@@ -96,7 +96,7 @@ test "a slice offset zero-extends a typed u8 and keeps a bare literal as the wor
 
 /// `Arena<Id, T> { priv items: buf<T> }` at slot 0 and `Id { priv raw: u32 }` at slot 1, the shapes
 /// `std.arena` and every id in the tree have; `exprs` is the subject's body.
-priv fn ix_arena_env(exprs: Vec<std.meta.ExprNode>) -> Env {
+priv fn ix_arena_env(exprs: Vec<std.meta.ExprNode>, visibility: blood.Vis = .Private) -> Env {
     let arena = fx_sig([blood.TyNode.Param { index: 1 }, blood.TyNode.Buf { elem: blood.Ordinal.of(0) }],
         blood.SigNode.Struct { origin: blood.STD_ARENA_ORIGIN, ownership: blood.DeclOwnership.Affine,
             fields: [blood.SigField { name: "items", ty: blood.Ordinal.of(1), has_default: false, private: true }] })
@@ -106,7 +106,13 @@ priv fn ix_arena_env(exprs: Vec<std.meta.ExprNode>) -> Env {
     env.sigs.slot.push(1)
     blood.Sigs.push_instance(mut env.sigs, fx_hash(3), fx_sig([blood.TyNode.Int { signed: false, bits: 32 }],
         blood.SigNode.Struct { origin: blood.NominalOrigin { a: 8, b: 8 }, ownership: blood.DeclOwnership.Affine,
-            fields: [blood.SigField { name: "raw", ty: blood.Ordinal.of(0), has_default: false, private: true }] }), [])
+            fields: [blood.SigField { name: "raw", ty: blood.Ordinal.of(0), has_default: false, private: visibility is .Private }] }), [])
+    let pkg = blood.PackageId.of_root("pkg/owner")
+    env.own_pkg = .Some(pkg)
+    env.row_pkgs = [blood.PackageId.of_root("std"), pkg]
+    env.row_trusts = [.Std, .User]
+    env.row_ns = [.Some("std.arena"), .Some("owner")]
+    env.sigs.names = ["std.arena.Arena", "owner.Id"]
     env
 }
 
@@ -151,6 +157,38 @@ test "arena[id] = v writes the items buffer through the same offset" {
     assert ix_arena_operands(s, args[0], args[1])?
 }
 
+test "arena[id] refuses implicit reads of a private id word in another package, even on assignment" {
+    let read: Vec<std.meta.ExprNode> = [std.meta.ExprNode.Index { base: fx_e(1), index: fx_e(2) }, std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.Param { index: 1 }]
+    let write: Vec<std.meta.ExprNode> = [std.meta.ExprNode.Assign { place: fx_e(1), value: fx_e(4) }, std.meta.ExprNode.Index { base: fx_e(2), index: fx_e(3) },
+        std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.Param { index: 1 }, std.meta.ExprNode.Bool { value: true }]
+    let foreign = blood.PackageId.of_root("pkg/other")
+    let reader = ix_arena_env(read)
+    reader.own_pkg = .Some(foreign)
+    let rs = ix_arena_state(reader, blood.Binder.View)
+    assert sf_code_is(reader, mut rs, blood.Code.SealedFieldRead, 2)
+    let writer = ix_arena_env(write)
+    writer.own_pkg = .Some(foreign)
+    let ws = ix_arena_state(writer, blood.Binder.Mut)
+    assert sf_code_is(writer, mut ws, blood.Code.SealedFieldRead, 3)
+    let unknown = ix_arena_env(read)
+    unknown.own_pkg = .None
+    let us = ix_arena_state(unknown, blood.Binder.View)
+    assert sf_code_is(unknown, mut us, blood.Code.SealedFieldRead, 2)
+    let open = ix_arena_env(read, .Public)
+    open.own_pkg = .Some(foreign)
+    let os = ix_arena_state(open, blood.Binder.View)
+    let _ = expr(open, mut os, as_root())?
+    let unvouched = open.clone()
+    unvouched.row_trusts[0] = .User
+    let vs = ix_arena_state(unvouched, blood.Binder.View)
+    assert sf_code_is(unvouched, mut vs, blood.Code.TypeMismatch, 0)
+    unvouched.own_pkg = .None
+    unvouched.row_pkgs = []
+    unvouched.row_trusts = []
+    let ns = ix_arena_state(unvouched, blood.Binder.View)
+    assert sf_code_is(unvouched, mut ns, blood.Code.TypeMismatch, 0)
+}
+
 test "an arena refuses a bare word or another table's id as its index" {
     let env = ix_arena_env([std.meta.ExprNode.Index { base: fx_e(1), index: fx_e(2) }, std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.Param { index: 1 }])
     let word = ix_arena_state(env, blood.Binder.View)
@@ -164,12 +202,14 @@ test "an arena refuses a bare word or another table's id as its index" {
 }
 
 /// Build `Vec<u64>[param_1]` at expr 0 where param 0 is `Vec<u64>` and param 1 is its index.
-priv fn ix_vec_index_env() -> Env {
+priv fn ix_vec_index_env() -> Env fails { blood.Unsupported } {
     let sig = gs_vec_sig()
     let fields: Vec<blood.SigField> = match sig.node { blood.SigNode.Struct { fields, .. } => fields.clone(), _ => [] }
     sig.node = blood.SigNode.Struct { fields, origin: blood.STD_VEC_ORIGIN, ownership: blood.DeclOwnership.Affine }
-    fx_env([std.meta.ExprNode.Index { base: fx_e(1), index: fx_e(2) },
+    let env = fx_env([std.meta.ExprNode.Index { base: fx_e(1), index: fx_e(2) },
         std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.Param { index: 1 }], sig)
+    fx_vouch_std(mut env, [0])?
+    env
 }
 
 priv fn ix_wrap_views(
@@ -209,7 +249,7 @@ priv fn ix_temp_deref_chain(s: State, start: blood.cfg.TempId) -> (u64, blood.cf
 }
 
 test "check_index_offset unviews view u64, widens view u8/u16/u32, peels nested views, and rejects view i64/str" {
-    let env = ix_vec_index_env()
+    let env = ix_vec_index_env()?
     for (bits, depth, needs_cast) in [(64u8, 1u64, false), (64, 2, false), (32, 1, true), (8, 1, true), (16, 2, true)] {
         let s = fx_state(env)
         let word = ty(mut s, ix_u(64), blood.Site.Whole)?
@@ -580,4 +620,104 @@ fn entry() -> u64 {
 }
 """
     assert ix_e2e_status(slice_bound_i64) == "rejected invalid_index_type"
+}
+
+test "issue 5789 e2e: view of refined unsigned indexes and slices while signed/str reject" {
+    let ok_src = """
+type Idx64 = u64 where self < 10
+type Idx32 = u32 where self < 10
+type Small64 = Idx64 where self >= 1
+fn read_slice(xs: [u64], i: view Idx32) -> u64 { xs[i] }
+fn read_nested(xs: [u64], i: view (view Idx64)) -> u64 { xs[i] }
+fn read_stacked(xs: [u64], i: view Small64) -> u64 { xs[i] }
+fn slice_len(xs: [u64], a: view Idx32, b: view Idx32) -> u64 { xs[a..b].len }
+fn write_vec(mut xs: Vec<u64>, i: view Idx64) { xs[i] = 9 }
+fn entry() -> u64 {
+    let xs: Vec<u64> = Vec.new()
+    xs.push(10)
+    xs.push(20)
+    xs.push(30)
+    xs.push(40)
+    let idxs: Vec<Idx64> = Vec.new()
+    idxs.push(Idx64(2))
+    let idxs32: Vec<Idx32> = Vec.new()
+    idxs32.push(Idx32(1))
+    idxs32.push(Idx32(3))
+    let smalls: Vec<Small64> = Vec.new()
+    smalls.push(Small64(Idx64(3)))
+    let .Some(i64v) = idxs.get_view(0) else { return 0 }
+    let .Some(a32) = idxs32.get_view(0) else { return 0 }
+    let .Some(b32) = idxs32.get_view(1) else { return 0 }
+    let .Some(sm) = smalls.get_view(0) else { return 0 }
+    let .Some(i64v_n) = idxs.get_view(0) else { return 0 }
+    let nested: Vec<view Idx64> = Vec.new()
+    nested.push(move i64v_n)
+    let .Some(vv) = nested.get_view(0) else { return 0 }
+    let sum = xs[i64v] + read_slice(xs, a32) + read_nested(xs, vv)
+        + read_stacked(xs, sm) + slice_len(xs, a32, b32)
+    write_vec(mut xs, i64v)
+    sum + xs[2]
+}
+"""
+    assert ix_e2e_status(ok_src) == "ok 131"
+
+    let bad_signed = """
+type Pos32 = i32 where self >= 0
+fn f(xs: [u64], i: view Pos32) -> u64 { xs[i] }
+fn entry() -> u64 {
+    let xs: Vec<u64> = Vec.new()
+    xs.push(1)
+    let ps: Vec<Pos32> = Vec.new()
+    ps.push(Pos32(0))
+    let .Some(i) = ps.get_view(0) else { return 0 }
+    f(xs, i)
+}
+"""
+    assert ix_e2e_status(bad_signed) == "rejected invalid_index_type"
+
+    let bad_str = """
+type NonEmpty = str where self.len > 0
+fn f(xs: [u64], i: view NonEmpty) -> u64 { xs[i] }
+fn entry() -> u64 {
+    let xs: Vec<u64> = Vec.new()
+    xs.push(1)
+    let ss: Vec<NonEmpty> = Vec.new()
+    ss.push(NonEmpty("a"))
+    let .Some(i) = ss.get_view(0) else { return 0 }
+    f(xs, i)
+}
+"""
+    assert ix_e2e_status(bad_str) == "rejected invalid_index_type"
+
+    let top = SIG_WF_NOMINAL_HOPS - 1
+    let deep = "namespace app\ntype W0 = u64 where self <= 10\n"
+    for k in 1..(top + 1) {
+        deep.push("type W${k} = W${k - 1} where self <= 10\n")
+    }
+    assert plan_probe("${deep}fn f(xs: [u64], i: view W${top}) -> u64 { xs[i] }\n", "app.f")?
+        == "ok"
+    assert plan_probe(
+        "${deep}fn f(xs: [u64], i: view (view W${top})) -> u64 { xs[i] }\n",
+        "app.f",
+    )? == "ok"
+    assert plan_probe(
+        "${deep}fn f(xs: [u64], a: view W${top}, b: view W${top}) -> u64 { xs[a..b].len }\n",
+        "app.f",
+    )? == "ok"
+
+    let live_view = """
+type Idx64 = u64 where self < 10
+pub fn entry() -> u64 {
+    let idxs: Vec<Idx64> = Vec.new()
+    idxs.push(Idx64(1))
+    let .Some(i) = idxs.get_view(0) else { return 0 }
+    let xs: Vec<u64> = Vec.new()
+    xs.push(10)
+    xs.push(20)
+    let first = xs[i]
+    idxs.push(Idx64(0))
+    first + xs[i]
+}
+"""
+    assert ix_e2e_status(live_view) == "rejected live_view"
 }

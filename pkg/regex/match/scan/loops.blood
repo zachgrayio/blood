@@ -1,3 +1,6 @@
+// Kernel: match_un_plain_direct_bool steps 4 bytes per iteration with speculative masked direct-DFA loads before falling back to scalar.
+// Reference: pkg/regex/find/forward.blood#pike_search
+// Test: pkg/regex/l2_regex_fast_tests.blood#match_un_plain_direct_bool 4x unroll handles all lane alignments and special transitions
 /// Anchored and unanchored flat-DFA scan loops accelerated by range, skip, Teddy, and lead/inner prefilters.
 namespace regex
 
@@ -27,9 +30,26 @@ priv fn match_un_plain_direct_bool(m: Matcher, d: [u8], from: u64) -> bool {
     if accepts[init & amask] != 0u64 && match_accept(m, accepts[init & amask], init, true, d, from) { return true }
     let idle_lim: u64 = if two_starts { 512u64 } else { 256u64 }
     let stop: u64 = un_tail_stop(d.len, min_bytes)
+    // Slice once so the unrolled loop needs no per-byte `i < d.len()` check. On the first special
+    // transition (match, dead, conditional accept, or wide UTF-8) or trailing < 4 bytes, fall
+    // straight through to the flat scalar loop over full `d` so multi-byte scalars starting before
+    // `stop` can decode past it and break-heavy inputs (such as `$` or dense non-ASCII) neither
+    // re-probe speculatively nor incur nested-loop register spills.
+    let head: [u8] = d[0u64..stop]
     let s: u64 = init << 8u64
     let i: u64 = from
     let win_lo: u64 = from
+    if i < head.len() && head[i] < 128u8 {
+        while head.len() - i >= 4u64 {
+            let e0: u32 = dtrans[(s + head[i].to_u64()) & dmask].to_u32()
+            let e1: u32 = dtrans[(e0.to_u64() + head[i + 1u64].to_u64()) & dmask].to_u32()
+            let e2: u32 = dtrans[(e1.to_u64() + head[i + 2u64].to_u64()) & dmask].to_u32()
+            let e3: u32 = dtrans[(e2.to_u64() + head[i + 3u64].to_u64()) & dmask].to_u32()
+            if (e0 | e1 | e2 | e3) >= DPURE_MATCH_BIT { break }
+            s = e3.to_u64()
+            i += 4u64
+        }
+    }
     while i < stop {
         match match_un_direct_step(m, d, dtrans, dmask, accepts, amask, idle_lim, two_starts, false, mut s, mut i, mut win_lo) {
             .Cont => (),
@@ -148,9 +168,8 @@ priv fn match_run_anchored(m: Matcher, d: [u8]) -> bool {
 priv fn match_run_unanchored(m: Matcher, d: [u8], from: u64) -> bool {
     if m.teddy is .Some(td) { return match_un_teddy(m, td, d, from, true) is .Match(_) }
     if inner_ready(m.inner, d, from) {
-        let hit: u64 = inner_find_hit(m.inner, d, from)
+        let (floor, hit) = inner_next_window(m.inner, m.prog, m.alphabet, d, from)
         if hit >= d.len { return false }
-        let floor: u64 = inner_start_floor(m.inner, d, from, hit)
         let step: FwdStep = if m.un.direct.len() >= 512u64 {
             match_un_inner_seeded_direct(m, d, floor, hit, true)
         } else {
@@ -532,10 +551,9 @@ priv fn match_un_inner_seeded_direct(m: Matcher, d: [u8], from: u64, first_hit: 
         let scan_lim: u64 = if first_hit < min_b { 0u64 } else if first_hit - min_b < d.len { first_hit - min_b + 1u64 } else { d.len }
         while i < d.len {
             if s <= start_w && i >= scan_lim {
-                let hit: u64 = inner_find_hit(m.inner, d, i)
+                let (floor, hit) = inner_next_window(m.inner, m.prog, m.alphabet, d, i)
                 if hit >= d.len { return .NoMatch }
                 scan_lim = if hit < min_b { 0u64 } else if hit - min_b < d.len { hit - min_b + 1u64 } else { d.len }
-                let floor: u64 = inner_start_floor(m.inner, d, i, hit)
                 if floor > i { un_jump_direct(m, d, floor, two_starts, mut s, mut i, mut win_lo) }
             }
             while i < d.len {
@@ -558,10 +576,9 @@ priv fn match_un_inner_seeded_direct(m: Matcher, d: [u8], from: u64, first_hit: 
     let track_win: bool = !is_bool
     while i < d.len {
         if s <= start_w && i + min_b > next_hit {
-            let hit: u64 = inner_find_hit(m.inner, d, i)
+            let (floor, hit) = inner_next_window(m.inner, m.prog, m.alphabet, d, i)
             if hit >= d.len { return .NoMatch }
             next_hit = hit
-            let floor: u64 = inner_start_floor(m.inner, d, i, hit)
             if floor > i { un_jump_direct(m, d, floor, two_starts, mut s, mut i, mut win_lo) }
         }
         match match_un_direct_step(m, d, dtrans, dmask, accepts, amask, start_w, two_starts, track_win, mut s, mut i, mut win_lo) {
@@ -592,10 +609,9 @@ priv fn match_un_inner_seeded(m: Matcher, d: [u8], from: u64, first_hit: u64, is
     let track_win: bool = !is_bool
     while i < d.len {
         if s <= start_w && i + min_b > next_hit {
-            let hit: u64 = inner_find_hit(m.inner, d, i)
+            let (floor, hit) = inner_next_window(m.inner, m.prog, m.alphabet, d, i)
             if hit >= d.len { return .NoMatch }
             next_hit = hit
-            let floor: u64 = inner_start_floor(m.inner, d, i, hit)
             if floor > i { un_jump_compact(m, d, floor, start, start_w, mut s, mut i, mut win_lo) }
         }
         match match_un_compact_step(m, d, trans, tmask, accepts, amask, shift, start, start_w, track_win, mut s, mut i, mut win_lo) {

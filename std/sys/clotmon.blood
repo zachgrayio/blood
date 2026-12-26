@@ -310,29 +310,6 @@ pub fn ClotmonState.tick(mut c: ClotmonState, now_ns: u64, obs: ClotmonObs) -> C
     }
 }
 
-/// The same snapshot with `mem_pressure_high` forced on, preserving every other reading.
-fn clotmon_snap_pressure_high(snap: std.sys.TelemetrySnapshot) -> std.sys.TelemetrySnapshot {
-    std.sys.TelemetrySnapshot {
-        now_ns: snap.now_ns,
-        logical_cpus: snap.logical_cpus,
-        perf_cpus: snap.perf_cpus,
-        quota_us: snap.quota_us,
-        period_us: snap.period_us,
-        nr_periods: snap.nr_periods,
-        nr_throttled: snap.nr_throttled,
-        throttled_us: snap.throttled_us,
-        psi_some_avg10_bp: snap.psi_some_avg10_bp,
-        pids_max: snap.pids_max,
-        pids_current: snap.pids_current,
-        proc_cpu_ns: snap.proc_cpu_ns,
-        cpu_total_ticks: snap.cpu_total_ticks,
-        cpu_steal_ticks: snap.cpu_steal_ticks,
-        cpu_steal_pm: snap.cpu_steal_pm,
-        mem_pressure_high: true,
-        jobserver_ceiling: snap.jobserver_ceiling,
-    }
-}
-
 /// Steps the delegated [[std.rt.WidthController]] with a fresh telemetry snapshot. `snap.now_ns`
 /// should be sampled at `now_ns`; the next epoch comes from `decision.next_epoch_ns`. The default
 /// config stays `ObserveOnly`, so only the recommendation changes until Active is selected.
@@ -350,7 +327,7 @@ pub fn ClotmonState.controller_step(
     }
     // TelemetrySnapshot carries only the hard flag today; the observation's flag can only raise it.
     let decision = if obs.mem_pressure_high && !snap.mem_pressure_high {
-        c.ctl.step(clotmon_snap_pressure_high(snap), ctl_obs)
+        c.ctl.step(std.sys.TelemetrySnapshot { mem_pressure_high: true, ..snap }, ctl_obs)
     } else {
         c.ctl.step(snap, ctl_obs)
     }
@@ -400,7 +377,6 @@ pub fn ClotmonState.tick_with_snapshot(
 
 /// PSI-scaled idle carrier keep-alive: `base_ns * (10000 - pressure_bp) / 10000` in exact
 /// integer math, clamped to `[0, base_ns]`; `mem_pressure_high` returns 0 (immediate reap).
-@budget(max_heap_allocs: 0)
 pub fn clotmon_keepalive_ns(base_ns: u64, mem_pressure_bp: u32, mem_pressure_high: bool) -> u64 {
     if base_ns == 0 || mem_pressure_high { return 0 }
     let bp = std.num.min<u64>(mem_pressure_bp.to_u64(), CLOTMON_PRESSURE_FULL_BP)
@@ -440,40 +416,11 @@ pub fn TasksStatsConfig.sink_fd(c: TasksStatsConfig) -> i32 {
     }
 }
 
-fn clotmon_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
-
-fn clotmon_trim_span(s: str) -> (u64, u64) {
-    let n = s.len()
-    let start: u64 = 0
-    while start < n && clotmon_is_space(s.byte(start)) { start += 1 }
-    let end = n
-    while end > start && clotmon_is_space(s.byte(end - 1)) { end -= 1 }
-    (start, end)
-}
-
-fn clotmon_token_eq(s: str, start: u64, end: u64, word: str) -> bool {
-    if end - start != word.len() { return false }
-    for i in 0..word.len() {
-        if s.byte(start + i) != word.byte(i) { return false }
-    }
-    true
-}
-
-/// Parses a positive decimal fd in `s[start..end]`; `(0, false)` on empty, non-digit, zero or
-/// overflow beyond the i32 fd range.
-fn clotmon_parse_fd(s: str, start: u64, end: u64) -> (i32, bool) {
-    if start >= end { return (0, false) }
-    let v: u64 = 0
-    let i = start
-    while i < end {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { return (0, false) }
-        let d = (b - '0').to_u64()
-        if v > (CLOTMON_FD_MAX - d) / 10 { return (0, false) }
-        v = v * 10 + d
-        i += 1
-    }
-    if v == 0 { return (0, false) }
+/// Parses a trimmed positive decimal fd; `(0, false)` on empty, non-digit, zero or overflow beyond
+/// the i32 fd range.
+priv fn clotmon_parse_fd(tok: str) -> (i32, bool) {
+    let (v, end, ok) = std.sys.telemetry_scan_u64(tok, 0)
+    if !ok || end != tok.len() || v == 0 || v > CLOTMON_FD_MAX { return (0, false) }
     (v.to_i32(), true)
 }
 
@@ -481,26 +428,25 @@ fn clotmon_parse_fd(s: str, start: u64, end: u64) -> (i32, bool) {
 /// `"stderr"` enables to stderr; a decimal fd in `BLOOD_TASKS_STATS_FD` (or in
 /// `BLOOD_TASKS_STATS` other than 1) enables to that descriptor; unset, empty, `"0"`, `"off"`
 /// and malformed values are disabled. An explicitly set but invalid FD disables.
-@budget(max_heap_allocs: 0)
 pub fn parse_tasks_stats_env(raw: Option<str>, fd_raw: Option<str>) -> TasksStatsConfig {
     if fd_raw is .Some(v) {
-        let (a, b) = clotmon_trim_span(v)
-        if b > a {
-            let (fd, ok) = clotmon_parse_fd(v, a, b)
+        let tok = v.trim_view()
+        if !tok.is_empty() {
+            let (fd, ok) = clotmon_parse_fd(tok)
             if !ok { return TasksStatsConfig {} }
             return TasksStatsConfig { sink: TasksStatsSink.Fd { fd } }
         }
     }
     if raw is .Some(v) {
-        let (a, b) = clotmon_trim_span(v)
-        if b == a { return TasksStatsConfig {} }
-        if clotmon_token_eq(v, a, b, "1") || clotmon_token_eq(v, a, b, "stderr") {
+        let tok = v.trim_view()
+        if tok.is_empty() { return TasksStatsConfig {} }
+        if tok == "1" || tok == "stderr" {
             return TasksStatsConfig { sink: TasksStatsSink.StdErr }
         }
-        if clotmon_token_eq(v, a, b, "0") || clotmon_token_eq(v, a, b, "off") || clotmon_token_eq(v, a, b, "false") {
+        if tok == "0" || tok == "off" || tok == "false" {
             return TasksStatsConfig {}
         }
-        let (fd, ok) = clotmon_parse_fd(v, a, b)
+        let (fd, ok) = clotmon_parse_fd(tok)
         if ok { return TasksStatsConfig { sink: TasksStatsSink.Fd { fd } } }
     }
     TasksStatsConfig {}
@@ -576,7 +522,6 @@ fn clotmon_ctl_reason_name(r: CtlReason) -> str {
 /// Fields are TasksStats in declaration order (with `handoffs_clotmon` from `cm` between
 /// `handoffs_explicit` and `handoffs_aba_retries`), then host telemetry, then Clotmon fields.
 /// The v1 key `clotmon_retakes` is always 0: Clotmon never takes `P` from a running carrier.
-@budget(max_heap_allocs: 0)
 pub fn tasks_stats_write_json(
     mut out: [u8],
     stats: TasksStats,
@@ -623,7 +568,6 @@ pub fn tasks_stats_write_json(
 
 /// Writes one stats line when `cfg` is enabled; the disabled path returns 0 without touching
 /// `out` or allocating.
-@budget(max_heap_allocs: 0)
 pub fn tasks_stats_emit(
     mut out: [u8],
     cfg: TasksStatsConfig,

@@ -21,112 +21,60 @@ const useIso = typeof window === "undefined" ? useEffect : useLayoutEffect
 
 let shared: BloodSpringPool | null = null
 let started = false
+let reduced = false
+let motionQuery: MediaQueryList | null = null
 const subscribers = new Set<() => void>()
+
+function notify(): void {
+  for (const s of subscribers) s()
+}
+
+function ensurePool(): void {
+  if (started || reduced || typeof window === "undefined") return
+  started = true
+  void loadBloodMotion().then(m => {
+    shared = new BloodSpringPool(m, 4096)
+    ;(window as unknown as { __bloodUi?: unknown }).__bloodUi = { pool: shared, wasm: m }
+    notify()
+  }).catch(() => { /* everything keeps snapping */ })
+}
+
+function onMotionChange(e: MediaQueryListEvent): void {
+  reduced = e.matches
+  if (!reduced) ensurePool()
+  notify()
+}
 
 function subscribe(fn: () => void): () => void {
   subscribers.add(fn)
-  if (!started && typeof window !== "undefined") {
-    started = true
-    if (!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      void loadBloodMotion().then(m => {
-        shared = new BloodSpringPool(m, 4096)
-        ;(window as unknown as { __bloodUi?: unknown }).__bloodUi = { pool: shared, wasm: m }
-        for (const s of subscribers) s()
-      }).catch(() => { /* everything keeps snapping */ })
+  if (typeof window !== "undefined") {
+    if (!motionQuery && window.matchMedia) {
+      motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)")
+      reduced = motionQuery.matches
+      motionQuery.addEventListener("change", onMotionChange)
+    }
+    if (!reduced) ensurePool()
+  }
+  return () => {
+    subscribers.delete(fn)
+    if (subscribers.size === 0 && motionQuery) {
+      motionQuery.removeEventListener("change", onMotionChange)
+      motionQuery = null
     }
   }
-  return () => { subscribers.delete(fn) }
+}
+
+function getPool(): BloodSpringPool | null {
+  return (motionQuery ? reduced : reducedMotion()) ? null : shared
 }
 
 /** The page's one Blood spring bank, or null on the server, before the wasm loads, or under reduced motion. */
 export function useBloodPool(): BloodSpringPool | null {
-  return useSyncExternalStore(subscribe, () => shared, () => null)
+  return useSyncExternalStore(subscribe, getPool, () => null)
 }
 
-/** The tab underline's spring on /performance (motion/react visualDuration 0.16, bounce 0, on Blood's spring). */
-export const TAB_SPRING: SpringSpec = SITE_MOTION.tab
 /** The chart rows' fade (visualDuration 0.16, bounce 0). */
 export const ROW_SPRING: SpringSpec = SITE_MOTION.roll
-
-/* ------------------------------------------------------------------ tab underline */
-
-interface LineGroup {
-  pool: BloodSpringPool | null
-  x: number
-  y: number
-  s: number
-  /** The button that held the line last, and where the line sat inside it. */
-  btn: HTMLElement | null
-  off: { l: number; t: number; dw: number }
-}
-const lineGroups = new Map<string, LineGroup>()
-
-/**
- * The red underline under the selected tab. Render it inside the selected button, as with
- * motion's layoutId: when it moves to another button it starts exactly where the old one was
- * drawn (position, width and velocity, measured from the old button) and springs home on Blood
- * tracks writing `translate3d(x, y, 0) scaleX(w)`. At rest it is plain CSS, so resizes and
- * wrapping need nothing.
- */
-export function BloodTabLine({ group, className = "bs-tab-line", spring = TAB_SPRING }: { group: string; className?: string; spring?: SpringSpec }) {
-  const pool = useBloodPool()
-  const ref = useRef<HTMLSpanElement>(null)
-
-  useIso(() => {
-    const el = ref.current
-    const btn = el?.parentElement
-    if (!el || !btn) return
-    let g = lineGroups.get(group)
-    if (!g || g.pool !== pool) {
-      g = {
-        pool,
-        x: pool ? pool.alloc(0, 0.01) : -1,
-        y: pool ? pool.alloc(0, 0.01) : -1,
-        s: pool ? pool.alloc(1, 0.0005) : -1,
-        btn: null,
-        off: { l: 0, t: 0, dw: 0 },
-      }
-      lineGroups.set(group, g)
-    }
-    const a = el.getBoundingClientRect()
-    const b = btn.getBoundingClientRect()
-    const old = g.btn
-    if (pool && old && old !== btn && old.isConnected && a.width > 0) {
-      const o = old.getBoundingClientRect()
-      const ox = pool.x(g.x), oy = pool.x(g.y), os = pool.x(g.s)
-      const oldW = o.width + g.off.dw
-      const visL = o.left + g.off.l + ox
-      const visT = o.top + g.off.t + oy
-      const visW = oldW * os
-      pool.place(g.x, visL - a.left, pool.v(g.x))
-      pool.place(g.y, visT - a.top, pool.v(g.y))
-      pool.place(g.s, visW / a.width, (pool.v(g.s) * oldW) / a.width)
-      pool.set(g.x, 0, spring)
-      pool.set(g.y, 0, spring)
-      pool.set(g.s, 1, spring)
-    } else if (pool) {
-      pool.snap(g.x, 0)
-      pool.snap(g.y, 0)
-      pool.snap(g.s, 1)
-    }
-    g.btn = btn
-    g.off = { l: a.left - b.left, t: a.top - b.top, dw: a.width - b.width }
-    if (!pool) return
-    const grp = g
-    let shown = ""
-    const paint = (p: BloodSpringPool) => {
-      const x = p.x(grp.x), y = p.x(grp.y), s = p.x(grp.s)
-      const rest = Math.abs(x) < 0.01 && Math.abs(y) < 0.01 && Math.abs(s - 1) < 0.0005
-      const t = rest ? "" : `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0) scaleX(${Math.max(0, s).toFixed(4)})`
-      if (t !== shown) { el.style.transform = t; shown = t }
-    }
-    paint(pool)
-    const off = pool.onFrame(paint)
-    return off
-  }, [pool, group])
-
-  return <span ref={ref} className={className} aria-hidden="true" />
-}
 
 /* ------------------------------------------------------------------ tab spotlight */
 
@@ -190,8 +138,10 @@ export function BloodTabSpot() {
       row.style.setProperty("--spot-l", `${l.toFixed(2)}px`)
       row.style.setProperty("--spot-r", `${r.toFixed(2)}px`)
     }
+    let disposed = false
     // Layout changes (fonts, resize, wrapping) move the window with the tab, no glide.
     const snap = () => {
+      if (disposed) return
       const n = measure()
       if (!n?.sel) return
       s.tl = n.sel.l
@@ -210,10 +160,14 @@ export function BloodTabSpot() {
     const off = pool ? pool.onFrame(paint) : () => {}
     paintRef.current = paint
     return () => {
+      disposed = true
       off()
       ro.disconnect()
       paintRef.current = null
       delete row.dataset.spot
+      if (s.pool) { s.pool.free(s.l); s.pool.free(s.r) }
+      s.pool = null
+      s.l = s.r = -1
     }
   }, [pool])
 
@@ -681,15 +635,10 @@ export function BloodNumber({ n, d = 0, after = 0 }: { n: number | undefined; d?
     const s = st.current!
     s.shift = pool.alloc(0, 0.002)
     s.shown = pool.alloc(1, 0.004)
-    const busy = (id: number) => id >= 0 && pool.moving(id)
     const off = pool.onFrame(() => {
       if (s.ticker && s.view) {
         s.view.frame()
-        let turning = false
-        for (const r of s.ticker.runs()) {
-          if (busy(r.wheel) || busy(r.xTrack) || busy(r.alpha) || busy(r.lift)) { turning = true; break }
-        }
-        if (!turning) rest()
+        if (!s.ticker.moving()) rest()
       }
       glide(pool.x(s.shift))
       show(pool.x(s.shown))
@@ -866,12 +815,30 @@ function reducedMotion(): boolean {
 export function useCopy(text: string): readonly [number, () => void] {
   const [copied, setCopied] = useState(0)
   const timer = useRef(0)
-  useEffect(() => () => window.clearTimeout(timer.current), [])
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      window.clearTimeout(timer.current)
+    }
+  }, [])
   const copy = () => {
-    void navigator.clipboard?.writeText(text).catch(() => {})
-    setCopied(n => n + 1)
-    window.clearTimeout(timer.current)
-    timer.current = window.setTimeout(() => setCopied(0), COPIED_MS)
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined
+    if (!clipboard?.writeText) return
+    void (async () => {
+      try {
+        await clipboard.writeText(text)
+      } catch {
+        return
+      }
+      if (!mounted.current) return
+      setCopied(n => n + 1)
+      window.clearTimeout(timer.current)
+      timer.current = window.setTimeout(() => {
+        if (mounted.current) setCopied(0)
+      }, COPIED_MS)
+    })()
   }
   return [copied, copy]
 }

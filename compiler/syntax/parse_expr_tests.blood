@@ -19,6 +19,36 @@ test "a ?? b ?? c groups to the right, as a ?? (b ?? c)" {
         && tree.exprs[fallback.index()].kind is SurfaceExprKind.Default
 }
 
+test "a ?? fallback may start on the next line while missing fallbacks stay refused" {
+    for src in [
+        "a ??\n    b",
+        "a ?? // comment\n    b",
+        "a\n    ?? b",
+        "a ??\n    b ??\n    c",
+    ] {
+        let (tree, id) = expr_fixture(src)?
+        assert tree.exprs[id.index()].kind is .Default
+    }
+    let (chain, cid) = expr_fixture("a ??\n    b ??\n    c")?
+    assert chain.exprs[cid.index()].kind is .Default { operand, fallback }
+        && chain.exprs[operand.index()].kind is .Path
+        && chain.exprs[fallback.index()].kind is .Default
+    let fn_tree = parse("fn port(text: str) -> u64 {\n    parse_u64(text) ??\n        8080\n}\nfn early(o: Opt) -> u64 {\n    let x = o ??\n        return 0\n    x\n}")?
+    assert fn_tree.items.len() == 2
+    let want = "`??` needs a fallback after it"
+    for bad in ["a ??", "(a ??)", "[a ??]", "g(a ??, b)"] {
+        let d = expr_refusal(bad)?
+        assert d.code is .Syntax && d.args.len() != 0 && d.args[0] is .Word { text } && text.contains(want)
+    }
+    for bad_fn in ["fn f() { a ?? }", "fn f() { a ??\n}", "fn f() { a ??; }", "fn f() { a ??\n    b ??\n}"] {
+        let ok = try { let _ = parse(bad_fn)?; false } catch {
+            Rejected { diags } => diags.len() != 0 && diags[0].code is .Syntax
+                && diags[0].args.len() != 0 && diags[0].args[0] is .Word { text } && text.contains(want)
+        }
+        assert ok
+    }
+}
+
 pub fn expr_fixture(src: str) -> (Surface, SurfaceExprId) fails { Rejected } {
     let c = ParseCursor { tokens: parse_lex(src)?, pos: 0 }
     let tree = new_surface()
@@ -334,7 +364,7 @@ priv fn unwrap_hoist_block(tree: Surface, id: SurfaceExprId) -> SurfaceExprId fa
     }
 }
 
-/// Pain #267: index subexpressions through the rightmost non-repeatable index in compound
+/// Index subexpressions through the rightmost non-repeatable index in compound
 /// assignment are hoisted once in source order inside a scoped `Block` without capturing names
 /// from the place or right-hand side or bypassing `try`'s braceless boundary.
 test "pain 267: compound assignment hoists computed indices once in source order" {
@@ -349,7 +379,7 @@ test "pain 267: compound assignment hoists computed indices once in source order
         && p2.exprs[p2_id.index()].kind is SurfaceExprKind.Assign
         && p3.exprs[p3_id.index()].kind is SurfaceExprKind.Assign
 
-    // Exact pain #267 shape: `stage.wire_ordinal()` is evaluated once in a single let binding
+    // `stage.wire_ordinal()` is evaluated once in a single let binding
     // wrapped in a `Block`, and both sides of the desugared assign/add reference that binding.
     let (t, raw_id) = expr_fixture("prof.stats[stage.wire_ordinal()].bytes += n")?
     assert count_lets(t) == 1 && count_calls(t) == 1
@@ -686,6 +716,69 @@ test "a misplaced call-? is refused naming the fix, and f(x)? still propagates t
 test "labels refuse a positional argument written after a label" {
     assert parse_refused_saying("fn h() { f(x: 1, 2, y: 3) }", 17, "a positional argument cannot follow a label, first written at byte 11: write positional arguments first, or label this argument")?
     assert expr_accepts("f(2, x: 1, y: 3)")
+}
+
+priv fn labeled_update_matches(tree: Surface, arg: SurfaceArg, want_fields: Vec<str>, want_base: str) -> bool {
+    if !(arg.binder is .View) { return false }
+    let .Construct { head, fields, update: .Some(base) } = tree.exprs[arg.value.index()].kind else { return false }
+    if !(tree.exprs[head.index()].kind is .ImplicitVariant("")) { return false }
+    if fields.len() != want_fields.len() { return false }
+    for i in 0..fields.len() {
+        if fields[i].name != want_fields[i] { return false }
+    }
+    tree.exprs[base.index()].kind is .Path(name) && name == want_base
+}
+
+test "labels accept a trailing ..base update and reject misplaced updates" {
+    for src in ["f(x: 1, ..base)", "f(x: 1, ..base,)", "f(x: 1\n..base)", "f(x: 1, ..base\n)"] {
+        let (t, id) = expr_fixture(src)?
+        let .Call { args, .. } = t.exprs[id.index()].kind else { assert false; return }
+        assert args.len() == 1
+        assert labeled_update_matches(t, args[0], ["x"], "base")
+    }
+
+    let (tp, pid) = expr_fixture("f(2, x: 1, y: 3, ..base)")?
+    let .Call { args: pargs, .. } = tp.exprs[pid.index()].kind else { assert false; return }
+    assert pargs.len() == 2
+    assert labeled_update_matches(tp, pargs[1], ["x", "y"], "base")
+
+    let (td, did) = expr_fixture("v.row(1, gap: 8, ..base) { 1 }")?
+    let .DotCall { args: dargs, .. } = td.exprs[did.index()].kind else { assert false; return }
+    assert dargs.len() == 3
+    assert labeled_update_matches(td, dargs[1], ["gap"], "base")
+    assert td.exprs[dargs[2].value.index()].kind is .Closure
+
+    // Inside `quote`, `..$base` after a label matches `C { a: $v, ..$base }` (update base), while
+    // unlabeled `f(1, ..$xs)` stays a positional list splice.
+    let (tq, qid) = quote_fixture("quote { f(x: 1, ..$$base) }")?
+    let qval = quote_fixture_value(tq, qid)?
+    let .Call { args: qargs, .. } = tq.exprs[qval.index()].kind else { assert false; return }
+    assert qargs.len() == 1
+    let .Construct { head: qhead, fields: qfields, update: .Some(qbase) } = tq.exprs[qargs[0].value.index()].kind else { assert false; return }
+    assert tq.exprs[qhead.index()].kind is .ImplicitVariant("")
+    assert qfields.len() == 1 && qfields[0].name == "x"
+    assert tq.exprs[qbase.index()].kind is .Splice
+
+    let (ts, sid) = quote_fixture("quote { f(1, ..$$xs) }")?
+    let sval = quote_fixture_value(ts, sid)?
+    let .Call { args: sargs, .. } = ts.exprs[sval.index()].kind else { assert false; return }
+    assert sargs.len() == 2 && ts.exprs[sargs[1].value.index()].kind is .SpliceList
+
+    for bad in [
+        "f(x: 1, ..base, y: 2)",
+        "f(x: 1, ..base, ..other)",
+        "f(x: 1, ..base,,)",
+        "f(x: 1, ..base\ny: 2)",
+        "f(x: 1, ..base, 2)",
+        "f(x: 1, ..)",
+        "f(x: 1, ..=base)",
+        "f(x: 1, x: 2, ..base)",
+        "f(..base)",
+        "f(1, ..base)",
+        "quote { f(x: 1, ..$$base, y: 2) }",
+    ] {
+        assert !expr_accepts(bad)
+    }
 }
 
 /// A line that opens with `.` is a leading-dot statement, not a field of the line above: the
@@ -1253,6 +1346,7 @@ test "type argument lookahead keeps literal and lone-line logical OR comparisons
         "a < x\n||\nview [i] > (0)",
         "a < x\n||\ndyn > (0)",
         "a < x\n||\nbuf < c >> (0)",
+        "a < x\n||\nbuf > (0)",
         "a < x\n||\nsimd > (0)",
     ] {
         let (tree, id) = expr_fixture(cmp_src)?
@@ -1262,6 +1356,19 @@ test "type argument lookahead keeps literal and lone-line logical OR comparisons
         }
     }
     assert !type_args_follows("<A\n||\nB>(x)")?
+    for ok_args in [
+        "<buf>(x)",
+        "<buf.S>(x)",
+        "<buf.S<u8>>(x)",
+        "<A\n||\ndyn default.T>(x)",
+        "<A\n||\ndyn buf.T>(x)",
+        "<A\n||\ndyn where.T>(x)",
+        "<fn(dyn is.T) -> u64>(x)",
+        "<A -> dyn is.T>(x)",
+        "<view dyn is.T>(x)",
+    ] {
+        assert type_args_follows(ok_args)?
+    }
     for not_args in [
         "<(x\n||\nb)>(0)",
         "<1\nc>(0)",
@@ -1274,7 +1381,6 @@ test "type argument lookahead keeps literal and lone-line logical OR comparisons
         "<[u8; N]>(x)",
         "<simd<u8>>(x)",
         "<simd<u8, 4, 8>>(x)",
-        "<buf>(x)",
         "<(mut A)>(x)",
         "<(move A)>(x)",
         "<(A\nB) -> C>(x)",
@@ -1285,6 +1391,13 @@ test "type argument lookahead keeps literal and lone-line logical OR comparisons
         "<A.>(x)",
         "<dyn>(x)",
         "<dyn |A|>(x)",
+        "<dyn buf<u8>>(x)",
+        "<dyn simd<u8, 4>>(x)",
+        "<dyn dyn T>(x)",
+        "<dyn String>(x)",
+        "<dyn Substring>(x)",
+        "<A\n||\ndyn is .Some>(x)",
+        "<A\n||\ndyn buf<u8>>(x)",
         "<String>(x)",
         "<view ||\nc>(0)",
         "<(view ||\nc)>(0)",
@@ -1575,9 +1688,25 @@ test "type argument lookahead keeps literal and lone-line logical OR comparisons
         SurfaceExprKind.Binary { op, .. } => op == std.meta.BinOp.Or,
         _ => false,
     }
+    for call_src in [
+        "f<buf>(x)",
+        "f<buf.S>(x)",
+        "f<buf.S<u8>>(x)",
+        "f<buf<u8>>(x)",
+        "f<view dyn is.T>(x)",
+    ] {
+        let (tree, id) = expr_fixture(call_src)?
+        assert tree.exprs[id.index()].kind is .Call { type_args, args, .. }
+            && type_args.len() == 1
+            && args.len() == 1
+    }
     for ok_src in [
         "f<[u8; 4]>(x)",
         "f<simd<u8, 4>>(x)",
+        "f<dyn default.T>(x)",
+        "f<dyn buf.T>(x)",
+        "f<dyn view.T>(x)",
+        "f<dyn Self>(x)",
         "f<simd>(x)",
         "f<ns.if>(x)",
         "f<ns.0>(x)",
@@ -1664,6 +1793,23 @@ test "type argument lookahead keeps literal and lone-line logical OR comparisons
             _ => false,
         },
         _ => false,
+    }
+}
+
+test "type argument lookahead keeps dyn is expressions as call arguments" {
+    for is_src in [
+        "g(a < x, dyn is .None, b > (x + 1))",
+        "g(a < x, (dyn is .None), b > (x + 1))",
+        "g(a < x, dyn is\nOption.None, b > (x + 1))",
+        "g(a < x, dyn is.None, b > (x + 1))",
+    ] {
+        let (tree, id) = expr_fixture(is_src)?
+        assert match tree.exprs[id.index()].kind {
+            .Call { args, .. } => args.len() == 3
+                && tree.exprs[args[0].value.index()].kind is .Binary { op: .Lt, .. }
+                && tree.exprs[args[2].value.index()].kind is .Binary { op: .Gt, .. },
+            _ => false,
+        }
     }
 }
 
@@ -1772,6 +1918,9 @@ test "type argument lookahead opens nested closure pipes after binders, view, an
             "b, |x| -> (y) -> bool from { y }\nfrom { x }, d",
             "b, |x| -> |y|\nc",
             "b, (c) -> (mut d) => e",
+            "fn((A) => B fails E)",
+            "fn((mut A) => B)",
+            "fn() -> (A) => B",
             "buf<u8, u16>",
             "(A, |B| -> (C) -> D from { x } from { y })",
             "(A, Vec<|B| from { y }>)",
@@ -1785,9 +1934,9 @@ test "type argument lookahead opens nested closure pipes after binders, view, an
             "A, |B| -> (C) -> D from { x } fails E fails E",
             "A, |B| -> |C| from { x }",
             "fn() -> || fails\nE",
-            "fn((A) => B fails E)",
-            "fn((mut A) => B)",
-            "fn() -> (A) => B",
+            "fn((A) -> B fails E)",
+            "fn((mut A) -> B)",
+            "fn() -> (A) -> B",
             "A, (B) -> Wrap<|| from {}>",
             "(A) -> Vec<|| fails\nE>",
             "A, (B) -> buf<|| from {}>",
@@ -1904,15 +2053,15 @@ test "type argument lookahead tracks per-level nested closure tail scopes" {
         "f<fn(|A| fails\nE)>(x)",
         "f<|A| -> || fails\nE>(x)",
         "f<A, |B| -> |C| fails\nE>(x)",
-        "f<fn((A) => B fails E)>(x)",
-        "f<fn((mut A) => B)>(x)",
-        "f<fn(A, (B) => C)>(x)",
-        "f<fn((A) => (B) => C fails E fails E)>(x)",
-        "f<fn(Vec<(A) => B>)>(x)",
-        "f<fn([(A) => B])>(x)",
-        "f<fn(|(A) => B|)>(x)",
-        "f<fn() -> (A) => B>(x)",
-        "f<fn() -> (mut A) => B>(x)",
+        "f<fn((A) -> B fails E)>(x)",
+        "f<fn((mut A) -> B)>(x)",
+        "f<fn(A, (B) -> C)>(x)",
+        "f<fn((A) -> (B) -> C fails E fails E)>(x)",
+        "f<fn(Vec<(A) -> B>)>(x)",
+        "f<fn([(A) -> B])>(x)",
+        "f<fn(|(A) -> B|)>(x)",
+        "f<fn() -> (A) -> B>(x)",
+        "f<fn() -> (mut A) -> B>(x)",
     ] {
         assert expr_accepts(ok_src)
     }
@@ -1928,10 +2077,10 @@ test "type argument lookahead tracks per-level nested closure tail scopes" {
         },
         _ => false,
     }
-    let (tfn_fat, efn_fat) = expr_fixture("f<fn((A) => B fails E)>(x)")?
-    assert match tfn_fat.exprs[efn_fat.index()].kind {
-        SurfaceExprKind.Call { type_args, args, .. } => type_args.len() == 1 && args.len() == 1 && match tfn_fat.types[type_args[0].index()].kind {
-            SurfaceTypeKind.Fn { params, ret: Option.None } => params.len() == 1 && match tfn_fat.types[params[0].ty.index()].kind {
+    let (fn_closure_tree, fn_closure_call) = expr_fixture("f<fn((A) -> B fails E)>(x)")?
+    assert match fn_closure_tree.exprs[fn_closure_call.index()].kind {
+        .Call { type_args, args, .. } => type_args.len() == 1 && args.len() == 1 && match fn_closure_tree.types[type_args[0].index()].kind {
+            .Fn { params, ret: .None } => params.len() == 1 && match fn_closure_tree.types[params[0].ty.index()].kind {
                 SurfaceTypeKind.Closure { forwards_fails, .. } => forwards_fails,
                 _ => false,
             },
@@ -2058,6 +2207,9 @@ test "type argument lookahead tracks per-level nested closure tail scopes" {
         "< b, (c) -> (mut d) => e > (0)",
         "<|| fails\nE>(0)",
         "<|A| -> B fails\nE>(0)",
+        "<fn((A) => B fails E)>(x)",
+        "<fn((mut A) => B)>(x)",
+        "<fn() -> (A) => B>(x)",
         "<fn((A) => B) from { x }>(x)",
         "<fn((A\nB) => C)>(x)",
         "<fn((A) => )>(x)",
@@ -2165,7 +2317,7 @@ test "type argument lookahead tracks per-level nested closure tail scopes" {
     }
 }
 
-/// Pain #275: a `{` on a new line after a path, field, applied path, or implicit variant opens
+/// A `{` on a new line after a path, field, applied path, or implicit variant opens
 /// the next statement's block instead of continuing into a struct literal, while same-line
 /// constructors and `if` conditions keep their AST shapes.
 test "pain 275: newline-leading block after path or field stays separate from same-line constructors" {
@@ -3022,8 +3174,8 @@ test "the pipe header probe leaves non-header expressions as bitwise or logic" {
     }
 }
 
-test "the newline pipe header probe accepts legacy fat-arrow types" {
-    let (call, cid) = expr_fixture("apply(\n    a\n    |f: (A) => B| f\n)")?
+test "the newline pipe header probe accepts arrow types and refuses fat-arrow types" {
+    let (call, cid) = expr_fixture("apply(\n    a\n    |f: (A) -> B| f\n)")?
     assert match call.exprs[cid.index()].kind {
         SurfaceExprKind.Call { args, .. } => args.len() == 2
             && (match call.exprs[args[0].value.index()].kind { SurfaceExprKind.Path { name } => name == "a", _ => false })
@@ -3034,12 +3186,12 @@ test "the newline pipe header probe accepts legacy fat-arrow types" {
         _ => false,
     }
     for src in [
-        "|f: (A) => B| f",
-        "|f: (A) => |B| -> C| f",
-        "|f: view (A) => B| f",
-        "|f: |A| -> (B) => C| f",
-        "|f: |A, (B) => |C| | -> D| f",
-        "|f: view |A, (B) => |C| | -> D| f",
+        "|f: (A) -> B| f",
+        "|f: (A) -> |B| -> C| f",
+        "|f: view (A) -> B| f",
+        "|f: |A| -> (B) -> C| f",
+        "|f: |A, (B) -> |C| | -> D| f",
+        "|f: view |A, (B) -> |C| | -> D| f",
     ] {
         assert line_prefix_after_newline("\n$src")?
         let (t, id) = expr_fixture(src)?
@@ -3048,15 +3200,18 @@ test "the newline pipe header probe accepts legacy fat-arrow types" {
             _ => false,
         }
     }
-    let (two, tid) = expr_fixture("|f: (A) => B, g: (C) => D| f")?
+    let (two, tid) = expr_fixture("|f: (A) -> B, g: (C) -> D| f")?
     assert match two.exprs[tid.index()].kind {
         SurfaceExprKind.Closure { params, .. } => params.len() == 2 && params[0].name == "f" && params[1].name == "g"
             && params[0].ty is Option.Some && params[1].ty is Option.Some,
         _ => false,
     }
-    assert line_prefix_after_newline("\n|f: (A) => B, g: (C) => D| f")?
+    assert line_prefix_after_newline("\n|f: (A) -> B, g: (C) -> D| f")?
     for bad in [
         "|f: A => B| f",
+        "|f: (A) => B| f",
+        "|f: view (A) => B| f",
+        "|f: |A| -> (B) => C| f",
         "|f: (A) => 1 | 2",
         "|f: (A) => B",
     ] {
@@ -3113,7 +3268,7 @@ test "the pipe header probe rejects invalid cursor positions and angle tails" {
 test "the pipe header probe restores in_type across newline arrows and bare from types" {
     for src in [
         "apply(\n    a\n    |f: A\n        -> view |B| -> C| f\n)",
-        "apply(\n    a\n    |f: (A)\n        => view |B| -> C| f\n)",
+        "apply(\n    a\n    |f: (A)\n        -> view |B| -> C| f\n)",
     ] {
         let (t, id) = expr_fixture(src)?
         assert match t.exprs[id.index()].kind {
@@ -3126,6 +3281,7 @@ test "the pipe header probe restores in_type across newline arrows and bare from
             _ => false,
         }
     }
+    assert !line_prefix_after_newline("\n|f: (A)\n        => view |B| -> C| f")?
     for src in [
         "|f: A\n-> |B, view |C| -> D| -> E| f",
         "|f: Foo\n.Bar -> view |B| -> C| f",
@@ -3164,7 +3320,7 @@ test "the pipe header probe restores in_type across newline arrows and bare from
     for src in [
         "|x: $$view| x",
         "|x: |u64, $$view| -> u64| x",
-        "|x: (A) => $$view| x",
+        "|x: (A) -> $$view| x",
         "|x: $$from| x",
     ] {
         assert line_prefix_in_quote("\n$src")?
@@ -3509,4 +3665,177 @@ test "try and control operands forward constructors in match/if/while/for header
         },
         _ => false,
     }
+}
+
+priv fn expr_is_path_named(tree: Surface, id: SurfaceExprId, want: str) -> bool {
+    tree.exprs[id.index()].kind is .Path { name } && name == want
+}
+
+test "try and provide stay identifiers without a following form and keep head forms" {
+    let (pa, paid) = expr_fixture("provide + 1")?
+    assert pa.exprs[paid.index()].kind is .Binary { lhs, .. }
+        && expr_is_path_named(pa, lhs, "provide")
+    let (pd, pdid) = expr_fixture("provide.fun()")?
+    assert pd.exprs[pdid.index()].kind is .DotCall { recv, member, .. }
+        && expr_is_path_named(pd, recv, "provide") && member == "fun"
+    let (pc, pcid) = expr_fixture("provide.S { x: 1 }")?
+    assert pc.exprs[pcid.index()].kind is .Construct { head, .. }
+        && pc.exprs[head.index()].kind is .Field { base, name }
+        && expr_is_path_named(pc, base, "provide") && name == "S"
+    let (pf, pfid) = expr_fixture("provide(1)")?
+    assert pf.exprs[pfid.index()].kind is .Call { callee, .. }
+        && expr_is_path_named(pf, callee, "provide")
+    let (pi, piid) = expr_fixture("if provide { 1 } else { 2 }")?
+    assert pi.exprs[piid.index()].kind is .If { cond, .. }
+        && expr_is_path_named(pi, cond, "provide")
+    let (pm, pmid) = expr_fixture("match provide { true => 1, false => 2 }")?
+    assert pm.exprs[pmid.index()].kind is .Match { scrutinee, .. }
+        && expr_is_path_named(pm, scrutinee, "provide")
+    let (pif, pifid) = expr_fixture("if provide { L } { ok } { 1 }")?
+    assert pif.exprs[pifid.index()].kind is .If { cond, .. }
+        && pif.exprs[cond.index()].kind is .Provide
+    let (pic, picid) = expr_fixture("if provide { L } { ok() } != 0 { 1 }")?
+    assert pic.exprs[picid.index()].kind is .If { cond, .. }
+        && pic.exprs[cond.index()].kind is .Binary { lhs, .. }
+        && pic.exprs[lhs.index()].kind is .Provide
+    let (pmf, pmfid) = expr_fixture("match provide { L } { ok() } { .A => 1 }")?
+    assert pmf.exprs[pmfid.index()].kind is .Match { scrutinee, .. }
+        && pmf.exprs[scrutinee.index()].kind is .Provide
+    let p_nl = parse("fn f(provide: bool) { if provide { a() }\n{ b() } }")?
+    assert p_nl.exprs.any({ e => e.kind is .If { cond, .. }
+        && expr_is_path_named(p_nl, cond, "provide") })
+    for src in [
+        "if match provide { true => true, false => false } { 1 } else { 0 }",
+        "if match provide\n{ true => true, false => false } { 1 } else { 0 }",
+        "if match provide { x if x < 1 => true, _ => false } { 1 } else { 0 }",
+    ] {
+        let (nt, nid) = expr_fixture(src)?
+        assert nt.exprs[nid.index()].kind is .If { cond, .. }
+            && nt.exprs[cond.index()].kind is .Match { scrutinee, .. }
+            && expr_is_path_named(nt, scrutinee, "provide")
+    }
+    let (pmm, pmmid) = expr_fixture("match match provide { 0 => 1, _ => 2 } { 1 => 3, _ => 4 }")?
+    assert pmm.exprs[pmmid.index()].kind is .Match { scrutinee, .. }
+        && pmm.exprs[scrutinee.index()].kind is .Match { scrutinee: inner, .. }
+        && expr_is_path_named(pmm, inner, "provide")
+    let (pmi, pmiid) = expr_fixture("match if provide { a() } { () => 1 }")?
+    assert pmi.exprs[pmiid.index()].kind is .Match { scrutinee, .. }
+        && pmi.exprs[scrutinee.index()].kind is .If { cond, .. }
+        && expr_is_path_named(pmi, cond, "provide")
+    let (pmb, pmbid) = expr_fixture(
+        "match 1 + match provide { true => 1, false => 2 } { 2 => 0, _ => 1 }",
+    )?
+    assert pmb.exprs[pmbid.index()].kind is .Match { scrutinee, .. }
+        && pmb.exprs[scrutinee.index()].kind is .Binary { rhs, .. }
+        && pmb.exprs[rhs.index()].kind is .Match { scrutinee: inner, .. }
+        && expr_is_path_named(pmb, inner, "provide")
+    for src in [
+        "if provide { L } { match x { 1 => true, _ => false } } { 1 }",
+        "if provide { L } { f() catch { E => true } } { 1 }",
+        "if provide { L } { xs.any { x => x > 0 } } { 1 }",
+        "if provide { mk({ x => x }) } { ok } { 1 }",
+    ] {
+        let (pt, ptid) = expr_fixture(src)?
+        assert pt.exprs[ptid.index()].kind is .If { cond, .. }
+            && pt.exprs[cond.index()].kind is .Provide
+    }
+    let (ppc, ppcid) = expr_fixture("if provide { L } { f() } catch { E => true } { 1 }")?
+    assert ppc.exprs[ppcid.index()].kind is .If { cond, .. }
+        && ppc.exprs[cond.index()].kind is .Try { body, .. }
+        && ppc.exprs[body.index()].kind is .Provide
+    let (pii, piiid) = expr_fixture("if if provide { a } else { b } { c }")?
+    assert pii.exprs[piiid.index()].kind is .If { cond, .. }
+        && pii.exprs[cond.index()].kind is .If { cond: inner, .. }
+        && expr_is_path_named(pii, inner, "provide")
+    for src in [
+        "if () == if provide {} { work() }",
+        "quote { if match provide { ..$$arms } { 1 } else { 0 } }",
+        "quote { match if provide { a() } { ..$$arms } }",
+        "quote { match if provide { a() } { ..$$arms } + 1 }",
+    ] {
+        let (qt, _) = expr_fixture(src)?
+        assert qt.exprs.any({ e => e.kind is .Path { name } && name == "provide" })
+        assert !qt.exprs.any({ e => e.kind is .Provide })
+    }
+    for src in [
+        "if provide { L } { ok }\n{ 1 }",
+        "for i in provide { L } { 0 }..5 { 1 }",
+        "for i in provide { L } { 0 }\n..5 { 1 }",
+        "if provide { L } { xs }[0] { 1 }",
+        "if provide { L } { ok } && check<A, B>() { 1 }",
+        "quote { if provide { L } { ..$$stmts\n} { 1 } }",
+        "quote { if provide { L } { ..$$stmts; ok } { 1 } }",
+    ] {
+        let (qt, _) = expr_fixture(src)?
+        assert qt.exprs.any({ e => e.kind is .Provide })
+    }
+    assert !expr_accepts("provide {} { 1 }")
+    assert !expr_accepts("quote { provide { ..$$xs } { 1 } }")
+    assert !expr_accepts("quote { provide { L } { ..$$stmts } }")
+    assert !expr_accepts("provide { L } { x => x }")
+    assert !expr_accepts("provide { L }")
+
+    let (ta, taid) = expr_fixture("try + 1")?
+    assert ta.exprs[taid.index()].kind is .Binary { lhs, .. }
+        && expr_is_path_named(ta, lhs, "try")
+    let (td, tdid) = expr_fixture("try.fun()")?
+    assert td.exprs[tdid.index()].kind is .DotCall { recv, member, .. }
+        && expr_is_path_named(td, recv, "try") && member == "fun"
+    let (tc, tcid) = expr_fixture("f(try)")?
+    assert tc.exprs[tcid.index()].kind is .Call { args, .. }
+        && args.len() == 1 && expr_is_path_named(tc, args[0].value, "try")
+    let (tis, tisid) = expr_fixture("try is .Ok(v)")?
+    assert tis.exprs[tisid.index()].kind is .Is { value, .. }
+        && expr_is_path_named(tis, value, "try")
+    let (tdet, tdetid) = expr_fixture("try .Some(1)")?
+    assert tdet.exprs[tdetid.index()].kind is .TryResult { operand }
+        && tdet.exprs[operand.index()].kind is .Call
+    let (tnl, tnlid) = expr_fixture("if try\n{ 1 }")?
+    assert tnl.exprs[tnlid.index()].kind is .If { cond, .. }
+        && expr_is_path_named(tnl, cond, "try")
+    let (tq, tqid) = expr_fixture("try?")?
+    assert tq.exprs[tqid.index()].kind is .Propagate { operand }
+        && expr_is_path_named(tq, operand, "try")
+    let (tor, torid) = expr_fixture("try || flag")?
+    assert tor.exprs[torid.index()].kind is .Binary { lhs, .. }
+        && expr_is_path_named(tor, lhs, "try")
+    let (torb, torbid) = expr_fixture("try || { flag }")?
+    assert torb.exprs[torbid.index()].kind is .Binary { lhs, .. }
+        && expr_is_path_named(torb, lhs, "try")
+    for src in [
+        "try || -> u64 1", "try||-> u64 1",
+        "try || -> (u64) -> u64 id", "try ||\n-> u64 1",
+    ] {
+        let (tc_tree, tc_id) = expr_fixture(src)?
+        assert tc_tree.exprs[tc_id.index()].kind is .TryResult { operand }
+            && tc_tree.exprs[operand.index()].kind is .Closure
+    }
+    let (fc_tree, fc_id) = expr_fixture("fail || -> u64 1")?
+    assert fc_tree.exprs[fc_id.index()].kind is .Fail { value }
+        && fc_tree.exprs[value.index()].kind is .Closure
+    let (tnlo, tnloid) = expr_fixture("try\n|| flag")?
+    assert tnlo.exprs[tnloid.index()].kind is .Binary { lhs, .. }
+        && expr_is_path_named(tnlo, lhs, "try")
+    assert !expr_accepts("try\n|| -> u64 1")
+    for src in ["try ?0: u64", "try?0: u64"] {
+        let (thole, thid) = expr_fixture(src)?
+        assert thole.exprs[thid.index()].kind is .TryResult { operand }
+            && thole.exprs[operand.index()].kind is .Hole
+    }
+    assert expr_accepts("for i in try..=5 {}")
+    let t_else = parse("fn f(try: Option<u64>) -> u64 { let .Some(v) = try else { return 0 }; v }")?
+    assert t_else.exprs.any({ e => e.kind is .Path { name } && name == "try" })
+    assert expr_accepts("match x { _ if try => 1, _ => 2 }")
+    assert expr_accepts("try = 1")
+    assert expr_accepts("try += 1")
+    assert expr_accepts("try -= 1")
+    assert expr_accepts("try |= 1")
+    assert expr_accepts("try<u64>(1)")
+    assert !expr_accepts("[try\n{ 1 }]")
+    let t_nld = parse("fn f() { try\n.Some(1) }")?
+    assert !t_nld.exprs.any({ e => e.kind is .TryResult })
+    let t_qnl = parse("fn f(try: Result<u64, u64>) -> u64 { let _ = try?\n0 }")?
+    assert t_qnl.exprs.any({ e => e.kind is .Propagate { operand }
+        && expr_is_path_named(t_qnl, operand, "try") })
+    assert expr_refusal("try let x = 1")?.code is .Syntax
 }

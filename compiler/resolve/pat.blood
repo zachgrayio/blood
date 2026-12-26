@@ -149,7 +149,7 @@ pub fn pat_build_inner(mut c: Ctx, mut scope: Scope, pctx: PatCtx, p: blood.Surf
     match c.s.pats[idx].kind {
         blood.SurfacePatKind.Wildcard => push_pat(mut c, std.meta.PatNode.Wildcard)
         blood.SurfacePatKind.Lit { spelling } => {
-            let lit = literal(spelling, span)?
+            let lit = pat_literal(spelling, span)?
             push_pat(mut c, std.meta.PatNode.Lit { lit })
         }
         blood.SurfacePatKind.Name { path } => {
@@ -258,15 +258,21 @@ pub fn pat_nominal(mut c: Ctx, mut scope: Scope, pctx: PatCtx, move written: Pat
     let (target, variant): (std.meta.Def, Option<str>) = if head.path.starts_with(".") {
         let name = head.path[1u64..head.path.len]
         if name.len == 0 || name.contains(".") { fail gap(head.at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
-        let on_param = pat_on_param(c, pctx.scrutinee)
-        if !on_param && head.fields.len() == 0 && !head.rest && pctx.role is blood.PatRole.Test { return std.meta.PatNode.Bare { name: name.clone() } }
-        if !on_param && pctx.role is blood.PatRole.Test {
-            let owner = open_ref(mut c)
-            return std.meta.PatNode.Variant { ty: owner, variant: name.clone(), fields: pat_fields_of(mut c, mut scope, pctx, head.fields)? }
+        let param_owner = if pat_on_param(c, pctx.scrutinee) {
+            let e = pctx.scrutinee ?? fail gap(head.at, blood.Feature.Construct { what: blood.Construct.Malformed })
+            pat_param_owner(mut c, e, head.at)?
+        } else { Option<std.meta.Def>.None }
+        match param_owner {
+            .Some(owner) => (owner, Option<str>.Some(name.clone()))
+            .None => {
+                if pctx.role is blood.PatRole.Test {
+                    if head.fields.len() == 0 && !head.rest { return std.meta.PatNode.Bare { name: name.clone() } }
+                    let owner = open_ref(mut c)
+                    return std.meta.PatNode.Variant { ty: owner, variant: name.clone(), fields: pat_fields_of(mut c, mut scope, pctx, head.fields)? }
+                }
+                fail dot_reject(pctx, head.at)
+            }
         }
-        if !on_param { fail dot_reject(pctx, head.at) }
-        let e = pctx.scrutinee ?? fail gap(head.at, blood.Feature.Construct { what: blood.Construct.Malformed })
-        (pat_param_owner(mut c, e, head.at)?, Option<str>.Some(name.clone()))
     } else {
         let m = lookup_dotted_mode(mut c, head.path, head.at, true)?
         let ty = if !is_self && recording(c) {
@@ -341,9 +347,26 @@ pub fn pat_fields_of(mut c: Ctx, mut scope: Scope, pctx: PatCtx, fields: Vec<blo
     out
 }
 
-/// Read the annotation of the resolved parameter of the enclosing function, method, layer op,
-/// or test. A shadowing binder is a Local, not a Param. Never infer an owner from the case name.
-pub fn pat_param_owner(mut c: Ctx, e: std.meta.Expr, at: blood.TextSpan) -> std.meta.Def fails { blood.Rejected, blood.Unsupported } {
+/// Decode a pattern literal, refusing interpolated strings as `UnsupportedPattern` rather than
+/// letting `frame_text` report `Construct.Malformed`.
+priv fn pat_literal(spelling: str, at: blood.TextSpan) -> std.meta.Literal fails { blood.Rejected, blood.Unsupported } {
+    if spelling.len() >= 2 && blood.is_string_literal(spelling) && spelling.contains("$$") {
+        if (try blood.string_frame(spelling, 0)).ok() is .Some(frame) && frame.end == spelling.len() {
+            for piece in frame.pieces {
+                if piece is blood.StringPiece.Name | blood.StringPiece.Expr {
+                    fail word_reject(blood.Code.UnsupportedPattern, at, "string patterns cannot contain interpolation holes: write `$$$$` for a literal `$$`, or use a `match` guard (`v if v == ...`)")
+                }
+            }
+            return std.meta.Literal.Str { value: frame_text(spelling, frame, at)? }
+        }
+    }
+    literal(spelling, at)?
+}
+
+/// Read the nominal annotation of the resolved parameter of the enclosing function, method, layer
+/// op, or test, returning `.None` for non-nominal types so check reports `UnsupportedPattern`.
+/// A shadowing binder is a Local, not a Param. Never infer an owner from the case name.
+pub fn pat_param_owner(mut c: Ctx, e: std.meta.Expr, at: blood.TextSpan) -> Option<std.meta.Def> fails { blood.Rejected, blood.Unsupported } {
     if e.id >= c.d.exprs.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
     let index = match c.d.exprs[e.id] { std.meta.ExprNode.Param { index } => index.to_u64(), _ => fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
     if index >= c.cur_params.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
@@ -357,10 +380,10 @@ pub fn pat_param_owner(mut c: Ctx, e: std.meta.Expr, at: blood.TextSpan) -> std.
     for _ in 0..c.d.types.len() {
         if cur.id >= c.d.types.len() { fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed }) }
         match c.d.types[cur.id] {
-            std.meta.TyNode.View { elem } if elem.id < c.d.types.len() => { cur = elem }
-            std.meta.TyNode.Named { def, .. } => return def
-            _ => break
+            std.meta.TyNode.View { elem } => { cur = elem }
+            std.meta.TyNode.Named { def, .. } => return .Some(def)
+            _ => return .None
         }
     }
-    fail gap(at, blood.Feature.Construct { what: blood.Construct.TypeForm })
+    fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed })
 }

@@ -614,6 +614,37 @@ test "dropin audit C13 clock zone defaults and zero arg date funcs" {
     }
 }
 
+test "empty blob substrings and two-argument logarithms match SQLite 3.55" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT quote(substr(x'', 1)), log(0.5, 8), quote(log(2, '8x'))")? == "X''\t-3.0\tNULL\n"
+    }
+}
+
+test "printf counts radix prefixes in the width and uses the last sign flag" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT printf('%#05x|%#05X|%#05o|%#-08x|%#05x',1,15,1,15,0)")? ==
+            "0x001|0X00F|00001|0x00000f|00000\n"
+        assert drop_sql("SELECT printf('%#05.5x|%#05.6o|%#05.2X|%#05.0o|%-05.2d|%-05.2f',1,1,1,0,1,1)")? ==
+            "0x00001|0000001|0X001|00000|00001|1.00 \n"
+        assert drop_sql("SELECT printf('%+ d|% +i|%+ u|%+ 05d|% +05.2i|%05.2d',5,5,5,5,-5,3)")? ==
+            " 5|+5|5| 0005|-0005|00003\n"
+        assert drop_sql("SELECT format('%+ .0f|% +.0e|%+ .3g|%#.0e|%#.0f|%#.0f|%#+.0f',1,1,1,1,1,-0.1,-0.1)")? ==
+            " 1|+1e+00| 1|1.e+00|1.|0.|-0.\n"
+    }
+}
+
+test "printf separates significant digits from fractional padding" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT format('%.20f|%.20e|%#.20g|%.20g',1.5,1.1,1.5,1.2345678901234567)")? ==
+            "1.50000000000000000000|1.10000000000000000000e+00|1.5000000000000000000|1.234567890123457\n"
+        assert drop_sql("SELECT printf('%#.2f|%.2e|%.2g|%.2f',-0.0001,9.999,99.99,1.005)")? ==
+            "0.00|1.00e+01|1e+02|1.00\n"
+        assert drop_sql("SELECT printf('%0e|%0g',1e999,-1e999), length(printf('%0f',1e999))")? == "9.000000e+999|-9e+999\t1007\n"
+        assert drop_sql("SELECT length(printf('%.1000f',1.5)), printf('%!.17g',49.47), printf('%.20f',1e-20)")? ==
+            "1002\t49.47\t0.00000000000000000001\n"
+    }
+}
+
 test "dropin audit D14 printf bounds and specials" {
     provide { std.sys.MemFs } {
         let got = drop_script("SELECT printf('%.0e %.1e %.0f', 1.5, 1.5, 2.5), printf('%*.*f', 8, 2, 3.14159), printf('%f %e %g', 1e999, -1e999, 1e999);")?
@@ -621,8 +652,24 @@ test "dropin audit D14 printf bounds and specials" {
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         assert (try db.exec("SELECT printf('%*d', -9223372036854775808, 1)")) is .Err(.ResourceLimit)
+        assert (try db.exec("SELECT printf('%.*f', 67108864, 1.0)")) is .Err(.ResourceLimit)
         assert (try db.exec("SELECT printf('%.*f', 67108865, 1.0)")) is .Err(.ResourceLimit)
         assert (try db.exec("SELECT printf('%9999999999d', 1)")) is .Err(.ResourceLimit)
+        let buf = std.bytes.Bytes.new()
+        let e4 = FloatFormat {
+            conv: 'e', precision: MAX_BUFFERED_RECORD - 5, alt: false, alt2: false,
+        }
+        assert (try render_float(e4, 1.0, mut buf)) is .Err(.ResourceLimit)
+        let e5 = FloatFormat {
+            conv: 'e', precision: MAX_BUFFERED_RECORD - 6, alt: false, alt2: false,
+        }
+        assert (try render_float(e5, 1.0e100, mut buf)) is .Err(.ResourceLimit)
+        assert (try render_float(e5, 1.0e-100, mut buf)) is .Err(.ResourceLimit)
+        assert buf.len() == 0
+        // Non-empty output buffers count toward MAX_BUFFERED_RECORD (e5 + 1.0 is exact cap).
+        buf.push_byte('x')
+        assert (try render_float(e5, 1.0, mut buf)) is .Err(.ResourceLimit)
+        assert buf.len() == 1
     }
 }
 
@@ -933,6 +980,8 @@ test "dropin json5 line terminators null arg evaluation unicode and soundex pari
         assert (try drop_sql("SELECT json_type(NULL, json('{bad}'))")) is .Err(.Sql { .. })
         assert (try drop_sql("SELECT json_type(NULL, abs(-9223372036854775808))")) is .Err(.IntegerOverflow)
         assert (try drop_sql("SELECT json_array_length(NULL, json('{bad}'))")) is .Err(.Sql { .. })
+        assert drop_sql("SELECT quote(json_remove('[1,2]', NULL)), quote(json_remove('[1,2]', '$[0]', NULL, 'badpath'))")? == "NULL\tNULL\n"
+        assert (try drop_sql("SELECT json_remove('[1,2]', NULL, json('bad'))")) is .Err(.Sql)
         assert (try drop_sql("SELECT json_remove(NULL, json('{bad}'))")) is .Err(.Sql { .. })
         assert (try drop_sql("SELECT json_remove('{\"a\":1}', '$', json('{bad}'))")) is .Err(.Sql { .. })
         assert (try drop_sql("SELECT json_extract('{\"a\":1}', NULL, json('{bad}'))")) is .Err(.Sql { .. })

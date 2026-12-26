@@ -71,7 +71,7 @@ test "Session sidecar scopes backing_admitted, verified_backing_at, mounted pack
 
             // Lend swaps in a tip-only sidecar and clears verified_backing_at; restore truncates
             // untransferred sidecar-only backing admissions and restores the authorization stamp.
-            s.backing_admitted = [h_keep]
+            let _ = s.store.pages.backing_admitted.insert(h_keep)
             let verified: Option<(u64, blood_core.SnapshotId)> = .Some((s.store.serial, s.store.tip_id))
             s.verified_backing_at = verified
             let (img1, mark1) = s.lend_sidecar()
@@ -80,9 +80,10 @@ test "Session sidecar scopes backing_admitted, verified_backing_at, mounted pack
             assert img1.versions.len() == 2
             assert s.store.versions.len() == 1
             assert s.verified_backing_at is .None
-            s.backing_admitted.push(h_side)
+            let _ = s.store.pages.backing_admitted.insert(h_side)
             s.restore_sidecar(move img1, move mark1)
-            assert s.backing_admitted.len() == 1 && s.backing_admitted[0] == h_keep
+            assert s.store.pages.backing_admitted.len() == 1
+            assert s.store.pages.backing_admitted.contains(h_keep)
             assert s.verified_backing_at == verified
 
             // Full-history sessions keep all versions on the lent image while the sidecar is tip-only,
@@ -98,11 +99,11 @@ test "Session sidecar scopes backing_admitted, verified_backing_at, mounted pack
             assert full.store.versions.len() == 2
 
             // Evicting backing-admitted pages must not drop an untransferred sidecar-only digest from objects
-            // (it survives on the restored session only because backing_admitted was truncated).
+            // (it survives on the restored session because the sidecar's set was dropped).
             s.store.pages.objects.insert(h_keep, move keep_bytes)
             s.store.pages.objects.insert(h_side, move side_bytes)
-            let evicted = std.mem.take(mut s.backing_admitted)
-            for h in evicted {
+            let evicted = std.mem.replace(mut s.store.pages.backing_admitted, Set.new())
+            for h in evicted.items_view() {
                 let _ = s.store.pages.objects.remove(h)
             }
             assert !s.store.pages.objects.contains(h_keep)
@@ -115,13 +116,13 @@ test "Session sidecar scopes backing_admitted, verified_backing_at, mounted pack
             let ranges: Map<blood_core.ContentDigest, (u64, u64)> = []
             ranges.insert(h_side2, (0u64, 2u64))
             s.store.pages.attach([1u8, 2u8], move ranges)
-            s.backing_admitted.push(h_side2)
+            let _ = s.store.pages.backing_admitted.insert(h_side2)
             s.restore_sidecar(move img2, move mark2)
             assert s.store.pages.mounted()
             assert s.store.pages.backing == [1u8, 2u8]
             assert s.store.pages.ranges.len() == 1
             assert s.store.pages.ranges.get_cloned(h_side2) == .Some((0u64, 2u64))
-            assert s.backing_admitted.len() == 0
+            assert s.store.pages.backing_admitted.len() == 0
             assert s.verified_backing_at is .None
             assert !s.can_sidecar()
 
@@ -135,17 +136,17 @@ test "Session sidecar scopes backing_admitted, verified_backing_at, mounted pack
             let aborted = recover("/sidecar_adm")?
             assert aborted.history_len == 2 && aborted.durable_count == 2
             let afence = aborted.view().fence()
-            aborted.backing_admitted = [h_keep]
+            let _ = aborted.store.pages.backing_admitted.insert(h_keep)
             aborted.verified_backing_at = .Some((aborted.store.serial, aborted.store.tip_id))
             assert aborted.can_sidecar()
             let (_, mark3) = aborted.lend_sidecar()
             assert mark3.is_active()
-            aborted.backing_admitted.push(h_side3)
+            let _ = aborted.store.pages.backing_admitted.insert(h_side3)
             aborted.verified_backing_at = .Some((aborted.store.serial, aborted.store.tip_id))
             aborted.abort_sidecar(mark3, afence.scope)
             assert aborted.view().fence() != afence
             assert aborted.view().fence().scope != afence.scope
-            assert aborted.backing_admitted.len() == 0
+            assert aborted.store.pages.backing_admitted.len() == 0
             assert aborted.verified_backing_at is .None
             assert aborted.durable_count == 0
             assert aborted.history_len == aborted.store.versions.len()
@@ -262,19 +263,20 @@ test "admit_batch admits multi-block frames and bases, detects corrupt blobs, an
             forest_admit_verified(mut rs.store.pages, loc_h, move loc_bytes)
             forest_admit_verified(mut rs.store.pages, back_h, move back_bytes)
             forest_admit_verified(mut rs.store.pages, shared_h, move shared_bytes)
-            rs.backing_admitted.push(back_h)
-            rs.backing_admitted.push(back_h)
-            rs.backing_admitted.push(shared_h)
+            let _ = rs.store.pages.backing_admitted.insert(back_h)
+            let _ = rs.store.pages.backing_admitted.insert(back_h)
+            let _ = rs.store.pages.backing_admitted.insert(shared_h)
             rs.restore_sidecar(move img, move mark)
             assert rs.store.pages.objects.contains(loc_h)
             assert rs.store.pages.objects.contains(shared_h)
             assert rs.store.pages.objects.contains(back_h)
-            assert rs.backing_admitted == [back_h]
+            assert rs.store.pages.backing_admitted.len() == 1
+            assert rs.store.pages.backing_admitted.contains(back_h)
             clear_backing_mount(mut rs)
             assert rs.store.pages.objects.contains(loc_h)
             assert rs.store.pages.objects.contains(shared_h)
             assert !rs.store.pages.objects.contains(back_h)
-            assert rs.backing_admitted.len() == 0
+            assert rs.store.pages.backing_admitted.len() == 0
 
             // 3b. A full backing pack transferred on restore runs before object transfer, so
             //     digests covered by its ranges are not duplicated into objects or tracked in
@@ -293,8 +295,8 @@ test "admit_batch admits multi-block frames and bases, detects corrupt blobs, an
             forest_admit_verified(mut rs_fb.store.pages, cov_h, cov_bytes.clone())
             forest_admit_verified(mut rs_fb.store.pages, uncov_h, move uncov_bytes)
             forest_admit_verified(mut rs_fb.store.pages, loc_fb_h, move loc_fb_bytes)
-            rs_fb.backing_admitted.push(cov_h)
-            rs_fb.backing_admitted.push(uncov_h)
+            let _ = rs_fb.store.pages.backing_admitted.insert(cov_h)
+            let _ = rs_fb.store.pages.backing_admitted.insert(uncov_h)
             let fb_ranges: Map<blood_core.ContentDigest, (u64, u64)> = []
             fb_ranges.insert(cov_h, (0, cov_len))
             rs_fb.store.pages.attach(move cov_bytes, move fb_ranges)
@@ -304,7 +306,8 @@ test "admit_batch admits multi-block frames and bases, detects corrupt blobs, an
             assert rs_fb.store.pages.bytes(cov_h)? == b"sidecar_pack_covered"
             assert rs_fb.store.pages.objects.contains(uncov_h)
             assert rs_fb.store.pages.objects.contains(loc_fb_h)
-            assert rs_fb.backing_admitted == [uncov_h]
+            assert rs_fb.store.pages.backing_admitted.len() == 1
+            assert rs_fb.store.pages.backing_admitted.contains(uncov_h)
 
             // 4. Compact to a base IndexTree and verify base-backed admit_image + corrupt-blob detection.
             let comp = recover_tip("/admit-batch")?
@@ -602,6 +605,124 @@ test "canonical_level_children, forest_definition_blobs, and admit_trees reject 
                 assert dl.address == bad_leaf
                 assert dl.damaged
             }
+        }
+    }
+}
+
+test "Session.incoming_counts handles resident, disk-admitted, guarded, and corrupt states" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/inc_cnt", 0, "", mut cuts)?
+
+            // Genesis has zero `tip.indexes`: succeeds even with `dir == ""`.
+            let gen0 = recover_tip("/inc_cnt")?
+            let f0 = gen0.view().fence()
+            let a_id = blood_core.DefId { hi: 0, lo: 1 }
+            let b_id = blood_core.DefId { hi: 0, lo: 2 }
+            let c_id = blood_core.DefId { hi: 0, lo: 3 }
+            gen0.dir = ""
+            assert gen0.incoming_counts(f0, [])? == .Some([])
+            assert gen0.incoming_counts(f0, [a_id, b_id])? == .Some([0i64, 0i64])
+
+            // Publish `a` referenced twice (once by `b`, once by `c`) plus `b` and `c`.
+            let seed = recover_tip("/inc_cnt")?
+            let ops: Vec<blood_core.EditOp> = [
+                .CreateDef {
+                    birth: .Fresh(blood_core.DraftId { index: 0 })
+                    name: named("main", "sample", "a")
+                    body: blood_core.DefDraft { form: std.bytes.of_str("a"), slots: [] }
+                }
+                .CreateDef {
+                    birth: .Fresh(blood_core.DraftId { index: 1 })
+                    name: named("main", "sample", "b")
+                    body: blood_core.DefDraft {
+                        form: std.bytes.of_str("b")
+                        slots: [.Local(blood_core.DraftId { index: 0 })]
+                    }
+                }
+                .CreateDef {
+                    birth: .Fresh(blood_core.DraftId { index: 2 })
+                    name: named("main", "sample", "c")
+                    body: blood_core.DefDraft {
+                        form: std.bytes.of_str("c")
+                        slots: [.Local(blood_core.DraftId { index: 0 })]
+                    }
+                }
+            ]
+            let .Ok(_) = seed.prepare(seed.current(), move ops)? else { fail DiskFault.Corrupt }
+            seed.publish(mut cuts)?
+
+            // Resident reads succeed even with `dir == ""` (after forcing pages resident).
+            let res = recover_tip("/inc_cnt")?
+            let fres = res.view().fence()
+            assert res.incoming_counts(fres, [a_id, b_id, c_id])? == .Some([2i64, 0i64, 0i64])
+            res.dir = ""
+            assert res.incoming_counts(fres, [])? == .Some([])
+            assert res.incoming_counts(fres, [a_id, b_id, c_id])? == .Some([2i64, 0i64, 0i64])
+
+            // Stale fence, `durable_count == 0`, and `sparse && !latest` return `.None`.
+            assert res.incoming_counts(f0, [a_id])? is .None
+            res.durable_count = 0
+            assert res.incoming_counts(fres, [a_id])? is .None
+            res.durable_count = 2
+            res.sparse = true
+            res.latest = false
+            assert res.incoming_counts(fres, [a_id])? is .None
+            res.latest = true
+            assert res.incoming_counts(fres, [a_id])? == .Some([2i64])
+
+            // Resident miss with `dir == ""` returns `.None`; intact `dir` admits from `objects`.
+            let miss = recover_tip("/inc_cnt")?
+            miss.store.pages = Forest.new()
+            let fmiss = miss.view().fence()
+            let saved_dir = miss.dir.clone()
+            miss.dir = ""
+            assert miss.incoming_counts(fmiss, [a_id])? is .None
+            miss.dir = move saved_dir
+            assert miss.incoming_counts(fmiss, [a_id, b_id])? == .Some([2i64, 0i64])
+
+            // Non-positive resident reference row returns `.None` without reopening `objects`.
+            let bad_val = recover_tip("/inc_cnt")?
+            let fbad = bad_val.view().fence()
+            let ak = blood_core.packed(a_id)
+            let ar = route(ak.view_of())
+            let zleaf = bad_val.store.pages.stage(blood_core.packed<Vec<Cell>>([
+                Cell { key: ak, value: blood_core.packed(0i64) },
+            ]))
+            let zmid = bad_val.store.pages.stage(blood_core.packed<Vec<Link>>([
+                Link { slot: ar % 64, address: zleaf },
+            ]))
+            let zroot = bad_val.store.pages.stage(blood_core.packed<Vec<Link>>([
+                Link { slot: ar / 64, address: zmid },
+            ]))
+            let zix = Indexes { references: zroot, ..empty_indexes() }
+            let zix_h = bad_val.store.pages.stage(blood_core.packed(zix))
+            bad_val.store.tip = blood_core.Snapshot { indexes: zix_h, ..bad_val.store.tip }
+            bad_val.dir = "/inc_cnt_missing_dir"
+            assert bad_val.incoming_counts(fbad, [a_id])? is .None
+
+            // Damaged resident indexes page returns `.None` without reopening `objects`.
+            let bad_ix = recover_tip("/inc_cnt")?
+            let fbix = bad_ix.view().fence()
+            let junk_h = bad_ix.store.pages.stage([0xFFu8])
+            bad_ix.store.tip = blood_core.Snapshot { indexes: junk_h, ..bad_ix.store.tip }
+            bad_ix.dir = "/inc_cnt_missing_dir"
+            assert bad_ix.incoming_counts(fbix, [a_id])? is .None
+
+            // Missing `objects` on a genuine resident miss still surfaces an error.
+            let gone = recover_tip("/inc_cnt")?
+            gone.store.pages = Forest.new()
+            gone.dir = "/inc_cnt_missing_dir"
+            let fgone = gone.view().fence()
+            let hit_fault = try {
+                let _ = gone.incoming_counts(fgone, [a_id])?
+                false
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => true
+                _ => ?
+            }
+            assert hit_fault
         }
     }
 }

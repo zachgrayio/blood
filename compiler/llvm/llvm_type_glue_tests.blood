@@ -166,26 +166,21 @@ test "unit_rt_ir emits TLS side-stack { ptr, len, cap, dispose } without overwri
     }
 }
 
-/// Zero-RC: a `fn` value is a captureless `{ code, null }` pair, so its type glue has nothing to
-/// retain or drop. It used to emit `@__blood_schedule_clone`/`@__blood_cell_drop` over a 16-byte
-/// atomic header at word 1 — an environment a `fn` value never has (no ARC).
-test "fn type glue retains and drops nothing: a fn value is a captureless Copy pair, not a cell" {
+/// Zero-RC: a `fn` value is a captureless `{ code, null }` pair, so it owns no buffer and emits
+/// no retain or drop glue.
+test "fn type is non-owning and emits no type glue" {
     let m = empty_module()
-    m.types = [BirTypeNode.Unit, BirTypeNode.Fn { params: [], ret: 0 }]
+    m.types = [.Unit, .Fn { params: [], ret: 0 }]
     let memo = emit_memo(m)
-    let ids: Vec<u32> = Vec.new()
-    let _ = intern_glue(mut ids, m, mut memo.abi, 1)
-    assert ids.len() == 1u64
-    let ir: str = ""
-    for i in 0..ids.len() { host_type_glue_ir(mut ir, m, mut memo, ids, i)? }
-    let retain = extract_ir_fn(ir, "define linkonce_odr hidden void @__blood_retain_")
-    let drop = extract_ir_fn(ir, "define linkonce_odr hidden void @__blood_drop_")
-    assert retain.len > 0 && drop.len > 0
-    assert retain.contains("entry:\n  ret void")
-    assert drop.contains("entry:\n  ret void")
-    assert !retain.contains("load ") && !retain.contains("call ") && !retain.contains("atomicrmw")
-    assert !drop.contains("load ") && !drop.contains("call ") && !drop.contains("atomicrmw")
-    assert !ir.contains("@__blood_schedule_clone") && !ir.contains("@__blood_cell_drop")
+    assert !owns_buf(m, 1u32, mut memo.abi)
+    assert !owns_buf_or_unknown(m, 1u32, mut memo.abi)
+    assert !is_flat_leaf_glue(m, mut memo.abi, 1u32, 4u32)
+    let g = glue_out(.X86_64Linux)
+    let said: str = try {
+        write_type_glue(mut g, m, mut memo, [1u32], 0u64)?
+        ""
+    } catch { BodyGap { reason } => reason }
+    assert said.contains("non-owning type glue") && g.defs.len() == 0
 }
 
 priv fn drop_stack_driver_c() -> str {
@@ -584,21 +579,22 @@ test "Option<str> glue frees and clones only Some, never None or a static Some(\
     }
 }
 
-/// A `fails -> str` result over the capacity niche: def 1 `Ok { value: str } | Err_1 { error: u32 } |
-/// Err_2 { error: Pair }` and def 2 `Ok { value: str } | Err_1 { error: fn() -> u64 }`. Types: 0 `u64`,
-/// 1 `str`, 2 `Pair { a: u64, b: u64 }`, 3 and 7 the results, 4 `u8`, 5 `u32`, 6 the `fn`.
+/// A `fails -> str` result over the capacity niche: def 1 `Ok(str) | Err_1(u32) | Err_2(Pair)`,
+/// def 2 `Ok(str) | Err_1(Shared<u64>)`, and def 5 `Ok(str) | Err_1(fn() -> u64)`. Types: 0 `u64`,
+/// 1 `str`, 2 `Pair`, 3/7/9 the results, 4 `u8`, 5 `u32`, 6 `Shared<u64>`, 8 `fn`.
 priv fn glue_shared_module() -> BirModule {
     let m = empty_module()
-    m.refs = [tlayout(1), tlayout(2), tlayout(3), tcallee(0xc1), tcallee(0xf1)]
+    m.refs = [tlayout(1), tlayout(2), tlayout(3), tcallee(0xc1), tcallee(0xf1), tlayout(4)]
     m.runtime = [BirName { def: 3, name: "std.rt.str_clone_val" }, BirName { def: 4, name: "std.rt.str_free_val" }]
-    m.types = [ty_scalar(BirScalar.U64), BirTypeNode.Str, BirTypeNode.Struct { def: 0 }, ty_enum(1), ty_scalar(BirScalar.U8), ty_scalar(BirScalar.U32), BirTypeNode.Fn { params: [], ret: 0 }, ty_enum(2)]
+    m.types = [ty_scalar(.U64), .Str, .Struct(0), ty_enum(1), ty_scalar(.U8), ty_scalar(.U32), .RuntimeCell { kind: .Shared, elem: 0 }, ty_enum(2), .Fn { params: [], ret: 0 }, ty_enum(5)]
     m.structs = [BirStructDef { def: 0, fields: fields([("a", 0u32), ("b", 0u32)]), field_ranges: no_ranges() }]
     m.struct_order = [0]
     m.enums = [
         BirEnumDef { def: 1, variants: [variant("Ok", fields([("value", 1u32)]), no_ranges()), variant("Err_1", fields([("error", 5u32)]), no_ranges()), variant("Err_2", fields([("error", 2u32)]), no_ranges())], group: [] },
         BirEnumDef { def: 2, variants: [variant("Ok", fields([("value", 1u32)]), no_ranges()), variant("Err_1", fields([("error", 6u32)]), no_ranges())], group: [] },
+        BirEnumDef { def: 5, variants: [variant("Ok", fields([("value", 1u32)]), no_ranges()), variant("Err_1", fields([("error", 8u32)]), no_ranges())], group: [] },
     ]
-    m.enum_order = [1, 2]
+    m.enum_order = [1, 2, 5]
     m
 }
 
@@ -636,6 +632,13 @@ test "a fails -> str result builds, matches, reads and drops each error at byte 
     let fdrop = extract_ir_fn(fir, "define linkonce_odr hidden void @__blood_drop_0(")
     assert fdrop.contains("br i1 %live, label %pay, label %other\n") && fdrop.contains("  %k = sub i64 %nw, 13835058055282163712\n  switch i64 %k, label %done [\n    i64 0, label %v_1\n  ]\n")
     assert fdrop.contains("v_1:\n  call void @__blood_drop_")
+    let fn_ids: Vec<u32> = Vec.new()
+    let fn_root = intern_glue(mut fn_ids, m, mut memo.abi, 9)
+    assert fn_ids.len() == 2u64
+    let fn_ir: str = ""
+    for i in 0..fn_ids.len() { host_type_glue_ir(mut fn_ir, m, mut memo, fn_ids, i)? }
+    let fn_drop = extract_ir_fn(fn_ir, "define linkonce_odr hidden void @__blood_drop_${fn_root}(")
+    assert fn_drop.contains("icmp ult i64 %nw, 13835058055282163712") && !fn_drop.contains("switch")
     let f = BirFunction { def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: [], return_type: 3, slots: [], reg_types: [3, 4, 5, 2], blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
     let flags = RcFlags { needs_zero: false, borrowed: false }
     let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [flags, flags, flags, flags], blocks: [] }, strings: static_strings() }
@@ -1445,7 +1448,10 @@ test "non-capturing type glue emits nocapture on defs and decls including value-
     m.types.push(BirTypeNode.Fn { params: [], ret: 0 })
     m.structs = [BirStructDef { def: 5, fields: fields([("kids", 13u32)]), field_ranges: no_ranges() }]
     m.struct_order = [5]
-    assert !type_is_cyclic(m, 3) && !type_is_cyclic(m, 11) && type_is_cyclic(m, 13)
+    let cyc_abi = abi_memo(m)
+    assert !type_is_cyclic_or_unknown(m, cyc_abi, 3)
+    assert !type_is_cyclic_or_unknown(m, cyc_abi, 11)
+    assert type_is_cyclic_or_unknown(m, cyc_abi, 13)
 
     let memo = emit_memo(m)
     let ids: Vec<u32> = Vec.new()
@@ -1460,7 +1466,7 @@ test "non-capturing type glue emits nocapture on defs and decls including value-
     let id_buf_str = intern_glue(mut ids, m, mut memo.abi, 11)
     let id_node = intern_glue(mut ids, m, mut memo.abi, 12)
     let id_buf_node = intern_glue(mut ids, m, mut memo.abi, 13)
-    let id_fn = intern_glue(mut ids, m, mut memo.abi, 14)
+    assert !owns_buf(m, 14, mut memo.abi) && !owns_buf_or_unknown(m, 14, mut memo.abi)
 
     let g = glue_out(if std.os.linux() { LlvmTarget.X86_64Linux } else { LlvmTarget.Aarch64MacOs })
     for i in 0..ids.len() {
@@ -1476,8 +1482,6 @@ test "non-capturing type glue emits nocapture on defs and decls including value-
         "__blood_drop_${id_ch_u64}_buf",
         "__blood_drop_${id_ch_str}_buf",
         "__blood_drop_${id_sk_str}_buf",
-        "__blood_retain_${id_fn}",
-        "__blood_drop_${id_fn}",
         "__blood_retain_${id_sa}",
         "__blood_drop_${id_sa}",
         "__blood_retain_${id_sh_str}",
@@ -2230,7 +2234,9 @@ test "stackless deep-copy clone copies a const tree past CELL_DROP_INLINE_CAP an
     m.enum_order = [1]
     let memo = emit_memo(m)
     let ids: Vec<u32> = [1]
-    let g = glue_out(LlvmTarget.X86_64Linux)
+    let host_triple = ir_judge_host_target()
+    let host_target = target_from_triple(host_triple) ?? .X86_64Linux
+    let g = glue_out(host_target)
     let index = GlueIndex {}
     write_type_glue_in_test(mut g, m, mut memo, ids, mut index, 0)?
     glue_close(mut g, mut memo)
@@ -2248,8 +2254,12 @@ test "stackless deep-copy clone copies a const tree past CELL_DROP_INLINE_CAP an
     assert glue_body.contains("call void @__blood_retain_0(ptr nonnull %f2)")
     assert !glue_body.contains("@__blood_cell_retain")
     if std.os.target_os() != 2u8 {
-        let host_target: str = ir_judge_host_target()
-        let rt_ir = unit_rt_ir(RtInput { target: host_target.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
+        let rt_input = RtInput {
+            target: host_triple.clone(),
+            arena_capacity_bytes: 65536,
+            unchecked_bounds: false,
+        }
+        let rt_ir = unit_rt_ir(rt_input)?
         provide { std.os.Libc } {
             let dir = std.os.temp_dir("/tmp", "blood-clone-stack")?
             defer { std.os.remove_all(dir) ?? () }
@@ -3848,7 +3858,7 @@ test "fail-closed cyclicity covers missing nominal rows in cell drain plans and 
 }
 
 /// fn type-id validation checks only immediate children: a deferred nominal in a parameter
-/// passes, while a direct fn(99) -> () glue write fails closed.
+/// passes bounds validation before failing as non-owning, while fn(99) -> () fails on bounds.
 test "fn type ids validate only immediate children and direct fn glue rejects an out-of-range child" {
     let m = empty_module()
     m.types = [
@@ -3861,8 +3871,11 @@ test "fn type ids validate only immediate children and direct fn glue rejects an
     check_type_ids_in_bounds(m, mut memo.abi, 2u32, "test glue")?
     let ids_ok: Vec<u32> = [2]
     let g_ok = glue_out(LlvmTarget.X86_64Linux)
-    write_type_glue(mut g_ok, m, mut memo, ids_ok, 0u64)?
-    assert g_ok.defs.len() == 2
+    let ok_said: str = try {
+        write_type_glue(mut g_ok, m, mut memo, ids_ok, 0u64)?
+        ""
+    } catch { BodyGap { reason } => reason }
+    assert ok_said.contains("non-owning type glue") && g_ok.defs.len() == 0
     let ids_bad: Vec<u32> = [3]
     let g_bad = glue_out(LlvmTarget.X86_64Linux)
     let said: str = try { write_type_glue(mut g_bad, m, mut memo, ids_bad, 0u64)?; "" } catch { BodyGap { reason } => reason }
@@ -4223,7 +4236,7 @@ test "deferred layout_fault avoids OOB panic and shard-hit glue rejects cell-pay
     let e_tg: str = try { let _ = emit_layout_glue_group(mtg, mut mmtg, [3u32], ["e"], [3u32], Vec.new<(u32, ClosureGlue)>(), LlvmTarget.X86_64Linux, mut shtg)?; "" } catch { BodyGap { reason } => reason }
     assert e_tg.contains("no payload layout") && shtg.len() == 1 && !shtg.contains("sl:e")
 
-    // Non-owning roots (Unit and Slice<overflow>) fail on ty: shard hit without emitting sl:
+    // Non-owning roots (Unit, Slice<overflow>, and Fn) fail on ty: shard hit without emitting sl:
     let mno = empty_module()
     mno.types = [
         BirTypeNode.Unit,                                  // 0
@@ -4231,9 +4244,10 @@ test "deferred layout_fault avoids OOB panic and shard-hit glue rejects cell-pay
         BirTypeNode.Array { elem: 1, len: 4294967295u32 }, // 2
         BirTypeNode.Array { elem: 2, len: 4294967295u32 }, // 3: overflow
         BirTypeNode.Slice { elem: 3 },                     // 4: Slice<overflow>
+        .Fn { params: [], ret: 0 },                        // 5: fn() -> ()
     ]
     let mmno = emit_memo(mno)
-    for bad_ty in [0u32, 4u32] {
+    for bad_ty in [0u32, 4u32, 5u32] {
         let shno: Set<str> = Set.new(); shno.insert("ty:x")
         let e_no: str = try { let _ = emit_layout_glue_group(mno, mut mmno, [bad_ty], ["x"], [bad_ty], Vec.new<(u32, ClosureGlue)>(), LlvmTarget.X86_64Linux, mut shno)?; "" } catch { BodyGap { reason } => reason }
         assert e_no.contains("non-owning type glue") && shno.len() == 1 && !shno.contains("sl:x")

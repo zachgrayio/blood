@@ -4,11 +4,6 @@
 /// `<file>:<line>: \x1eBLOOD_EXPECT_V1\x1f<byte-len>\x1f<lowercase-utf8-hex>\x1e\n`.
 namespace blood.drive;
 
-/// Line-terminating ASCII RS sentinel written immediately before each expect mismatch record so
-/// an unterminated prior stderr fragment cannot fuse onto the record's `<file>:<line>` prefix.
-pub const EXPECT_LEAD: str = "\x1eBLOOD_EXPECT_BEGIN\x1e"
-/// Unambiguous ASCII RS/US marker prefix emitted by `std.test.expect_at`.
-pub const EXPECT_MARKER: str = "\x1eBLOOD_EXPECT_V1\x1f"
 priv const EXPECT_MARKER_SEP: str = ": \x1eBLOOD_EXPECT_V1\x1f"
 priv const EXPECT_ASSERT_FAIL_TAG: str = "blood failure: assert failed"
 
@@ -63,101 +58,29 @@ priv struct ExpectSpanEdit {
     replacement: str
 }
 
-/// Return true when `text` carries an expect record marker, its begin sentinel, an inline
-/// `std.test.fail_tagged` prefix (raw, native `\x1e`/`\x1f`, or JSON `\u001e`/`\u001f`), or a
-/// `std.test.fail_msg` / `assert_msg` prefix via `blood.runner.has_fail_msg_marker` (raw or
-/// native `\x1e`/`\x1f`-escaped hex only, not JSON `\u001e`).
-pub fn expect_has_marker(text: str) -> bool {
-    text.contains(EXPECT_MARKER) || text.contains(EXPECT_LEAD) || expect_has_fail_tag(text) || blood.runner.has_fail_msg_marker(text)
+/// Strip inline failure markers from `obs.detail` unless `obs.stop` is `.Skipped` (out-of-band
+/// reason already sanitized) or `.Timeout` (native detail is already stripped once in
+/// [[blood.runner.format_timeout_detail]] before escaping; VM timeout detail holds only `limit_ms`).
+priv fn clean_observation_detail(obs: blood.runner.TestObservation) -> str {
+    if obs.stop is .Skipped | .Timeout { obs.detail.clone() } else { blood.runner.strip_expect_markers(obs.detail) }
 }
 
-priv fn expect_has_fail_tag(text: str) -> bool {
-    blood.runner.has_fail_tag_marker(text)
-}
-
-priv fn expect_strip_lead(src: str) -> str {
-    if !src.contains(EXPECT_LEAD) { return src.clone() }
-    src.replace("${EXPECT_LEAD}\r\n", "").replace("${EXPECT_LEAD}\n", "").replace(EXPECT_LEAD, "")
-}
-
-priv fn expect_strip_fail_tags(src: str) -> str {
-    if !expect_has_fail_tag(src) { return src.clone() }
-    let bs: [u8] = src
-    let out = std.text.with_capacity(bs.len)
-    let run_start: u64 = 0u64
-    let i: u64 = 0u64
-    while i < bs.len {
-        if blood.runner.fail_tag_match_at(bs, i) is Option.Some((_, e)) {
-            if run_start < i { out.push(src[run_start..i]) }
-            i = e
-            run_start = e
-        } else {
-            i += 1u64
-        }
-    }
-    if run_start < bs.len { out.push(src[run_start..bs.len]) }
-    out
-}
-
-/// Remove any line containing `EXPECT_MARKER` (and any `EXPECT_LEAD` sentinel), strip every inline
-/// `std.test.fail_tagged` prefix (raw, native `\x1e`/`\x1f`, or JSON `\u001e`/`\u001f`), and
-/// unwrap framed native `std.test.fail_msg` / `assert_msg` comparison payloads
-/// (`"\x1eBLOOD_FAIL_MSG_V1\x1f...\x1e" != ""`) via `blood.runner.strip_fail_msg_markers` from
-/// rendered `stderr` or `detail` text while preserving all other text, lines, and line breaks.
-/// Runs a single intentionally non-idempotent pass (removing `EXPECT_MARKER` lines, then fail tags,
-/// then `EXPECT_LEAD` sentinels, then unwrapping `fail_msg` frames last), so nested or split
-/// markers are not stripped recursively; sanitize each `K2Receipt` once via
-/// `expect_sanitize_receipt` so `k2_render` and `--last` agree.
-pub fn expect_strip_markers(text: str) -> str {
-    if !expect_has_marker(text) { return text.clone() }
-    if !text.contains(EXPECT_MARKER) {
-        let base = if expect_has_fail_tag(text) { expect_strip_fail_tags(text) } else { text.clone() }
-        let after_lead = if base.contains(EXPECT_LEAD) { expect_strip_lead(base) } else { base }
-        return if blood.runner.has_fail_msg_marker(after_lead) { blood.runner.strip_fail_msg_markers(after_lead) } else { after_lead }
-    }
-    let bytes: [u8] = text
-    let n = bytes.len
-    let out = std.text.with_capacity(n)
-    let i: u64 = 0u64
-    let removed_trailing_no_nl = false
-    while i < n {
-        let start = i
-        let nl = text.find_byte_in(start, n, '\n')
-        let has_nl = nl < n
-        let line_end = if has_nl { nl + 1u64 } else { n }
-        let slice = text[start..line_end]
-        if slice.contains(EXPECT_MARKER) {
-            if !has_nl { removed_trailing_no_nl = true }
-        } else {
-            out.push(slice)
-        }
-        i = line_end
-    }
-    let base = if removed_trailing_no_nl && out.len() > 0u64 && out.byte(out.len() - 1u64) == '\n' {
-        out[0u64..(out.len() - 1u64)].clone()
-    } else {
-        out
-    }
-    let after_tags = if expect_has_fail_tag(base) { expect_strip_fail_tags(base) } else { base }
-    let after_lead = if after_tags.contains(EXPECT_LEAD) { expect_strip_lead(after_tags) } else { after_tags }
-    if blood.runner.has_fail_msg_marker(after_lead) { blood.runner.strip_fail_msg_markers(after_lead) } else { after_lead }
-}
-
-/// Apply [[expect_strip_markers]] (`EXPECT_MARKER` lines, `EXPECT_LEAD` sentinels, inline
-/// `std.test.fail_tagged` prefixes, and framed native `std.test.fail_msg` / `assert_msg` payloads)
-/// to every observation's `stderr` and `detail` in `receipt` so persisted run logs
-/// (`blood test --last`) and renderers never keep raw markers.
+/// Apply [[blood.runner.strip_expect_markers]] (`EXPECT_MARKER` lines, `EXPECT_LEAD` sentinels,
+/// inline `std.test.fail_tagged` prefixes, and framed native `std.test.fail_msg` / `assert_msg`
+/// payloads) to every observation's `stderr` and `detail` (except `.Skipped` and `.Timeout`
+/// `detail`, keeping stripping single-pass) in `receipt` so persisted run logs (`blood test --last`)
+/// and renderers never keep raw markers while preserving already-sanitized details verbatim.
 pub fn expect_sanitize_receipt(mut receipt: K2Receipt) {
     if receipt.sanitized { return }
     for i in 0u64..receipt.choices.len() {
         let replacement: Option<blood.runner.TestObservation> = match receipt.choices[i].observation {
             Option.Some(obs) => {
-                let has_err = expect_has_marker(obs.stderr)
-                let has_det = expect_has_marker(obs.detail)
+                let has_err = blood.runner.has_expect_marker(obs.stderr)
+                let has_det = !(obs.stop is .Skipped | .Timeout) && blood.runner.has_expect_marker(obs.detail)
                 if has_err || has_det {
                     let cleaned = obs.clone()
-                    if has_err { cleaned.stderr = expect_strip_markers(cleaned.stderr) }
-                    if has_det { cleaned.detail = expect_strip_markers(cleaned.detail) }
+                    if has_err { cleaned.stderr = blood.runner.strip_expect_markers(cleaned.stderr) }
+                    if has_det { cleaned.detail = blood.runner.strip_expect_markers(cleaned.detail) }
                     Option.Some(move cleaned)
                 } else {
                     Option.None
@@ -186,18 +109,11 @@ priv fn expect_find_last_sub(hay: str, needle: str) -> Option<u64> {
     found
 }
 
-priv fn expect_is_lower_hex_byte(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
-}
-
 /// Decode a lowercase-hex UTF-8 payload, rejecting odd lengths, non-lowercase-hex digits, and
 /// ill-formed UTF-8.
 pub fn expect_decode_hex_utf8(hex: str) -> Result<str, str> {
-    let bytes: [u8] = hex
-    if (bytes.len & 1u64) != 0u64 { return Result.Err("odd-length hex payload") }
-    for i in 0u64..bytes.len {
-        if !expect_is_lower_hex_byte(bytes[i]) { return Result.Err("invalid lowercase hex digit") }
-    }
+    if (hex.len() & 1) != 0 { return .Err("odd-length hex payload") }
+    if !std.enc.is_lower_hex(hex) { return .Err("invalid lowercase hex digit") }
     let raw = try { std.enc.hex_decode_vec(hex)? } catch { std.Malformed { .. } => return Result.Err("malformed hex payload") }
     let decoded = try { std.bytes.to_str(raw.view_of())? } catch { std.Malformed { .. } => return Result.Err("invalid UTF-8 in expect payload") }
     Result.Ok(decoded)
@@ -212,7 +128,7 @@ pub fn expect_parse_stderr_line(raw_line: str) -> ExpectParseLine {
     } else {
         raw_line
     }
-    if !line.contains(EXPECT_MARKER) { return ExpectParseLine.Ignore }
+    if !line.contains(blood.runner.EXPECT_MARKER) { return ExpectParseLine.Ignore }
     let Option.Some(sep_at) = expect_find_last_sub(line, EXPECT_MARKER_SEP) else {
         return ExpectParseLine.Malformed { why: "missing source location (test compiled without located site)" }
     }
@@ -273,14 +189,14 @@ pub fn expect_parse_stderr_line(raw_line: str) -> ExpectParseLine {
 /// partial snapshots); if it contains `EXPECT_MARKER`, it is recorded as malformed.
 pub fn expect_scan_stderr(stderr: str) -> ExpectStderrScan {
     let out = ExpectStderrScan {}
-    if !stderr.contains(EXPECT_MARKER) { return out }
+    if !stderr.contains(blood.runner.EXPECT_MARKER) { return out }
     let n = stderr.len()
     let i: u64 = 0u64
     let prev_lead = false
     while i < n {
         let nl = stderr.find_byte_in(i, n, '\n')
         if nl >= n {
-            if stderr[i..n].contains(EXPECT_MARKER) {
+            if stderr[i..n].contains(blood.runner.EXPECT_MARKER) {
                 out.malformed.push("unterminated expect marker line (truncated output)")
             }
             break
@@ -291,7 +207,7 @@ pub fn expect_scan_stderr(stderr: str) -> ExpectStderrScan {
         } else {
             slice
         }
-        if slice.contains(EXPECT_MARKER) {
+        if slice.contains(blood.runner.EXPECT_MARKER) {
             if !prev_lead {
                 out.malformed.push("expect marker line missing preceding begin sentinel")
             } else {
@@ -304,7 +220,7 @@ pub fn expect_scan_stderr(stderr: str) -> ExpectStderrScan {
             }
             prev_lead = false
         } else {
-            prev_lead = trimmed.ends_with(EXPECT_LEAD)
+            prev_lead = trimmed.ends_with(blood.runner.EXPECT_LEAD)
         }
         i = nl + 1u64
     }
@@ -361,7 +277,7 @@ pub fn expect_plan_records(records: Vec<ExpectRecord>, initial_warnings: Vec<str
 }
 
 /// Encode `s` as a valid plain Blood double-quoted string literal (`"..."`) matching
-/// `compiler/syntax/parse_string_scan.blood`: `\\`, `\"`, `\n`, `\r`, `\t`, `\0`, `$$` (Blood
+/// `compiler/syntax/parse/string/scan.blood`: `\\`, `\"`, `\n`, `\r`, `\t`, `\0`, `$$` (Blood
 /// writes `$$` for a literal `$`, never `\$`), and `\xNN` for other ASCII control bytes.
 pub fn expect_escape_str(s: str) -> str {
     let bytes: [u8] = s
@@ -428,10 +344,11 @@ pub fn expect_resolve_rel(root: str, raw_file: str) -> Result<str, str> {
     }
     if rel == "" || rel == "." { return Result.Err("path names checkout root, not a file") }
     if checkout_rel_fault(rel) is Option.Some(why) { return Result.Err(why) }
+    if blood.drive_core.pkg_external_dir(rel) { return .Err("refusing to update external package file") }
     Result.Ok(rel)
 }
 
-priv fn expect_line_starts(src: str) -> Vec<u64> {
+priv fn source_line_starts(src: str) -> Vec<u64> {
     let bytes: [u8] = src
     let starts: Vec<u64> = [0u64]
     let i: u64 = 0u64
@@ -444,7 +361,7 @@ priv fn expect_line_starts(src: str) -> Vec<u64> {
     starts
 }
 
-priv fn expect_line_of_offset(starts: [u64], offset: u64) -> u64 {
+priv fn source_line_of_offset(starts: [u64], offset: u64) -> u64 {
     let lo: u64 = 0u64
     let hi: u64 = starts.len
     while lo + 1u64 < hi {
@@ -478,7 +395,7 @@ priv fn expect_find_content_span(tokens: [blood.LexToken], starts: [u64], file: 
     while i < tokens.len {
         let tok = tokens[i]
         if tok.kind is blood.Tok.Word && tok.text == "expect" {
-            let ln = expect_line_of_offset(starts, tok.span.lo.to_u64())
+            let ln = source_line_of_offset(starts, tok.span.lo.to_u64())
             if ln > target_line { break }
             if ln == target_line && !expect_prev_is_fn(tokens, i) {
                 let next = expect_next_code_tok(tokens, i + 1u64)
@@ -592,7 +509,7 @@ pub fn expect_rewrite_source(file: str, src: str, edits: Vec<ExpectRecord>) -> E
             return ExpectRewrite { text: src.clone(), updated: 0u64, warnings }
         }
     }
-    let starts = expect_line_starts(src)
+    let starts = source_line_starts(src)
     let spans: Vec<ExpectSpanEdit> = []
     let src_len = src.len()
     for ed in edits {
@@ -690,7 +607,7 @@ pub fn expect_check_sealed_digest(
 }
 
 /// Harvest expect mismatch records exclusively from `.Failed` observations in `receipt`.
-/// Non-`.Failed` observations (`.Complete`, `.Timeout`, `.Crash`, `.Gap`, `.Drift`) and refused
+/// Non-`.Failed` observations (`.Complete`, `.Skipped`, `.Timeout`, `.Crash`, `.Gap`, `.Drift`) and refused
 /// choices never yield rewrites, while their captured `stdout`/`stderr` are still scheduled for
 /// clearing when `show_output` is false.
 pub fn expect_harvest_receipt(root: str, receipt: K2Receipt, show_output: bool) -> ExpectHarvest {
@@ -734,7 +651,7 @@ pub fn expect_harvest_receipt(root: str, receipt: K2Receipt, show_output: bool) 
             .Gap | .Drift => {
                 out.all_failed_expect_only = false
             }
-            .Complete => ()
+            .Complete | .Skipped => ()
         }
     }
     out
@@ -863,9 +780,11 @@ priv fn expect_update_file_fallback(
 }
 
 /// Apply all `std.test.expect` mismatch records captured in `receipt` to disk, sync modified
-/// files back into the K2 store via `qv2_accept`, and append summary/warning notes to `receipt`.
+/// files back into the K2 store via `qv2_accept` (skipped when `run_inv.read_only_store` is set),
+/// and append summary/warning notes to `receipt`.
 /// When `show_output` is false, clears captured `stdout`/`stderr` after harvesting markers so
-/// `--update` does not flood output for tests that did not ask for `--show-output`.
+/// `--update` does not flood output for tests that did not ask for `--show-output`, while keeping
+/// `blood guard: ` fallback warnings when guard mode is enabled.
 pub fn k2_apply_expect_updates(
     mut disk: blood.drive_core.Disk,
     root: str,
@@ -894,11 +813,14 @@ priv fn k2_apply_expect_updates_hooked(
     let sealed_files = move receipt.sealed_files
     receipt.sealed_files = .None
     let harvested = expect_harvest_receipt(root, receipt, show_output)
+    let receipt_guard = blood.runner.GuardMode.merge_engine(receipt.requested_engine, receipt.guard)
     for idx in harvested.clear_output {
         if receipt.choices[idx].observation is Option.Some(obs) {
             let cleaned = obs.clone()
             cleaned.stdout = ""
             cleaned.stderr = ""
+            let guard = blood.runner.GuardMode.merge_engine(obs.engine, receipt_guard)
+            cleaned.append_guard_warnings(obs.stderr, guard)
             receipt.choices[idx].observation = Option.Some(move cleaned)
         }
     }
@@ -950,7 +872,7 @@ priv fn k2_apply_expect_updates_hooked(
         }
     }
     let sync_warning = ""
-    if written.len() > 0u64 && run_inv.db != "" {
+    if written.len() > 0u64 && run_inv.db != "" && !run_inv.read_only_store {
         let sync_names = [cli_disk_for_rel(root, rel) for rel in written]
         let accept_inv = CliInvocation { cmd: Command.Check { names: sync_names }, ..run_inv.clone() }
         match qv2_accept(accept_inv, root, mut lib, identity) {

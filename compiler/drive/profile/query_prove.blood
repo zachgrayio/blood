@@ -189,6 +189,29 @@ priv fn prof_k2_collect_prove_labels(
     }
 }
 
+/// Decodes the unit body belonging to `target` from `units`, returning `.Ok(.None)` only when no
+/// unit matches `target`. Malformed or mismatched BIR frames return an exit-2 host fault instead of
+/// folding into `cold`.
+priv fn prof_k2_decode_own_body(
+    units: Vec<blood.query.FinalUnit>,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>,
+    target: blood_core.DefName,
+    label: str,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Option<compiler.BirFunction>, blood.diag.Rendered> {
+    for cu in units {
+        let .Some(un) = unit_names.get_view(cu.id) else { continue }
+        if un != target { continue }
+        return try {
+            .Ok(.Some(blood.link.decode_unit_body(cu.unit)?))
+        } catch {
+            std.Malformed { at } => .Err(qv2_b2b_host_fault("corrupt unit body for `$label` at byte $at of ${cu.unit.unit.body.len()}", fmt))
+            blood.Unsupported => .Err(qv2_b2b_host_fault("invalid unit body frame for `$label`", fmt))
+        }
+    }
+    .Ok(.None)
+}
+
 priv fn prof_k2_prove_verdict(
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
@@ -212,7 +235,7 @@ priv fn prof_k2_pkg_meta(params: Map<blood_core.InputKey, Vec<u8>>, pkg: str) ->
 priv fn prof_k2_access_open(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> Option<bool> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let prod = blood.query.member_product(id, blood_core.Phase.Access)
     let .Some(raw) = cs.output(prod, blood_core.Facet.CheckedUnit)? else { return .None }
-    let unit = blood_core.unpacked<blood.query.AccessUnit>(raw) ?? fail blood.query.QueryFault.Invalid
+    let unit = blood.query.decode_answer<blood.query.AccessUnit>(raw) ?? fail .Invalid
     let open = match unit {
         blood.query.AccessUnit.Value(_) => false
         blood.query.AccessUnit.Solved(member) => match member.kind {
@@ -263,7 +286,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
     let request = qv2_request(inv.db, inv.cmd, identity)
     request.copy_answers = false
     let store_dir = k2_store_dir(inv.db)
-    let policy = if inv.frozen { blood.drive.admit.AdmitPolicy.frozen() }
+    let policy = if inv.read_only_store { blood.drive.admit.AdmitPolicy.frozen() }
         else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.from_cache(request.mode)) }
     let owner = if policy.is_frozen() {
         match admit_open_frozen(store_dir, blood.query.K2_WRITER, inv.branch) {
@@ -420,7 +443,7 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
         let _ = blood.drive_core.advance_excluding(mut prof, mut phase, .Prepare, engine.wave_ns + engine.commit_ns + engine.install_ns)
         qv2_profile_result(mut prof, engine)
         if engine.library_changed { qv2_record_fallback(mut prof, .LibraryChanged) }
-        else if inv.frozen && engine.rebuilds != 0u64 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
+        else if inv.read_only_store && engine.rebuilds != 0u64 { qv2_record_fallback(mut prof, .ReadonlyWorkspace) }
         if !cs.is_clean() {
             return prof_k2_prove_verdict(mut cs, sites, edits_len, request, fmt)
         }
@@ -442,18 +465,14 @@ priv fn profile_prove_k2(inv: CliInvocation, root: str, mut lib: QueryStd, ident
             if want_labels {
                 prof_k2_collect_prove_labels(prog, unit_names, name_by_id, def_by_hash, sites, fn_set, mut seen_units, mut sym_labels)
             }
-            let own: Option<compiler.BirFunction> = for cu in prog.units {
-                let .Some(un) = unit_names.lookup(cu.id) else { continue }
-                if un != dn { continue }
-                let bf: Option<compiler.BirFunction> = try {
-                    Option<compiler.BirFunction>.Some(blood.link.decode_unit_body(cu.unit)?)
-                } catch {
-                    blood.Unsupported { .. } => Option<compiler.BirFunction>.None
-                    std.Malformed { .. } => Option<compiler.BirFunction>.None
-                }
-                break bf
-            } else { Option<compiler.BirFunction>.None }
-            let .Some(f) = own else { cold += 1u64; continue }
+            let own = match prof_k2_decode_own_body(prog.units, unit_names, dn, r.name, fmt) {
+                .Ok(body) => body
+                .Err(rendered) => return rendered
+            }
+            let .Some(f) = own else {
+                cold += 1
+                continue
+            }
             let file = prof_k2_site_path(sites, dn)
             let ctx = sites.context(dn)
             let sites_out: Vec<ProveSite> = []

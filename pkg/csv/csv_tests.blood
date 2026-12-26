@@ -2566,3 +2566,39 @@ test "count_rows advances its lazy line anchor linearly with zero heap allocatio
     ok_buf.push_byte('b')
     assert count_rows_error(ok_buf.view_of(), cap_opts) == .Some(.FieldTooLarge { line: 3, offset: 206 })
 }
+
+priv struct ToggleSink {
+    priv decode: bool,
+    priv seen: u64 = 0,
+    priv second: std.bytes.Bytes,
+    priv second_q: Quoting = .Plain,
+}
+
+impl FieldSink for ToggleSink {
+    fn unescape(s: ToggleSink) -> bool { s.decode }
+    fn on_field(mut s: ToggleSink, field: [u8], _opts: Options, span: FieldSpan) {
+        if s.seen == 0 {
+            s.decode = !s.decode
+        } else if s.seen == 1 {
+            s.second.push_bytes(field)
+            s.second_q = span.quoting
+        }
+        s.seen += 1
+    }
+    fn on_row(mut _s: ToggleSink, _row: Row) {}
+}
+
+test "scan_all keeps the entry unescape setting when a sink toggles mid-scan" {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    buf.push_str("a,\"b\"\"c\"\n")
+    push_rep(mut buf, 'x', 55)
+    let opts = Options.rfc4180()
+    let raw = ToggleSink { decode: false, second: std.bytes.Bytes.new() }
+    let _ = scan_all(buf.view_of(), opts, mut raw)?
+    assert std.bytes.eq(raw.second.view_of(), b"b\"\"c")
+    assert raw.second_q == .Escaped
+    let dec = ToggleSink { decode: true, second: std.bytes.Bytes.new() }
+    let _ = scan_all(buf.view_of(), opts, mut dec)?
+    assert std.bytes.eq(dec.second.view_of(), b"b\"c")
+    assert dec.second_q == .Escaped
+}

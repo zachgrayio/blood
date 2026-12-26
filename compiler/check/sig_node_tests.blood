@@ -587,6 +587,112 @@ test "sn_export_check rejects @indirect extern service in @export/@c_fn needs wh
     }
     assert try { let _ = sig_of(sn_export_probe_def(3), deps)?; false } catch { blood.Rejected { diags } => diags[0].code is blood.Code.ExternSignature, _ => ? }
 }
+
+priv fn export_const_sig_status(d: blood.Def, deps: blood.Sigs) -> str {
+    try {
+        let _ = sig_of(d, deps)?
+        "ok"
+    } catch {
+        blood.Rejected { diags } => {
+            if diags.len() == 1 && diags[0].code is .ExternSignature
+                && diags[0].args.len() == 1 && diags[0].args[0] is .Word { text } {
+                "extern:$text"
+            } else { "other" }
+        }
+        blood.Unsupported => "unsupported"
+    }
+}
+
+priv fn export_const_synth(
+    name: str, kind: std.meta.Scalar, move exprs: Vec<std.meta.ExprNode>,
+) -> blood.Def {
+    let d = blood.codec.empty_def()
+    d.types = [.Scalar { kind }]
+    d.exprs = move exprs
+    d.kind = .Const {
+        origin: [0; 16],
+        ty: std.meta.Ty { id: 0 },
+        value: std.meta.Expr { id: 0 },
+        export_name: .Some(name.clone()),
+    }
+    d
+}
+
+test "sig_of enforces @export const type, literal, suffix, range, and reserved-name rules" {
+    let empty = blood.Sigs.empty()
+    let valid_defs: Vec<str> = [
+        "@export(\"C_U32\") pub const C_U32: u32 = 7",
+        "@export(\"C_NEG\") pub const C_NEG: i32 = -5",
+        "@export(\"C_NZ\") pub const C_NZ: i32 = -0",
+        "@export(\"C_I8_MIN\") pub const C_I8_MIN: i8 = -128i8",
+        "@export(\"C_I64_MIN\") pub const C_I64_MIN: i64 = -9223372036854775808i64",
+        "@export(\"C_U64_MAX\") pub const C_U64_MAX: u64 = 18446744073709551615u64",
+        "@export(\"C_BOOL\") pub const C_BOOL: bool = true",
+        "@export(\"C_CHAR\") pub const C_CHAR: u8 = 'A'",
+        "pub const PLAIN_STR: str = \"ok\"",
+        "pub const PLAIN_EXPR: u32 = 1 + 2",
+    ]
+    for src in valid_defs { assert export_const_sig_status(sn_probe_def(src)?, empty) == "ok" }
+    let shape_tail = export_const_reason(.BadShape)
+    let bad_shapes: Vec<(str, str)> = [
+        ("@export(\"BAD_STR\") pub const BAD_STR: str = \"hi\"", "BAD_STR"),
+        ("@export(\"BAD_EXPR\") pub const BAD_EXPR: u32 = 1 + 2", "BAD_EXPR"),
+        ("@export(\"BAD_F32\") pub const BAD_F32: f32 = 1.0", "BAD_F32"),
+        ("@export(\"BAD_NOT\") pub const BAD_NOT: bool = !true", "BAD_NOT"),
+        ("@export(\"BAD_NEG_B\") pub const BAD_NEG_B: bool = -true", "BAD_NEG_B"),
+        ("@export(\"BAD_W1\") pub const BAD_W1: u8 = 1i64", "BAD_W1"),
+        ("@export(\"BAD_W2\") pub const BAD_W2: u8 = 1u16", "BAD_W2"),
+        ("@export(\"BAD_S1\") pub const BAD_S1: u32 = 1i32", "BAD_S1"),
+        ("@export(\"BAD_S2\") pub const BAD_S2: i32 = 1u32", "BAD_S2"),
+    ]
+    for (src, name) in bad_shapes {
+        assert export_const_sig_status(sn_probe_def(src)?, empty)
+            == "extern:@export(\"$name\"): $shape_tail"
+    }
+    let range_tail = export_const_reason(.OutOfRange)
+    let bad_ranges: Vec<(str, str)> = [
+        ("@export(\"BAD_OVF\") pub const BAD_OVF: u8 = 256", "BAD_OVF"),
+        ("@export(\"BAD_NEG_U\") pub const BAD_NEG_U: u32 = -1", "BAD_NEG_U"),
+        ("@export(\"BAD_I8_HI\") pub const BAD_I8_HI: i8 = 128", "BAD_I8_HI"),
+        ("@export(\"BAD_I8_DNEG\") pub const BAD_I8_DNEG: i8 = -(-128)", "BAD_I8_DNEG"),
+        ("@export(\"BAD_I8_SDN\") pub const BAD_I8_SDN: i8 = -(-128i8)", "BAD_I8_SDN"),
+        ("@export(\"BAD_U8_CHAR\") pub const BAD_U8_CHAR: u8 = '\\u{e9}'", "BAD_U8_CHAR"),
+    ]
+    for (src, name) in bad_ranges {
+        assert export_const_sig_status(sn_probe_def(src)?, empty)
+            == "extern:@export(\"$name\"): $range_tail"
+    }
+    let neg_zero = export_const_synth("BAD_NEG_Z", .U32, [
+        .Unary { op: .Neg, operand: std.meta.Expr { id: 1 } },
+        .Lit { lit: .Int { high: 0, low: 0 } },
+    ])
+    assert export_const_sig_status(neg_zero, empty) == "extern:@export(\"BAD_NEG_Z\"): $range_tail"
+    let wide: Vec<(str, std.meta.Scalar, i64, u64)> = [
+        ("BAD_U64_HI", .U64, 1, 0),
+        ("BAD_I64_N64", .I64, -1, 0),
+        ("BAD_I64_LO", .I64, -1, 0x7fff_ffff_ffff_ffff),
+    ]
+    for (name, kind, high, low) in wide {
+        let wd = export_const_synth(name, kind, [.Lit { lit: .Int { high, low } }])
+        assert export_const_sig_status(wd, empty) == "extern:@export(\"$name\"): $range_tail"
+    }
+    let bad_name = export_const_synth("main", .U32, [.Lit { lit: .Int { high: 0, low: 1 } }])
+    assert export_const_sig_status(bad_name, empty)
+        == "extern:@export(\"main\"): ${export_const_reason(.BadName)}"
+    let names = blood.resolve.spec_names(["std.test_probe.Pos"])
+    let pos = sn_probe_with("@export(\"BAD_POS\") pub const BAD_POS: Pos = 1", names)?
+    let pos_sig = fx_sig([.Int { signed: false, bits: 32 }], .Refined {
+        origin: blood.NominalOrigin { a: 71, b: 1 },
+        base: blood.Ordinal.of(0),
+        law: blood.SigLaw { clauses: [] },
+    })
+    let pos_deps = blood.Sigs {
+        slot: [0], defs: [pos.slots[0].target], sigs: [pos_sig], edges: [[]],
+    }
+    assert export_const_sig_status(pos, pos_deps) == "extern:@export(\"BAD_POS\"): $shape_tail"
+    assert export_const_sig_status(pos, empty) == "unsupported"
+}
+
 /// `rt_slice_mut_at` lends a `[T]` out of a cell `mut` in place, so `T` is a value a slice holds at
 /// its own layout and never linear: a `[view U]` would lend a borrow the cell never tied, and a
 /// `[Fd]` read twice through one cell would hold one descriptor twice.
@@ -1380,6 +1486,54 @@ test "volatile_zero_slice accepts Zeroable + Copy + Storable generic or concrete
     assert sn_probe_refusal(lin_t) is Option.Some(value) && value.contains("\"volatile_zero_slice\"") && value.contains("Zeroable")
 }
 
+test "volatile_load_at and volatile_store_at accept only concrete u8..u64 and viewed parameters" {
+    for ty in ["u8", "u16", "u32", "u64"] {
+        assert sn_probe_refusal(sn_probe_def("fn ld(addr: u64) -> ${ty} = @intrinsic(\"volatile_load_at\")")?) is .None
+        assert sn_probe_refusal(sn_probe_def("fn st(addr: u64, v: ${ty}) = @intrinsic(\"volatile_store_at\")")?) is .None
+    }
+    for ty in ["bool", "i8", "i16", "i32", "i64", "f16", "f32", "f64", "str", "()", "[u8; 4]", "view u32", "(u32, u32)"] {
+        assert sn_refused_with("fn ld(addr: u64) -> ${ty} = @intrinsic(\"volatile_load_at\")", "volatile_load_at", "returns")?
+        assert sn_refused_with("fn st(addr: u64, v: ${ty}) = @intrinsic(\"volatile_store_at\")", "volatile_store_at", "parameter 1")?
+    }
+    for addr in ["u32", "i64", "bool"] {
+        assert sn_refused_with("fn ld(addr: ${addr}) -> u32 = @intrinsic(\"volatile_load_at\")", "volatile_load_at", "parameter 0")?
+        assert sn_refused_with("fn st(addr: ${addr}, v: u32) = @intrinsic(\"volatile_store_at\")", "volatile_store_at", "parameter 0")?
+    }
+    assert sn_refused_with("fn st(addr: u64, v: u32) -> u32 = @intrinsic(\"volatile_store_at\")", "volatile_store_at", "returns")?
+    assert sn_refused_with("fn ld<T>(addr: u64) -> T = @intrinsic(\"volatile_load_at\")", "volatile_load_at", "returns")?
+    assert sn_refused_with("fn st<T>(addr: u64, v: T) = @intrinsic(\"volatile_store_at\")", "volatile_store_at", "parameter 1")?
+    for src in [
+        "fn ld(mut addr: u64) -> u32 = @intrinsic(\"volatile_load_at\")",
+        "fn ld(move addr: u64) -> u32 = @intrinsic(\"volatile_load_at\")",
+    ] {
+        assert sn_refused_with(src, "volatile_load_at", "by view")?
+    }
+    for src in [
+        "fn st(mut addr: u64, v: u32) = @intrinsic(\"volatile_store_at\")",
+        "fn st(move addr: u64, v: u32) = @intrinsic(\"volatile_store_at\")",
+        "fn st(addr: u64, mut v: u32) = @intrinsic(\"volatile_store_at\")",
+        "fn st(addr: u64, move v: u32) = @intrinsic(\"volatile_store_at\")",
+    ] {
+        assert sn_refused_with(src, "volatile_store_at", "by view")?
+    }
+
+    let w = cc_resolve("namespace std\ntrait Copy {}\ntrait Storable {}\nnamespace std.ffi\ntrait MmioScalar {}\n@derive(Copy) struct Reg { a: u32 }\nfn bad_ld<T: std.ffi.MmioScalar + std.Copy + std.Storable>(addr: u64) -> T = @intrinsic(\"volatile_load_at\")\nfn bad_st<T: std.ffi.MmioScalar + std.Copy + std.Storable>(addr: u64, v: T) = @intrinsic(\"volatile_store_at\")\nfn bad_struct(addr: u64) -> Reg = @intrinsic(\"volatile_load_at\")\n")?
+    assert w.drafts.len() == 7
+    assert sn_refusal_in(w.drafts[4].def, cc_env_of(w.drafts[4].def, w.defs)?) is .Some(msg) && msg.contains("\"volatile_load_at\"")
+    assert sn_refusal_in(w.drafts[5].def, cc_env_of(w.drafts[5].def, w.defs)?) is .Some(msg) && msg.contains("\"volatile_store_at\"")
+    assert sn_refusal_in(w.drafts[6].def, cc_env_of(w.drafts[6].def, w.defs)?) is .Some(msg) && msg.contains("\"volatile_load_at\"")
+
+    let empty = blood.Sigs.empty()
+    let body = std.meta.Expr { id: 0 }
+    for bits in [24u8, 128u8] {
+        let tys = blood.Types { nodes: [.Unit, .Int { signed: false, bits: 64 }, .Int { signed: false, bits }] }
+        let addr_p = blood.SigParam { ty: blood.Ordinal.of(1), binder: .View }
+        let val_p = blood.SigParam { ty: blood.Ordinal.of(2), binder: .View }
+        assert try { sn_intrinsic_types(.Some("volatile_load_at"), [addr_p], blood.Ordinal.of(2), body, tys, empty, [])?; false } catch { blood.Rejected => true }
+        assert try { sn_intrinsic_types(.Some("volatile_store_at"), [addr_p, val_p], blood.Ordinal.of(0), body, tys, empty, [])?; false } catch { blood.Rejected => true }
+    }
+}
+
 test "out-of-bounds signature type and wf reach lookups fail closed" {
     let empty = blood.Types { nodes: [] }
     let u8t = blood.Types { nodes: [blood.TyNode.Int { signed: false, bits: 8 }] }
@@ -1721,5 +1875,25 @@ test "slice_split_at_mut accepts mut slice pair including linear T and rejects w
         "fn bad_ret_triple<T>(mut xs: [T], mid: u64) -> ([T], [T], [T]) = @intrinsic(\"slice_split_at_mut\")",
     ] {
         assert sn_probe_refusal(sn_probe_def(src)?) is Option.Some
+    }
+}
+
+test "offset_of accepts <T>(str) -> u64 and <T: ?Discard>(str) -> u64 and rejects wrong arity, binder, or types" {
+    let names = blood.resolve.spec_names(["std.Discard"])
+    let ok_lin = sn_probe_with("fn ok_lin<T: ?Discard>(field: str) -> u64 = @intrinsic(\"offset_of\")", names)?
+    assert sn_probe_refusal(ok_lin) is .None
+    assert sn_probe_refusal(sn_probe_def("fn ok<T>(field: str) -> u64 = @intrinsic(\"offset_of\")")?) is .None
+    for src in [
+        "fn no_gen(field: str) -> u64 = @intrinsic(\"offset_of\")",
+        "fn two_gen<A, B>(field: str) -> u64 = @intrinsic(\"offset_of\")",
+        "fn no_arg<T>() -> u64 = @intrinsic(\"offset_of\")",
+        "fn two_arg<T>(a: str, b: str) -> u64 = @intrinsic(\"offset_of\")",
+        "fn mut_arg<T>(mut field: str) -> u64 = @intrinsic(\"offset_of\")",
+        "fn move_arg<T>(move field: str) -> u64 = @intrinsic(\"offset_of\")",
+        "fn view_arg<T>(field: view str) -> u64 = @intrinsic(\"offset_of\")",
+        "fn bad_arg<T>(field: u64) -> u64 = @intrinsic(\"offset_of\")",
+        "fn bad_ret<T>(field: str) -> u32 = @intrinsic(\"offset_of\")",
+    ] {
+        assert sn_probe_refusal(sn_probe_def(src)?) is .Some
     }
 }

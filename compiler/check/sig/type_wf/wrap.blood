@@ -11,54 +11,11 @@ priv enum WfHome {
 @derive(Copy, Eq, std.Hash)
 priv struct WfNodeKey { priv home: WfHome, priv ti: u64 }
 
-/// Whether a parameter walk is currently inside a `view`, `mut`, slice, array, or `buf` wrapper.
-@derive(Copy, Eq, std.Hash)
-priv enum WrapPos { Outer, Wrapped }
-
-/// 3-state rollback memo status, matching `blood.own.OriginMemo`: a `true` (or depth-cut) result
-/// rolls every visiting entry back to `Unknown` so a rejected branch never poisons a later query as
-/// `ClosedFalse`.
-@derive(Copy, Eq)
-priv enum WfVisit { Unknown, Visiting, ClosedFalse }
-
-priv struct WfTrail<K> {
-    priv state: Map<K, WfVisit>
-    priv trail: Vec<K>
-}
-
-priv fn wf_trail_new<K: std.Copy + std.Eq + std.Hash>() -> WfTrail<K> {
-    WfTrail { state: Map.new(), trail: [] }
-}
-
-priv fn wf_mark<K: std.Copy + std.Eq + std.Hash>(mut t: WfTrail<K>, k: K) -> bool {
-    if t.state.get_cloned(k) is .Some(v) && v != .Unknown { return true }
-    t.state.insert(k.clone(), .Visiting)
-    t.trail.push(k.clone())
-    false
-}
-
-priv fn wf_finish<K: std.Copy + std.Eq + std.Hash>(mut t: WfTrail<K>, val: WfVisit) {
-    while t.trail.len() != 0 {
-        let k = t.trail.pop() ?? break
-        t.state.insert(move k, val)
-    }
-}
-
+/// Visited sets for `sig_wf_closure_wrappers_in`. Every positive or depth-cut hit returns
+/// immediately and drops the memo, so only cycle-breaking and closed-false entries remain.
 priv struct SigWfClosureMemo {
-    priv nodes: WfTrail<WfNodeKey>
-    priv targets: WfTrail<WfHome>
-}
-
-@derive(Copy, Eq, std.Hash)
-priv struct WrapCalleeKey { priv home: WfHome, priv param: u32 }
-
-@derive(Copy, Eq, std.Hash)
-priv struct WrapNodeKey { priv home: WfHome, priv pos: WrapPos, priv want: u32, priv ti: u64 }
-
-priv struct SigWfWrapMemo {
-    priv callee: WfTrail<WrapCalleeKey>
-    priv nodes: WfTrail<WrapNodeKey>
-    priv mentions: WfTrail<WrapNodeKey>
+    priv nodes: Set<WfNodeKey>
+    priv targets: Set<WfHome>
 }
 
 /// Read-only declaration and dependency scope shared by the closure-wrapper walks.
@@ -74,7 +31,6 @@ priv struct WfWrapContext {
 }
 
 priv const SIG_WF_CLOSURE_DEPTH: u32 = 128
-priv const SIG_WF_WRAP_DEPTH: u32 = 64
 
 priv fn WfWrapContext.resolve(ctx: WfWrapContext, home: WfHome, slot: blood.SlotPath) -> Option<WfHome> {
     match home {
@@ -110,7 +66,7 @@ priv fn WfHome.ty_node(home: WfHome, tys: Vec<blood.Types>, env: blood.Sigs, ti:
 priv fn sig_wf_has_closure_rec(ctx: WfWrapContext, home: WfHome, ty: blood.TyId, depth: u32, mut memo: SigWfClosureMemo) -> bool {
     if depth >= SIG_WF_CLOSURE_DEPTH { return true }
     let ti = blood.Ordinal.index(ty)
-    if wf_mark(mut memo.nodes, WfNodeKey { home, ti }) { return false }
+    if !memo.nodes.insert(WfNodeKey { home, ti }) { return false }
     let .Some(n) = home.ty_node(ctx.tys, ctx.env, ti) else { return false }
     sig_wf_has_closure_node(ctx, home, n, depth, mut memo)
 }
@@ -139,97 +95,11 @@ priv fn sig_wf_has_closure_node(ctx: WfWrapContext, home: WfHome, n: blood.TyNod
 
 priv fn sig_wf_target_has_closure(ctx: WfWrapContext, home: WfHome, slot: blood.SlotPath, depth: u32, mut memo: SigWfClosureMemo) -> bool {
     let .Some(target) = ctx.resolve(home, slot) else { return false }
-    if wf_mark(mut memo.targets, target) { return false }
+    if !memo.targets.insert(target) { return false }
     for rt in ctx.inline_roots(target) {
         if sig_wf_has_closure_rec(ctx, target, rt, depth + 1, mut memo) { return true }
     }
     false
-}
-
-priv fn sig_wf_has_closure_top(ctx: WfWrapContext, home: WfHome, ty: blood.TyId, mut memo: SigWfClosureMemo) -> bool {
-    let found = sig_wf_has_closure_rec(ctx, home, ty, 0, mut memo)
-    let val: WfVisit = if found { .Unknown } else { .ClosedFalse }
-    wf_finish(mut memo.nodes, val)
-    wf_finish(mut memo.targets, val)
-    found
-}
-
-priv fn sig_wf_mentions_param(tys: Vec<blood.Types>, env: blood.Sigs, home: WfHome, ty: blood.TyId, want: u32, depth: u32, mut seen: WfTrail<WrapNodeKey>) -> bool {
-    if depth >= SIG_WF_WRAP_DEPTH { return true }
-    let ti = blood.Ordinal.index(ty)
-    if wf_mark(mut seen, WrapNodeKey { home, pos: .Outer, want, ti }) { return false }
-    let .Some(n) = home.ty_node(tys, env, ti) else { return false }
-    match n {
-        .Param(index) => index == want
-        .View(elem) | .Mut(elem) | .Slice(elem) | .Array { elem, .. } | .Buf(elem) =>
-            sig_wf_mentions_param(tys, env, home, elem, want, depth + 1, mut seen)
-        .Tuple(items) | .Named { args: items, .. } => {
-            for it in items {
-                if sig_wf_mentions_param(tys, env, home, it, want, depth + 1, mut seen) { return true }
-            }
-            false
-        }
-        _ => false
-    }
-}
-
-priv fn sig_wf_mentions_param_top(tys: Vec<blood.Types>, env: blood.Sigs, home: WfHome, ty: blood.TyId, want: u32, depth: u32, mut seen: WfTrail<WrapNodeKey>) -> bool {
-    let found = sig_wf_mentions_param(tys, env, home, ty, want, depth, mut seen)
-    wf_finish(mut seen, if found { .Unknown } else { .ClosedFalse })
-    found
-}
-
-priv fn sig_wf_param_is_wrapped(ctx: WfWrapContext, home: WfHome, ty: blood.TyId, want: u32, pos: WrapPos, depth: u32, mut memo: SigWfWrapMemo) -> bool {
-    if depth >= SIG_WF_WRAP_DEPTH { return true }
-    let ti = blood.Ordinal.index(ty)
-    if wf_mark(mut memo.nodes, WrapNodeKey { home, pos, want, ti }) { return false }
-    let .Some(n) = home.ty_node(ctx.tys, ctx.env, ti) else { return false }
-    match n {
-        .Param(index) => pos is .Wrapped && index == want
-        .View(elem) | .Mut(elem) | .Slice(elem) | .Array { elem, .. } | .Buf(elem) =>
-            sig_wf_param_is_wrapped(ctx, home, elem, want, .Wrapped, depth + 1, mut memo)
-        // An outer wrapper covers the callable value. Its inputs and output each start
-        // a fresh type, just as when a concrete signature is written directly.
-        .Fn { params, ret } | .Closure { params, ret, .. } => {
-            for p in params {
-                if sig_wf_param_is_wrapped(ctx, home, p.ty, want, .Outer, depth + 1, mut memo) { return true }
-            }
-            sig_wf_param_is_wrapped(ctx, home, ret, want, .Outer, depth + 1, mut memo)
-        }
-        .Tuple(items) => {
-            for it in items {
-                if sig_wf_param_is_wrapped(ctx, home, it, want, pos, depth + 1, mut memo) { return true }
-            }
-            false
-        }
-        .Named { slot, args } => {
-            for ai in 0..args.len() {
-                if sig_wf_param_is_wrapped(ctx, home, args[ai], want, pos, depth + 1, mut memo) { return true }
-                if pos is .Outer && sig_wf_mentions_param_top(ctx.tys, ctx.env, home, args[ai], want, depth + 1, mut memo.mentions) {
-                    if sig_wf_callee_wraps_param(ctx, home, slot, ai.to_u32(), depth, mut memo) { return true }
-                }
-            }
-            false
-        }
-        _ => false
-    }
-}
-
-priv fn sig_wf_callee_wraps_param(ctx: WfWrapContext, home: WfHome, slot: blood.SlotPath, param: u32, depth: u32, mut memo: SigWfWrapMemo) -> bool {
-    let .Some(target) = ctx.resolve(home, slot) else { return false }
-    if wf_mark(mut memo.callee, WrapCalleeKey { home: target, param }) { return false }
-    for rt in ctx.inline_roots(target) {
-        if sig_wf_param_is_wrapped(ctx, target, rt, param, .Outer, depth + 1, mut memo) { return true }
-    }
-    false
-}
-
-priv fn sig_wf_callee_wraps_param_top(ctx: WfWrapContext, home: WfHome, slot: blood.SlotPath, param: u32, mut memo: SigWfWrapMemo) -> bool {
-    let found = sig_wf_callee_wraps_param(ctx, home, slot, param, 0, mut memo)
-    let val: WfVisit = if found { .Unknown } else { .ClosedFalse }
-    wf_finish(mut memo.callee, val)
-    wf_finish(mut memo.nodes, val)
-    found
 }
 
 priv fn sig_wf_has_self_slot(types: blood.Types) -> bool {
@@ -246,12 +116,24 @@ priv fn sig_wf_has_self_slot(types: blood.Types) -> bool {
 priv fn sig_wf_has_wrap_site(types: blood.Types) -> bool {
     for n in types.nodes {
         match n {
-            blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice | blood.TyNode.Array | blood.TyNode.Buf => return true
-            blood.TyNode.Named { args, .. } => if args.len() != 0 { return true }
+            .View | .Mut | .Slice | .Array | .Buf | .Fn | .Closure => return true
+            .Tuple(items) | .Named { args: items, .. } => if items.len() != 0 { return true }
             _ => ()
         }
     }
     false
+}
+
+/// Declaration-level type positions that forbid closure-bearing types. Shared by both eligibility
+/// gating (`WfClosureScan.add_node`) and `sig_wf_closure_wrappers_in`.
+priv fn sig_wf_node_closure_roots(node: blood.SigNode) -> Vec<blood.TyId> {
+    match node {
+        .Struct | .Enum | .Refined => sig_wf_inline_roots(node)
+        .Const { ty, .. } => [ty]
+        .Fn { ret, .. } => [ret]
+        .Trait { ops, .. } | .Service { ops, .. } => [op.ret for op in ops]
+        _ => []
+    }
 }
 
 priv fn sig_wf_has_closure_in_types(types: blood.Types) -> bool {
@@ -267,19 +149,54 @@ priv fn sig_wf_env_has_closure(env: blood.Sigs) -> bool {
     false
 }
 
-/// Returns the first member index whose signature wraps a closure-bearing type inside `view`,
-/// `mut`, slice, array, or `buf` (directly, via recursive self/sibling, or via generic data arg).
+/// Shared eligibility scan for single-header and recursive-group closure checks.
+@derive(Copy)
+priv struct WfClosureScan {
+    priv has_site: bool = false
+    priv has_closure: bool = false
+    priv has_nominal: bool = false
+}
+
+priv fn WfClosureScan.add_types(mut scan: WfClosureScan, types: blood.Types) {
+    if !scan.has_site && sig_wf_has_wrap_site(types) { scan.has_site = true }
+    if scan.has_closure { return }
+    for n in types.nodes {
+        match n {
+            .Closure => { scan.has_closure = true; return }
+            .Named | .Variant => scan.has_nominal = true
+            _ => ()
+        }
+    }
+}
+
+/// Call only after every `add_types` call so `has_closure` and `has_nominal` cover the full
+/// header or group before gating `sig_wf_node_closure_roots`.
+priv fn WfClosureScan.add_node(mut scan: WfClosureScan, node: blood.SigNode) {
+    if !scan.has_site && (scan.has_closure || scan.has_nominal) && sig_wf_node_closure_roots(node).len() != 0 {
+        scan.has_site = true
+    }
+}
+
+priv fn WfClosureScan.needed(scan: WfClosureScan, env: blood.Sigs) -> bool {
+    scan.has_site && (scan.has_closure || (scan.has_nominal && sig_wf_env_has_closure(env)))
+}
+
+priv fn sig_wf_needs_closure_check(types: blood.Types, node: blood.SigNode, env: blood.Sigs) -> bool {
+    let scan = WfClosureScan {}
+    scan.add_types(types)
+    scan.add_node(node)
+    scan.needed(env)
+}
+
+/// Returns the first member index whose signature places a closure-bearing type in a forbidden
+/// position: `view`, `mut`, slice, array, `buf`, a tuple, a nominal type argument, a struct or
+/// enum field, a refined base, a `const` type, or a function, trait-op, service-op, or callable
+/// return (directly or via a recursive self, sibling, or external data row).
 pub fn sig_wf_closure_wrappers_group(members: Vec<blood.Def>, tys: Vec<blood.Types>, nodes: Vec<blood.SigNode>, ids: Vec<blood.Hash>, env: blood.Sigs) -> Option<u64> {
-    let any_wrap = false
-    for t in tys {
-        if sig_wf_has_wrap_site(t) { any_wrap = true; break }
-    }
-    if !any_wrap { return Option.None }
-    let any_cl = false
-    for t in tys {
-        if sig_wf_has_closure_in_types(t) { any_cl = true; break }
-    }
-    if !any_cl && !sig_wf_env_has_closure(env) { return Option.None }
+    let scan = WfClosureScan {}
+    for t in tys { scan.add_types(t) }
+    for i in 0..std.num.min(nodes.len(), tys.len()) { scan.add_node(nodes[i]) }
+    if !scan.needed(env) { return .None }
     sig_wf_closure_wrappers_in(.Group(members), tys, nodes, ids, env)
 }
 
@@ -287,23 +204,26 @@ priv fn sig_wf_closure_wrappers_in(scope: WfScope, tys: Vec<blood.Types>, nodes:
     let id_ix = sig_wf_hash_index(ids)
     let env_ix = if ids.len() != 0 { sig_wf_hash_index(env.defs) } else { Map.new<blood.Hash, u64>() }
     let ctx = WfWrapContext { scope, tys, nodes, ids, id_ix, env, env_ix }
-    let cl_memo = SigWfClosureMemo { nodes: wf_trail_new(), targets: wf_trail_new() }
-    let wrap_memo = SigWfWrapMemo { callee: wf_trail_new(), nodes: wf_trail_new(), mentions: wf_trail_new() }
+    let cl_memo = SigWfClosureMemo { nodes: Set.new(), targets: Set.new() }
     for i in 0..tys.len() {
         let t = tys[i]
-        let in_members = i < sig_wf_scope_len(scope)
         let home = WfHome.Member(i)
+        if i < nodes.len() {
+            for rt in sig_wf_node_closure_roots(nodes[i]) {
+                if sig_wf_has_closure_rec(ctx, home, rt, 0, mut cl_memo) { return .Some(i) }
+            }
+        }
         for n in t.nodes {
             match n {
-                .View(elem) | .Mut(elem) | .Slice(elem) | .Array { elem, .. } | .Buf(elem) => {
-                    if sig_wf_has_closure_top(ctx, home, elem, mut cl_memo) {
+                .View(elem) | .Mut(elem) | .Slice(elem) | .Array { elem, .. } | .Buf(elem)
+                | .Fn { ret: elem, .. } | .Closure { ret: elem, .. } => {
+                    if sig_wf_has_closure_rec(ctx, home, elem, 0, mut cl_memo) {
                         return .Some(i)
                     }
                 }
-                .Named { slot, args } if args.len() != 0 && in_members => {
-                    for ai in 0..args.len() {
-                        if !sig_wf_has_closure_top(ctx, home, args[ai], mut cl_memo) { continue }
-                        if sig_wf_callee_wraps_param_top(ctx, home, slot, ai.to_u32(), mut wrap_memo) {
+                .Tuple(items) | .Named { args: items, .. } => {
+                    for it in items {
+                        if sig_wf_has_closure_rec(ctx, home, it, 0, mut cl_memo) {
                             return .Some(i)
                         }
                     }

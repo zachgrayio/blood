@@ -101,7 +101,7 @@ priv fn refine_t_state(env: Env) -> State {
     s
 }
 
-/// b1699: a literal, or a named constant (`const TAB: Code = 9`), read into a refined slot is typed
+/// A literal, or a named constant (`const TAB: Code = 9`), read into a refined slot is typed
 /// by the refinement and guarded by its predicate, which reads the value, saved once, from a local.
 priv fn refine_t_guarded(constant: bool) -> Vec<bool> fails { blood.Rejected, blood.Unsupported } {
     let env = refine_t_env()
@@ -160,7 +160,7 @@ test "checker refinement still asks for T(x) around a computed base value" {
     }
 }
 
-/// b1948: type ids 0=str, 1=u8, 2=[u8], 3=view str, 4=view [u8], 5=u32, 6=[u32].
+/// Type ids: 0=str, 1=u8, 2=[u8], 3=view str, 4=view [u8], 5=u32, 6=[u32].
 priv fn lend_t_state() -> State {
     let s = rm_empty_state(refine_t_env())
     s.b.g.types.nodes = [blood.TyNode.Str, blood.TyNode.Int { signed: false, bits: 8 }, blood.TyNode.Slice { elem: blood.Ordinal.of(1) }, blood.TyNode.View { elem: blood.Ordinal.of(0) }, blood.TyNode.View { elem: blood.Ordinal.of(2) }, blood.TyNode.Int { signed: false, bits: 32 }, blood.TyNode.Slice { elem: blood.Ordinal.of(5) }]
@@ -692,6 +692,28 @@ test "checker refinement bounds checks hostile type and node ids" {
     assert try { refine_operand(env, mut s, 99, fx_e(0))?; false } catch {
         blood.Unsupported { feature: blood.Feature.Construct { what }, .. } => what is blood.Construct.Malformed
         _ => ?
+    }
+    // Forwarded empty slot markers are not `Self`; `nominal_sig_view` rejects them.
+    env.own = env.sigs.sigs[0].clone()
+    s.b.g.types.nodes[0] = .Named { slot: blood.SlotPath { slots: [], forwarded: true }, args: [] }
+    assert try { refine_base(env, mut s, blood.Ordinal.of(0), fx_at(0))?; false } catch {
+        blood.Unsupported { feature: .Construct { what: .Malformed }, .. } => true, _ => ?
+    }
+    assert try { refine_domain(env, mut s, blood.Ordinal.of(0), .Unsigned, fx_at(0))?; false } catch {
+        blood.Unsupported { feature: .Construct { what: .Malformed }, .. } => true, _ => ?
+    }
+    assert try { refine_name(env, s, blood.Ordinal.of(0), fx_at(0))?; false } catch {
+        blood.Unsupported { feature: .Construct { what: .Malformed }, .. } => true, _ => ?
+    }
+    assert try { refine_unproved_fix(env, mut s, blood.Ordinal.of(1), blood.Ordinal.of(0), blood.Ordinal.of(1), fx_at(0))?; false } catch {
+        blood.Unsupported { feature: .Construct { what: .Malformed }, .. } => true, _ => ?
+    }
+    s.b.g.types.nodes[0] = .Named { slot: blood.SlotPath { slots: [] }, args: [] }
+    assert refine_base(env, mut s, blood.Ordinal.of(0), fx_at(0))? is .Some(v) && blood.Ordinal.index(v) == 1
+    env.sigs.sigs[0].types.nodes = [.Param { index: 0 }]
+    s.b.g.types.nodes[0] = .Named { slot: blood.SlotPath { slots: [0] }, args: [] }
+    assert try { refine_base_in(env, mut s.b.g.types, mut s.ty_index, blood.Ordinal.of(0), fx_at(0))?; false } catch {
+        blood.Unsupported { feature: .Generics, .. } => true, _ => ?
     }
 }
 
@@ -1265,14 +1287,16 @@ fn rf_named_check(std_src: str, app_src: str) fails { blood.Rejected, blood.Unsu
     }
     let sd = app_rows[last].draft.clone()
     env.slot = rf_named_slots(env, sd.def)?
-    let _ = check_draft(sd, fill_restore_dot_slots(sd, env))?
+    let app: Option<(blood.PackageId, blood.PackageTrust)> = .Some((blood.PackageId.of_root("app"), .User))
+    let _ = check_draft_at(sd, fill_restore_dot_slots(sd, env), "", "", app, [i for i in 0..std_rows.len()])?
 }
 
 test "Stage 1C: refined-type rules and match guards admit const, lossless integer casts, pure SIMD/bit ops and Vec/Arena buf_len while refusing lossy casts" {
     let std_src = "namespace std;\nfn std.buf_len<T>(b: buf<T>) -> u64 = @intrinsic(\"buf_len\")\nstruct Vec<T> { items: buf<T> }\nfn Vec.len<T>(v: Vec<T>) -> u64 { std.buf_len<T>(v.items) }\nfn std.u8.to_i16(x: u8) -> i16 = @intrinsic(\"cast\")\nfn std.u32.to_u64(x: u32) -> u64 = @intrinsic(\"cast\")\nfn std.u32.to_i64(x: u32) -> i64 = @intrinsic(\"cast\")\nfn std.i16.to_i64(x: i16) -> i64 = @intrinsic(\"cast\")\nfn std.u64.to_u32(x: u64) -> u32 = @intrinsic(\"cast\")\nfn std.u32.to_i32(x: u32) -> i32 = @intrinsic(\"cast\")\nfn std.i32.to_u64(x: i32) -> u64 = @intrinsic(\"cast\")\nfn pop64(x: u64) -> u64 = @intrinsic(\"popcount\")\nfn splat16(x: u8) -> simd<u8, 16> = @intrinsic(\"simd_splat\")\nfn sum16(v: simd<u8, 16>) -> u8 = @intrinsic(\"simd_reduce_add\")\nfn sstore16(v: simd<u8, 16>, mut dst: [u8], at: u64) = @intrinsic(\"simd_store\")\nnamespace std.arena;\n@derive(Copy) struct NodeId { raw: u32 }\nstruct Arena<Id, T> { priv items: buf<T> }\nfn Arena.len<Id, T>(a: Arena<Id, T>) -> u64 { std.buf_len<T>(a.items) }\nfn Arena.contains<Id, T>(a: Arena<Id, T>, id: Id) -> bool { true }\n"
     let app_pre = "namespace app;\nconst CAP: u64 = 64u64\nconst MIN_I64: i64 = -32i64\n"
 
-    // Positive refined-type rules: const (Pain #139), lossless widenings, bit/SIMD intrinsics, Vec.len, Arena.len.
+    // Positive refined-type rules: const, lossless widenings, bit/SIMD intrinsics,
+    // Vec.len, Arena.len.
     assert rf_named_outcome(std_src, "${app_pre}type BoundedU32 = u32 where self.to_u64() < CAP && self.to_i64() > MIN_I64 && std.pop64(self.to_u64()) <= 8u64") == "ok"
     assert rf_named_outcome(std_src, "${app_pre}type BoundedI16 = i16 where self.to_i64() >= MIN_I64 && self.to_i64() < 32i64") == "ok"
     assert rf_named_outcome(std_src, "${app_pre}type BoundedU8 = u8 where self.to_i16() < 100i16 && std.sum16(std.splat16(self)) <= 255u8") == "ok"
@@ -1297,7 +1321,7 @@ test "Stage 1C: a refined-type rule's let scope ends without refusing the law" {
     assert rf_named_outcome("", "namespace app;\ntype Bounded = i64 where { let lo: i64 = self; lo > 0i64 } && { let hi: i64 = self; hi < 100i64 }") == "ok"
 }
 
-/// #94: a field read after another operand's settle-later gap is proved from the same guard as one
+/// A field read after another operand's settle-later gap is proved from the same guard as one
 /// read first: the open gap goes on to its continuation in the graph the proof reads.
 test "checker refinement proves a guarded field in any written order, nested too" {
     let pre = "namespace app;\ntype Coord = u32 where self < 32u32\nstruct M { id: u32, x: Coord }\nstruct Cell { x: Coord, y: Coord }\nstruct Place { block: u32, cell: Cell }\n"
@@ -1311,7 +1335,7 @@ test "checker refinement proves a guarded field in any written order, nested too
     assert rf_named_outcome("", "${pre}fn bad_write(x: u32, i: u32) -> M { let y = x; if y < 32u32 { M { id: { y = 40u32; i }, x: y } } else { M { id: i, x: 0u32 } } }") == "rej:type_mismatch"
 }
 
-/// #306: the live graph a refinement is proved over takes its edges from CfgBuilder.successors. A
+/// The live graph a refinement is proved over takes its edges from CfgBuilder.successors. A
 /// defer run's or a gap's continuation carries what held before it, so a guard proves a read after
 /// a scope's defer or a block literal; every stub, exit chain and defer raise is a way in that
 /// proves nothing, so a path that skipped the guard through one of them, or wrote the local in a
@@ -1334,12 +1358,12 @@ test "checker refinement proves across defer runs and block literals and never p
     assert rf_named_outcome("", "${pre}fn h3(x: u32) -> Coord { let y = x; if y < 32u32 { () } else { defer { y = 1u32 }; }; y }") == unproved
 }
 
-/// #306 review: the three cases it named. An unguarded branch whose only way on is a defer run
+/// Three live-graph edge cases. An unguarded branch whose only way on is a defer run
 /// still reaches the join after it, so the join never proves the guard. A block literal's exit is
 /// a way into a join too: while the caller is checked its failure leaves by its stub
 /// (`b.gap_stubs`) to the catch, which then proves nothing the guard alone gave; the same catch
 /// with no unguarded way in proves it. A block formal's `BlockCall` exit chains and loop step are
-/// side edges only a graph holds (a block's `break` cannot cross its call, b1654), which
+/// side edges only a graph holds (a block's `break` cannot cross its call), which
 /// cp_side_join pins. A guarded path keeps its proof across a scope's defer.
 test "checker refinement keeps the review's defer and block formal exits in the join" {
     let pre = "namespace app;\ntype Coord = u32 where self < 32u32\nstruct M { id: u32, x: Coord }\nstruct Boom { code: u32 }\nfn f() { }\n@inline\nfn run_inline(b: || -> ()) { b() }\n@inline\nfn run_d(b: || -> () fails E) fails E { defer f(); b()? }\n"
@@ -1355,7 +1379,7 @@ test "checker refinement keeps the review's defer and block formal exits in the 
     assert rf_named_outcome("", "${pre}fn g2(x: u32, i: u32) -> M { if x < 32u32 { { defer f(); }; M { x, id: i } } else { M { x: 0u32, id: i } } }") == "ok"
 }
 
-/// #94: a value nothing proved meets a refined type's rule is refused as a mismatch whose fix says
+/// A value nothing proved meets a refined type's rule is refused as a mismatch whose fix says
 /// why: a guard for a range rule over an unsigned base, the checked constructors otherwise.
 test "checker refinement names an unproved rule and its fix" {
     let unsigned = rf_named_fix("namespace app;\ntype Coord = u32 where self < 32u32\nstruct P { x: Coord }\nfn mk(n: u32) -> P { P { x: n } }")
@@ -1464,6 +1488,85 @@ test "dot_refined_scalar walks stacked refined bases and named-const guards prov
     let std_src = "namespace std;\npub const std.u32.MAX: u32 = 4294967295;\npub type NonMaxU32 = u32 where self < std.u32.MAX;\n"
     assert rf_named_outcome(std_src, "namespace app;\nconst MAX_ORDINAL: u32 = 268435455\ntype PageOrd = u32 where self >= 1 && self <= MAX_ORDINAL\nfn f(x: u32) -> std.NonMaxU32 { if x < std.u32.MAX { x } else { 0u32 } }") == "ok"
     assert rf_named_outcome(std_src, "namespace app;\nconst MAX_ORDINAL: u32 = 268435455\ntype PageOrd = u32 where self >= 1 && self <= MAX_ORDINAL\nfn f(x: u32) -> PageOrd { if x >= 1u32 && x <= MAX_ORDINAL { x } else { 1u32 } }") == "ok"
+}
+
+test "refined unsigned integers can index arrays and bound slices" {
+    let hdr = "namespace app;\ntype Idx = u64 where self < 4\n"
+    assert rf_named_outcome("", "${hdr}fn direct(t: [u8; 4], i: Idx) -> u8 { t[i] }") == "ok"
+    assert rf_named_outcome("", "${hdr}fn tail(t: [u8], i: Idx) -> [u8] { t[i..] }") == "ok"
+    let part = "${hdr}fn part(t: [u8], i: Idx, j: Idx) -> [u8] { t[i..j] }"
+    assert rf_named_outcome("", part) == "ok"
+}
+
+test "a stacked narrow index widens for assignment and keeps its declared type" {
+    let src = """
+    namespace app;
+    type Byte = u8 where self < 8
+    type Slot = Byte where self < 4
+    fn set(mut t: [u64; 4], i: Slot) -> Slot { t[i] = 42; i }
+    fn entry() -> u64 {
+        let t: [u64; 4] = [0; 4]
+        let i = set(mut t, Slot(Byte(2)))
+        t[i]
+    }
+    """
+    assert check_k2_run([], src, "app.entry", 200000)? == 42u64
+}
+
+test "a computed refined index widens inside a contract" {
+    let hdr = "namespace app;\ntype Slot = u8 where self < 4\n"
+    assert rf_named_outcome("", "${hdr}fn f(t: [u8; 4], i: Slot) requires t[i] > 0 {}") == "ok"
+    let cond = "fn f(t: [u8; 4], a: Slot, b: Slot, c: bool)"
+    assert rf_named_outcome("", "${hdr}${cond} requires t[if c { a } else { b }] > 0 {}") == "ok"
+}
+
+test "a refined index still checks the actual array length" {
+    let src = """
+    namespace app;
+    type Idx = u64 where self < 4
+    fn get(t: [u64; 2], i: Idx) -> u64 { t[i] }
+    fn inside() -> u64 { get([11, 22], 1) }
+    fn outside() -> u64 { get([11, 22], 2) }
+    """
+    assert check_k2_run([], src, "app.inside", 200000)? == 22u64
+    assert try { let _ = check_k2_run([], src, "app.outside", 200000)?; false } catch {
+        blood.eval.Trap { kind, .. } => kind is .BoundsCheck
+        _ => ?
+    }
+}
+
+test "refined signed and non-integer offsets are invalid indices" {
+    for base in ["i64 where self >= 0", "str where self.len > 0"] {
+        let hdr = "namespace app;\ntype Bad = $base\n"
+        let get = "${hdr}fn get(t: [u8; 4], i: Bad) -> u8 { t[i] }"
+        let head = "${hdr}fn head(t: [u8], i: Bad) -> [u8] { t[..i] }"
+        assert rf_named_outcome("", get) == "rej:invalid_index_type"
+        assert rf_named_outcome("", head) == "rej:invalid_index_type"
+    }
+}
+
+test "nested Vec indexes with refined u64 lend a view and reject mutating blocks" {
+    let hdr = "${blood.own.STRICT_STD}${COERCE_MUT_VB_STD}type Idx = u64 where self < 4\n"
+    let ok_sig = "fn at<T>(g: std.Vec<std.Vec<T>>, i: Idx, j: Idx) -> view T from { g }"
+    let ok_got = blood.own.compile_probe_closed("${hdr}${ok_sig} { g[i][j] }", ".at")?.verdict
+    assert ok_got == "accepted"
+    let wr = "fn write(mut g: std.Vec<std.Vec<u64>>) { g[0][0] = 1 }\n"
+    let bad_sig = "fn bad(mut g: std.Vec<std.Vec<u64>>, j: Idx) -> view u64 from { g }"
+    let bad = "${hdr}${wr}${bad_sig} { g[0][{ write(mut g); j }] }"
+    let bad_got = blood.own.compile_probe_closed(bad, ".bad")?.verdict
+    assert bad_got == "view_escapes"
+}
+
+test "widen_unsigned preserves dead refined values at equal width" {
+    let env = refine_fx_env()
+    let s = refine_fx_state(env)
+    let dead_in = v_dead(mut s, blood.Ordinal.of(0), fx_e(0))
+    let from_dead = widen_unsigned(env, mut s, dead_in, blood.Ordinal.of(1), fx_e(0))?
+    assert v_is_dead(s, from_dead)
+    let live_in = scalar_read(mut s, 0, fx_e(0))?
+    s.b.at = .None
+    let in_dead = widen_unsigned(env, mut s, live_in, blood.Ordinal.of(1), fx_e(0))?
+    assert v_is_dead(s, in_dead)
 }
 
 test "stacked refined values operate as their scalar root, unwrap a hop, and construct over their base" {
@@ -1984,4 +2087,330 @@ pub struct R { pub xs: [Temp; 2] = [999i32, 0i32] }
     let _ = seal_check_last(nested)?
     assert pv_status("$nested\npub fn make() -> [Temp; 2] { (R {}).xs }")
         .starts_with("rej:contract_violation_static")
+}
+
+test "stacked refined types prove literals and guards while enforcing every layer predicate" {
+    let std_src = "namespace std\npub type NonZeroU8 = u8 where self != 0\n"
+    let hdr = """
+namespace app
+type Base = u64 where self <= 10
+type Sub = Base where self >= 5
+type Tiny = Sub where self <= 8
+type Small = std.NonZeroU8 where self < 10
+type Other = u64 where self >= 6 && self <= 8
+type Even = u64 where self % 2 == 0
+type BigEven = Even where self >= 5
+type EvenBand = u64 where self <= 10 && self % 2 == 0
+type BigEB = EvenBand where self >= 5
+type MidEven = Base where self % 2 == 0
+type TopEven = MidEven where self >= 5
+type EmptySub = Base where self >= 20
+const FIVE: u64 = 5
+"""
+    let ok_cases = [
+        "fn f() -> Sub { 5 }",
+        "fn f() -> Sub { 10u64 }",
+        "fn f() -> Sub { FIVE }",
+        "fn f() -> Tiny { 7 }",
+        "fn f() -> Small { 5 }",
+        "fn f(b: Base) -> Sub { if b >= 5 { b } else { Sub(Base(5)) } }",
+        "fn f(x: u64) -> Sub { if x >= 5 && x <= 10 { x } else { 5 } }",
+        "fn f(x: u8) -> Small { if x >= 1 && x < 10 { x } else { 5 } }",
+        "fn f(o: Other) -> Tiny { o }",
+        "fn f(e: Even) -> BigEven { if e >= 5 { e } else { BigEven(e) } }",
+        "fn f(m: MidEven) -> TopEven { if m >= 5 { m } else { TopEven(m) } }",
+    ]
+    for src in ok_cases {
+        assert rf_named_outcome(std_src, "$hdr\n$src") == "ok"
+    }
+    let bad_static = [
+        "fn f() -> Sub { 4 }",
+        "fn f() -> Sub { 11 }",
+        "fn f() -> Small { 0 }",
+        "fn f() -> Small { 10 }",
+        "fn f(b: Base) -> Sub { if b <= 4 { b } else { 5 } }",
+    ]
+    for src in bad_static {
+        assert rf_named_outcome(std_src, "$hdr\n$src") == "rej:contract_violation_static"
+    }
+    let bad_ty = [
+        "fn f(x: u64) -> Sub { if x >= 5 { x } else { 5 } }",
+        "fn f(x: u64) -> Sub { if x <= 10 { x } else { 5 } }",
+        "fn f(x: u8) -> Small { if x < 10 { x } else { 5 } }",
+        "fn f(b: Base) -> Sub { b }",
+        "fn f() -> BigEven { 6 }",
+        "fn f(x: u64) -> BigEven { if x >= 5 { x } else { BigEven(Even(6)) } }",
+        "fn f(x: u64) -> BigEB { if x >= 5 && x <= 10 { x } else { BigEB(EvenBand(6)) } }",
+        "fn f(b: Base) -> TopEven { if b >= 5 { b } else { TopEven(MidEven(Base(6))) } }",
+        "fn f() -> EmptySub { 25 }",
+        "fn f(b: Base) -> Sub { let x = b\n if x >= 5 { x = Base(0)\n x } else { 5 } }",
+        "fn f(b: Base) -> Sub { let u = b\n if u >= 5 { b } else { 5 } }",
+    ]
+    for src in bad_ty {
+        assert rf_named_outcome(std_src, "$hdr\n$src") == "rej:type_mismatch"
+    }
+    let run_src = """
+namespace app
+type Base = u64 where self <= 10
+type Sub = Base where self >= 5
+type Tiny = Sub where self <= 8
+fn lit() -> Sub { 5 }
+fn guard_base(b: Base) -> Sub { if b >= 5 { b } else { 6 } }
+fn guard_raw(x: u64) -> Tiny { if x >= 5 && x <= 8 { x } else { 7 } }
+fn entry() -> u64 {
+    let b: Base = 9
+    lit() + guard_base(b) * 10 + guard_raw(8) * 100
+}
+"""
+    assert check_k2_run([], run_src, "app.entry", 400000)? == 895
+}
+
+test "stacked refined types compare views strictly and accept 32-layer chains" {
+    let view_hdr = "namespace app\ntype Base = u64 where self <= 10\n"
+    // `let` and `return` check under `Rel.Write` (rejected); a `match` tail and single `view`
+    // check under `Rel.Read` and must lower to verified BIR rather than `InvalidBir(CopyType)`.
+    let view_cases = [
+        ("fn f(x: view view Base) -> Base { let y: Base = x\n y }", "check:type_mismatch"),
+        ("fn f(x: view view Base) -> Base { return x }", "check:type_mismatch"),
+        ("fn f(x: view view Base) -> Base { match 0u8 { _ => x } }", "ok"),
+        ("fn f(x: view Base) -> Base { x }", "ok"),
+    ]
+    for (src, want) in view_cases {
+        assert plan_probe("$view_hdr$src\n", "app.f")? == want
+    }
+
+    // Full `SIG_WF_NOMINAL_HOPS`-layer refinement chain W0..W{top}.
+    let top = SIG_WF_NOMINAL_HOPS - 1
+    let prev = top - 1
+    let chain = "namespace app\ntype W0 = u64 where self <= 10\n"
+    for k in 1..top {
+        chain.push("type W${k} = W${k - 1} where self <= 10\n")
+    }
+    chain.push("type W${top} = W${prev} where self <= 5\n")
+    chain.push("type Sib = u64 where self <= 10\n")
+    assert rf_named_outcome("", "${chain}fn f(x: W${prev}) -> W${top} { x }") == "rej:type_mismatch"
+    assert rf_named_outcome("", "${chain}fn g(x: str) -> W${top} { x }") == "rej:type_mismatch"
+    assert rf_named_outcome("", "${chain}fn h(x: W${top}) -> Sib { x }") == "ok"
+    assert rf_named_outcome("", "${chain}fn lit() -> W${top} { let v: u64 = 5u64\n v }") == "ok"
+    assert rf_named_outcome(
+        "",
+        "${chain}fn guard(x: W${prev}, d: W${top}) -> W${top} { if x <= 5 { x } else { d } }",
+    ) == "ok"
+}
+
+@derive(Copy)
+priv enum PlanProbeMode { Closed, Expanded }
+
+priv fn plan_probe(src: str, want: str) -> str fails {
+    std.Malformed, NotFound, blood.Rejected,
+} {
+    plan_probe_in(src, want, .Closed)?
+}
+
+priv fn plan_probe_in(src: str, want: str, mode: PlanProbeMode) -> str fails {
+    std.Malformed, NotFound, blood.Rejected,
+} {
+    let p = try {
+        match mode {
+            .Closed => blood.own.compile_probe_closed(src, want)?
+            .Expanded => blood.own.compile_probe_expanded(src, want)?
+        }
+    } catch {
+        blood.Unsupported { feature, rule, .. } => return "probe_unsup:${feature.name()}:$rule"
+        _ => ?
+    }
+    if p.verdict != "accepted" { return p.verdict }
+    if mode is .Expanded && p.cfg.spliced_calls.is_empty() { return "not_spliced" }
+    let checked = try { blood.own.check_body_full(p.cfg.clone(), p.env, p.callees, .None)? } catch {
+        blood.Unsupported { feature, rule, .. } => return "own_unsup:${feature.name()}:$rule"
+        _ => ?
+    }
+    try {
+        let _ = blood.link.plan_unit(checked, [], p.env)?
+        "ok"
+    } catch {
+        compiler.InvalidBir { rule } => match rule {
+            .CopyType => "invalid_bir:CopyType"
+            .ParamType => "invalid_bir:ParamType"
+            _ => "invalid_bir:${compiler.rule_code(rule)}"
+        }
+        blood.Unsupported { feature, rule, .. } => "plan_unsup:${feature.name()}:$rule"
+        _ => ?
+    }
+}
+
+test "view of a refined type widens in read positions and preserves viewness at writes" {
+    let hdr = """
+namespace app
+type Idx32 = u32 where self < 10
+type Base = u64 where self <= 10
+type Sub = Base where self >= 5
+type NonEmpty = str where self.len > 0
+struct Holder { x: u32 }
+struct ViewHolder { x: view u32 }
+fn take_u32(x: u32) -> u32 { x }
+fn take_u64(x: u64) -> u64 { x }
+fn take_str(s: str) -> u64 { s.len }
+fn id_idx(i: view Idx32) -> view Idx32 { i }
+fn id_str(s: view NonEmpty) -> view NonEmpty { s }
+"""
+    let cases = [
+        ("fn f(i: view Idx32) -> u32 { take_u32(i) }", "ok"),
+        ("fn f(i: view Idx32) -> u32 { i }", "ok"),
+        ("fn f(i: view view Idx32) -> u32 { take_u32(i) }", "ok"),
+        ("fn f(i: view view Idx32) -> u32 { i }", "ok"),
+        ("fn f(i: view Idx32) -> u32 { match 0u8 { _ => i } }", "ok"),
+        ("fn f(i: view Idx32) -> view u32 { i }", "ok"),
+        ("fn f(i: view Idx32) -> view u32 { let x: view u32 = i\n x }", "ok"),
+        ("fn f(i: view Idx32) -> ViewHolder { ViewHolder { x: i } }", "ok"),
+        ("fn f(i: view Idx32) -> u32 { let x: u32 = i.to_owned()\n x }", "ok"),
+        ("fn f(i: view Sub) -> Base { i }", "ok"),
+        ("fn f(i: view Sub) -> u64 { take_u64(i) }", "ok"),
+        ("fn f(i: view view Sub) -> u64 { i }", "ok"),
+        ("fn f(s: view NonEmpty) -> u64 { take_str(s) }", "ok"),
+        ("fn f(s: view NonEmpty) -> view str { s }", "ok"),
+        ("fn f(i: view Idx32) -> u32 { id_idx(i) }", "ok"),
+        ("fn f(i: view Idx32) -> u32 { take_u32(id_idx(i)) }", "ok"),
+        ("fn f(s: NonEmpty) -> u64 { take_str(id_str(s)) }", "ok"),
+        ("fn f(b: bool, i: view Idx32) -> view u32 { if b { id_idx(return i) } else { i } }", "ok"),
+        ("fn f(b: bool, i: view Idx32) -> u32 { if b { id_idx(return 0) } else { i } }", "ok"),
+        // Controls & write positions: `view Base` and `view Refined` match under `Rel.Write`.
+        ("fn f(i: view u32) -> u32 { let x: u32 = i\n x }", "check:type_mismatch"),
+        ("fn f(i: view Idx32) -> u32 { let x: u32 = i\n x }", "check:type_mismatch"),
+        ("fn f(i: view u32) -> Holder { Holder { x: i } }", "check:type_mismatch"),
+        ("fn f(i: view Idx32) -> Holder { Holder { x: i } }", "check:type_mismatch"),
+        ("fn f(i: view Idx32) -> u32 { return i }", "check:type_mismatch"),
+        ("fn f(s: view NonEmpty) -> str { let x: str = s\n x }", "check:type_mismatch"),
+        ("fn f(i: view Base) -> Sub { i }", "check:type_mismatch"),
+    ]
+    let bad_log = ""
+    for i in 0..cases.len() {
+        let (src, want) = cases[i]
+        let got = plan_probe("$hdr$src\n", "app.f")?
+        if got != want { bad_log.push("[$i]=$got(want=$want) ") }
+    }
+    assert bad_log == ""
+    let run_src = """
+namespace app
+type Idx32 = u32 where self < 10
+type Base = u64 where self <= 10
+type Sub = Base where self >= 5
+fn take_u32(x: u32) -> u32 { x + 1 }
+fn read_view(i: view Idx32, s: view Sub) -> u64 { if take_u32(i) == 5 { 50 + s } else { 0 } }
+fn entry() -> u64 {
+    let i: Idx32 = 4
+    let s: Sub = 7
+    read_view(i, s)
+}
+"""
+    assert check_k2_run([], run_src, "app.entry", 400000)? == 57
+
+    // Dead non-Never match arm and full 32-layer chain with nested views.
+    let dead_m = "fn f(b: bool, i: view Idx32) -> view u32 {\n"
+    dead_m.push("match b { true => id_idx(return i), false => i }\n}\n")
+    assert plan_probe("$hdr$dead_m", "app.f")? == "ok"
+
+    let top = SIG_WF_NOMINAL_HOPS - 1
+    let chain = "namespace app\ntype W0 = u64 where self <= 10\n"
+    for k in 1..(top + 1) {
+        chain.push("type W${k} = W${k - 1} where self <= 10\n")
+    }
+    assert plan_probe("${chain}fn f(x: view view W${top}) -> W${top} { x }\n", "app.f")? == "ok"
+    assert plan_probe("${chain}fn f(x: view W${top}) -> u64 { x }\n", "app.f")? == "ok"
+}
+
+test "nested view of refined str keeps derefs in spliced and unspliced calls" {
+    let defs = """
+type NonEmpty = str where self.len > 0
+@inline fn first(s: str, g: () -> u64) -> u64 { s.len + g() }
+@inline fn after(s: str, g: () -> u64) -> u64 { g() + s.len }
+@inline fn last(g: () -> u64, s: str) -> u64 { g() + s.len }
+fn plain(s: str) -> u64 { s.len }
+fn id_vv(s: view (view NonEmpty)) -> view (view NonEmpty) { s }
+fn fwd_first(s: view (view NonEmpty), g: () -> u64) -> u64 { first(s, g) }
+fn fwd_last(s: view (view NonEmpty), g: () -> u64) -> u64 { last(g, s) }
+"""
+    let hdr = "namespace app\n$defs"
+    let call_cases = [
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { first(s) { 1 } }", PlanProbeMode.Closed),
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { first(s) { 1 } }", .Expanded),
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { last({ => 1 }, s) }", .Closed),
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { last({ => 1 }, s) }", .Expanded),
+        ("pub fn t(s: view (view NonEmpty), g: () -> u64) -> u64 { first(s, g) }", .Closed),
+        ("pub fn t(s: view (view NonEmpty), g: () -> u64) -> u64 { last(g, s) }", .Closed),
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { first(id_vv(s)) { 1 } }", .Closed),
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { first(id_vv(s)) { 1 } }", .Expanded),
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { last({ => 1 }, id_vv(s)) }", .Closed),
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { last({ => 1 }, id_vv(s)) }", .Expanded),
+        ("pub fn t(s: view (view (view NonEmpty))) -> u64 { first(s) { 1 } }", .Closed),
+        ("pub fn t(s: view (view (view NonEmpty))) -> u64 { first(s) { 1 } }", .Expanded),
+        ("pub fn t(s: view (view (view NonEmpty))) -> u64 { last({ => 1 }, s) }", .Closed),
+        ("pub fn t(s: view (view (view NonEmpty))) -> u64 { last({ => 1 }, s) }", .Expanded),
+        ("pub fn t(s: view (view NonEmpty)) -> str { s }", .Closed),
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { return 0\n first(s) { 1 } }", .Closed),
+        ("pub fn t(s: view (view NonEmpty)) -> u64 { first(id_vv(return 0)) { 1 } }", .Closed),
+    ]
+    let bad = ""
+    for i in 0..call_cases.len() {
+        let (src, mode) = call_cases[i]
+        let got = plan_probe_in("$hdr$src\n", "app.t", mode)?
+        if got != "ok" { bad.push("[$i]=$got ") }
+    }
+    // Full K2 link (concrete VerifiedModule + call-ABI checks) and VM execution for both spliced
+    // and unspliced (forwarded callback) calls, with `s` first and last.
+    let run_cases = [
+        ("spliced_first", "first(s) { 1 }", "ok 4"),
+        ("spliced_last", "last({ => 2 }, s)", "ok 5"),
+        ("unspliced_first", "fwd_first(s, { => 1 })", "ok 4"),
+        ("unspliced_last", "fwd_last(s, { => 2 })", "ok 5"),
+    ]
+    for (label, call, want) in run_cases {
+        let src = """
+${defs}fn via_vv(s: view (view NonEmpty)) -> u64 { $call }
+fn via_v(s: view NonEmpty) -> u64 { via_vv(s) }
+fn entry() -> u64 {
+    let s = NonEmpty("hey")
+    via_v(s)
+}
+"""
+        let got = ix_e2e_status(src)
+        if got != want { bad.push("$label=$got ") }
+    }
+    assert bad == ""
+    assert plan_probe("${hdr}pub fn t(s: view (view NonEmpty)) -> u64 { plain(s) }\n", "app.t")?
+        == "check:type_mismatch"
+
+    let esc = """
+${hdr}pub fn t() -> view str {
+    let s = NonEmpty("hi")
+    let v: view NonEmpty = s
+    v
+}
+"""
+    assert plan_probe(esc, "app.t")? == "view_escapes"
+    let live = """
+${hdr}pub fn t() -> u64 {
+    let s = NonEmpty("hi")
+    let v: view NonEmpty = s
+    let w: view str = v
+    s = NonEmpty("bye")
+    w.len
+}
+"""
+    assert plan_probe(live, "app.t")? == "live_view"
+    let live_vv = """
+${defs}pub fn entry() -> u64 {
+    let ss: Vec<NonEmpty> = Vec.new()
+    ss.push(NonEmpty("hi"))
+    let .Some(v) = ss.get_view(0) else { return 0 }
+    let vs: Vec<view NonEmpty> = Vec.new()
+    vs.push(move v)
+    let .Some(vv) = vs.get_view(0) else { return 0 }
+    after(vv) {
+        ss.push(NonEmpty("bye"))
+        1
+    }
+}
+"""
+    assert ix_e2e_status(live_vv) == "rejected live_view"
 }

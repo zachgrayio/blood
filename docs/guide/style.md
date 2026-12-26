@@ -108,5 +108,7 @@ lines after any license above `namespace`:
 implementation as `path#symbol`, and `Test` gives the exact test title comparing
 both on the same inputs.
 
+Configure lint rules in a root `blood-lint.json` (see `blood lint --help`).
+
 See also: `blood guide language`, `blood guide naming`, `blood guide ownership`,
 `blood map --sig std.perf.stats.VerdictConfig`

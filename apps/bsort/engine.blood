@@ -22,6 +22,13 @@ priv fn eng_effective_workers(opts: Options) -> u64 needs { std.tasks.Tasks } {
     raw
 }
 
+/// Returns the worker count for sorting a `data_len`-byte buffer, skipping
+/// `Tasks.width()` when `rdx_sort_bounded` would clamp the run to one lane.
+priv fn eng_sort_workers(opts: Options, data_len: u64) -> u64 needs { std.tasks.Tasks } {
+    if data_len < RDX_PAR_LANE_BYTES * 2 { return 1 }
+    eng_effective_workers(opts)
+}
+
 /// Gather from random input locations in parallel. Each tile has a hard
 /// byte cap, not a row cap: a long record cannot make a wave grow to the
 /// size of the input. Write completed tiles in rank order on the caller.
@@ -30,12 +37,6 @@ priv const EMIT_TILE: u64 = 524_288
 /// Trailing scratch slack appended to `GatherSlot.buf` so branchless 32-byte wild copies
 /// for short and medium records never overrun the tile buffer (excluded from `slot.written`).
 priv const ENG_GATHER_SLOP: u64 = 128u64
-
-priv struct EmitTile {
-    priv lo: u64,
-    priv hi: u64,
-    priv bytes: std.bytes.Bytes,
-}
 
 /// Pre-sized reusable output gather buffer (allocated lazily via `Bytes.zeroed`).
 priv struct GatherSlot {
@@ -490,21 +491,6 @@ priv fn eng_emit_stripe(data: [u8], rows: [LineRec], delim: u8, tile_cap: u64, m
             }
         }
     }
-}
-
-/// Reverses every record inside the delimiter-aligned slice `data[lo..hi]` into `tile.bytes`,
-/// appending `delim` if the final record of `data` is unterminated.
-@overflow(wrap)
-priv fn eng_gather_rev(data: [u8], lo: u64, hi: u64, delim: u8, mut tile: EmitTile) {
-    tile.bytes.clear()
-    if lo >= hi { return }
-    let need: u64 = (hi - lo) + 1u64
-    let scratch = std.bytes.Bytes.zeroed(need)
-    let written: u64 = {
-        let dst: [u8] = scratch.slice_mut(0u64, need)
-        eng_gather_rev_into(data, lo, hi, delim, mut dst)
-    }
-    tile.bytes.push_bytes(scratch.view_range(0u64, written))
 }
 
 /// Emits `data`'s records in reverse order without an index, using parallel gather tiles

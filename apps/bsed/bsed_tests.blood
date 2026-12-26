@@ -1829,6 +1829,64 @@ test "alternation captures and non-DFA backends pick POSIX leftmost-longest matc
     }
 }
 
+test "capture replacements keep POSIX right-context at the match end" {
+    let ere = CliConfig { dialect: .Ere }
+    let ere_nul = CliConfig { dialect: .Ere, sep: .Nul }
+    let cases: [(str, str, str)] = [
+        ("s/\\b(un|under)\\B/&-/", "understand\n", "under-stand\n"),
+        ("s/\\b(un|under)\\B/\\1-/", "understand\n", "under-stand\n"),
+        ("s/\\b(un|under)\\B/\\1-/", "x understand\n", "x under-stand\n"),
+        ("s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/", "foobar\n", "[||foo]bar\n"),
+        ("s/(fo)|(foo$)/[\\1|\\2]/", "foo\n", "[|foo]\n"),
+        ("s/(foo)\\b/[\\1]/", "foobar\n", "foobar\n"),
+        ("s/(foo)\\b/[\\1]/", "foo bar\n", "[foo] bar\n"),
+        ("s/(fo)|(foo\\b)|(foo)/[\\1|\\2|\\3]/", "foobar\n", "[||foo]bar\n"),
+        ("s/(fo)|(foo\\b)/[\\1|\\2]/", "foo bar\n", "[|foo] bar\n"),
+        ("s/(foo)\\>/[\\1]/", "foobar\n", "foobar\n"),
+        ("s/(foo)\\>/[\\1]/", "foo bar\n", "[foo] bar\n"),
+        ("s/(fo)|(foo\\>)|(foo)/[\\1|\\2|\\3]/", "foobar\n", "[||foo]bar\n"),
+        ("s/(fo)|(foo\\>)/[\\1|\\2]/", "foo bar\n", "[|foo] bar\n"),
+        ("s/(a )|(a  \\<)/[\\1|\\2]/", "a  b\n", "[|a  ]b\n"),
+        ("s/(a )|(a  \\<)/[\\1|\\2]/", "a  !\n", "[a |] !\n"),
+        ("N;s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/m", "foo!bar\nx\n", "[||foo]!bar\nx\n"),
+        ("N;s/(fo)|(foo$)/[\\1|\\2]/m", "foo\nbar\n", "[|foo]\nbar\n"),
+        ("N;s/(fo)|(foo\\')|(foo)/[\\1|\\2|\\3]/m", "foo\nbar\n", "[||foo]\nbar\n"),
+        ("s/\\b(un|under)\\B/\\1-/I", "Understand\n", "Under-stand\n"),
+        ("s/\\b(un|under)\\B/\\1-/I", "UNDERstand\n", "UNDER-stand\n"),
+    ]
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert_sed_cases(cases, ere)?
+        assert_sed("s/\\b\\(un\\|under\\)\\B/\\1-/", "understand\n", "under-stand\n", CliConfig {})?
+        let deep: str = std.text.with_capacity(128)
+        deep.push("s/\\b")
+        for _i in 0..31u64 { deep.push("(") }
+        deep.push("un|under")
+        for _i in 0..31u64 { deep.push(")") }
+        deep.push("\\B/\\1-/")
+        assert_sed(deep, "understand\n", "under-stand\n", ere)?
+        assert_fast_eq("s/\\b(un|under)\\B/\\1-/g", b"understand\n", b"under-stand\n", ere)?
+        assert_fast_eq("s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/g", b"foobar\n", b"[||foo]bar\n", ere)?
+        assert_fast_eq("s/(fo)|(foo)|(XYZ)/[\\1|\\2|\\3]/g", b"foobar foo\n", b"[|foo|]bar [|foo|]\n", ere)?
+        assert_fast_eq("s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/g", b"foo\x00\n", b"[||foo]\x00\n", ere)?
+        assert_fast_eq("s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/g", b"foo\r\n", b"[||foo]\r\n", ere)?
+        assert_fast_eq("s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/g", b"foo\x80\n", b"[||foo]\x80\n", ere)?
+        assert_fast_eq("s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/g", b"foo\xc3\xa9\n", b"[||foo]\xc3\xa9\n", ere)?
+        assert_fast_eq("s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/g", b"foo\xff\n", b"[||foo]\xff\n", ere)?
+        assert_fast_eq("s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/gm", b"foobar\x00", b"[||foo]bar\x00", ere_nul)?
+        assert_fast_eq("s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/gm", b"foo\nbar\x00", b"[||foo]\nbar\x00", ere_nul)?
+        assert_fast_eq("s/(\\xa9)|(\\xa9\\xa9$)|(\\xa9\\xa9)/[\\1|\\2|\\3]/g", b"\xc3\xa9\xa9x\n", b"\xc3[||\xa9\xa9]x\n", ere)?
+        assert_fast_eq("s/(\\xa9)|(\\xa9\\xa9\\<)/[\\1|\\2]/g", b"\xc3\xa9\xa9x\n", b"\xc3[|\xa9\xa9]x\n", ere)?
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("/caps.txt", "understand\n")?
+        assert_exec_in_fs_ok(["-E", "-i", "s/\\b(un|under)\\B/\\1-/g", "/caps.txt"], "", "")?
+        assert std.sys.Fs.read_text("/caps.txt")? == "under-stand\n"
+        std.sys.write_text("/caps.txt", "foobar\n")?
+        assert_exec_in_fs_ok(["-E", "-i", "s/(fo)|(foo$)|(foo)/[\\1|\\2|\\3]/g", "/caps.txt"], "", "")?
+        assert std.sys.Fs.read_text("/caps.txt")? == "[||foo]bar\n"
+    }
+}
+
 test "empty-regex substitution matches GNU and POSIX backreference rules" {
     assert_exit2(["s//\\1/"], "foo\n", "no previous regular expression")?
     assert_exit2(["--posix", "s//\\1/"], "foo\n", "no previous regular expression")?

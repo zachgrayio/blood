@@ -1004,7 +1004,37 @@ test "zero-byte, missing, or truncated active WAL fails Corrupt and never rewind
     }
 }
 
-priv fn run_a16_p1_1_compact_crash(mut t: std.Tape, base_dur: Durability) -> bool needs { std.sim.Disk, std.test.Asserts } {
+priv fn setup_compact_crash(mut db: KvDb) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    for i in 0..4 {
+        let k = et_key("s1_", i)
+        db.put(k.view_of(), b"flushed_v1")?
+    }
+    db.flush()?
+    for i in 0..4 {
+        let k = et_key("s2_", i)
+        db.put(k.view_of(), b"flushed_v2")?
+    }
+    db.flush()?
+    if db.wal.needs_stable_sync() { return .Some("setup:flush_needs_sync") }
+
+    let b1 = WriteBatch.new()
+    b1.put(b"async_single", b"v_single")
+    db.write_batch_with(b1, .Async)?
+    if !db.wal.needs_stable_sync() { return .Some("setup:async_single_clean") }
+
+    let g1 = WriteBatch.new()
+    g1.put(b"async_grp_1", b"vg1")
+    let g2 = WriteBatch.new()
+    g2.put(b"async_grp_2", b"vg2")
+    db.write_group([g1, g2], .Async)?
+    if !db.wal.needs_stable_sync() { return .Some("setup:async_group_clean") }
+
+    if !db.compact_step()? { return .Some("setup:compact_noop") }
+    if db.wal.needs_stable_sync() { return .Some("setup:post_compact_needs_sync") }
+    return .None
+}
+
+priv fn run_a16_p1_1_compact_crash(mut t: std.Tape, base_dur: Durability) -> bool needs { std.sim.Disk } {
     let opts: Config = Config {
         l0_trigger: 2u32,
         durability: base_dur,
@@ -1012,47 +1042,24 @@ priv fn run_a16_p1_1_compact_crash(mut t: std.Tape, base_dur: Durability) -> boo
         auto_compact: false,
     }
     let dir: str = "/a16_compact"
-    let ready: bool = false
+    let failed_stage: Option<str> = .None
+    let setup_error: Option<Error> = .None
     provide { std.sys.SimFs } {
-        let res: Result<(), Error> = try {
-            let db: KvDb = KvDb.open_with(dir, opts)?
-            let e: Option<Error> = try {
-                for i in 0u64..4u64 {
-                    let k: Vec<u8> = et_key("s1_", i)
-                    db.put(k.view_of(), b"flushed_v1")?
-                }
-                db.flush()?
-                for i in 0u64..4u64 {
-                    let k: Vec<u8> = et_key("s2_", i)
-                    db.put(k.view_of(), b"flushed_v2")?
-                }
-                db.flush()?
-                assert !db.wal.needs_stable_sync()
-
-                let b1: WriteBatch = WriteBatch.new()
-                b1.put(b"async_single", b"v_single")
-                db.write_batch_with(b1, Durability.Async)?
-                assert db.wal.needs_stable_sync()
-
-                let g1: WriteBatch = WriteBatch.new()
-                g1.put(b"async_grp_1", b"vg1")
-                let g2: WriteBatch = WriteBatch.new()
-                g2.put(b"async_grp_2", b"vg2")
-                db.write_group([g1, g2], Durability.Async)?
-                assert db.wal.needs_stable_sync()
-
-                assert db.compact_step()?
-                assert !db.wal.needs_stable_sync()
-                ready = true
-                Option<Error>.None
-            } catch { err => Option<Error>.Some { value: err } }
+        try {
+            let db = KvDb.open_with(dir, opts)?
+            let e: Option<Error> = .None
+            try {
+                failed_stage = setup_compact_crash(mut db)?
+            } catch { err => { e = .Some(err) } }
             et_close_res(move db, e)?
-            Result.Ok { value: () }
-        } catch { err => Result.Err { error: err } }
-        assert res is Result.Ok
+        } catch { err => {
+            setup_error = .Some(err)
+            if failed_stage is .None { failed_stage = .Some("setup:error") }
+        } }
     }
-    if !ready {
-        t.show("stage", "setup")
+    if failed_stage is .Some(stage) {
+        t.show("stage", stage)
+        if setup_error is .Some(err) { t.show("error", err) }
         return false
     }
     std.sim.Disk.crash_from(mut t)
@@ -1085,7 +1092,26 @@ priv fn run_a16_p1_1_compact_crash(mut t: std.Tape, base_dur: Durability) -> boo
     }
 }
 
-priv fn run_a16_p1_1_blob_gc_crash(mut t: std.Tape) -> bool needs { std.sim.Disk, std.test.Asserts } {
+priv fn setup_blob_gc_crash(mut db: KvDb) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    db.put(b"keep", b"0123456789abcdef_keep_blob")?
+    db.put(b"dead", b"0123456789abcdef_dead_blob_payload")?
+    db.flush()?
+    db.delete(b"dead")?
+    db.flush()?
+    if !db.compact_step()? { return .Some("setup:compact_noop") }
+
+    let b = WriteBatch.new()
+    b.put(b"async_before_gc", b"survives_power_loss")
+    db.write_batch_with(b, .Async)?
+    if !db.wal.needs_stable_sync() { return .Some("setup:async_before_gc_clean") }
+
+    let reclaimed = db.blob_gc(1)?
+    if reclaimed < 1 { return .Some("setup:blob_gc_reclaimed_zero") }
+    if db.wal.needs_stable_sync() { return .Some("setup:post_gc_needs_sync") }
+    return .None
+}
+
+priv fn run_a16_p1_1_blob_gc_crash(mut t: std.Tape) -> bool needs { std.sim.Disk } {
     let opts: Config = Config {
         blob_threshold: 16u64,
         l0_trigger: 2u32,
@@ -1094,36 +1120,24 @@ priv fn run_a16_p1_1_blob_gc_crash(mut t: std.Tape) -> bool needs { std.sim.Disk
         auto_compact: false,
     }
     let dir: str = "/a16_bgc"
-    let ready: bool = false
+    let failed_stage: Option<str> = .None
+    let setup_error: Option<Error> = .None
     provide { std.sys.SimFs } {
-        let res: Result<(), Error> = try {
-            let db: KvDb = KvDb.open_with(dir, opts)?
-            let e: Option<Error> = try {
-                db.put(b"keep", b"0123456789abcdef_keep_blob")?
-                db.put(b"dead", b"0123456789abcdef_dead_blob_payload")?
-                db.flush()?
-                db.delete(b"dead")?
-                db.flush()?
-                assert db.compact_step()?
-
-                let b: WriteBatch = WriteBatch.new()
-                b.put(b"async_before_gc", b"survives_power_loss")
-                db.write_batch_with(b, Durability.Async)?
-                assert db.wal.needs_stable_sync()
-
-                let reclaimed: u64 = db.blob_gc(1u64)?
-                assert reclaimed >= 1u64
-                assert !db.wal.needs_stable_sync()
-                ready = true
-                Option<Error>.None
-            } catch { err => Option<Error>.Some { value: err } }
+        try {
+            let db = KvDb.open_with(dir, opts)?
+            let e: Option<Error> = .None
+            try {
+                failed_stage = setup_blob_gc_crash(mut db)?
+            } catch { err => { e = .Some(err) } }
             et_close_res(move db, e)?
-            Result.Ok { value: () }
-        } catch { err => Result.Err { error: err } }
-        assert res is Result.Ok
+        } catch { err => {
+            setup_error = .Some(err)
+            if failed_stage is .None { failed_stage = .Some("setup:error") }
+        } }
     }
-    if !ready {
-        t.show("stage", "setup")
+    if failed_stage is .Some(stage) {
+        t.show("stage", stage)
+        if setup_error is .Some(err) { t.show("error", err) }
         return false
     }
     std.sim.Disk.crash_from(mut t)

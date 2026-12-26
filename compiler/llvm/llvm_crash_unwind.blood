@@ -1,8 +1,9 @@
 /// Always-on crash unwinder emitted into `rt.ll` (POSIX, Windows, and WebAssembly stubs).
 ///
-/// On POSIX, installs a 64 KiB `sigaltstack` and `sigaction` handlers for `SIGSEGV`, `SIGBUS`,
-/// `SIGILL`, `SIGFPE`, `SIGTRAP`, and `SIGABRT` via `@__blood_rt_init` (registered in
-/// `@llvm.global_ctors` for executables; skipped in `--lib` builds and when `BLOOD_BACKTRACE=0`),
+/// On POSIX, `@__blood_rt_init` (registered in `@llvm.global_ctors` for executables; skipped in
+/// library builds) first reopens any closed standard descriptor (0, 1, 2) onto `/dev/null`, then
+/// installs a 64 KiB `sigaltstack` and `sigaction` handlers for `SIGSEGV`, `SIGBUS`, `SIGILL`,
+/// `SIGFPE`, `SIGTRAP`, and `SIGABRT` (skipped when `BLOOD_BACKTRACE=0` or privileged),
 /// unwinding leaf `LR`/`[rsp]` plus frame-pointer chains with zero heap allocs, zero locks, and
 /// raw `write(2)`. On Windows, installs a 32 KiB `SetThreadStackGuarantee` and
 /// `SetUnhandledExceptionFilter` with dynamic `dbghelp.dll` symbolization and `module+0x<rva>`
@@ -18,6 +19,7 @@ pub struct CrashTargetLayout {
 }
 
 pub const CRASH_ALTSTACK_BYTES: u64 = 65536
+/// Shared with `PROF_FP_MAX_WALK` (64) in `std/rt/buf.blood`.
 pub const CRASH_MAX_FRAMES: u64 = 64
 pub const CRASH_MAX_WALK: u64 = 1024
 /// Linux `SA_ONSTACK (0x08000000) | SA_SIGINFO (0x4) | SA_RESETHAND (0x80000000)` as `i32`.
@@ -151,8 +153,18 @@ priv fn push_ir_lines(mut out: str, lines: Vec<str>) {
 priv enum CrashGlobalsMode { Library, Resident, Eager }
 
 priv const CRASH_DECL_READ_LINE: str = base_c_decl_line("read", PtrWidth.B64)
+priv const CRASH_DECL_READ_LINE_NONLAZY: str = base_c_decl_line_nonlazy("read")
 priv const CRASH_DECL_MUNMAP_LINE: str = base_c_decl_line("munmap", PtrWidth.B64)
 priv const CRASH_DECL_GETAUXVAL: str = base_c_decl_for("getauxval", PtrWidth.B64)
+priv const CRASH_DECL_GETAUXVAL_NONLAZY: str = base_c_decl_nonlazy("getauxval")
+priv const CRASH_DECL_OPEN: str = base_c_decl_for("open", .B64)
+priv const CRASH_DECL_OPEN_NONLAZY: str = base_c_decl_nonlazy("open")
+priv const CRASH_DECL_CLOSE: str = base_c_decl_for("close", .B64)
+priv const CRASH_DECL_CLOSE_NONLAZY: str = base_c_decl_nonlazy("close")
+priv const CRASH_DECL_PIPE: str = base_c_decl_for("pipe", .B64)
+priv const CRASH_DECL_PIPE_NONLAZY: str = base_c_decl_nonlazy("pipe")
+priv const CRASH_DECL_DUP2: str = base_c_decl_for("dup2", .B64)
+priv const CRASH_DECL_DUP2_NONLAZY: str = base_c_decl_nonlazy("dup2")
 priv const CRASH_DECL_GET_CURRENT_PROCESS: str = base_c_decl_for("GetCurrentProcess", PtrWidth.B64)
 priv const CRASH_DECL_TERMINATE_PROCESS: str = base_c_decl_for("TerminateProcess", PtrWidth.B64)
 priv const CRASH_DECL_RTL_CAPTURE_STACK_BACK_TRACE: str = base_c_decl_for("RtlCaptureStackBackTrace", PtrWidth.B64)
@@ -170,20 +182,43 @@ priv const CRASH_DECL_GET_MODULE_FILE_NAME_A: str = base_c_decl_for("GetModuleFi
 
 priv fn push_crash_globals(mut out: str, target: LlvmTarget, globals: CrashGlobalsMode, tls: str) {
     let is_darwin = target_is_darwin(target)
+    let nonlazy = target_uses_nonlazybind(target)
     if !is_darwin {
-        out.push(CRASH_DECL_READ_LINE)
+        out.push(if nonlazy { CRASH_DECL_READ_LINE_NONLAZY } else { CRASH_DECL_READ_LINE })
     }
     if !(globals is .Library) {
         if is_darwin {
             out.push(CRASH_DECL_MUNMAP_LINE)
             ensure_rt_decl(mut out, "@issetugid", "declare i32 @issetugid() nounwind")
         } else {
-            ensure_rt_decl(mut out, "@getauxval", CRASH_DECL_GETAUXVAL)
+            let aux = if nonlazy { CRASH_DECL_GETAUXVAL_NONLAZY } else { CRASH_DECL_GETAUXVAL }
+            ensure_rt_decl(mut out, "@getauxval", aux)
         }
         let key_ty: str = if is_darwin { "i64" } else { "i32" }
         let key_al: u64 = if is_darwin { 8 } else { 4 }
-        out.push("declare i32 @pthread_key_create(ptr, ptr) nounwind\n")
-        out.push("declare i32 @pthread_setspecific($key_ty, ptr) nounwind\n")
+        let nonlazy_attr = if nonlazy { NONLAZYBIND_ATTR } else { "" }
+        let open_decl = if nonlazy { CRASH_DECL_OPEN_NONLAZY } else { CRASH_DECL_OPEN }
+        let close_decl = if nonlazy { CRASH_DECL_CLOSE_NONLAZY } else { CRASH_DECL_CLOSE }
+        let pipe_decl = if nonlazy { CRASH_DECL_PIPE_NONLAZY } else { CRASH_DECL_PIPE }
+        let dup2_decl = if nonlazy { CRASH_DECL_DUP2_NONLAZY } else { CRASH_DECL_DUP2 }
+        ensure_rt_decl(mut out, "@open", open_decl)
+        ensure_rt_decl(mut out, "@close", close_decl)
+        ensure_rt_decl(mut out, "@pipe", pipe_decl)
+        ensure_rt_decl(mut out, "@dup2", dup2_decl)
+        ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
+        let fcntl_decl = "declare i32 @fcntl(i32, i32, ...) nounwind${nonlazy_attr}"
+        ensure_rt_decl(mut out, "@fcntl", fcntl_decl)
+        push_cstr_global(mut out, "@.rt_dev_null", "/dev/null")
+        ensure_rt_decl(
+            mut out,
+            "@pthread_key_create",
+            "declare i32 @pthread_key_create(ptr, ptr) nounwind${nonlazy_attr}",
+        )
+        ensure_rt_decl(
+            mut out,
+            "@pthread_setspecific",
+            "declare i32 @pthread_setspecific($key_ty, ptr) nounwind${nonlazy_attr}",
+        )
         out.push("@__blood_altstack_ready = private ${tls} global i8 0, align 1\n")
         out.push("@__blood_crash_enabled = private global i8 0, align 1\n")
         out.push("@__blood_altstack_key = private global $key_ty 0, align $key_al\n")
@@ -255,12 +290,101 @@ priv fn push_crash_thread_init(mut out: str, link: str, target: LlvmTarget, layo
     ])
 }
 
+/// Emits `@__blood_reserve_stdio_fds`, which reserves any closed POSIX standard descriptor in
+/// ascending order (`0` read-only, `1` and `2` write-only, without `O_CLOEXEC`) on `/dev/null`
+/// while preserving the calling thread's `errno`. If `/dev/null` cannot be opened (for example in
+/// a minimal chroot), falls back to the read end of a closed-writer `pipe` (EOF on read, `EBADF`
+/// on write without `SIGPIPE`); traps via `@llvm.trap` if that also fails.
+priv fn push_reserve_stdio_fds(mut out: str, errno_fn: str) {
+    // F_GETFD=1, O_RDONLY=0, O_WRONLY=1, EINTR=4 match across Linux (x86-64/arm64), Android
+    // (Bionic), and Darwin. Any non-EINTR fcntl failure (EBADF, or a sandbox denying fcntl)
+    // attempts reservation and closes any descriptor != %fd so 0..=2 cannot stay silently open
+    // for reuse by a later file open.
+    push_ir_lines(mut out, [
+        "define private void @__blood_reserve_stdio_fds() cold noinline #0 {",
+        "entry:",
+        "  %pfds = alloca [2 x i32], align 4",
+        "  %ep = call ptr @$errno_fn()",
+        "  %e0 = load i32, ptr %ep, align 4",
+        "  br label %loop",
+        "loop:",
+        "  %fd = phi i32 [ 0, %entry ], [ %fd_next, %next ]",
+        "  %more = icmp slt i32 %fd, 3",
+        "  br i1 %more, label %probe, label %done",
+        "probe:",
+        "  %fl = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 1)",
+        "  %is_open = icmp ne i32 %fl, -1",
+        "  br i1 %is_open, label %next, label %probe_err",
+        "probe_err:",
+        "  %pe = load i32, ptr %ep, align 4",
+        "  %p_eintr = icmp eq i32 %pe, 4",
+        "  br i1 %p_eintr, label %probe, label %open_null",
+        "open_null:",
+        "  %is_stdin = icmp eq i32 %fd, 0",
+        "  %mode = select i1 %is_stdin, i32 0, i32 1",
+        "  %opened = call i32 (ptr, i32, ...) @open(ptr nonnull @.rt_dev_null, i32 %mode)",
+        "  %open_neg = icmp slt i32 %opened, 0",
+        "  br i1 %open_neg, label %open_err, label %chk_got",
+        "open_err:",
+        "  %oe = load i32, ptr %ep, align 4",
+        "  %o_eintr = icmp eq i32 %oe, 4",
+        "  br i1 %o_eintr, label %open_null, label %pipe_fb",
+        "pipe_fb:",
+        "  %prc = call i32 @pipe(ptr nonnull %pfds)",
+        "  %p_ok = icmp eq i32 %prc, 0",
+        "  br i1 %p_ok, label %pipe_ok, label %fail_trap",
+        "pipe_ok:",
+        "  %pr = load i32, ptr %pfds, align 4",
+        "  %pwp = getelementptr inbounds [2 x i32], ptr %pfds, i64 0, i64 1",
+        "  %pw = load i32, ptr %pwp, align 4",
+        "  %pw_is_fd = icmp eq i32 %pw, %fd",
+        "  br i1 %pw_is_fd, label %pipe_swap, label %pipe_keep_r",
+        "pipe_swap:",
+        "  %dr = call i32 @dup2(i32 %pr, i32 %fd)",
+        "  %d_ok = icmp sge i32 %dr, 0",
+        "  br i1 %d_ok, label %pipe_swap_done, label %pipe_swap_err",
+        "pipe_swap_err:",
+        "  %de = load i32, ptr %ep, align 4",
+        "  %d_eintr = icmp eq i32 %de, 4",
+        "  br i1 %d_eintr, label %pipe_swap, label %fail_trap",
+        "pipe_swap_done:",
+        "  %cl_pr = call i32 @close(i32 %pr)",
+        "  %pr_closed = icmp eq i32 %cl_pr, 0",
+        "  br i1 %pr_closed, label %next, label %fail_trap",
+        "pipe_keep_r:",
+        "  %cl_pw = call i32 @close(i32 %pw)",
+        "  %pw_closed = icmp eq i32 %cl_pw, 0",
+        "  br i1 %pw_closed, label %chk_got, label %fail_trap",
+        "chk_got:",
+        "  %got = phi i32 [ %opened, %open_null ], [ %pr, %pipe_keep_r ]",
+        "  %same = icmp eq i32 %got, %fd",
+        "  br i1 %same, label %next, label %close_extra",
+        "close_extra:",
+        "  %cl = call i32 @close(i32 %got)",
+        "  %cl_ok = icmp eq i32 %cl, 0",
+        "  br i1 %cl_ok, label %next, label %fail_trap",
+        "next:",
+        "  %fd_next = add nuw nsw i32 %fd, 1",
+        "  br label %loop",
+        "fail_trap:",
+        "  call void @llvm.trap()",
+        "  unreachable",
+        "done:",
+        "  store i32 %e0, ptr %ep, align 4",
+        "  ret void",
+        "}",
+        "",
+    ])
+}
+
 priv fn push_crash_init(mut out: str, link: str, target: LlvmTarget, layout: CrashTargetLayout, library: bool) {
     out.push("define ${link}void @__blood_rt_init() cold noinline #0 {\nentry:\n")
     if library { out.push("  ret void\n}\n\n"); return }
     assert_valid_posix_crash_layout(layout)
     // Keep static allocas in `entry:` so Apple Clang AArch64 preserves 16-byte SP alignment under inline-asm probing.
     out.push("  %sa = alloca [${layout.sa_size} x i8], align 8\n")
+    // Reserve closed 0/1/2 before any early return (privileged or BLOOD_BACKTRACE=0) or file open.
+    out.push("  call void @__blood_reserve_stdio_fds()\n")
     // Share the explicit opt-out path: software traps must omit addresses too.
     if target_is_darwin(target) {
         out.push("  %privileged = call i32 @issetugid()\n  %secure = icmp ne i32 %privileged, 0\n")
@@ -379,6 +503,7 @@ priv fn push_unwind_collect(mut out: str, layout: CrashTargetLayout) {
         "  store i32 0, ptr %lrp, align 4\n  %ln1 = add i64 %ln, 1\n  store i64 %ln1, ptr %nf, align 8\n  br label %walk_init",
         "walk_init:\n  br i1 %fp_ok, label %walk_loop, label %walk_done\nwalk_loop:",
         "  %step = phi i64 [ 0, %walk_init ], [ %step1, %walk_next ]\n  %cur = phi i64 [ %fp, %walk_init ], [ %next_fp, %walk_next ]",
+        // 4096 matches `PROF_FP_MIN_ADDR` in `std/rt/buf.blood`.
         "  %st_ok = icmp ult i64 %step, $CRASH_MAX_WALK\n  %cu_lo = icmp uge i64 %cur, 4096\n  %cu_al = and i64 %cur, 7",
         "  %cu_a0 = icmp eq i64 %cu_al, 0\n  %w0 = and i1 %st_ok, %cu_lo\n  %w1 = and i1 %w0, %cu_a0",
         "  br i1 %w1, label %walk_load, label %walk_done\nwalk_load:\n  %cp = inttoptr i64 %cur to ptr",
@@ -395,6 +520,7 @@ priv fn push_unwind_collect(mut out: str, layout: CrashTargetLayout) {
         "  %wrp = getelementptr inbounds i32, ptr %reps, i64 %wn\n  store i32 0, ptr %wrp, align 4",
         "  %wn1 = add i64 %wn, 1\n  store i64 %wn1, ptr %nf, align 8\n  br label %walk_next\nwalk_next:",
         "  %step1 = add i64 %step, 1\n  %up = icmp ugt i64 %next_fp, %cur\n  %ud = sub i64 %next_fp, %cur",
+        // 16777216 (16 MiB) matches `PROF_FP_MAX_SPAN` in `std/rt/buf.blood`.
         "  %ub = icmp ult i64 %ud, 16777216\n  %cont = and i1 %up, %ub\n  br i1 %cont, label %walk_loop, label %walk_done\nwalk_done:",
     ])
 }
@@ -1007,6 +1133,7 @@ pub fn push_crash_unwind_runtime(mut out: str, link: str, target: LlvmTarget, li
     push_crash_handler(mut out, link, layout)
     push_crash_altstack_dtor(mut out, layout, library)
     push_crash_thread_init(mut out, link, target, layout, library)
+    if !library { push_reserve_stdio_fds(mut out, target_errno_fn(target)) }
     push_crash_init(mut out, link, target, layout, library)
 }
 
@@ -1058,9 +1185,8 @@ pub fn export_frame_sentinel_ir(pal: u64, sentinel: u64) -> str {
 /// `@__blood_mutex_unwind`), word 7 heads the mutex sections whose `T` is moved out (see
 /// `write_mutex_unwind`), word 33 ([[std.hot.TLS_HELD_HOT_LEASE]]) heads the scoped hot-box
 /// borrows held `BUSY` (see `write_hot_unwind`), and word 34 ([[std.hot.TLS_HOT_LEASE_UNWIND_ABI]])
-/// is stamped with [[std.hot.HOT_LEASE_UNWIND_ABI]] by `@__blood_export_enter` (when
-/// [[std.rt.TLS_FLAG_EXT_512]] is set on word 0) before raising word 8 so `std.hot` rejects a
-/// pre-patch or mismatched host runtime before publishing a lease.
+/// is stamped with [[std.hot.HOT_LEASE_UNWIND_ABI]] by `@__blood_export_enter` before raising word
+/// 8 so `std.hot` rejects a mismatched host runtime before publishing a lease.
 @derive(Copy)
 pub enum ExportFrameMode {
     /// A program: it owns every thread it runs on and traps to `_exit(101)`, so no frame is kept and

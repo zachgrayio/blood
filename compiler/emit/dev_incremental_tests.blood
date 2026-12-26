@@ -39,7 +39,16 @@ priv fn dev_project(prog: blood.query.ClosedBundle, move check: DevClosure, move
     let checked = dev_checked_closure(prog, move check)?
     if checked.decline != "" { fail blood.dev.Fallback { reason: checked.decline } }
     let verified = std.rt.monotonic_ns()
-    dev_project_checked(prog, move checked, move inp, move sources, move publish, mut dir, start, planned, verified)?
+    let job = DevProjectJob { publish, start, planned, verified }
+    try {
+        dev_project_checked_with(
+            dev_bundle_summary(prog), move checked, move inp, move sources,
+            move job, mut dir, .None,
+        )?
+    } catch {
+        DevColdDecline { reason, .. } => fail blood.dev.Fallback { reason }
+        e => fail e
+    }
 }
 
 priv fn dev_source_stamp_view(hash: blood.Hash, flag: bool, arena_cone: bool, frame_cone: bool, elide_heap_deadline: bool, source: Option<view compiler.UnitSource>) -> blood.Hash {
@@ -244,7 +253,7 @@ test "a planner can publish reopen and patch an executable without a store" {
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let stream = DevStream { base: "$dir/plan", path: "$dir/program", testing: false, request: di_hash(10) }
         let lock = dev_lock(stream)?
-        defer { std.os.close_quiet(move lock) }
+        defer { blood.host.Lock.release(move lock) }
         let graph = DevGraphStamps { provider_stamp: di_hash(11), changes: [DevChange { id: di_hash(1), owner: "nd_ext_self", process: false }] }
         graph.callees.insert(di_hash(1), DevCalleeStamp { signature: di_hash(13), stamp: di_hash(37) })
         let entry = "declare hidden fastcc i64 @nd_ext_self()\ndefine i32 @main(i32 %ac, ptr %av, ptr %envp) {\n  %v = call fastcc i64 @nd_ext_self()\n  %r = trunc i64 %v to i32\n  ret i32 %r\n}\n"
@@ -442,9 +451,12 @@ test "dev_select_projection and selection_patch preserve apple_objc and round-tr
                 let base = "${stream.base}.k2"
                 let saved_receipt = std.sys.Fs.read("$base.receipt")?
                 let raw_index = std.sys.Fs.read("$base.index")?
-                let (stale, _) = blood_core.unpacked<(DevSeal, blood.Hash)>(saved_receipt.view_of()) ?? return assert false
+                let (rc, _) = blood_core.unpacked<(DevHotReceipt, blood.Hash)>(
+                    saved_receipt.view_of(),
+                ) ?? return assert false
+                let .Ready(stale) = rc else { return assert false }
                 stale.index = blood.digest("b2.dev.shell.v1", raw_index.view_of())
-                let stale_bytes = blood_core.packed((stale, dev_digest(DEV_SEAL_DOMAIN, stale)))
+                let stale_bytes = dev_hot_pack_receipt(.Ready(move stale))
                 std.sys.Fs.write("$base.receipt", stale_bytes)?
                 assert dev_hot_open(stream.clone()) is .None
                 std.sys.Fs.write("$base.receipt", saved_receipt)?
@@ -544,7 +556,9 @@ test "dev_select_projection invalidates when direct-provide @objc call flips app
         let (_, proj) = try {
             dev_select_projection_layer1(mut cs, mut sel, cc, mut dir, 0, Option<str>.None, HostCacheAccess.ReadWrite, .None)?
         } catch {
-            blood.dev.Fallback { reason } => fail compiler.BodyGap { reason: "step1 fallback: $reason" }
+            DevColdDecline { reason, .. } => {
+                fail compiler.BodyGap { reason: "step1 fallback: $reason" }
+            }
             _ => ?
         }
         assert !proj.request.source.rt.apple_objc
@@ -589,7 +603,9 @@ test "dev_select_projection invalidates when direct-provide @objc call flips app
         let (_, proj2) = try {
             dev_select_projection_layer1(mut cs2, mut sel2, cc, mut dir2, 0, Option<str>.None, HostCacheAccess.ReadWrite, .None)?
         } catch {
-            blood.dev.Fallback { reason } => fail compiler.BodyGap { reason: "step2 fallback: $reason" }
+            DevColdDecline { reason, .. } => {
+                fail compiler.BodyGap { reason: "step2 fallback: $reason" }
+            }
             _ => ?
         }
         assert proj2.request.source.rt.apple_objc
@@ -730,7 +746,7 @@ test "dev_selection_image refuses a cached provider snapshot under strict standa
         assert cs.is_clean()
         let link = cs.selected_link(prod.clone())?
         let emitter = compiler.unit_emitter_id(blood.Hash.def(ed_hash(9791)), "")?
-        let identity = BinaryIdentity { image: di_hash(92), stages: blood.drive_core.StageIds.ephemeral("di-sa"), emitter: emitter.clone(), query: di_hash(92), comptime: di_hash(92) }
+        let identity = BinaryIdentity { image: di_hash(92), stages: blood.drive_core.StageIds.ephemeral("di-sa"), emitter: emitter.clone(), query: di_hash(92) }
         let out = "$root/app"
         let marker = "$root/clang-ran"
         let d1 = "$root/d1"
@@ -738,7 +754,7 @@ test "dev_selection_image refuses a cached provider snapshot under strict standa
         std.sys.Fs.make_dir_all(d1.clone())?
         std.sys.Fs.make_dir_all(d2.clone())?
         let fake_ld = dx_write_named_tool(root.clone(), "ld", [1u8])?
-        let script = std.bytes.of_str("#!/bin/sh\necho ran > \"$marker\"\ncase \"$$1\" in --version) printf 'clang version 18.0.0 (fixture)\\n'; exit 0 ;; -print-prog-name=*) printf '%s\\n' '$fake_ld'; exit 0 ;; esac\nexit 99\n")
+        let script = std.bytes.of_str("#!/bin/sh\necho ran > \"$marker\"\ncase \"$$1\" in --version) printf 'clang version 18.0.0 (fixture)\\n'; exit 0 ;; -v) exit 0 ;; -print-prog-name=*) printf '%s\\n' '$fake_ld'; exit 0 ;; esac\nexit 99\n")
         let t1 = dx_write_tool(d1, script.clone())?
         let t2 = dx_write_tool(d2, script)?
         let link_cc = "$root/cc-link"
@@ -1059,7 +1075,7 @@ test "dev_selection_image builds and warm-updates standalone x64 programs with c
         let prod = blood.query.member_product(main_id ?? fail NotFound {}, .Link)
         let req = di_objc_req(prod.clone(), pkg.clone(), cache_dir, DX_TARGET)
         let emitter = compiler.unit_emitter_id(blood.Hash.def(ed_hash(9792)), "")?
-        let identity = BinaryIdentity { image: di_hash(95), stages: blood.drive_core.StageIds.ephemeral("di-sa-const"), emitter: emitter.clone(), query: di_hash(95), comptime: di_hash(95) }
+        let identity = BinaryIdentity { image: di_hash(95), stages: blood.drive_core.StageIds.ephemeral("di-sa-const"), emitter: emitter.clone(), query: di_hash(95) }
         let out = "$root/app"
         let host_cache = "$root/host-cache"
         let ext_prov = "$root/ext-provision"
@@ -1715,7 +1731,7 @@ test "dev_package invalidates arm64 provider on static library rebuild and decli
         defer { cs.close() }
         assert cs.is_clean()
         let link = cs.selected_link(prod)?
-        let identity = BinaryIdentity { image: di_hash(192), stages: blood.drive_core.StageIds.ephemeral("di-lib"), emitter, query: di_hash(192), comptime: di_hash(192) }
+        let identity = BinaryIdentity { image: di_hash(192), stages: blood.drive_core.StageIds.ephemeral("di-lib"), emitter, query: di_hash(192) }
         let out_bin = "$root/declined"
         provide { NoDevProviderProbe } {
             assert dev_selection_image(mut cs, prod, link, .Test, lib_opts.clone(), identity, out_bin, Map.new(), move pkg_gone)? is .None
@@ -1903,7 +1919,48 @@ test "standalone x64 decline reuses prepared projection without second close or 
                 native_test_unsetenv("BLOOD_QUERY_V2_COLD")
                 inp.cc = real_cc.clone()
                 let dir1 = dir.clone()
-                let proj = dev_finish_provider(DevProviderTarget { prog: prep.prog, ctx, backend: "x64", x64: true }, move prep.checked.clone(), move inp, move units, Map.new(), mut dir1, DevProviderTimings { start: 0, planned: prep.planned, verified: prep.verified, lower, native })?
+                // Exercise dev_solve_bridges on a non-empty RT_HELPERS entry present in
+                // worker.rt_by_name only (not worker.env.rt_by_name), plus a dangling root.
+                let .Main { entry_unit: main_idx, .. } = prep.prog.entry else { return assert false }
+                let main_uid = prep.prog.units[main_idx].id
+                let bridge_prog = prep.prog.clone()
+                bridge_prog.rt_by_name.insert("std.rt.buf_flush", main_uid)
+                let bridge_summary = dev_bundle_summary(bridge_prog)
+                assert bridge_summary.has_buf_flush
+                assert !bridge_summary.has_arena_release
+                assert !bridge_summary.const_trapped
+                assert bridge_summary.entry is .Main(h) && h == prep.prog.units[main_idx].content
+                let oracle_labels = emit_program_label_map(bridge_prog)
+                let oracle_consts = Map.new<blood.Hash, blood.link.UnitId>()
+                for c in bridge_prog.consts { oracle_consts.insert(c.baked.def, c.id) }
+                let oracle_cache = Map.new<blood.link.UnitId, ResolvedCallee>()
+                let oracle_callee = emit_resolve_callee_with(bridge_prog, main_idx, oracle_consts, mut oracle_cache)?
+                let oracle_state = entry_shim_new()
+                let oracle_def = entry_unit_row(mut oracle_state, main_uid)
+                let oracle_row = emit_entry_stub(oracle_def, oracle_callee, bridge_prog.nominals, mut oracle_state)?
+                let oracle_mod = entry_shim_module(oracle_state)?
+                let oracle_memo = compiler.abi_memo_at(oracle_mod, .B64)
+                let oracle_sym = emit_unit_syms(main_uid, oracle_labels)?.fn_sym
+                let expected = blood.dev.solved_helper(oracle_mod, mut oracle_memo, oracle_row.function, "std.rt.buf_flush", oracle_sym, oracle_callee.abi.caller_site)?
+                let (_, bridge_inp, _, _) = emit_build_direct_input(move bridge_prog, .Dev, "/no-such-cc", scc, "$root/bridge-objs", sel.contract.emitter, 1, .None)?
+                let bridge_ctx = emit_direct_worker_ctx_take(mut bridge_inp.table)?
+                assert !bridge_ctx.env.rt_by_name.contains("std.rt.buf_flush")
+                let got_bridges = dev_solve_bridges(bridge_ctx)?
+                assert got_bridges.len() == 1
+                let actual = got_bridges[0]
+                assert actual.name == expected.name
+                assert actual.raw == expected.raw
+                assert actual.result == expected.result
+                assert actual.out_size == expected.out_size
+                assert actual.out_align == expected.out_align
+                assert actual.abi.ret == expected.abi.ret
+                assert actual.abi.params == expected.abi.params
+                assert actual.abi.caller_site == expected.abi.caller_site
+                bridge_ctx.rt_by_name.insert("std.rt.arena_release", efc_test_uid(99999))
+                let missing_res = try dev_solve_bridges(bridge_ctx)
+                assert missing_res is .Err(.BodyGap { reason, .. }) && reason == "unresolved provider root"
+                let bundle = dev_bundle_summary(prep.prog)
+                let proj = dev_finish_provider(DevProviderTarget { bundle, ctx, backend: "x64", x64: true }, move prep.checked.clone(), move inp, move units, Map.new(), mut dir1, DevProviderTimings { start: 0, planned: prep.planned, verified: prep.verified, lower, native })?
                 assert proj.reverified == 0 && proj.request.cache.ends_with("/dev-x64/provider")
                 assert proj.request.cache.starts_with(std.sys.Fs.resolve(host_cache)?)
 
@@ -1917,7 +1974,7 @@ test "standalone x64 decline reuses prepared projection without second close or 
                     assert rinp.host_cache_access is HostCacheAccess.ReadOnly
                     rinp.cc = real_cc.clone()
                     let rdir = dir.clone()
-                    let rproj = dev_finish_provider(DevProviderTarget { prog: prep.prog, ctx: rctx, backend: "x64", x64: true }, move prep.checked.clone(), move rinp, move runits, Map.new(), mut rdir, DevProviderTimings { start: 0, planned: prep.planned, verified: prep.verified, lower: rl, native: rn })?
+                    let rproj = dev_finish_provider(DevProviderTarget { bundle, ctx: rctx, backend: "x64", x64: true }, move prep.checked.clone(), move rinp, move runits, Map.new(), mut rdir, DevProviderTimings { start: 0, planned: prep.planned, verified: prep.verified, lower: rl, native: rn })?
                     assert rproj.request.cache == std.sys.Fs.resolve("$objs_dir/dev-x64/provider")?
                     assert !(std.sys.Fs.exists(ro_hc) ?? true)
                     assert !(std.sys.Fs.exists(ext_prov.clone()) ?? true)
@@ -1926,7 +1983,7 @@ test "standalone x64 decline reuses prepared projection without second close or 
                 let none_attempt = dev_try_standalone_prepared(prep.clone(), sel, scc, Option<str>.None, HostCacheAccess.ReadWrite, dir.clone(), 0)?
                 if move none_attempt is .Declined { reused: .Some((nctx, ninp, nunits, nl, nn)), .. } {
                     ninp.cc = real_cc
-                    let nproj = dev_finish_provider(DevProviderTarget { prog: prep.prog, ctx: nctx, backend: "x64", x64: true }, move prep.checked, move ninp, move nunits, Map.new(), mut dir, DevProviderTimings { start: 0, planned: prep.planned, verified: prep.verified, lower: nl, native: nn })?
+                    let nproj = dev_finish_provider(DevProviderTarget { bundle, ctx: nctx, backend: "x64", x64: true }, move prep.checked, move ninp, move nunits, Map.new(), mut dir, DevProviderTimings { start: 0, planned: prep.planned, verified: prep.verified, lower: nl, native: nn })?
                     assert nproj.request.cache == std.sys.Fs.resolve("$objs_dir/dev-x64/provider")?
                     assert !(std.sys.Fs.exists(ext_prov) ?? true)
                 } else { assert false }
@@ -2166,7 +2223,7 @@ test "selection_project_cold reuses matching Layer-1 checked closure and recompu
             )?
             false
         } catch {
-            blood.dev.Fallback { reason } => reason == "sentinel-l1-reused"
+            DevColdDecline { kind: .Closure, reason } => reason == "sentinel-l1-reused"
             _ => ?
         }
 
@@ -2209,7 +2266,7 @@ test "selection_project_cold reuses matching Layer-1 checked closure and recompu
             )?
             false
         } catch {
-            blood.dev.Fallback { reason } => reason == "sentinel-l1-reused"
+            DevColdDecline { kind: .Closure, reason } => reason == "sentinel-l1-reused"
             _ => ?
         }
 
@@ -2253,7 +2310,7 @@ test "selection_project_cold reuses matching Layer-1 checked closure and recompu
             )?
             false
         } catch {
-            blood.dev.Fallback { reason } => reason == "sentinel-base-reused"
+            DevColdDecline { kind: .Closure, reason } => reason == "sentinel-base-reused"
             _ => ?
         }
 
@@ -2385,7 +2442,9 @@ test "selection_project_cold reuses matching Layer-1 checked closure and recompu
                 )?
                 false
             } catch {
-                blood.dev.Fallback { reason } => reason == "sentinel-dyn-cc-mismatch"
+                DevColdDecline { kind: .Closure, reason } => {
+                    reason == "sentinel-dyn-cc-mismatch"
+                }
                 _ => ?
             }
 
@@ -2411,7 +2470,9 @@ test "selection_project_cold reuses matching Layer-1 checked closure and recompu
                 )?
                 false
             } catch {
-                blood.dev.Fallback { reason } => reason == "sentinel-dyn-l1-mismatch"
+                DevColdDecline { kind: .Closure, reason } => {
+                    reason == "sentinel-dyn-l1-mismatch"
+                }
                 _ => ?
             }
 
@@ -2431,7 +2492,9 @@ test "selection_project_cold reuses matching Layer-1 checked closure and recompu
                 )?
                 false
             } catch {
-                blood.dev.Fallback { reason } => reason.starts_with("no direct functions:")
+                DevColdDecline { kind: .Partition, reason } => {
+                    reason.starts_with("no direct functions:")
+                }
                 _ => ?
             }
         }
@@ -2522,9 +2585,11 @@ test "dev_index v10: hot roundtrip preserves inlined_deps and dev_hot_patch refu
         // Stale v1 hot digest domain is rejected cleanly.
         let saved_rc = std.sys.Fs.read("$base.receipt")?
         let raw_hot = std.sys.Fs.read("$base.hot")?
-        let (stale, _) = blood_core.unpacked<(DevSeal, blood.Hash)>(saved_rc.view_of()) ?? return assert false
+        let (rc, _) = blood_core.unpacked<(DevHotReceipt, blood.Hash)>(saved_rc.view_of())
+            ?? return assert false
+        let .Ready(stale) = rc else { return assert false }
         stale.hot = blood.digest("b2.dev.hot.v1", raw_hot.view_of())
-        std.sys.Fs.write("$base.receipt", blood_core.packed((stale, dev_digest(DEV_SEAL_DOMAIN, stale))))?
+        std.sys.Fs.write("$base.receipt", dev_hot_pack_receipt(.Ready(move stale)))?
         assert dev_hot_open(s) is .None
         std.sys.Fs.write("$base.receipt", saved_rc)?
 
@@ -3512,7 +3577,7 @@ test "dev_selection_image hot-patches standalone x64 executables across relative
         let pkg_names = Map.new<blood.PackageId, str>()
         pkg_names.insert(pkg.id, "app")
         let emitter = compiler.unit_emitter_id(blood.Hash.def(ed_hash(9799u64)), "")?
-        let identity = BinaryIdentity { image: di_hash(97u64), stages: blood.drive_core.StageIds.ephemeral("di-rel-x64"), emitter: emitter.clone(), query: di_hash(97u64), comptime: di_hash(97u64) }
+        let identity = BinaryIdentity { image: di_hash(97), stages: blood.drive_core.StageIds.ephemeral("di-rel-x64"), emitter: emitter.clone(), query: di_hash(97) }
         let opts = ConductBuildOptions { target: DX_TARGET, objs_dir, cc_path: "/nonexistent/clang", dev_backend: .Some(.X64) }
 
         let steps: Vec<(str, str, u8)> = [
@@ -3599,6 +3664,7 @@ priv layer DevUnlockTraceStore(): DevUnlockTrace {
 }
 
 priv layer DevUnlockTraceFs: std.sys.Fs needs { std.sys.Fs, DevUnlockTrace } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
         DevUnlockTrace.on_lock()
         std.sys.Fs.lock(fd, how)?
@@ -3621,7 +3687,10 @@ test "dev_lock and dev_unlock route lock and close through ambient std.sys.Fs" {
                 dev_unlock(.Some(move fd))
             }
             let (locks, closes) = DevUnlockTrace.counts()
-            assert locks == 1 && closes == 1
+            // Virtual StageDir lock issues acquire + Lock.release unlock; POSIX also closes
+            // StageDir.open's directory probe descriptor before locking.
+            let want_closes: u64 = if std.os.target() is .Windows | .Wasm { 1 } else { 2 }
+            assert locks == 2 && closes == want_closes
         }
     }
 }

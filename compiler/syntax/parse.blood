@@ -17,8 +17,10 @@ pub const MAX_PARSE_DEPTH: u32 = 128
 /// `if_cond_depth` is the condition's direct expression depth while parsing an `if`/`else if` header
 /// (0 outside a condition), and `if_cond_prefer_fields` records whether the first depth-0 `{ ... }`
 /// before any depth-0 `is` follows a candidate constructor-head token and closes immediately before
-/// `is`; in patterns (`pat_fields_follow`), shorthand `{ a }` also reads as fields when `&&`, `||`,
-/// or `{` follows `}` even when `if_cond_prefer_fields` is false. It also grants `BraceShape.Fields`
+/// `is`; in patterns (see `pat_fields_follow`), `BraceShape.Shorthand` (`{ a }` and `{}`) also
+/// reads as fields when `&&`, `||`, a same-line `{`, a newline-leading `{` (when non-empty and
+/// opened on the variant's line), or a `|` not starting a newline-leading pipe closure follows `}`
+/// even when `if_cond_prefer_fields` is false. It also grants `BraceShape.Fields`
 /// continuations without `is`, `expr_head_before_is`, and typed trailing pipe closures in
 /// prefer-fields `if` conditions. `match_header` is true while parsing a `match` scrutinee, where a
 /// nested `match` may be followed by the outer arm list.
@@ -192,7 +194,7 @@ priv fn parse_scratch_keep_vec<T>(mut dst: Vec<T>, move src: Vec<T>, max_cap: u6
 
 /// Return `s`'s cleared arena vectors to `scratch` for reuse by a later `parse_scoped_with_scratch`.
 pub fn parse_scratch_recycle(mut scratch: ParseScratch, move s: Surface) {
-    let Surface { ns: _, docs, items, members, scopes, exprs, types, pats } = move s
+    let Surface { ns: _, ns_span: _, docs, items, members, scopes, exprs, types, pats } = move s
     parse_scratch_keep_vec(mut scratch.surface.docs, move docs, PARSE_SCRATCH_MAX_OTHER)
     parse_scratch_keep_vec(mut scratch.surface.items, move items, PARSE_SCRATCH_MAX_OTHER)
     parse_scratch_keep_vec(mut scratch.surface.members, move members, PARSE_SCRATCH_MAX_OTHER)
@@ -201,6 +203,7 @@ pub fn parse_scratch_recycle(mut scratch: ParseScratch, move s: Surface) {
     parse_scratch_keep_vec(mut scratch.surface.types, move types, PARSE_SCRATCH_MAX_OTHER)
     parse_scratch_keep_vec(mut scratch.surface.pats, move pats, PARSE_SCRATCH_MAX_OTHER)
     scratch.surface.ns = ""
+    scratch.surface.ns_span = .None
 }
 
 @inline
@@ -213,6 +216,7 @@ priv fn parse_scratch_prep_vec<T>(mut v: Vec<T>, need: u64) {
 priv fn parse_scratch_take_surface(mut scratch: ParseScratch, src_len: u64) -> Surface {
     let tree = std.mem.replace<Surface>(mut scratch.surface, new_surface())
     tree.ns = ""
+    tree.ns_span = .None
     tree.docs.clear()
     tree.members.clear()
     tree.scopes.clear()
@@ -515,7 +519,13 @@ priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScrat
     let err: Option<Vec<Diag>> = try {
         if tree.docs.len() != 0 { docs_attached(src, tree.docs)? }
         let namespace_offset: Option<u32> = if at_kw(c, Keyword.Namespace) { Option.Some(peek_lo(c)) } else { Option.None }
-        tree.ns = if eat_kw(mut c, Keyword.Namespace) { parse_namespace_line(mut c)? } else { inherited.clone() }
+        if namespace_offset is .Some(at) {
+            skip_token(mut c)
+            tree.ns = parse_namespace_line(mut c)?
+            tree.ns_span = .Some(parsed_span(c, at))
+        } else {
+            tree.ns = inherited.clone()
+        }
         let current = tree.ns.clone()
         loop {
             if peek_kind(c) is Tok.End { break }

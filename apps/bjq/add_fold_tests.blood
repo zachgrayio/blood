@@ -1,0 +1,106 @@
+namespace bjq
+
+test "fused array add and add error prefixes preserve jq 1.8.2 semantics" {
+    // Empty, null skipping, literal preservation, signed zero, and 2^53 rounding boundary.
+    assert run_filter(
+        "[([ ] | add), ([null, null] | add), ([null, 0, null] | add | -.), ([0, 0] | add | -.), ([1.50] | add), ([true] | add), ([null, true, null] | add), ([[empty]] | add), ([{a: empty}] | add)]",
+        "null", true,
+    )? == "[null,null,0,-0,1.50,true,true,[],null]"
+    assert run_filter(
+        "[([-0.0, -0.0] | add), ([-0, -0] | add), ([0, -0.0] | add), ([((0+0)|-.), ((0+0)|-.)] | add), ([((0+0)|-.), 0] | add), ([((0+0)|-.)] | add)]",
+        "null", true,
+    )? == "[0,0,0,-0,0,-0]"
+    assert run_filter(
+        "[([9007199254740992, 1] | add), ([9007199254740993, 1] | add), ([9007199254740993] | add), ([-9007199254740992, -1] | add)]",
+        "null", true,
+    )? == "[9007199254740992,9007199254740992,9007199254740993,-9007199254740992]"
+
+    // Accumulated LHS in type errors matches jq 1.8.2 for both fused `[...] | add` and `$x | add`.
+    let err_cases: Vec<(str, str)> = [
+        ("[\"a\", \"b\", 1]", "string (\"ab\") and number (1) cannot be added"),
+        ("[[1], [2], 3]", "array ([1,2]) and number (3) cannot be added"),
+        ("[[empty], 1]", "array ([]) and number (1) cannot be added"),
+        ("[1.50, \"a\"]", "number (1.50) and string (\"a\") cannot be added"),
+        ("[1.50, null, \"a\"]", "number (1.50) and string (\"a\") cannot be added"),
+        ("[1.50, 0, \"a\"]", "number (1.5) and string (\"a\") cannot be added"),
+        ("[1, 2, \"a\"]", "number (3) and string (\"a\") cannot be added"),
+        ("[{a: 1}, {b: 2}, 3]", "object ({\"a\":1,\"b\":2}) and number (3) cannot be added"),
+        ("[true, false]", "boolean (true) and boolean (false) cannot be added"),
+    ]
+    for (arr, want) in err_cases {
+        assert r2_msg("${arr} | add", "null") == want
+        assert r2_msg("${arr} as \u{24}x | \u{24}x | add", "null") == want
+    }
+
+    // Deferred type error stays behind later body errors, `break`, and outside inner `try`.
+    assert run_filter("try ([1, \"a\", error(\"boom\")] | add) catch .", "null", true)? == "\"boom\""
+    assert run_filter("[label \u{24}out | ([1, \"a\", break \u{24}out] | add), \"after\"]", "null", true)? == "[]"
+    assert r2_msg("[try (1, \"a\") catch \"x\"] | add", "null") == "number (1) and string (\"a\") cannot be added"
+    assert run_filter("try (add(try (1, \"a\") catch \"x\")) catch .", "null", true)? == "\"number (1) and string (\\\"a\\\") cannot be added\""
+
+    // Direct `[e]` and 1-entry `{k: v}`, key/value evaluation order, limits, and pipe shapes.
+    assert run_filter("[range(50) | [.]] | add | [length, first, last]", "null", true)? == "[50,0,49]"
+    assert run_filter("[limit(3; range(10) | [.])] | add", "null", true)? == "[0,1,2]"
+    assert run_filter("[range(50) | {(tostring): .}] | add | [length, .[\"0\"], .[\"49\"]]", "null", true)? == "[50,0,49]"
+    assert run_filter("[range(4) | {a: .}] | add", "null", true)? == "{\"a\":3}"
+    assert run_filter("1 as \u{24}k | [range(1) | {(\u{24}k): empty}] | add", "null", true)? == "null"
+    assert r2_msg("1 as \u{24}k | [range(1) | {(\u{24}k): error(\"v\")}] | add", "null") == "v"
+    assert r2_msg("[{(error(\"k\")): error(\"v\")}] | add", "null") == "k"
+    assert run_filter("0 | [range(5) | [.]] | add | length", "null", true)? == "5"
+    assert run_filter("[(1, 3) | [range(.) | [.]] | add]", "null", true)? == "[[0],[0,1,2]]"
+    assert run_filter("def f: [range(.) | [.]] | add; 4 | f", "null", true)? == "[0,1,2,3]"
+    assert run_filter("[.[]] | add", "[\"x\",null,\"yz\"]", true)? == "\"xyz\""
+    assert run_filter("[.[]] | add", "[null,10,20,30]", true)? == "60"
+    assert run_filter("[foreach range(4) as \u{24}x (0; . + \u{24}x; [.])] | add", "null", true)? == "[0,1,3,6]"
+
+    // Bounded constant `repeat` string fold and u64::MAX sink-count saturation on `repeat("")`.
+    assert run_filter("[limit(1000; repeat(\"a\"))] | add | [length, .[:3]]", "null", true)? == "[1000,\"aaa\"]"
+    assert run_filter("[limit(1000; repeat(\"ab\"))] | add | [length, .[:4]]", "null", true)? == "[2000,\"abab\"]"
+    assert run_filter("[\"x\", limit(3; repeat(\"y\")), \"z\"] | add", "null", true)? == "\"xyyyz\""
+    assert run_filter("[limit(0; repeat(\"a\"))] | add", "null", true)? == "null"
+    assert run_filter("[limit(3; repeat(.))] | add", "\"ab\"", true)? == "\"ababab\""
+    assert run_filter("[(range(2050) | limit(9007199254740991; repeat(\"\"))), limit(2; \"o\", \"k\", \"!\")] | add", "null", true)? == "\"ok\""
+}
+
+test "fused array add matches MAX_TREE_DEPTH and trailing-empty-container order" {
+    let q_empty = "(null | setpath([range(65534)|0]; [])) as \u{24}d | ["
+        .concat("(try ([[\u{24}d]] | add | length) catch .), ")
+        .concat("(try ([[[\u{24}d]]] | add | length) catch .), ")
+        .concat("(try ([range(1) | [\u{24}d]] | add | length) catch .), ")
+        .concat("(try ([range(1) | [[\u{24}d]]] | add | length) catch .), ")
+        .concat("(try ([range(1) | {a: \u{24}d}] | add | length) catch .), ")
+        .concat("(try ([range(1) | {a: [\u{24}d]}] | add | length) catch .)]")
+    assert run_filter(q_empty, "null", true)? == "[1,\"Path too deep\",1,\"Path too deep\",1,\"Path too deep\"]"
+
+    let q_order = "(null | setpath([range(65535)|0]; 1)) as \u{24}s | ([\u{24}s]) as \u{24}s6 | ["
+        .concat("(try ([\u{24}s] | add | length) catch .), ")
+        .concat("(try ([\u{24}s6] | add | length) catch .), ")
+        .concat("(try ([\u{24}s6, error(\"boom\")] | add) catch .), ")
+        .concat("(try ([1, \"a\", \u{24}s6] | add) catch .), ")
+        .concat("(try ([try \u{24}s6 catch \"x\"] | add) catch .), ")
+        .concat("(try ([(range(1) | [\u{24}s]), error(\"boom\")] | add) catch .), ")
+        .concat("(try ([(range(1) | [\u{24}s6]), error(\"boom\")] | add) catch .), ")
+        .concat("(try ([try (range(1) | [\u{24}s6]) catch \"x\"] | add) catch .), ")
+        .concat("(1 as \u{24}k | try ([range(1) | {(\u{24}k): \u{24}s6}] | add) catch .)]")
+    assert run_filter(q_order, "null", true)?
+        == "[1,\"Path too deep\",\"boom\",\"Path too deep\",\"Path too deep\",\"boom\",\"Path too deep\",\"x\",\"Cannot use number (1) as object key\"]"
+
+    // Discarding a deep temporary inside `foreach` extract must not latch `ast.max_depth_ub`
+    // across later steps, while a deep value folded into `AddFold` still restores it on finish.
+    let q_drop = "[foreach range(8) as \u{24}i ([]; . + [\u{24}i]; if \u{24}i == 0 then (((\"[\" * 64) + \"0\" + (\"]\" * 64)) | fromjson | 1) else 1 end)] | add"
+    let drop_ast = parse_query(q_drop.clone(), [])?
+    let drop_root = drop_ast.root
+    let drop_out = provide { TestHost } { eval(mut drop_ast, drop_root, .Null)? }
+    assert drop_out.len() == 1 && to_json_text(drop_out.get(0)) == "8"
+    drain_buf_iter(mut drop_out)
+    assert drop_ast.max_depth_ub == FAST_WALK_DEPTH
+
+    let q_keep = "[foreach range(2) as \u{24}i ([]; . + [\u{24}i]; if \u{24}i == 0 then (null | setpath([range(65535)|0]; 1)) else [1] end)] | add | [.] | [.]"
+    assert r2_msg(q_keep, "null") == "Path too deep"
+    let q_keep_ub = "[foreach range(2) as \u{24}i ([]; . + [\u{24}i]; if \u{24}i == 0 then (((\"[\" * 63) + \"0\" + (\"]\" * 63)) | fromjson | [.]) else [1] end)] | add"
+    let keep_ast = parse_query(q_keep_ub.clone(), [])?
+    let keep_root = keep_ast.root
+    let keep_out = provide { TestHost } { eval(mut keep_ast, keep_root, .Null)? }
+    drain_buf_iter(mut keep_out)
+    assert keep_ast.max_depth_ub >= FAST_WALK_DEPTH + 1
+}

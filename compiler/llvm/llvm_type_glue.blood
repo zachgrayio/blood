@@ -209,7 +209,7 @@ priv fn check_type_ids_walk(m: BirModule, abi: AbiMemo, root: u32, what: view st
     }
 }
 
-/// Fail-closed [[type_is_cyclic_in]]: an out-of-range type id or an unresolved struct/enum row
+/// Fail-closed cycle check: an out-of-range type id or an unresolved struct/enum row
 /// counts as cyclic, so a drop/normal path never assumes an unvalidated type is acyclic.
 priv fn type_is_cyclic_or_unknown(m: BirModule, abi: AbiMemo, ty: u32) -> bool {
     let state: Map<u32, u8> = Map.new()
@@ -330,7 +330,7 @@ priv fn write_buf_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMem
     check_type_ids_with_seen(m, mut memo.abi, elem, "buf element", mut seen, mut spill)?
     let owned = require_owns_buf(m, elem, mut memo.abi, "buf element")?
     let esa: SizeAlign = layout_or_gap(m, mut memo.abi, elem, "buf element")?
-    let elem_lty = mem_ty(m, mut memo, elem)
+    let elem_lty = if owned { mem_ty(m, mut memo, elem) } else { "" }
     let has_rec_cell: bool = owned && type_has_rec_cell_in(m, memo.abi, elem)
     let etag: str = if owned { let eid = require_glue_in(ids, mut index, elem)?; memo_glue_tag(m, memo, eid, elem)? } else { "" }
     let ht = handle_ty()
@@ -404,16 +404,6 @@ priv fn write_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, i
     let node = m.types[ty.to_u64()]
     match node {
         BirTypeNode.Buf { elem } => write_buf_type_glue_in(mut out, m, mut memo, ids, mut index, id, elem, mut seen, mut spill)?
-        // `fn(A) -> R` is a captureless code pointer: its two words are `{ code, null }`, so a
-        // copy is a plain bit copy and no `fn` value owns a reference count (no ARC).
-        // A composite that holds a `fn` still names these two helpers, so they stay; their bodies
-        // do nothing. A `fn` value never owns an environment reference count, and recursive cells
-        // are headerless unique owners deep-copied on load, so no retain or drop belongs here.
-        BirTypeNode.Fn { .. } => {
-            check_type_ids_with_seen(m, mut memo.abi, ty, "type glue", mut seen, mut spill)?
-            glue_fn(mut out, mut memo, glue_ptr_nocap_head("__blood_retain_${tag}", "alwaysinline "), [], "entry:\n  ret void\n}\n\n")
-            glue_fn(mut out, mut memo, glue_ptr_nocap_head("__blood_drop_${tag}", "alwaysinline "), [], "entry:\n  ret void\n}\n\n")
-        }
         BirTypeNode.RuntimeCell { kind, elem } => write_runtime_cell_glue(mut out, m, mut memo, ids, mut index, tag, kind, elem, mut seen, mut spill)?
         BirTypeNode.Str => {
             let ret_sym = rt_symbol_in(m, memo, "std.rt.str_clone_val")?
@@ -622,12 +612,12 @@ priv enum GlueOp { Retain, Drop }
 priv fn glue_op_name(op: GlueOp) -> str { match op { GlueOp.Retain => "retain", GlueOp.Drop => "drop" } }
 
 /// Whether `ty`'s retain/drop glue is a single non-looping empty/static guard: a `str`, a flat
-/// (`!owned`) `buf<T>`, a captureless `fn`, or a `struct`/`tuple` with exactly one owning field
+/// (`!owned`) `buf<T>`, or a `struct`/`tuple` with exactly one owning field
 /// whose glue is itself a flat leaf (such as `Vec<u8>` or `Bytes`), bounded by `depth`.
 priv fn is_flat_leaf_glue(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32) -> bool {
     if depth == 0 || ty.to_u64() >= m.types.len() { return false }
     match m.types[ty.to_u64()] {
-        BirTypeNode.Str | BirTypeNode.Fn { .. } => true
+        .Str => true
         BirTypeNode.Buf { elem } => elem.to_u64() < m.types.len() && !owns_buf_or_unknown(m, elem, mut memo)
         BirTypeNode.Tuple { items } => is_flat_leaf_fields(m, mut memo, items.clone(), depth)
         BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
@@ -674,7 +664,7 @@ priv fn glue_op_escape_walk(m: BirModule, mut abi: AbiMemo, ty: u32, op: GlueOp,
     if !owns_buf_or_unknown(m, ty, mut abi) || spill_u32_has(seen, mut spill, ty) { return PtrEscape.Cannot }
     spill_u32_push(mut seen, mut spill, ty)
     match m.types[ty.to_u64()] {
-        BirTypeNode.Buf { .. } | BirTypeNode.Fn { .. } | BirTypeNode.RuntimeCell { .. } | BirTypeNode.Str => PtrEscape.Cannot
+        .Buf | .RuntimeCell | .Str => .Cannot
         BirTypeNode.Array { elem, len } => if len == 0 { PtrEscape.Cannot } else { glue_op_escape_walk(m, mut abi, elem, op, mut seen, mut spill) }
         BirTypeNode.Tuple { items } => {
             for i in 0..items.len() {

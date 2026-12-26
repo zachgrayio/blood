@@ -18,16 +18,16 @@ test "printer splits a presentation name into namespace and short name" {
 
 /// A file whose namespace holds a keyword after `.` (`std.test`) prints bare in member position
 /// (matching `WordPosition.Member`), while `mut` and `move` keep their `r#` escape.
-test "item_snippet prints member-position namespace keywords bare and keeps mut/move escaped" {
+test "namespace_line prints member-position namespace keywords bare and keeps mut/move escaped" {
     for text in ["namespace std.r#test;\n\nfn f() { () }\n", "namespace std.test;\n\nfn f() { () }\n"] {
         let sf = blood.parse_scoped(text, "std")?
-        let one = item_snippet(sf, text, sf.items[0])
+        let one = namespace_line(sf.ns)
         assert one.contains("namespace std.test;")
         assert blood.parse_scoped(one, "std")?.ns == "std.test"
     }
     let reserved = "namespace std.r#mut;\n\nfn f() { () }\n"
     let rsf = blood.parse_scoped(reserved, "std")?
-    let res_out = item_snippet(rsf, reserved, rsf.items[0])
+    let res_out = namespace_line(rsf.ns)
     assert res_out.contains("namespace std.r#mut;")
     assert blood.parse_scoped(res_out, "std")?.ns == "std.mut"
 }
@@ -413,6 +413,34 @@ test "printer preserves dotted test names using DeclaredKey.leaf across namespac
     // A stale leaf that does not match `name` falls back to `name_cut(name)`.
     let stale = blood.Presentation { name: "app.Other", leaf: "Old", docs: "", locals: [], slots: [] }
     assert pres_name_space(stale) == "app" && pres_short_name(stale) == "Other"
+}
+
+test "printer escapes dotted companion item names per segment and reparses" {
+    let cases = [
+        ("namespace app; struct Owner.r#mut {}", "app", "Owner.mut", "struct Owner.r#mut {}"),
+        ("namespace app; enum Owner.r#move { A }", "app", "Owner.move", "enum Owner.r#move {"),
+        ("namespace app; fn Owner.r#mut() -> u64 { 1 }", "app", "Owner.mut", "fn Owner.r#mut() -> u64"),
+        ("namespace app; struct r#test.r#mut {}", "app", "test.mut", "struct r#test.r#mut {}"),
+        ("namespace app; struct Owner.test {}", "app", "Owner.test", "struct Owner.test {}"),
+        ("struct Owner.r#mut {}", "", "Owner.mut", "struct Owner.r#mut {}"),
+    ]
+    let names = blood.resolve.spec_names([])
+    for (src, want_ns, want_leaf, want_head) in cases {
+        let resolved = blood.resolve.resolve_presented(blood.parse(src)?, 0, names)?
+        let full = blood.declared_join(want_ns, want_leaf)
+        let pres = blood.Presentation { name: full.clone(), leaf: want_leaf.clone(), ..resolved.presentation }
+        let printed = print(resolved.draft.def, pres)?.text
+        assert printed.contains(want_head)
+        let reparsed = blood.parse(printed)?
+        assert reparsed.items.len() == 1
+        let item = reparsed.items[0u64]
+        let got_ns = if item.ns != "" { item.ns } else { reparsed.ns }
+        assert got_ns == want_ns
+        assert item.name == want_leaf
+        let again = blood.resolve.resolve_presented(reparsed, 0, names)?
+        let reprinted = print(again.draft.def, blood.Presentation { name: full, leaf: want_leaf.clone(), ..again.presentation })?.text
+        assert reprinted == printed
+    }
 }
 
 test "printer synthesizes canonical T<index> fallback names for generic defs without presentation type_params" {

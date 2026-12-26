@@ -186,7 +186,7 @@ struct DagSched {
     evicted: Set<blood_core.DefId> = Set.new()
     // Bumped at every retirement (`dag_retire`): a lane that verified rows at an older one is stale.
     retire_gen: u64 = 0
-    // Deriver programs lanes asked for, for Thread 0 to decode or promote once.
+    // Deriver programs lanes asked for, for Thread 0 to decode once.
     warm: Vec<blood_core.DefId> = []
     programs: Map<blood_core.DefId, DagProgram> = Map.new()
     by_digest: Map<blood_core.ContentDigest, DagProgram> = Map.new()
@@ -275,7 +275,7 @@ fn DagState.new() -> DagState {
         obs_ins: EbrMap.new<InObs, u32>()
         obs_buckets: EbrMap.new<BucketObs, BucketIds>()
         views: DagBag.new<DagView>()
-        store: Vec.new_linear()
+        store: Vec.new()
     }
 }
 
@@ -368,7 +368,7 @@ fn run_frontier_dag<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         scope {
             let tok = std.tasks.scope_token()
             let live_addr: u64 = 0u64
-            let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
             loop {
                 handles = dag_sweep(move handles)
                 let (live, trapped) = std.rt.pool_live_state(live_addr)
@@ -388,7 +388,7 @@ fn run_frontier_dag<S: blood_core.Stage<WaveRecorder> + std.Copy>(
                     if live_addr == 0u64 { live_addr = std.tasks.Task.id<(), std.tasks.NoError>(t) }
                     let reaped = std.rt.pool_task_try_reap(move t)
                     match move reaped {
-                        .Some(running) => handles.push_linear(move running)
+                        .Some(running) => handles.push(move running)
                         .None => ()
                     }
                 }
@@ -440,10 +440,10 @@ fn run_frontier_dag<S: blood_core.Stage<WaveRecorder> + std.Copy>(
 
 /// The packets in `handles` still running; a finished one's box is released as a join releases it.
 fn dag_sweep(move handles: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> {
-    let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
     for h in move handles {
         match std.rt.pool_task_try_reap(move h) {
-            .Some(t) => running.push_linear(move t)
+            .Some(t) => running.push(move t)
             .None => ()
         }
     }
@@ -1361,7 +1361,7 @@ fn dag_program_decode(wave: Wave, head: blood_core.SnapshotId, key: blood_core.O
 
 /// Decode each deriver program a lane asked for, and on an Expand dispatch each one newly
 /// settled, once into a box every later epoch shares (`horizon_warm_program`), seeded `std.front`
-/// derivers included. A shared program whose native library was still cold is promoted.
+/// derivers included.
 fn dag_warm_programs(mut sched: DagSched, mut state: DagState, mut wave: Wave, expand: bool) {
     let ids = std.mem.replace<Vec<blood_core.DefId>>(mut sched.warm, [])
     if expand {
@@ -1371,12 +1371,8 @@ fn dag_warm_programs(mut sched: DagSched, mut state: DagState, mut wave: Wave, e
     if ids.len() == 0 { return }
     let .Some(fence) = wave.dag_fence else { return }
     let head = fence.head
-    let target = comptime_target_in(wave.parameters)
     for pid in ids {
-        if sched.programs.get_cloned(pid) is .Some(held) {
-            dag_promote_program(mut sched, mut state, wave, head, pid, held, target)
-            continue
-        }
+        if sched.programs.contains(pid) { continue }
         let key = output_key(member_product(pid, .Behavior), .Behavior)
         let .Some(digest) = dag_program_digest(wave, head, key) else { continue }
         let read = blood_core.Read { selector: .Output(key), seen: .Present(digest) }
@@ -1388,48 +1384,11 @@ fn dag_warm_programs(mut sched: DagSched, mut state: DagState, mut wave: Wave, e
         }
         if sched.by_digest.len() >= DAG_PROGRAMS_MAX { continue }
         let .Some(prog) = dag_program_decode(wave, head, key) else { continue }
-        let .Some(item) = decoded_program(move prog, target) else { continue }
+        let .Some(item) = decoded_program(move prog) else { continue }
         let raw = state.progs.add(move item)
         sched.by_digest.insert(digest, DagProgram { read, item: raw })
         sched.programs.insert(pid, DagProgram { read, item: raw })
         state.programs.put(pid, DagProgram { read, item: raw })
-    }
-}
-
-/// Promote `held`, the program shared for `pid`, when its native library was still cold
-/// (`horizon_warm_program`): a published box never changes, so the promoted program goes into a
-/// fresh one, every deriver sharing the old box moves to it, and the old box is retired.
-fn dag_promote_program(
-    mut sched: DagSched, mut state: DagState, wave: Wave, head: blood_core.SnapshotId, pid: blood_core.DefId, held: DagProgram,
-    target: Option<blood.comptime.Target>,
-) {
-    let cold = std.rt.shared_with_at<DecodedProgram, bool>(held.item, |d: DecodedProgram| -> bool { d.native is .Cold })
-    if !cold { return }
-    let key = output_key(member_product(pid, .Behavior), .Behavior)
-    let .Some(prog) = dag_program_decode(wave, head, key) else { return }
-    let .Some(item) = decoded_program(move prog, target) else { return }
-    let prev = std.mem.replace<blood.comptime.PreparedDeriveState>(mut item.native, .Unprepared)
-    item.native = match move prev {
-        .Cold(pc) => blood.comptime.comptime_promote_derive(move pc),
-        other => move other,
-    }
-    if item.native is .Cold { return }
-    let raw = state.progs.add(move item)
-    state.progs.retire(held.item, sched.epoch)
-    let ids: Vec<blood_core.DefId> = []
-    let keys = sched.programs.keys_view()
-    let vals = sched.programs.values_view()
-    for i in 0..keys.len() { if vals[i].item == held.item { ids.push(keys[i]) } }
-    for id in ids {
-        let read = match sched.programs.get_view(id) {
-            .Some(p) => p.read
-            .None => held.read
-        }
-        sched.programs.insert(id, DagProgram { read, item: raw })
-        state.programs.put(id, DagProgram { read, item: raw })
-    }
-    if held.read.seen is .Present(digest) {
-        if sched.by_digest.get_cloned(digest) is .Some(alias) { sched.by_digest.insert(digest, DagProgram { read: alias.read, item: raw }) }
     }
 }
 
@@ -1585,7 +1544,7 @@ fn dag_lend(mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSch
     let sh = std.sync.Shared.new<blood.store_v2.Store>(move image)
     wave.dag_store = std.rt.shared_raw_ptr<blood.store_v2.Store>(sh)
     wave.dag_fence = .Some(fence)
-    state.store.push_linear(move sh)
+    state.store.push(move sh)
     sched.republish = true
 }
 
@@ -1608,7 +1567,7 @@ fn dag_return(mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagS
     }
     wave.dag_store = 0
     wave.dag_fence = .None
-    let popped = try state.store.pop_linear()
+    let popped = try state.store.pop()
     match move popped {
         .Ok { value: sh } => {
             match std.sync.Shared.try_unwrap<blood.store_v2.Store>(move sh) {

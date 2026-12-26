@@ -4242,3 +4242,157 @@ test "p5d sg_join_can_skip_inactive and flow_record_call_effects reads_done dedu
     assert !cs.transient.contains(2u32) && !cs.transient.contains(3u32) && !cs.transient.contains(4u32)
     assert cs.hash.eq(sig_hash(cs))
 }
+
+test "recursive delegating provide is rejected while bounded and replacing provides pass" {
+    let hdr = """
+namespace app
+trait Marker {}
+service Io { fn put(x: u64) }
+service Other { fn ping(x: u64) }
+layer Io.Live: Io { fn put(x: u64) { let _ = x } }
+layer Io.Alt: Io { fn put(x: u64) { let _ = x } }
+layer Io.Wrap(tag: u64): Io needs { Io } { fn put(x: u64) { Io.put(x + tag) } }
+layer Io.Plain: Io needs { Io } { fn put(x: u64) { Io.put(x + 1) } }
+layer Io.FromOther: Io needs { Other } { fn put(x: u64) { Other.ping(x) } }
+fn leaf(x: u64) needs { Io } { Io.put(x) }
+fn run(f: () -> ()) { f() }
+"""
+    let direct = """
+fn rec(n: u64) needs { Io } { if n > 0 { provide { Io.Wrap(n) } { rec(n - 1) } } }
+"""
+    let plain = "fn rec(n: u64) needs { Io } { if n > 0 { provide { Io.Plain } { rec(n - 1) } } }"
+    let gen = """
+fn rec<T: Marker, U>(n: u64, x: T, y: U) needs { Io } {
+    if n > 0 { provide { Io.Wrap(n) } { rec<T, U>(n - 1, x, y) } }
+}
+"""
+    let clos = """
+fn rec(n: u64) needs { Io } {
+    if n > 0 { provide { Io.Wrap(n) } { run({ => rec(n - 1) }) } }
+}
+"""
+    let replace = "fn rec(n: u64) needs { Io } { if n > 0 { provide { Io.Alt } { rec(n - 1) } } }"
+    let fresh = """
+fn rec(n: u64) needs { Io } {
+    if n > 0 { provide { Io.Live, Io.Wrap(n) } { rec(n - 1) } }
+}
+"""
+    let acyclic = """
+fn rec(n: u64) needs { Io, Other } {
+    if n > 0 { provide { Io.FromOther } { rec(n - 1) } }
+}
+"""
+    let outer = """
+fn rec(n: u64) needs { Io } {
+    if n > 0 { provide { Io.Wrap(n) } { leaf(n) }; rec(n - 1) }
+}
+"""
+    for src in [direct, plain, gen, clos] {
+        assert sw_scc("${hdr}${src}", ".rec")? == "provider_cycle"
+    }
+    for src in [replace, fresh, acyclic, outer] {
+        assert sw_scc("${hdr}${src}", ".rec")? == "accepted"
+    }
+}
+
+test "wrapped evidence walk stays linear on a shared diamond DAG" {
+    let evs: Vec<blood.Evidence> = [
+        .Bound { param: 0, bound: 0 },
+        .Bound { param: 1, bound: 0 },
+    ]
+    for i in 2..42 {
+        let inner: Vec<blood.EvidenceId> = [blood.Ordinal.of(i - 1), blood.Ordinal.of(i - 2)]
+        evs.push(.Impl { slot: blood.SlotPath { slots: [0] }, args: [], inner })
+    }
+    let scratch = EvidenceWalkScratch {}
+    collect_wrapped_bounds(evs, 41, 0, mut scratch)
+    assert scratch.cache.len() == 40
+    for i in 2..42 { collect_wrapped_bounds(evs, i, 0, mut scratch) }
+    assert scratch.cache.len() == 40
+    let .Some(hits) = scratch.cache.get_view(41) else { assert false; return }
+    assert hits.len() == 2
+    // Shortest path wins even when a deeper branch appears in an earlier child slot.
+    let short_evs: Vec<blood.Evidence> = [
+        .Bound { param: 0, bound: 0 },
+        .Impl { slot: blood.SlotPath { slots: [0] }, args: [], inner: [blood.Ordinal.of(0)] },
+        .Impl { slot: blood.SlotPath { slots: [1] }, args: [], inner: [blood.Ordinal.of(1)] },
+        .Impl { slot: blood.SlotPath { slots: [2] }, args: [], inner: [blood.Ordinal.of(0)] },
+        .Impl {
+            slot: blood.SlotPath { slots: [3] },
+            args: [],
+            inner: [blood.Ordinal.of(2), blood.Ordinal.of(3)],
+        },
+    ]
+    let short_scratch = EvidenceWalkScratch {}
+    collect_wrapped_bounds(short_evs, 4, 0, mut short_scratch)
+    if short_scratch.cache.get_view(4) is .Some(short_hits) {
+        let view = short_hits.view_of()
+        assert view.len() == 1
+        assert view[0].dist == 2
+        assert view[0].parent == 3
+    } else {
+        assert false
+    }
+    // Malformed cyclic tables terminate without poisoning `cache` for cycle-dependent nodes.
+    let cyc_evs: Vec<blood.Evidence> = [
+        .Bound { param: 0, bound: 0 },
+        .Bound { param: 1, bound: 0 },
+        .Impl {
+            slot: blood.SlotPath { slots: [0] },
+            args: [],
+            inner: [blood.Ordinal.of(3), blood.Ordinal.of(0)],
+        },
+        .Impl {
+            slot: blood.SlotPath { slots: [1] },
+            args: [],
+            inner: [blood.Ordinal.of(2), blood.Ordinal.of(1)],
+        },
+    ]
+    let cyc_scratch = EvidenceWalkScratch {}
+    collect_wrapped_bounds(cyc_evs, 2, 0, mut cyc_scratch)
+    assert !cyc_scratch.cache.contains(2)
+    assert !cyc_scratch.cache.contains(3)
+    if cyc_scratch.cycle_done.get_view(2) is .Some(cyc_a) {
+        assert cyc_a.len() == 2
+    } else {
+        assert false
+    }
+    collect_wrapped_bounds(cyc_evs, 3, 0, mut cyc_scratch)
+    if cyc_scratch.cycle_done.get_view(3) is .Some(cyc_b) {
+        assert cyc_b.len() == 2
+    } else {
+        assert false
+    }
+    // Equal-distance ties preserve earlier child order (matching BFS), and changing `src_generics`
+    // invalidates the memoized entries.
+    let tie_evs: Vec<blood.Evidence> = [
+        .Bound { param: 0, bound: 0 },
+        .Bound { param: 1, bound: 0 },
+        .Impl { slot: blood.SlotPath { slots: [0] }, args: [], inner: [blood.Ordinal.of(1)] },
+        .Impl { slot: blood.SlotPath { slots: [1] }, args: [], inner: [blood.Ordinal.of(0)] },
+        .Impl { slot: blood.SlotPath { slots: [2] }, args: [], inner: [blood.Ordinal.of(1)] },
+        .Impl {
+            slot: blood.SlotPath { slots: [3] },
+            args: [],
+            inner: [blood.Ordinal.of(2), blood.Ordinal.of(3), blood.Ordinal.of(4)],
+        },
+    ]
+    let tie_scratch = EvidenceWalkScratch {}
+    collect_wrapped_bounds(tie_evs, 5, 0, mut tie_scratch)
+    if tie_scratch.cache.get_view(5) is .Some(tie_hits) {
+        let view = tie_hits.view_of()
+        assert view.len() == 2
+        assert view[0].need == 1
+        assert view[0].parent == 2
+        assert view[1].need == 0
+        assert view[1].parent == 3
+    } else {
+        assert false
+    }
+    collect_wrapped_bounds(tie_evs, 3, 1, mut tie_scratch)
+    if tie_scratch.cache.get_view(3) is .Some(shifted) {
+        assert shifted.len() == 0
+    } else {
+        assert false
+    }
+}

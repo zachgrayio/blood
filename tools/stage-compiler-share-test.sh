@@ -760,6 +760,44 @@ printf '\000' >> "$r_up/releases/pending/v9.8.7.md" || exit 2
 run_bad "--stage rejects pending notes containing NUL" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-nul-share" --readme-out "$work/up-nul/README.md" --require-upgrade
 assert_ok "NUL pending error names NUL" grep -q 'NUL' "$last_err"
 
+# Optional releases/migrations/to-X.Y.Z.blood staging
+r_mig=$(new_root rel-migrations)
+mkdir -p "$r_mig/releases/migrations" || exit 2
+printf 'Migration { to: "9.8.6", rules: [] }\n' > "$r_mig/releases/migrations/to-9.8.6.blood" || exit 2
+printf 'Migration { to: "9.8.7", rules: [] }\n' > "$r_mig/releases/migrations/to-9.8.7.blood" || exit 2
+chmod 0600 "$r_mig/releases/migrations/to-9.8.7.blood" || exit 2
+run_ok "--stage copies releases/migrations/to-X.Y.Z.blood" sh "$stage" --stage --root "$r_mig" --version 9.8.7 --bdev "$bdev" --share-out "$work/mig-ok-share" --readme-out "$work/mig-ok/README.md"
+assert_ok "staged to-9.8.6.blood matches source" cmp -s "$work/mig-ok-share/migrations/to-9.8.6.blood" "$r_mig/releases/migrations/to-9.8.6.blood"
+assert_ok "staged to-9.8.7.blood matches source" cmp -s "$work/mig-ok-share/migrations/to-9.8.7.blood" "$r_mig/releases/migrations/to-9.8.7.blood"
+assert_ok "staged to-9.8.7.blood gets mode 0644" test "$(mode_of "$work/mig-ok-share/migrations/to-9.8.7.blood")" = 644
+run_bad "--stage fails when release-diff --check rejects a migration file" env STUB_BDEV_REJECT=to-9.8.7.blood sh "$stage" --stage --root "$r_mig" --version 9.8.7 --bdev "$bdev" --share-out "$work/mig-rej-share" --readme-out "$work/mig-rej/README.md"
+assert_ok "rejected migration error names leak check" grep -q 'leak check failed for' "$last_err"
+
+printf 'x\n' > "$r_mig/releases/migrations/to-v9.8.7.blood" || exit 2
+run_bad "--stage rejects to-vX.Y.Z.blood filename" sh "$stage" --stage --root "$r_mig" --version 9.8.7 --bdev "$bdev" --share-out "$work/mig-badv-share" --readme-out "$work/mig-badv/README.md"
+rm -f -- "$r_mig/releases/migrations/to-v9.8.7.blood"
+
+printf 'x\n' > "$r_mig/releases/migrations/notes.txt" || exit 2
+run_bad "--stage rejects unexpected file in releases/migrations" sh "$stage" --stage --root "$r_mig" --version 9.8.7 --bdev "$bdev" --share-out "$work/mig-extra-share" --readme-out "$work/mig-extra/README.md"
+rm -f -- "$r_mig/releases/migrations/notes.txt"
+
+mkdir -p "$r_mig/releases/migrations/sub" || exit 2
+run_bad "--stage rejects subdirectory in releases/migrations" sh "$stage" --stage --root "$r_mig" --version 9.8.7 --bdev "$bdev" --share-out "$work/mig-sub-share" --readme-out "$work/mig-sub/README.md"
+rmdir "$r_mig/releases/migrations/sub"
+
+: > "$r_mig/releases/migrations/to-9.8.8.blood" || exit 2
+run_bad "--stage rejects empty release migration" sh "$stage" --stage --root "$r_mig" --version 9.8.7 --bdev "$bdev" --share-out "$work/mig-empty-share" --readme-out "$work/mig-empty/README.md"
+printf 'Migration { to: "9.8.8", rules: [] }\000' > "$r_mig/releases/migrations/to-9.8.8.blood" || exit 2
+run_bad "--stage rejects release migration containing NUL" sh "$stage" --stage --root "$r_mig" --version 9.8.7 --bdev "$bdev" --share-out "$work/mig-nul-share" --readme-out "$work/mig-nul/README.md"
+rm -f -- "$r_mig/releases/migrations/to-9.8.8.blood"
+
+ln -s "$work/pending-target.md" "$r_mig/releases/migrations/to-9.8.8.blood" || exit 2
+run_bad "--stage rejects symlinked release migration file" sh "$stage" --stage --root "$r_mig" --version 9.8.7 --bdev "$bdev" --share-out "$work/mig-symf-share" --readme-out "$work/mig-symf/README.md"
+rm -rf -- "$r_mig/releases/migrations"
+mkdir -p "$work/mig-real-dir" || exit 2
+ln -s "$work/mig-real-dir" "$r_mig/releases/migrations" || exit 2
+run_bad "--stage rejects symlinked releases/migrations directory" sh "$stage" --stage --root "$r_mig" --version 9.8.7 --bdev "$bdev" --share-out "$work/mig-symd-share" --readme-out "$work/mig-symd/README.md"
+
 # --- 6. symlink refusals ---------------------------------------------------------------------
 r_link=$(new_root symlink-inside)
 ln -s "$work/template/skills/blood/SKILL.md" "$r_link/skills/blood/extra-link.md" || exit 2

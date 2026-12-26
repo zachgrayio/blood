@@ -298,24 +298,6 @@ priv fn host_temp_dir_for(env: HostTempEnv, style: PathStyle) -> str {
     if t != "" { t } else { "/tmp" }
 }
 
-/// User cache directory root: `LOCALAPPDATA/blood` then `USERPROFILE/.cache/blood` on Windows;
-/// `XDG_CACHE_HOME/blood` then `HOME/.cache/blood` (or `./.cache/blood`) on POSIX. The same
-/// absolute-`XDG_CACHE_HOME` rule as `std.sys.cache_dir_for` keeps this exactly
-/// `<std.sys.cache_dir()>/blood`, so one shared pack root never splits in two.
-pub fn host_user_cache_dir() -> str needs { std.os.Libc } {
-    if std.os.target() is .Windows {
-        let la = env_text("LOCALAPPDATA")
-        if la != "" { return "$la/blood" }
-        let up = env_text("USERPROFILE")
-        if up != "" { return "$up/.cache/blood" }
-    }
-    let xdg = env_text("XDG_CACHE_HOME")
-    if xdg != "" && std.path.is_abs_in(std.path.PathFlavor.Posix, xdg) { return "$xdg/blood" }
-    let home = env_text("HOME")
-    let base = if home != "" { home } else { "." }
-    "$base/.cache/blood"
-}
-
 /// Host temporary directory honoring OS env precedence (`TEMP`/`TMP` before `TMPDIR` on Windows).
 pub fn host_temp_dir() -> str needs { std.os.Libc } {
     if std.os.target() is .Windows {
@@ -425,4 +407,53 @@ priv fn trim_trailing_win_seps(path: str) -> str {
 /// as a flag or response file.
 pub fn safe_arg_path(path: str) -> str {
     if path.starts_with("-") || path.starts_with("@") { "./$path" } else { path.clone() }
+}
+
+/// Whether the tail of a `\\?\`-prefixed Windows verbatim path (starting at byte 4, without
+/// skipping prefix components) contains a literal `/` or a `.` or `..` segment that Win32
+/// verbatim paths do not normalize. Callers must pass a `\\?\`-prefixed path; `path.len() < 4`
+/// returns `true` (fail closed).
+pub fn win_verbatim_has_dots_or_slash(path: str) -> bool {
+    let n = path.len()
+    if n < 4 { return true }
+    let i: u64 = 4
+    let seg_start: u64 = 4
+    while i <= n {
+        if i < n && path.byte(i) == '/' { return true }
+        if i == n || path.byte(i) == '\\' {
+            let seg_len = i - seg_start
+            if seg_len == 1 && path.byte(seg_start) == '.' { return true }
+            if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' {
+                return true
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// Strips a clean, complete Win32 verbatim drive (`\\?\C:\...` -> `C:\...`) or UNC
+/// (`\\?\UNC\srv\sh...` -> `\\srv\sh...`, ASCII case-insensitive `UNC`) prefix. Returns `.None`
+/// for non-verbatim paths, device paths (`\\.\...`), other verbatim namespaces such as
+/// `\\?\Volume{...}`, incomplete prefixes (bare `\\?\`, `\\?\C:`, `\\?\UNC\srv`), verbatim paths
+/// containing literal `/`, `.`, or `..` segments, and inputs where stripping would change the
+/// prefix namespace (such as `\\?\UNC\?\...`).
+pub fn strip_win_verbatim(path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    if !(pp.kind is .VerbatimDrive | .VerbatimUnc) { return .None }
+    if !std.path.win_prefix_is_complete(path, pp) || win_verbatim_has_dots_or_slash(path) {
+        return .None
+    }
+    let (out, want) = if pp.kind is .VerbatimDrive {
+        (path[4..path.len()].clone(), std.path.WinPrefixKind.DriveAbs)
+    } else {
+        ("\\\\${path[8..path.len()]}", std.path.WinPrefixKind.Unc)
+    }
+    let stripped = std.path.parse_win_prefix(out)
+    if stripped.kind == want && std.path.win_prefix_is_complete(out, stripped) {
+        .Some(out)
+    } else {
+        .None
+    }
 }

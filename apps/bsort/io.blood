@@ -196,37 +196,32 @@ priv fn io_sink_finish(move sink: OutSink) needs { std.sys.Fs, std.sys.Stdio } f
     if close_fault is .Some(fault) { fail fault }
 }
 
-/// The `(dev, inode)` pair from `Fs.stat_follow_os` / `Fs.stat_fd` so path identity honors the
-/// active `std.sys.Fs` provider (`SystemFs`, `MemFs`, `SimFs`, or decorator layers).
-priv fn io_stat_meta_id(st: std.sys.Stat) -> (u64, u64) {
-    (st.dev, st.inode)
+/// Metadata of the file `path` refers to (following symlinks via `Fs.stat_follow_os`), honoring
+/// the active `std.sys.Fs` provider (`SystemFs`, `MemFs`, `SimFs`, or decorator layers), or `None`
+/// when nothing stands there or `stat_follow_os` fails.
+priv fn io_stat_follow_os(path: std.path.OsPath) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)).ok()
 }
 
-/// `io_stat_meta_id` of the file `path` refers to (following symlinks via `Fs.stat_follow_os`),
-/// or `None` when nothing stands there.
-priv fn io_path_id_os(path: std.path.OsPath) -> Option<(u64, u64)> needs { std.sys.Fs } {
-    try { .Some(io_stat_meta_id(std.sys.Fs.stat_follow_os(path)?)) } catch {
-        std.sys.IoError { .. } => .None,
-    }
-}
-
-/// `io_stat_meta_id` of descriptor number `fd_no` via `Fs.stat_fd`. This is the one
-/// place a descriptor number is not an owned `Fd`: the question is about standard input,
-/// which this run borrows and never closes.
-priv fn io_fd_id(fd_no: i32) -> Option<(u64, u64)> needs { std.sys.Fs } {
+/// Metadata of descriptor number `fd_no` via `Fs.stat_fd`. This is the one place a descriptor
+/// number is not an owned `Fd`: the question is about standard input, which this run borrows and
+/// never closes.
+priv fn io_fd_stat(fd_no: i32) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     let fd: std.os.Fd = std.os.from_raw(fd_no)
-    let id: Option<(u64, u64)> = try { .Some(io_stat_meta_id(std.sys.Fs.stat_fd(fd)?)) } catch {
-        std.sys.IoError { .. } => .None,
-    }
+    let st: Option<std.sys.Stat> = (try std.sys.Fs.stat_fd(fd)).ok()
     let _ = std.os.into_raw(move fd)
-    id
+    st
 }
 
-/// Whether two `(st_dev, st_ino)` pairs name one file.
-priv fn io_same_id(a: (u64, u64), b: (u64, u64)) -> bool {
-    let (dev_a, ino_a): (u64, u64) = a
-    let (dev_b, ino_b): (u64, u64) = b
-    ino_a != 0 && dev_a == dev_b && ino_a == ino_b
+/// Whether two `Stat` records may name one file, using the full `std.sys.Stat.file_id()` (including
+/// `inode_hi` on ReFS). When either identity is unavailable (for example volumes lacking
+/// `FileIdInfo`), two existing regular files are conservatively treated as overlapping so `-m -o`
+/// stages through a temp file and `mmap` is skipped.
+priv fn io_stats_may_alias(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    match (a.file_id(), b.file_id()) {
+        (.Some(id_a), .Some(id_b)) => id_a == id_b
+        _ => a.kind is .File && b.kind is .File
+    }
 }
 
 /// Whether resolving both paths under the working directory answers the same absolute path.
@@ -237,8 +232,9 @@ priv fn io_same_resolved(path_a: str, path_b: str) -> bool needs { std.sys.Fs } 
     }
 }
 
-/// Whether `path_a` and `path_b` name one file: by `dev`/`inode` (following symlinks via `Fs`)
-/// when both exist, else by parent-directory inode + exact raw leaf bytes, else by UTF-8 `Fs.resolve`.
+/// Whether `path_a` and `path_b` may name one file: by `Stat.file_id()` (following symlinks via
+/// `Fs`, conservative for regular files without a `FileId`) when both exist, else by
+/// parent-directory `FileId` + exact raw leaf bytes, else by UTF-8 `Fs.resolve`.
 priv fn io_is_same_file_os(path_a: std.path.OsPath, path_b: std.path.OsPath) -> bool needs { std.sys.Fs } {
     let ra: [u8] = path_a.view_of()
     let rb: [u8] = path_b.view_of()
@@ -246,12 +242,13 @@ priv fn io_is_same_file_os(path_a: std.path.OsPath, path_b: std.path.OsPath) -> 
         return ra.len == rb.len
     }
     if std.bytes.eq(ra, rb) { return true }
-    if io_path_id_os(path_a) is .Some(id_a) && io_path_id_os(path_b) is .Some(id_b) && io_same_id(id_a, id_b) { return true }
+    if io_stat_follow_os(path_a) is .Some(st_a) && io_stat_follow_os(path_b) is .Some(st_b) && io_stats_may_alias(st_a, st_b) { return true }
     let flavor: std.path.PathFlavor = std.path.host_flavor()
     if path_a.file_name_in(flavor) is .Some(la) && path_b.file_name_in(flavor) is .Some(lb) && std.bytes.eq(la, lb) {
         let dir_a: [u8] = match path_a.parent_in(flavor) { .Some(d) if d.len > 0 => d, _ => b"." }
         let dir_b: [u8] = match path_b.parent_in(flavor) { .Some(d) if d.len > 0 => d, _ => b"." }
-        if io_path_id_os(std.path.OsPath.from_bytes(dir_a)) is .Some(da) && io_path_id_os(std.path.OsPath.from_bytes(dir_b)) is .Some(db) && io_same_id(da, db) {
+        if io_stat_follow_os(std.path.OsPath.from_bytes(dir_a)) is .Some(da) && io_stat_follow_os(std.path.OsPath.from_bytes(dir_b)) is .Some(db)
+            && da.file_id() is .Some(id_a) && db.file_id() is .Some(id_b) && id_a == id_b {
             return true
         }
     }
@@ -261,18 +258,18 @@ priv fn io_is_same_file_os(path_a: std.path.OsPath, path_b: std.path.OsPath) -> 
     false
 }
 
-/// Whether standard input shares the same file identity as `out_id`.
-priv fn io_stdin_matches(out_id: Option<(u64, u64)>) -> bool needs { std.sys.Fs } {
-    io_fd_id(0) is .Some(stdin_id) && out_id is .Some(id) && io_same_id(stdin_id, id)
+/// Whether standard input may refer to the same file as `out_st`.
+priv fn io_stdin_matches(out_st: Option<std.sys.Stat>) -> bool needs { std.sys.Fs } {
+    io_fd_stat(0) is .Some(stdin_st) && out_st is .Some(st) && io_stats_may_alias(stdin_st, st)
 }
 
-/// Whether writing `out_path` would overwrite one of `files`.
+/// Whether writing `out_path` may overwrite one of `files`.
 priv fn io_output_overlaps_inputs_os(out_path: std.path.OsPath, files: Vec<std.path.OsPath>) -> bool needs { std.sys.Fs } {
     if out_path.len() == 0 { return false }
-    let out_id: Option<(u64, u64)> = io_path_id_os(out_path)
-    if files.len() == 0 { return io_stdin_matches(out_id) }
+    let out_st: Option<std.sys.Stat> = io_stat_follow_os(out_path)
+    if files.len() == 0 { return io_stdin_matches(out_st) }
     for name in files {
-        let hit: bool = if name.is_dash() { io_stdin_matches(out_id) } else { io_is_same_file_os(out_path, name) }
+        let hit: bool = if name.is_dash() { io_stdin_matches(out_st) } else { io_is_same_file_os(out_path, name) }
         if hit { return true }
     }
     false

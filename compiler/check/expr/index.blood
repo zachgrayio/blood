@@ -16,7 +16,9 @@ pub fn check_index_offset(env: Env, mut s: State, r: Request, e: std.meta.Expr) 
     let widened = widen_unsigned(env, mut s, unviewed, word, e)?
     let _ = elab_expect(env, mut s, widened, word, Rel.Read, ExpectOrigin.Index { site: site(e) }, blood.Code.InvalidIndexType)?
     let i = unview_unsigned_index(env, mut s, widened, e)?
-    if i != n && quiet && s.vals[i.to_u64()].shape is .Temp { .. } { s.vals[i.to_u64()].info = .WidenedIndex }
+    if i != n && quiet && s.vals[i.to_u64()].shape is .Temp { .. } | .Project { .. } {
+        s.vals[i.to_u64()].info = .WidenedIndex
+    }
     // `flow_value` passes `.Temp` and open-typed block tails through unchanged, so a tail literal
     // (including a deferred bare literal whose `info` becomes `VInfo.Lit` at finalization) or an
     // open local read could still certify the whole index as quiet even when earlier statements
@@ -47,18 +49,23 @@ priv fn is_std_map(env: Env, s: State, t: blood.TyId, at: blood.Site) -> bool fa
 
 /// The refusal of `x[i]`, read or written, on a type that has no elements to index.
 pub fn not_indexable(env: Env, s: State, t: blood.TyId, at: blood.Site) -> blood.Rejected fails { blood.Unsupported } {
+    let value = match ty_peel_views(s.b.g.types, t, at)? { .Some((peeled, _)) => peeled, .None => t }
     let text = if is_std_map(env, s, t, at)? {
         "`std.Map` does not support `[]` indexing; read with `m.get(k)` or `m.get_view(k)` and write with `m.insert(k, v)`"
+    } else if s.b.g.types.nodes[value.index()] is .Str {
+        "`str` does not support `[]` indexing; `s.byte(i)` is the byte at `i`, `s[a..b]` the text between two byte offsets, and `s.chars()` walks the characters"
+    } else if std_bytes(env, s, value, at)? {
+        "`std.bytes.Bytes` does not support `[]` indexing; read with `b.byte(i)`, write with `b.set(i, x)`, and take a part with `b.view_of()[a..b]`"
     } else {
         "cannot index this type with `[]`; `x[i]` indexes an array, a slice, a `Vec` or an `Arena`"
     }
     reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text }, scalar_arg(s.b.g.types, t)])
 }
 
-/// Peels any leading `view` layers on `n` when they wrap an unsigned integer (`view u64`,
-/// `view u32`, nested `view (view u64)`), reading the borrowed scalar into a plain integer temp.
-/// Non-unsigned or still-open types return `n` unchanged so `elab_expect` reports
-/// `invalid_index_type` against the written type.
+/// Peels any leading `view` layers on `n` when they wrap an unsigned integer or a refinement
+/// over one (`view u64`, `view Idx32`, nested `view (view Idx64)`), reading the borrowed scalar
+/// into a plain temp of the peeled inner type for `widen_unsigned`. Non-unsigned or still-open
+/// types return `n` unchanged so `elab_expect` reports `invalid_index_type` on the written type.
 priv fn unview_unsigned_index(
     env: Env,
     mut s: State,
@@ -67,8 +74,11 @@ priv fn unview_unsigned_index(
 ) -> u32 fails { blood.Unsupported } {
     let t = node_ty(mut s, n)?
     if ty_open(mut s, t) { return n }
-    let .Some((inner, depth)) = ty_peel_views(s.b.g.types, t, site(origin))? else { return n }
-    if depth == 0 || unsigned_bits(s.b.g.types, inner) is .None { return n }
+    let at = site(origin)
+    let .Some((inner, depth)) = ty_peel_views(s.b.g.types, t, at)? else { return n }
+    if depth == 0 { return n }
+    let base = refine_unwrap(env, mut s, inner, at)?
+    if unsigned_bits(s.b.g.types, base) is .None { return n }
     peel_index_view_layers(env, mut s, n, depth, inner, origin)?
 }
 
@@ -112,14 +122,26 @@ priv fn peel_index_view_layers(
     v_temp(mut s, cur, target, origin)
 }
 
-/// `n` zero-extended to `wide` when both are unsigned integers and `n` is narrower; else `n`.
+/// When `n` is closed, `wide` is unsigned, and `n` (unwrapping any refinement) is unsigned and no
+/// wider, unwraps refined `n` to its base type (including equal width, `nb == wb`) and zero-extends
+/// to `wide` when narrower; else returns `n` unchanged.
 pub fn widen_unsigned(env: Env, mut s: State, n: u32, wide: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let t = node_ty(mut s, n)?
     if ty_open(mut s, t) { return n }
-    match (unsigned_bits(s.b.g.types, t), unsigned_bits(s.b.g.types, wide)) {
-        (.Some(nb), .Some(wb)) if nb < wb => v_intrinsic_vals(env, mut s, "cast", [n], [], wide, origin)?
-        _ => n
+    let .Some(wb) = unsigned_bits(s.b.g.types, wide) else { return n }
+    let base = refine_unwrap(env, mut s, t, site(origin))?
+    let .Some(nb) = unsigned_bits(s.b.g.types, base) else { return n }
+    if nb > wb { return n }
+    // Project even a computed index: predicate checks need the cast's input temp
+    // to carry the unsigned base type. The source keeps its refinement.
+    let read = if base == t {
+        n
+    } else if s.b.is_dead() || v_is_dead(s, n) {
+        v_dead(mut s, base, origin)
+    } else {
+        v_new(mut s, .Project { base: n, path: [] }, base, origin)
     }
+    if nb == wb { read } else { v_intrinsic_vals(env, mut s, "cast", [read], [], wide, origin)? }
 }
 
 /// An unsigned compare widens its narrower side (`i_u32 < xs.len()`) and a shift its amount to the

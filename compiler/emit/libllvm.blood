@@ -25,6 +25,8 @@ priv shareable extern service LlvmC {
     @indirect fn hs(fp: u64, a: u64, s: str) -> u64
     @indirect fn hhs(fp: u64, a: u64, b: u64, s: str) -> u64
     @indirect fn v2(fp: u64, a: u64, b: u64)
+    @indirect fn v3(fp: u64, a: u64, b: u64, c: u64)
+    @c_symbol("blood_emit_libllvm_diag_handler") fn diag_handler_addr() -> std.ffi.CFn<fn(u64, u64)>
     @indirect fn vsl(fp: u64, a: u64, data: [u8])
     @indirect fn i1(fp: u64, a: u64) -> i32
     @indirect fn vi(fp: u64, a: u64, b: i32)
@@ -77,14 +79,16 @@ priv shareable extern service LlvmC {
 ///    keeping them off at `-O0`..`-O2` and [[LIBLLVM_LEVEL_COLD]] so default `--release` (`-O1`)
 ///    compile time is unchanged.
 /// 18: preserves explicit `section "..."` attributes on ELF functions and globals (`Llvm.place`).
-///     (Plain in-process Release default reverted to `-O3` in #7875; no recipe bump because
+///     (Plain in-process Release default reverted to `-O3`; no recipe bump because
 ///     `CcIdentity.flags` carries the `-O` flag and keys each object directly.)
 /// 19: drops dead `blood.hub.` from `COLD_PREFIXES` and adds 14 untimed CLI/tooling prefixes.
 /// 20: adds 22 untimed CLI/service/diagnostic prefixes to `COLD_PREFIXES`.
 /// 21: removes 1 subsumed prefix and adds 83 untimed package-management/run/profile/query/CLI/Windows/wasm/header prefixes to `COLD_PREFIXES`.
 /// 22: drops 8 prefixes (7 dead: `sim`, `telemetry`, `diag_span`, `blood.forge.`, `pub_`, `prof_tiny_`, `tiny_evicted_`; plus unwired `drive_core.api_` pending `Batch "drive-api"` removal) from `COLD_PREFIXES`.
 /// 23: emits ELF `SHT_LLVM_ADDRSIG` (`.llvm_addrsig`) via `.addrsig`/`.addrsig_sym` module inline asm on object outputs (`!o.asm`), mirroring `clang -faddrsig` so `ld.lld --icf=safe` can fold identical non-address-significant sections.
-pub const LIBLLVM_RECIPE: str = "23"
+/// 24: installs `LLVMContextSetDiagnosticHandler` in `Llvm.compile_bytes_with` to fail closed on stack-frame-size overflow, `LLVMDSError`, and null-description error/warning diagnostics.
+/// 25: treats `sub (ptrtoint @a, ptrtoint @b)` of two non-TLS implicitly DSO-local globals as non-relocating in `Llvm.relocates`, placing offset-only ELF constants in `.rodata.*` (or LLVM's default `.rodata` when `unnamed_addr`) instead of `.data.rel.ro.*`.
+pub const LIBLLVM_RECIPE: str = "25"
 
 /// The libLLVM tier for code that runs at most once (the `EntryShard`, an all-cold `FnShard`):
 /// [[libllvm_pass_pipeline]]'s `always-inline,function(sroa,early-cse,simplifycfg,dce)` at
@@ -120,6 +124,15 @@ priv const LIBLLVM_TRACE_SYM_MAX: u64 = 72u64
 /// context at a time, far below a clang child's peak, so a 64 GiB, 32-thread host runs every thread.
 priv const LIBLLVM_JOBSERVER_GIB_PER_WORKER: u64 = 1u64
 
+/// Initial and maximum park intervals (ns) while the single waiting helper polls for a contended
+/// jobserver slot mid-batch. It parks on a `std.sync.WaitFlag` (zero FDs) and wakes immediately
+/// once the last tile is claimed or worker 0 exits.
+priv const LIBLLVM_JOBSERVER_RETRY_MIN_NS: u64 = 5_000_000u64
+priv const LIBLLVM_JOBSERVER_RETRY_MAX_NS: u64 = 100_000_000u64
+/// Sentinel values for worker 0's shared `self_slot: Atomic<i32>` (`>= 0` holds an owned slot fd).
+priv const LIBLLVM_SLOT_NEEDED: i32 = -1i32
+priv const LIBLLVM_SLOT_CLOSED: i32 = -2i32
+
 /// Which `LLVMParseIRInContext*` symbol a libLLVM exports, carrying its address with the
 /// `MemBuf` ownership rule that symbol's ABI imposes, so the two can never disagree.
 @derive(Copy)
@@ -136,14 +149,15 @@ priv enum ParseApi {
 pub struct Llvm {
     major: u32, minor: u32, patch: u32
     priv parse: ParseApi
-    priv lib: u64, priv ctx_new: u64, priv ctx_free: u64, priv ctx_discard_names: u64, priv membuf: u64, priv membuf_free: u64
+    priv lib: u64, priv ctx_new: u64, priv ctx_free: u64, priv ctx_discard_names: u64, priv ctx_set_diag: u64, priv diag_sev: u64, priv diag_desc: u64, priv membuf: u64, priv membuf_free: u64
     priv buf_start: u64, priv buf_size: u64, priv mod_free: u64
     priv msg_free: u64, priv set_triple: u64, priv target: u64
     priv opts_new: u64, priv opts_cpu: u64, priv opts_level: u64
     priv opts_reloc: u64, priv opts_features: u64, priv opts_model: u64, priv opts_free: u64, priv machine: u64, priv machine_free: u64, priv verify: u64
     priv pbo_new: u64, priv pbo_free: u64, priv passes: u64, priv err_msg: u64, priv err_free: u64, priv emit_buf: u64
-    priv first_fn: u64, priv next_fn: u64, priv first_global: u64, priv next_global: u64, priv is_decl: u64, priv linkage: u64
+    priv first_fn: u64, priv next_fn: u64, priv first_global: u64, priv next_global: u64, priv is_decl: u64, priv linkage: u64, priv visibility: u64
     priv is_tls: u64, priv unnamed: u64, priv is_const: u64, priv init: u64, priv is_null: u64, priv operands: u64, priv operand: u64, priv is_global: u64
+    priv is_global_var: u64, priv is_fn: u64, priv is_const_expr: u64, priv const_opcode: u64
     priv value_name: u64, priv get_section: u64, priv set_section: u64, priv pbo_slp: u64, priv pbo_li: u64, priv pbo_lu: u64, priv named_global: u64, priv add_global: u64
     priv type_of: u64, priv set_init: u64, priv set_linkage: u64, priv delete_global: u64, priv zext: u64
     priv is_cint: u64, priv is_undef: u64
@@ -152,12 +166,6 @@ pub struct Llvm {
     priv first_bb: u64, priv next_bb: u64, priv first_inst: u64, priv next_inst: u64
     priv is_call: u64, priv is_invoke: u64, priv is_callbr: u64, priv called_val: u64
     priv is_inline_asm: u64, priv inline_asm_str: u64
-}
-
-/// Whether this libLLVM's parse call takes ownership of the `MemBuf` it is handed (LLVM 18–21
-/// `LLVMParseIRInContext`); read-only, derived from the resolved symbol.
-pub fn Llvm.parse_consumes_buf(l: Llvm) -> bool {
-    match l.parse { .Consumes { .. } => true, .CallerFrees { .. } => false }
 }
 
 /// How one module becomes an object, as `clang -O<level> -c -fPIC -ffp-contract=off --target=<triple>`
@@ -218,6 +226,9 @@ priv fn libllvm_bind_handle(h: u64, path: str) -> Llvm needs { LlvmC } fails { L
         major, minor, patch, parse, lib: h,
         ctx_new: libllvm_sym(h, "ContextCreate")?, ctx_free: libllvm_sym(h, "ContextDispose")?,
         ctx_discard_names: libllvm_sym(h, "ContextSetDiscardValueNames")?,
+        ctx_set_diag: libllvm_sym(h, "ContextSetDiagnosticHandler")?,
+        diag_sev: libllvm_sym(h, "GetDiagInfoSeverity")?,
+        diag_desc: libllvm_sym(h, "GetDiagInfoDescription")?,
         membuf: libllvm_sym(h, "CreateMemoryBufferWithMemoryRangeCopy")?, membuf_free: libllvm_sym(h, "DisposeMemoryBuffer")?,
         buf_start: libllvm_sym(h, "GetBufferStart")?, buf_size: libllvm_sym(h, "GetBufferSize")?,
         mod_free: libllvm_sym(h, "DisposeModule")?, msg_free: libllvm_sym(h, "DisposeMessage")?,
@@ -234,9 +245,10 @@ priv fn libllvm_bind_handle(h: u64, path: str) -> Llvm needs { LlvmC } fails { L
         emit_buf: libllvm_sym(h, "TargetMachineEmitToMemoryBuffer")?,
         first_fn: libllvm_sym(h, "GetFirstFunction")?, next_fn: libllvm_sym(h, "GetNextFunction")?,
         first_global: libllvm_sym(h, "GetFirstGlobal")?, next_global: libllvm_sym(h, "GetNextGlobal")?,
-        is_decl: libllvm_sym(h, "IsDeclaration")?, linkage: libllvm_sym(h, "GetLinkage")?, is_tls: libllvm_sym(h, "IsThreadLocal")?, unnamed: libllvm_sym(h, "GetUnnamedAddress")?,
+        is_decl: libllvm_sym(h, "IsDeclaration")?, linkage: libllvm_sym(h, "GetLinkage")?, visibility: libllvm_sym(h, "GetVisibility")?, is_tls: libllvm_sym(h, "IsThreadLocal")?, unnamed: libllvm_sym(h, "GetUnnamedAddress")?,
         is_const: libllvm_sym(h, "IsGlobalConstant")?, init: libllvm_sym(h, "GetInitializer")?, is_null: libllvm_sym(h, "IsNull")?,
         operands: libllvm_sym(h, "GetNumOperands")?, operand: libllvm_sym(h, "GetOperand")?, is_global: libllvm_sym(h, "IsAGlobalValue")?,
+        is_global_var: libllvm_sym(h, "IsAGlobalVariable")?, is_fn: libllvm_sym(h, "IsAFunction")?, is_const_expr: libllvm_sym(h, "IsAConstantExpr")?, const_opcode: libllvm_sym(h, "GetConstOpcode")?,
         value_name: libllvm_sym(h, "GetValueName2")?, get_section: libllvm_sym(h, "GetSection")?, set_section: libllvm_sym(h, "SetSection")?,
         named_global: libllvm_sym(h, "GetNamedGlobal")?, add_global: libllvm_sym(h, "AddGlobal")?, type_of: libllvm_sym(h, "TypeOf")?,
         set_init: libllvm_sym(h, "SetInitializer")?, set_linkage: libllvm_sym(h, "SetLinkage")?,
@@ -363,14 +375,97 @@ priv fn libllvm_wanted_workers(n: u64, job_limit: u64, cpus: u64, threads_limit:
     if EMIT_CC_MAX_WIDTH < w { EMIT_CC_MAX_WIDTH } else { w }
 }
 
-/// Effective worker count after opening the jobserver pool and trying worker 0's slot: stays `1`
-/// when `wanted <= 1` or the pool is already contended (`pool_busy`), and caps queued helpers at
-/// `pool_cap` when `pool_active` so helpers beyond the pool's slot count are not forked only to
-/// exit immediately on `JobAcquire.Busy`.
-priv fn libllvm_dispatch_workers(wanted: u64, pool_active: bool, pool_cap: u64, pool_busy: bool) -> u64 {
-    if wanted <= 1u64 || pool_busy { return 1u64 }
+/// Effective worker count after opening the jobserver pool: stays `1` when `wanted <= 1`, and caps
+/// queued helpers at `pool_cap` when `pool_active` so at most one worker per pool slot is forked.
+/// Contention at entry does not clamp the batch to `1`: worker 0 runs immediately on its implicit
+/// self-token while helpers wait in [[libllvm_wait_for_slot]] for slots freed mid-batch.
+priv fn libllvm_dispatch_workers(wanted: u64, pool_active: bool, pool_cap: u64) -> u64 {
+    if wanted <= 1u64 { return 1u64 }
     if !pool_active { return wanted }
     if pool_cap <= 1u64 { 1u64 } else if pool_cap < wanted { pool_cap } else { wanted }
+}
+
+/// Whether [[libllvm_wait_for_slot]] probes immediately or parks once first (skipping a redundant
+/// `t = 0` scan when worker 0's entry probe just returned `JobAcquire.Busy`).
+@derive(Copy)
+priv enum LibllvmProbeStart { Immediate, Backoff }
+
+/// Jobserver slot ownership for one [[Llvm.compile_tiles]] worker.
+@derive(Copy)
+priv enum LibllvmWorkerRole {
+    /// Worker 0: owns `self_slot` (initial or helper-donated), closing it and notifying `drained`
+    /// on normal exit.
+    Primary
+    /// Helper worker `1..workers`: owns `fd` (`-1` when unbounded) and releases it on exit.
+    Helper { fd: i32 }
+}
+
+/// Immutable per-batch parameters shared down [[Llvm.run_helper_chain]].
+@derive(Copy)
+priv struct LibllvmChainCfg {
+    priv workers: u64
+    priv owner_tid: u64
+    priv js_dir_fd: i32
+    priv js_cap: u64
+    priv trace: bool
+}
+
+/// Outcome of [[libllvm_wait_for_slot]] for the single waiting helper before it steals tiles.
+@derive(Copy)
+priv enum LibllvmSlotWait {
+    /// Acquired an owned jobserver slot descriptor (`>= 0`; caller releases on exit).
+    Acquired { fd: i32 }
+    /// Jobserver locking is inactive or unsupported; proceed without a slot descriptor.
+    Unbounded
+    /// All tiles were claimed (or `drained` was set) before a slot became free.
+    Done
+}
+
+/// Acquires one jobserver slot for the single waiting helper, retrying with bounded exponential
+/// backoff (`LIBLLVM_JOBSERVER_RETRY_MIN_NS`..=`LIBLLVM_JOBSERVER_RETRY_MAX_NS`) while unclaimed
+/// tiles remain. While `PoolTasks.width() < min_width`, waits without probing so a narrowed pool
+/// target is never bypassed. If `self_slot` is still `LIBLLVM_SLOT_NEEDED`, the first acquired
+/// slot is donated to back worker 0 (preserving `active <= max(1, held)`) and the helper loops
+/// immediately for its own slot.
+priv fn libllvm_wait_for_slot(
+    pool: blood.drive_core.JobPool,
+    next: std.sync.Atomic<u64>,
+    total: u64,
+    drained: std.sync.WaitFlag,
+    self_slot: std.sync.Atomic<i32>,
+    min_width: u64,
+    start: LibllvmProbeStart,
+) -> LibllvmSlotWait {
+    let delay_ns: u64 = LIBLLVM_JOBSERVER_RETRY_MIN_NS
+    let wait_first: bool = start is .Backoff
+    loop {
+        if drained.is_set() || std.sync.Atomic.load(next, std.sync.Ordering.Acquire) >= total {
+            return .Done
+        }
+        if !wait_first {
+            let width_ok = min_width <= 1u64
+                || provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() } >= min_width
+            if width_ok {
+                match provide { std.os.Libc } { blood.drive_core.jobserver_try_acquire_fd(pool) } {
+                    .Acquired { fd } => {
+                        if std.sync.Atomic.compare_exchange(self_slot, LIBLLVM_SLOT_NEEDED, fd, .AcqRel, .Acquire).1 {
+                            delay_ns = LIBLLVM_JOBSERVER_RETRY_MIN_NS
+                            continue
+                        }
+                        return .Acquired { fd }
+                    }
+                    .Unsupported => return .Unbounded
+                    .Busy => ()
+                }
+            }
+        }
+        wait_first = false
+        if std.os.target() is .Wasm || drained.wait_timeout(delay_ns) {
+            return .Done
+        }
+        let doubled = delay_ns * 2u64
+        delay_ns = if doubled > LIBLLVM_JOBSERVER_RETRY_MAX_NS { LIBLLVM_JOBSERVER_RETRY_MAX_NS } else { doubled }
+    }
 }
 
 /// Zero-copy parallel in-memory compilation for `units[unit_indices[k]]` at `levels[k]` (the level
@@ -434,40 +529,50 @@ priv fn libllvm_compile_units_tiered(l: Llvm, units: [EmittedUnit], unit_indices
     }
     let js_pool = provide { std.os.Libc } { blood.drive_core.jobserver_open(LIBLLVM_JOBSERVER_GIB_PER_WORKER) }
     defer { provide { std.os.Libc } { blood.drive_core.jobserver_close(js_pool) } }
-    // Worker 0 claims one slot up front (or runs on the implicit self-token when contended or
-    // unsupported); helpers `1..workers` acquire lazily inside `compile_tiles` only once a carrier
-    // starts running and tiles remain, so queued tasks never hold idle `flock` descriptors.
-    let self_fd: i32 = -1i32
-    let pool_busy: bool = false
+    // Worker 0 claims one slot up front (or runs on its implicit self-token when contended, leaving
+    // `self_slot == LIBLLVM_SLOT_NEEDED` so the first slot a helper acquires backs worker 0 before
+    // any helper compiles). With an active pool, helpers chain-fork one at a time via
+    // [[Llvm.run_helper_chain]]: at most one helper is ever queued or parked, avoiding `M > P`
+    // carrier-spawn cascades and keeping polling `O(cap)` per tick.
+    let self_fd: i32 = LIBLLVM_SLOT_NEEDED
     let pool_active: bool = js_pool.active
     if pool_active {
         match provide { std.os.Libc } { blood.drive_core.jobserver_try_acquire_fd(js_pool) } {
             .Acquired { fd } => { self_fd = fd }
-            .Busy => { pool_busy = true }
+            .Busy => ()
             .Unsupported => { pool_active = false }
         }
     }
-    let workers: u64 = libllvm_dispatch_workers(wanted, pool_active, js_pool.cap, pool_busy)
-    let js_dir_fd: i32 = js_pool.dir_fd
-    let js_cap: u64 = js_pool.cap
+    let workers: u64 = libllvm_dispatch_workers(wanted, pool_active, js_pool.cap)
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let drained: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let self_slot: std.sync.Atomic<i32> = std.sync.Atomic.new(if pool_active { self_fd } else { LIBLLVM_SLOT_CLOSED })
     let parts: Vec<(Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>)> = if workers <= 1u64 {
-        [l.compile_tiles(units, unit_indices, levels, order.view_of(), next, self_fd, false, -1i32, 0u64, worker_o, trace)]
-    } else {
+        [l.compile_tiles(units, unit_indices, levels, order.view_of(), next, drained, self_slot, .Primary, worker_o, trace)]
+    } else if !pool_active {
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            // `run_workers` avoids `par_map`'s chunk clamp so all `workers - 1` helpers are
-            // queued (and can run immediately or wake if `PoolTasks` widens mid-batch), while
-            // `PoolTasks` still gates runnable concurrency by its own target and lazy slot
-            // acquisition keeps unstarted helpers from holding jobserver locks.
             std.tasks.run_workers(workers, |k: u64| -> (Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>) {
-                if k == 0u64 {
-                    l.compile_tiles(units, unit_indices, levels, order.view_of(), next, self_fd, false, -1i32, 0u64, worker_o, trace)
+                let role: LibllvmWorkerRole = if k == 0u64 { .Primary } else { .Helper { fd: -1i32 } }
+                l.compile_tiles(units, unit_indices, levels, order.view_of(), next, drained, self_slot, role, worker_o, trace)
+            })
+        }
+    } else {
+        let owner_tid = std.perf.thread_id()
+        let cfg = LibllvmChainCfg { workers, owner_tid, js_dir_fd: js_pool.dir_fd, js_cap: js_pool.cap, trace }
+        let start: LibllvmProbeStart = if self_fd < 0i32 { .Backoff } else { .Immediate }
+        let arms = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.run_workers(2u64, |arm: u64| -> Vec<(Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>)> {
+                if arm == 0u64 {
+                    [l.compile_tiles(units, unit_indices, levels, order.view_of(), next, drained, self_slot, .Primary, worker_o, trace)]
                 } else {
-                    l.compile_tiles(units, unit_indices, levels, order.view_of(), next, -1i32, true, js_dir_fd, if pool_active { js_cap } else { 0u64 }, worker_o, trace)
+                    l.run_helper_chain(1u64, owner_tid, start, cfg, units, unit_indices, levels, order.view_of(), next, drained, self_slot, worker_o)
                 }
             })
         }
+        libllvm_flatten_arms(move arms)
     }
+    let _ = std.sync.Atomic.into_inner(move self_slot)
+    std.sync.WaitFlag.close(move drained)
     let _ = std.sync.Atomic.into_inner(move next)
     let placed = Map.new<u64, LlvmEmitResult>()
     let traced: Vec<LibllvmTileTrace> = []
@@ -576,6 +681,57 @@ priv fn libllvm_trace_first_hot(ir: str) -> str {
     " (first: ${cut})"
 }
 
+priv fn libllvm_flatten_arms(move arms: Vec<Vec<(Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>)>>) -> Vec<(Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>)> {
+    let out: Vec<(Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>)> = []
+    for _i in 0..arms.len() {
+        let arm = arms.pop() ?? break
+        for _j in 0..arm.len() {
+            let item = arm.pop() ?? break
+            out.push(move item)
+        }
+    }
+    out
+}
+
+/// Runs helper `k` of a jobserver-backed batch, forking helper `k + 1` only after helper `k`
+/// acquires its own slot (and only while more than one unclaimed tile remains). Returns immediately
+/// when `PoolTasks` runs the fork inline on `cfg.owner_tid` or `forker_tid` so a waiting helper can
+/// never block worker 0 or stall a parent helper holding a slot.
+priv fn Llvm.run_helper_chain(l: Llvm, k: u64, forker_tid: u64, start: LibllvmProbeStart, cfg: LibllvmChainCfg, units: [EmittedUnit], unit_indices: [u64], levels: [i32], order: [u64], next: std.sync.Atomic<u64>, drained: std.sync.WaitFlag, self_slot: std.sync.Atomic<i32>, o: ObjOptions) -> Vec<(Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>)> {
+    let my_tid = std.perf.thread_id()
+    if my_tid == cfg.owner_tid || my_tid == forker_tid { return [] }
+    let my_fd: i32 = -1i32
+    let next_cap: u64 = cfg.js_cap
+    if cfg.js_cap > 0u64 && cfg.js_dir_fd >= 0i32 {
+        let pool = blood.drive_core.JobPool { dir_fd: cfg.js_dir_fd, cap: cfg.js_cap, active: true }
+        match libllvm_wait_for_slot(pool, next, order.len, drained, self_slot, k + 1u64, start) {
+            .Acquired { fd } => { my_fd = fd }
+            .Unbounded => { next_cap = 0u64 }
+            .Done => return []
+        }
+    }
+    let cur = std.sync.Atomic.load(next, std.sync.Ordering.Acquire)
+    if drained.is_set() || cur >= order.len {
+        if my_fd >= 0i32 { provide { std.os.Libc } { blood.drive_core.jobserver_release_fd(my_fd) } }
+        return []
+    }
+    if k + 1u64 >= cfg.workers || order.len - cur <= 1u64 {
+        return [l.compile_tiles(units, unit_indices, levels, order, next, drained, self_slot, .Helper { fd: my_fd }, o, cfg.trace)]
+    }
+    let next_cfg = LibllvmChainCfg { js_cap: next_cap, ..cfg }
+    // `compile_tiles` releases `my_fd` on exit before `run_workers` waits for helper `k + 1`.
+    let arms = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.run_workers(2u64, |arm: u64| -> Vec<(Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>)> {
+            if arm == 0u64 {
+                [l.compile_tiles(units, unit_indices, levels, order, next, drained, self_slot, .Helper { fd: my_fd }, o, cfg.trace)]
+            } else {
+                l.run_helper_chain(k + 1u64, my_tid, .Immediate, next_cfg, units, unit_indices, levels, order, next, drained, self_slot, o)
+            }
+        })
+    }
+    libllvm_flatten_arms(move arms)
+}
+
 /// One worker of a batch: steals tiles from the shared `next` counter, compiles each with a machine
 /// for that tile's own optimization level, and frees every machine it made before it returns —
 /// including when a module or a machine fails. At most one machine per level (`tms[0..=6]`) is
@@ -583,21 +739,20 @@ priv fn libllvm_trace_first_hot(ir: str) -> str {
 ///
 /// Under `trace` each compiled tile also leaves a [[LibllvmTileTrace]] row; otherwise the second
 /// vector stays empty and no clock is read.
-priv fn Llvm.compile_tiles(l: Llvm, units: [EmittedUnit], unit_indices: [u64], levels: [i32], order: [u64], next: std.sync.Atomic<u64>, slot_fd: i32, is_helper: bool, js_dir_fd: i32, js_cap: u64, o: ObjOptions, trace: bool) -> (Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>) {
-    // Release this worker's cross-process slot the moment it runs out of tiles so sibling builds
-    // can reclaim capacity mid-batch before trailing stragglers finish.
-    let owned_fd: i32 = slot_fd
+priv fn Llvm.compile_tiles(l: Llvm, units: [EmittedUnit], unit_indices: [u64], levels: [i32], order: [u64], next: std.sync.Atomic<u64>, drained: std.sync.WaitFlag, self_slot: std.sync.Atomic<i32>, role: LibllvmWorkerRole, o: ObjOptions, trace: bool) -> (Vec<(u64, LlvmEmitResult)>, Vec<LibllvmTileTrace>) {
+    // Release this worker's cross-process slot as soon as it runs out of tiles so sibling builds
+    // reclaim capacity before trailing stragglers finish. On normal exit, worker 0 also signals
+    // `drained` and closes `self_slot`, releasing any slot donated by a helper (note `compile_tiles`
+    // has no `fails` row; depth-0 traps abort).
     defer {
-        if owned_fd >= 0i32 { provide { std.os.Libc } { blood.drive_core.jobserver_release_fd(owned_fd) } }
-    }
-    if is_helper {
-        if std.sync.Atomic.load(next, std.sync.Ordering.Acquire) >= order.len { return ([], []) }
-        if js_cap > 0u64 && js_dir_fd >= 0i32 {
-            let pool = blood.drive_core.JobPool { dir_fd: js_dir_fd, cap: js_cap, active: true }
-            match provide { std.os.Libc } { blood.drive_core.jobserver_try_acquire_fd(pool) } {
-                .Acquired { fd } => { owned_fd = fd }
-                .Busy => return ([], [])
-                .Unsupported => ()
+        match role {
+            .Primary => {
+                drained.notify_all()
+                let old = std.sync.Atomic.swap(self_slot, LIBLLVM_SLOT_CLOSED, std.sync.Ordering.AcqRel)
+                if old >= 0i32 { provide { std.os.Libc } { blood.drive_core.jobserver_release_fd(old) } }
+            }
+            .Helper { fd } => {
+                if fd >= 0i32 { provide { std.os.Libc } { blood.drive_core.jobserver_release_fd(fd) } }
             }
         }
     }
@@ -608,7 +763,11 @@ priv fn Llvm.compile_tiles(l: Llvm, units: [EmittedUnit], unit_indices: [u64], l
     provide { LlvmC } {
         loop {
             let seq = std.sync.Atomic.fetch_add(next, 1u64, std.sync.Ordering.AcqRel)
-            if seq >= order.len { break }
+            if seq >= order.len {
+                drained.notify_all()
+                break
+            }
+            if seq + 1u64 == order.len { drained.notify_all() }
             let pos = order[seq]
             let level = levels[pos]
             let li = libllvm_level_slot(level)
@@ -691,6 +850,71 @@ priv fn libllvm_should_discard_value_names(o: ObjOptions) -> bool {
     !o.verify && !o.asm
 }
 
+/// Per-compile diagnostic handler state cell offsets and layout (40 bytes, 8-byte aligned).
+priv const LIBLLVM_DIAG_SEV_OFF: u64 = 0
+priv const LIBLLVM_DIAG_DESC_OFF: u64 = 8
+priv const LIBLLVM_DIAG_FREE_OFF: u64 = 16
+priv const LIBLLVM_DIAG_HIT_OFF: u64 = 24
+/// Owned `char*` message from `LLVMGetDiagInfoDescription` (or `0`), decoded via [[libllvm_diag_text]] and freed via `LLVMDisposeMessage`.
+priv const LIBLLVM_DIAG_MSG_OFF: u64 = 32
+priv const LIBLLVM_DIAG_CELL_BYTES: u64 = 40
+priv const LIBLLVM_DIAG_CELL_ALIGN: u64 = 8
+
+priv const LIBLLVM_DIAG_HIT_NONE: u64 = 0
+priv const LIBLLVM_DIAG_HIT_FRAME: u64 = 1
+priv const LIBLLVM_DIAG_HIT_ERROR: u64 = 2
+
+priv const LLVM_DS_ERROR: i32 = 0
+priv const LLVM_DS_WARNING: i32 = 1
+
+/// Decode a non-null NUL-terminated LLVM diagnostic string, replacing ill-formed UTF-8 with
+/// `U+FFFD` so non-UTF-8 bytes in quoted IR symbol names cannot hide ASCII overflow diagnostics.
+priv fn libllvm_diag_text(raw: u64) -> str fails { LlvmFault } {
+    try {
+        std.rt.ffi_cstr_to_str(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            let bytes = libllvm_copy_raw_bytes(raw, std.rt.ffi_cstr_len(raw))?
+            bytes.into_str_lossy()
+        }
+    }
+}
+
+@c_fn("blood_emit_libllvm_diag_handler")
+priv fn libllvm_diag_handler(diag: u64, ctx: u64) {
+    if diag == 0 || ctx == 0 { return }
+    if std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_HIT_OFF, .Relaxed) != LIBLLVM_DIAG_HIT_NONE { return }
+    let sev_fp = std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_SEV_OFF, .Relaxed)
+    let desc_fp = std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_DESC_OFF, .Relaxed)
+    let free_fp = std.rt.atomic_load_at<u64>(ctx + LIBLLVM_DIAG_FREE_OFF, .Relaxed)
+    if sev_fp == 0 || desc_fp == 0 || free_fp == 0 { return }
+    provide { LlvmC } {
+        let sev = LlvmC.i1(sev_fp, diag)
+        if sev != LLVM_DS_ERROR && sev != LLVM_DS_WARNING { return }
+        let raw = LlvmC.h1(desc_fp, diag)
+        if raw == 0 {
+            // Stack-frame-size violations arrive as DS_Warning, so fail closed on null (strdup OOM) for both severities.
+            std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_HIT_OFF, LIBLLVM_DIAG_HIT_ERROR, .Relaxed)
+            return
+        }
+        let .Ok(text) = (try libllvm_diag_text(raw)) else {
+            std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_MSG_OFF, raw, .Relaxed)
+            std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_HIT_OFF, LIBLLVM_DIAG_HIT_ERROR, .Relaxed)
+            return
+        }
+        if blood.drive_core.stderr_has_stack_frame_overflow(text) {
+            std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_MSG_OFF, raw, .Relaxed)
+            std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_HIT_OFF, LIBLLVM_DIAG_HIT_FRAME, .Relaxed)
+        } else if sev == LLVM_DS_ERROR {
+            // Installing a handler replaces LLVM's default DS_Error handling (exit(1) on LLVM 18-22; print without exiting on LLVM 23); fail closed on all errors.
+            std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_MSG_OFF, raw, .Relaxed)
+            std.rt.atomic_store_at<u64>(ctx + LIBLLVM_DIAG_HIT_OFF, LIBLLVM_DIAG_HIT_ERROR, .Relaxed)
+        } else {
+            LlvmC.v1(free_fp, raw)
+        }
+    }
+}
+
 /// Thread-safe in-memory compilation with a caller-owned `LLVMTargetMachineRef` (one per worker bin,
 /// made by [[Llvm.make_machine]]): creates an isolated `LLVMContextRef` and module per call, and
 /// leaves the machine's lifetime to the caller that made it. When [[libllvm_should_discard_value_names]]
@@ -701,6 +925,18 @@ priv fn libllvm_should_discard_value_names(o: ObjOptions) -> bool {
 priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: u64, trace: bool, mut ns: LibllvmPhaseNs) -> std.bytes.Bytes fails { LlvmFault } {
     provide { LlvmC } {
         let ctx = LlvmC.h0(l.ctx_new)
+        if ctx == 0 { fail LlvmFault { msg: "LLVMContextCreate returned null" } }
+        let diag_cell = std.rt.cell_alloc_native(LIBLLVM_DIAG_CELL_BYTES, LIBLLVM_DIAG_CELL_ALIGN)
+        if diag_cell == 0 {
+            LlvmC.v1(l.ctx_free, ctx)
+            fail LlvmFault { msg: "failed to allocate libLLVM diagnostic state" }
+        }
+        std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_SEV_OFF, l.diag_sev, .Relaxed)
+        std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_DESC_OFF, l.diag_desc, .Relaxed)
+        std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_FREE_OFF, l.msg_free, .Relaxed)
+        std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_HIT_OFF, LIBLLVM_DIAG_HIT_NONE, .Relaxed)
+        std.rt.atomic_store_at<u64>(diag_cell + LIBLLVM_DIAG_MSG_OFF, 0, .Relaxed)
+        LlvmC.v3(l.ctx_set_diag, ctx, LlvmC.diag_handler_addr().raw(), diag_cell)
         let m: u64 = 0u64
         let outcome: LlvmEmitResult = try {
             let t0: u64 = if trace { std.rt.monotonic_ns() } else { 0u64 }
@@ -722,11 +958,26 @@ priv fn Llvm.compile_bytes_with(l: Llvm, ir: str, name: str, o: ObjOptions, tm: 
         } catch {
             LlvmFault { msg } => LlvmEmitResult.Err { msg }
         }
+        LlvmC.v3(l.ctx_set_diag, ctx, 0, 0)
+        let diag_hit = std.rt.atomic_load_at<u64>(diag_cell + LIBLLVM_DIAG_HIT_OFF, .Relaxed)
+        let diag_raw = std.rt.atomic_load_at<u64>(diag_cell + LIBLLVM_DIAG_MSG_OFF, .Relaxed)
+        let diag_msg = if diag_raw == 0 {
+            ""
+        } else {
+            let text = libllvm_diag_text(diag_raw) ?? ""
+            LlvmC.v1(l.msg_free, diag_raw)
+            text
+        }
+        std.rt.cell_free_native(diag_cell)
         if m != 0u64 { LlvmC.v1(l.mod_free, m) }
         LlvmC.v1(l.ctx_free, ctx)
         match outcome {
-            LlvmEmitResult.Ok { bytes } => bytes
-            LlvmEmitResult.Err { msg } => fail LlvmFault { msg }
+            .Ok(bytes) => if diag_hit == LIBLLVM_DIAG_HIT_FRAME {
+                fail LlvmFault { msg: "stack frame size exceeds limit: $diag_msg" }
+            } else if diag_hit != LIBLLVM_DIAG_HIT_NONE {
+                fail LlvmFault { msg: "LLVM error: $diag_msg" }
+            } else { bytes }
+            .Err(msg) => fail LlvmFault { msg }
         }
     }
 }
@@ -825,7 +1076,7 @@ priv fn Llvm.take(l: Llvm, raw: u64, free: u64) -> str needs { LlvmC } {
 }
 
 /// One ELF section per definition as clang names them (`.text.`, `.tbss.`/`.tdata.`, `.data.rel.ro.` for
-/// constants holding an address, `.rodata.`, `.bss.`/`.data.`); `unnamed_addr` constants (2; never the
+/// constants that may need a dynamic relocation, `.rodata.`, `.bss.`/`.data.`); `unnamed_addr` constants (2; never the
 /// `local_unnamed_addr` -O3's GlobalOpt adds, as LLVM's ELF lowering decides) merge as LLVM puts them.
 priv fn Llvm.elf_sections(l: Llvm, m: u64) needs { LlvmC } {
     let scratch: str = ""
@@ -850,14 +1101,14 @@ priv fn Llvm.elf_sections(l: Llvm, m: u64) needs { LlvmC } {
 priv enum ElfSymKind { Ok, Llvm, Invalid }
 
 /// Appends the ELF assembler spelling of `raw_name` (stripping LLVM's leading `\x01` raw-asm
-/// escape, or prepending `.L` for `private` linkage `9`) onto `dst`, returning `.Llvm` for
+/// escape, or prepending `.L` for `private` linkage) onto `dst`, returning `.Llvm` for
 /// `llvm.*` metadata globals and `.Invalid` when the resulting name is empty.
 priv fn libllvm_push_elf_sym_str(mut dst: str, raw_name: str, link: i32) -> ElfSymKind {
     let bs: [u8] = raw_name
     let start = if bs.len() > 0u64 && bs[0] == 1u8 { 1u64 } else { 0u64 }
     if start >= bs.len() { return .Invalid }
     if start == 0u64 && raw_name.starts_with("llvm.") { return .Llvm }
-    if start == 0u64 && link == 9 { dst.push(".L") }
+    if start == 0 && link == LLVM_LINKAGE_PRIVATE { dst.push(".L") }
     dst.push(raw_name[start..bs.len()])
     .Ok
 }
@@ -932,10 +1183,10 @@ priv fn Llvm.addrsig_walk(l: Llvm, first: u64, next_fn: u64, mut sym: str, mut o
         // DLL imports).
         if LlvmC.i1(l.unnamed, v) == 0 && LlvmC.h1(l.first_use, v) != 0u64 {
             let link = LlvmC.i1(l.linkage, v)
-            // Skip `appending` (7) metadata arrays (`llvm.used`, etc.); fail closed on
-            // `linker_private` (15/16) whose prefix can differ across targets.
-            if link == 7 { v = LlvmC.h1(next_fn, v); continue }
-            if link == 15 || link == 16 { return false }
+            // Skip `appending` metadata arrays (`llvm.used`, etc.); fail closed on
+            // `linker_private` whose prefix can differ across targets.
+            if link == LLVM_LINKAGE_APPENDING { v = LlvmC.h1(next_fn, v); continue }
+            if link == LLVM_LINKAGE_LINKER_PRIVATE || link == LLVM_LINKAGE_LINKER_PRIVATE_WEAK { return false }
             std.text.clear(mut sym)
             match l.push_elf_sym(v, link, mut sym) {
                 .Ok => if !libllvm_push_addrsig_sym(mut out, sym) { return false }
@@ -988,7 +1239,7 @@ priv fn Llvm.structors(l: Llvm, m: u64, list: str, sec: str) needs { LlvmC } {
             let prio = LlvmC.h1(l.zext, po)
             let p = LlvmC.hhs(l.add_global, m, LlvmC.h1(l.type_of, f), "")
             LlvmC.v2(l.set_init, p, f)
-            LlvmC.vi(l.set_linkage, p, 9)
+            LlvmC.vi(l.set_linkage, p, LLVM_LINKAGE_PRIVATE)
             if prio == 65535u64 {
                 LlvmC.vs(l.set_section, p, sec)
             } else {
@@ -1004,12 +1255,12 @@ priv fn Llvm.structors(l: Llvm, m: u64, list: str, sec: str) needs { LlvmC } {
 }
 
 /// `v` placed in section `prefix` + its symbol (stripping any leading `\x01` raw-asm escape, or
-/// `.L` + name when private (9), as clang), unless it is a declaration, an `available_externally` (1) or `common` (14) body, an `llvm.*` global, or already
+/// `.L` + name when `private`, as clang), unless it is a declaration, an `available_externally` or `common` body, an `llvm.*` global, or already
 /// carries an explicit section (`LLVMGetSection`), which keep theirs.
 /// `scratch` is the caller's scratch buffer, cleared here, so one buffer serves every symbol of a module.
 priv fn Llvm.place(l: Llvm, v: u64, prefix: str, mut scratch: str) needs { LlvmC } {
     let link = LlvmC.i1(l.linkage, v)
-    if LlvmC.i1(l.is_decl, v) != 0 || link == 1 || link == 14 { return }
+    if LlvmC.i1(l.is_decl, v) != 0 || link == LLVM_LINKAGE_AVAILABLE_EXTERNALLY || link == LLVM_LINKAGE_COMMON { return }
     let sec = LlvmC.h1(l.get_section, v)
     if sec != 0u64 && std.rt.ffi_cstr_len(sec) != 0u64 { return }
     std.text.clear(mut scratch)
@@ -1019,19 +1270,76 @@ priv fn Llvm.place(l: Llvm, v: u64, prefix: str, mut scratch: str) needs { LlvmC
     }
 }
 
-/// Whether constant `c` holds an address (a relocation) within `LIBLLVM_MAX_WALK` operands; more reads as yes.
+/// Stable `llvm-c/Core.h` `LLVMOpcode`, `LLVMLinkage`, and `LLVMVisibility` codes.
+priv const LLVM_OPCODE_SUB: i32 = 10
+priv const LLVM_OPCODE_PTR_TO_INT: i32 = 39
+priv const LLVM_LINKAGE_AVAILABLE_EXTERNALLY: i32 = 1
+priv const LLVM_LINKAGE_APPENDING: i32 = 7
+priv const LLVM_LINKAGE_INTERNAL: i32 = 8
+priv const LLVM_LINKAGE_PRIVATE: i32 = 9
+priv const LLVM_LINKAGE_EXTERNAL_WEAK: i32 = 12
+priv const LLVM_LINKAGE_COMMON: i32 = 14
+priv const LLVM_LINKAGE_LINKER_PRIVATE: i32 = 15
+priv const LLVM_LINKAGE_LINKER_PRIVATE_WEAK: i32 = 16
+priv const LLVM_VISIBILITY_HIDDEN: i32 = 1
+priv const LLVM_VISIBILITY_PROTECTED: i32 = 2
+
+/// Whether `global` is a non-TLS `GlobalVariable` or `Function` guaranteed to resolve inside the
+/// same ELF linkage unit, mirroring LLVM's `GlobalValue::isImplicitDSOLocal`. Aliases and ifuncs
+/// return `false` conservatively, and `LLVMIsThreadLocal` is called only on `GlobalVariable`.
+priv fn Llvm.is_dso_local_object(l: Llvm, global: u64) -> bool needs { LlvmC } {
+    if LlvmC.h1(l.is_global_var, global) != 0 {
+        if LlvmC.i1(l.is_tls, global) != 0 { return false }
+    } else if LlvmC.h1(l.is_fn, global) == 0 {
+        return false
+    }
+    let linkage = LlvmC.i1(l.linkage, global)
+    if linkage == LLVM_LINKAGE_INTERNAL || linkage == LLVM_LINKAGE_PRIVATE { return true }
+    if linkage == LLVM_LINKAGE_EXTERNAL_WEAK { return false }
+    let visibility = LlvmC.i1(l.visibility, global)
+    visibility == LLVM_VISIBILITY_HIDDEN || visibility == LLVM_VISIBILITY_PROTECTED
+}
+
+/// Whether `value` is a direct `ptrtoint` constant expression over a DSO-local object. All
+/// `getelementptr` operands are excluded: LLVM keeps non-`inbounds` GEPs in `.data.rel.ro` and
+/// strips `inbounds` constant-offset GEPs to `.rodata`, so excluding `inbounds` GEPs here is
+/// deliberately conservative (Blood's emitted trap sites use direct `ptrtoint` only).
+priv fn Llvm.is_dso_local_ptrtoint(l: Llvm, value: u64) -> bool needs { LlvmC } {
+    if LlvmC.h1(l.is_const_expr, value) == 0 || LlvmC.i1(l.const_opcode, value) != LLVM_OPCODE_PTR_TO_INT { return false }
+    if LlvmC.i1(l.operands, value) != 1 { return false }
+    l.is_dso_local_object(LlvmC.hi(l.operand, value, 0))
+}
+
+/// Whether `value` is `sub (ptrtoint @a, ptrtoint @b)` for two non-TLS DSO-local objects. LLVM
+/// lowers such offsets (for example trap-site records) with a static PC-relative relocation and
+/// read-only section flags, so placing them in `.data.rel.ro.*` would mix `A` and `WA` sections
+/// and cause mold 2.30 to keep the read-only flags for the whole output `.data.rel.ro`.
+priv fn Llvm.is_local_addr_diff(l: Llvm, value: u64) -> bool needs { LlvmC } {
+    if LlvmC.h1(l.is_const_expr, value) == 0 || LlvmC.i1(l.const_opcode, value) != LLVM_OPCODE_SUB { return false }
+    if LlvmC.i1(l.operands, value) != 2 { return false }
+    l.is_dso_local_ptrtoint(LlvmC.hi(l.operand, value, 0))
+        && l.is_dso_local_ptrtoint(LlvmC.hi(l.operand, value, 1))
+}
+
+/// Whether constant `c` may need a dynamic relocation (holds an address outside a static
+/// [[Llvm.is_local_addr_diff]]) within `LIBLLVM_MAX_WALK` operands; more reads as yes.
+/// Conservatively returns `true` for offset-only diffs over explicitly `dso_local`
+/// default-visibility globals (no `llvm-c` getter), `inbounds` constant-offset GEPs, aliases, and
+/// ifuncs.
 /// `todo` is the caller's scratch stack, cleared here, so one buffer serves every global of a module.
-/// Each operand is tested as it is pushed: a pushed global is either popped within the walk or the
-/// walk runs out, and both answer yes, so stopping at the first one answers the same.
+/// Each operand of a non-diff node is tested as it is pushed: a pushed global is either popped
+/// within the walk or the walk runs out, and both answer yes, so stopping at the first one answers
+/// the same.
 priv fn Llvm.relocates(l: Llvm, c: u64, mut todo: Vec<u64>) -> bool needs { LlvmC } {
-    if LlvmC.h1(l.is_global, c) != 0u64 { return true }
+    if LlvmC.h1(l.is_global, c) != 0 { return true }
     todo.clear()
     todo.push(c)
     for _step in 0..LIBLLVM_MAX_WALK {
         let v = todo.pop() ?? return false
+        if l.is_local_addr_diff(v) { continue }
         for i: i32 in 0..LlvmC.i1(l.operands, v) {
             let op = LlvmC.hi(l.operand, v, i.to_u32())
-            if LlvmC.h1(l.is_global, op) != 0u64 { return true }
+            if LlvmC.h1(l.is_global, op) != 0 { return true }
             todo.push(op)
         }
     } else { true }

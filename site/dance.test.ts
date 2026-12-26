@@ -1,5 +1,5 @@
 import {expect, test} from "bun:test"
-import {createDanceClock, intensityForBar, REST_DANCE, type DanceInput} from "../dist/home-src/src/landing/Dance"
+import {createDanceClock, intensityForBar, REST_DANCE, type DanceInput} from "./dist/home-src/src/landing/Dance"
 
 const base = (over: Partial<DanceInput> = {}): DanceInput => ({
   playing: false, bar: 0, step16: 0, bpm: 104, act: null,

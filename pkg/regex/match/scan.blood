@@ -14,6 +14,12 @@ priv fn inv_allows(inv: buf<u64>, st: u64) -> bool {
     w < inv.len() && ((inv.get(w) >> (st & 63)) & 1u64) != 0
 }
 
+/// Whether `m` accepts an empty match at an interior continuation byte of a `width`-byte scalar.
+@inline(always)
+priv fn accepts_interior_byte(m: Matcher, width: u64) -> bool {
+    m.prog.byte_empty_wb && width > 1 && inv_allows(m.inv, 1)
+}
+
 /// Outcome of one unanchored flat-DFA transition step.
 @derive(Copy, Eq)
 priv enum UnStep {
@@ -146,11 +152,13 @@ priv fn match_un_direct_wide(
     if trans.len == 0u64 || (trans.len & tmask) != 0u64 { return .Dead }
     let shift: u32 = m.un.shift.to_u32() & 31u32
     let we: u32 = trans[((s_idx << shift.to_u64()) + ws.cls) & tmask]
-    if we == 0u32 { return .Dead }
+    let interior = accepts_interior_byte(m, ws.width)
+    if we == 0u32 { return if interior { .Matched(i + 1) } else { .Dead } }
     let nidx: u64 = ((we & STATE_MASK) >> shift).to_u64()
     let ns: u64 = nidx << 8u64
-    let ni: u64 = i + ws.width
     let idle_lim: u64 = if two_starts { 512u64 } else { 256u64 }
+    if interior { return .Matched(if ns <= idle_lim { i + 1 } else { win_lo }) }
+    let ni: u64 = i + ws.width
     let nw: u64 = if ns <= idle_lim { ni } else { win_lo }
     if we >= PURE_MATCH_BIT && ((we & PURE_MATCH_BIT) != 0u32 || match_accept(m, accepts[nidx & amask], nidx, true, d, ni)) {
         return .Matched(nw)
@@ -176,8 +184,10 @@ priv fn match_un_wide(
         return .Cont { s: rst.to_u64(), i: ni, win_lo: ni }
     }
     let e: u32 = trans[(s.to_u64() + ws.cls) & tmask]
-    if e == 0u32 { return .Dead }
+    let interior = accepts_interior_byte(m, ws.width)
+    if e == 0u32 { return if interior { .Matched(i + 1) } else { .Dead } }
     let ns: u32 = e & STATE_MASK
+    if interior { return .Matched(if !track_win || ns <= start_w { i + 1 } else { win_lo }) }
     let ni: u64 = i + ws.width
     let nw: u64 = if track_win && ns <= start_w { ni } else { win_lo }
     let idx: u64 = (ns >> shift).to_u64()
@@ -273,9 +283,8 @@ priv fn str_un_window(m: Matcher, d: [u8], from: u64) -> FwdStep {
     if from > d.len { return .NoMatch }
     if m.teddy is .Some(td) { return match_un_teddy(m, td, d, from, false) }
     if inner_ready(m.inner, d, from) {
-        let hit: u64 = inner_find_hit(m.inner, d, from)
+        let (floor, hit) = inner_next_window(m.inner, m.prog, m.alphabet, d, from)
         if hit >= d.len { return .NoMatch }
-        let floor: u64 = inner_start_floor(m.inner, d, from, hit)
         return if m.un.direct.len() >= 512u64 {
             match_un_inner_seeded_direct(m, d, floor, hit, false)
         } else {
@@ -337,7 +346,7 @@ priv fn search_fast(m: Matcher, d: [u8], from: u64) -> Option<Span> {
             .NoMatch => (),
         }
         if lo >= d.len { break }
-        let w: u64 = match_utf8(d, lo)
+        let w: u64 = if m.prog.byte_empty_wb { 1 } else { match_utf8(d, lo) }
         lo = lo + (if w == 0 { 1 } else { w })
     }
     .None
@@ -367,7 +376,7 @@ priv fn search_fast_cached(m: Matcher, d: [u8], from: u64, dead_ck: [u64], ck_sh
             .NoMatch => (),
         }
         if lo >= d.len { break }
-        let w: u64 = match_utf8(d, lo)
+        let w: u64 = if m.prog.byte_empty_wb { 1 } else { match_utf8(d, lo) }
         lo = lo + (if w == 0 { 1 } else { w })
     }
     .None
@@ -393,11 +402,11 @@ priv fn fwd64_prefilter(
     }
     if use_inner {
         if !has_hit || at + min_b > next_hit {
-            let hit: u64 = inner_find_hit(m.prog.inner, d, at)
+            let (floor, hit) = inner_next_window(m.prog.inner, m.prog, m.alphabet, d, at)
             if hit >= d.len { return d.len }
             has_hit = true
             next_hit = hit
-            return inner_start_floor(m.prog.inner, d, at, hit)
+            return floor
         }
         return at
     }
@@ -547,6 +556,11 @@ priv fn bytes_search_fwd64(m: Matcher, d: [u8], from: u64) -> Option<Span> {
                 if lo < best { best = lo }
             }
         }
+        if accepts_interior_byte(m, width) && at + 1 < best {
+            let mid = at + 1
+            hit = better(hit, Span { lo: mid, hi: mid })
+            best = mid
+        }
         live_mask = next_mask
         prev_w = has_wb && ((m.word_mask >> cls) & 1) != 0
         if low > best { return hit }
@@ -586,8 +600,7 @@ pub fn Matcher.next_candidate(m: Matcher, data: [u8], from: u64, to: u64) -> u64
 {
     if from >= to { return to }
     if m.wide is .Some(ac) {
-        let hit: u64 = ac.find_candidate_at(m, data, from)
-        return if hit < to { hit } else { to }
+        return ac_next_candidate(ac, m, data, from, to)
     }
     if m.teddy is .Some(td) {
         let hit: u64 = td.find_candidate_at(data, from)

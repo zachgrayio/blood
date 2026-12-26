@@ -1,0 +1,127 @@
+/// Regression tests for `x86_isa_scan` one-byte baseline rejection: AMD XOP (`0x8F` maps 8..10),
+/// SSE3 `fisttp` (`DB`/`DD`/`DF /1` memory forms), and invalid 64-bit one-byte opcodes.
+namespace binfmt
+
+/// Padded helper for `scan_x86_64` fast-path (`>= 17` bytes) classification of a single hit at 0.
+priv fn scan_padded_hit(prefix: [u8], want_kind: IsaKind, want_op: u32) -> bool {
+    let buf: Vec<u8> = []
+    for b in prefix { buf.push(b) }
+    for _ in 0..16 { buf.push(0x90) }
+    let scan = scan_x86_64(buf.view_of())
+    if scan.instructions != 17 || scan.undecodable != 0 || scan.hits.len() != 1 { return false }
+    if is_baseline_compatible(scan) { return false }
+    scan.hits[0].at == 0 && scan.hits[0].kind == want_kind && scan.hits[0].opcode == want_op
+}
+
+test "x86 scanner rejects XOP, fisttp, and one-byte opcodes invalid in 64-bit mode" {
+    // XOP maps 8 (imm8), 9 (no imm), and 10 (imm32) decode as LegacyExt, incl. SIB and RXB=0.
+    let xop_cases: [([u8], u64, u32); 5] = [
+        (b"\x8f\xe8\x78\xc2\xc9\x0c", 6, 0xC2),
+        (b"\x8f\xe8\x78\xc2\x4c\x24\x08\x0c", 8, 0xC2),
+        (b"\x8f\x08\x78\xc2\xc9\x0c", 6, 0xC2),
+        (b"\x8f\xe9\x78\x82\xc1", 5, 0x82),
+        (b"\x8f\xea\xf8\x10\xc0\x11\x22\x33\x44", 9, 0x10),
+    ]
+    for (bytes, want_len, want_op) in xop_cases {
+        let ins = decode_instruction(bytes, 0)
+        assert ins.len == want_len
+        assert ins.kind is .Some(.LegacyExt)
+        assert ins.opcode == want_op
+        assert scan_padded_hit(bytes, .LegacyExt, want_op)
+    }
+    assert !uses_vex(scan_x86_64(b"\x8f\xe8\x78\xc2\xc9\x0c\xc3"))
+
+    // Truncated XOP, reserved maps (11..=31), 0x8F /4, truncated `pop [SIB]`, and truncated x87.
+    let bad_encodings: [[u8]; 12] = [
+        b"\x8f", b"\x8f\xe8", b"\x8f\xe8\x78", b"\x8f\xe8\x78\xc2", b"\x8f\xe8\x78\xc2\xc9",
+        b"\x8f\xea\x78\x10\xc0\x11\x22\x33", b"\x8f\xeb\x78\x10\xc0\x00\x00\x00\x00",
+        b"\x8f\x20", b"\x8f\xe0", b"\x8f\x04", b"\xdb", b"\xdd\x4c\x24",
+    ]
+    for bytes in bad_encodings {
+        assert decode_instruction(bytes, 0).len == 0
+    }
+    assert !is_baseline_compatible(scan_x86_64(b"\x8f\xeb\x78\x10\xc0\x00\x00\x00\x00"))
+    assert !is_baseline_compatible(scan_x86_64(b"\x8f\xe0"))
+
+    // SSE3 `fisttp` (DB/DD/DF /1 memory ModRM) reports Sse3 on both short and fast paths.
+    assert sse3_hit_matches(b"\xdb\x08", 0xDB)
+    assert sse3_hit_matches(b"\xdd\x4c\x24\xf0", 0xDD)
+    assert scan_padded_hit(b"\xdd\x4c\x24\xf0", .Sse3, 0xDD)
+    assert sse3_hit_matches(b"\xdf\x08", 0xDF)
+    assert sse3_hit_matches(b"\x66\xdb\x08", 0xDB)
+    assert sse3_hit_matches(b"\x48\xdd\x08", 0xDD)
+
+    // Baseline `0x8F /0` (`pop r/m`) and x87 siblings (incl. `DB C8..CF` `fcmovne`) stay clean.
+    let clean_encodings: [[u8]; 14] = [
+        b"\x8f\xc0", b"\x8f\x00", b"\x8f\x04\x24", b"\x8f\x44\x24\x08", b"\x66\x8f\xc0",
+        b"\x41\x8f\xc0", b"\xdb\xc8", b"\xdb\xcf", b"\xdb\x00", b"\xdd\x00", b"\xdf\x00",
+        b"\xdb\xe2", b"\xdd\x18", b"\xdf\x18",
+    ]
+    for bytes in clean_encodings {
+        assert baseline_single_passes(bytes)
+    }
+
+    // All 20 one-byte opcodes invalid in 64-bit mode (incl. 0xD5 AAD/REX2 and 0xD6 SALC).
+    let invalid_ops: [u8; 20] = [
+        0x06, 0x07, 0x0E, 0x16, 0x17, 0x1E, 0x1F, 0x27, 0x2F, 0x37,
+        0x3F, 0x60, 0x61, 0x82, 0x9A, 0xCE, 0xD4, 0xD5, 0xD6, 0xEA,
+    ]
+    for op in invalid_ops {
+        let buf: [u8; 18] = [
+            op, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        ]
+        assert decode_instruction(buf, 0).len == 0
+        let scan = scan_x86_64(buf)
+        assert scan.undecodable == 1
+        assert !is_baseline_compatible(scan)
+    }
+
+    // Invalid `0x06` must not swallow a following VEX prefix; prefixed invalid bytes fail closed.
+    let bad_then_vex = scan_x86_64(b"\x06\xc5\xf9\xef\xc0\xc3\x90\x90")
+    assert bad_then_vex.undecodable == 1
+    assert bad_then_vex.instructions == 4
+    assert bad_then_vex.hits.len() == 1
+    assert bad_then_vex.hits[0].at == 1
+    assert bad_then_vex.hits[0].kind is .Vex
+    assert !is_baseline_compatible(bad_then_vex)
+    let prefixed_bad = scan_x86_64(b"\x66\x06")
+    assert prefixed_bad.undecodable == 2
+    assert !is_baseline_compatible(prefixed_bad)
+}
+
+test "scan_x86_64 splits legacy AES, PCLMUL, SHA and ADX with exact mandatory prefixes" {
+    // AES-NI: 66 0F 38 DB..DF and 66 0F 3A DF (only 66).
+    for op in [0xDBu8, 0xDC, 0xDD, 0xDE, 0xDF] {
+        let code: [u8; 5] = [0x66, 0x0F, 0x38, op, 0xC1]
+        assert scan_padded_hit(code, .Aes, op.to_u32())
+        assert !is_baseline_compatible(scan_x86_64(code))
+    }
+    assert scan_padded_hit(b"\x66\x0f\x3a\xdf\xc1\x01", .Aes, 0xDF)
+    // PCLMULQDQ: 66 0F 3A 44 (only 66).
+    assert scan_padded_hit(b"\x66\x0f\x3a\x44\xc1\x00", .Pclmul, 0x44)
+    // SHA-NI: 0F 38 C8..CD and 0F 3A CC (no mandatory prefix).
+    for op in [0xC8u8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD] {
+        let code: [u8; 4] = [0x0F, 0x38, op, 0xC1]
+        assert scan_padded_hit(code, .Sha, op.to_u32())
+        assert !is_baseline_compatible(scan_x86_64(code))
+    }
+    assert scan_padded_hit(b"\x0f\x3a\xcc\xc1\x00", .Sha, 0xCC)
+    // ADX: adcx (66 0F 38 F6) and adox (F3 0F 38 F6).
+    assert scan_padded_hit(b"\x66\x0f\x38\xf6\xc1", .Adx, 0xF6)
+    assert scan_padded_hit(b"\xf3\x0f\x38\xf6\xc1", .Adx, 0xF6)
+    // VEX-encoded vaesenc / vpclmulqdq stay Vex.
+    assert scan_padded_hit(b"\xc4\xe2\x79\xdc\xc1", .Vex, 0xDC)
+    assert scan_padded_hit(b"\xc4\xe3\x79\x44\xc1\x00", .Vex, 0x44)
+    // Wrong-prefix and unclassified 0F 38 / 0F 3A encodings stay LegacyExt.
+    assert scan_padded_hit(b"\x0f\x38\xdc\xc1", .LegacyExt, 0xDC)
+    assert scan_padded_hit(b"\x66\xf2\x0f\x38\xdc\xc1", .LegacyExt, 0xDC)
+    assert scan_padded_hit(b"\x66\xf3\x0f\x3a\x44\xc1\x00", .LegacyExt, 0x44)
+    assert scan_padded_hit(b"\x66\x0f\x38\xc8\xc1", .LegacyExt, 0xC8)
+    assert scan_padded_hit(b"\xf2\x0f\x3a\xcc\xc1\x00", .LegacyExt, 0xCC)
+    assert scan_padded_hit(b"\x0f\x38\xf6\xc1", .LegacyExt, 0xF6)
+    assert scan_padded_hit(b"\xf2\x0f\x38\xf6\xc1", .LegacyExt, 0xF6)
+    assert scan_padded_hit(b"\x66\xf3\x0f\x38\xf6\xc1", .LegacyExt, 0xF6)
+    assert scan_padded_hit(b"\x0f\x38\x00\xc1", .LegacyExt, 0x00) // MMX pshufb
+    assert scan_padded_hit(b"\x66\x0f\x38\x80\xc1", .LegacyExt, 0x80) // invept
+}

@@ -1,5 +1,5 @@
 /// Export checks, unit-stamp digests, eligibility gates, and reverse-BFS dependency-safe plan
-/// filtering for `std_archive.blood` (`plan_std_archive_filter`, `std_archive_try_apply`).
+/// filtering for `std_archive.blood` (`plan_std_archive_filter`, `std_archive_try_apply_with_sources`).
 namespace blood.emit;
 
 priv fn std_archive_unit_has_export(fu: DirectFnUnit) -> bool {
@@ -59,10 +59,12 @@ priv fn std_archive_fold_source_stamp(stamp: blood.Hash, src: compiler.UnitSourc
 /// Unit stamp matching `emit_row_stamp`, folded with `(uses_arena_cone, uses_frame_cone,
 /// elide_heap_deadline)` when an `@export` unit diverges from the archive's conservative
 /// `(true, true)` export-cone setting or any unit (including non-`@export`) sets
-/// `elide_heap_deadline = true`, and folded with the unit's `UnitSource` (borrowed from
-/// `sources` when `has_sources` is true, otherwise read from `fu.source`) so archive matching
-/// rejects missing or mismatched trap-source records (mirroring `emit_fold_shard_sources`).
-/// Callers swap in `std_archive_strip_nominals(...)` so cosmetic `nominal_labels` never cause false misses.
+/// `elide_heap_deadline = true` (normalizing both export-cone bits to `true` for non-`@export` units,
+/// since only `@export` wrappers read them and `prepare_std_archive_ir` promotes both to `true`),
+/// and folded with the unit's `UnitSource` (borrowed from `sources` when `has_sources` is true,
+/// otherwise read from `fu.source`) so archive matching rejects missing or mismatched trap-source
+/// records (mirroring `emit_fold_shard_sources`). Callers swap in
+/// `std_archive_strip_nominals(...)` so cosmetic `nominal_labels` never cause false misses.
 priv fn std_archive_unit_stamp_with_sources(
     dep: ShardDepIndex,
     fu: DirectFnUnit,
@@ -75,8 +77,8 @@ priv fn std_archive_unit_stamp_with_sources(
     if export_div || fu.elide_heap_deadline {
         let buf: Vec<u8> = Vec.with_capacity_u8(41u64)
         bind.Pack.pack(stamp, mut buf.items)
-        buf.push(if fu.uses_arena_cone { 1u8 } else { 0u8 })
-        buf.push(if fu.uses_frame_cone { 1u8 } else { 0u8 })
+        buf.push(if !export_div || fu.uses_arena_cone { 1u8 } else { 0u8 })
+        buf.push(if !export_div || fu.uses_frame_cone { 1u8 } else { 0u8 })
         buf.push(if fu.elide_heap_deadline { 1u8 } else { 0u8 })
         stamp = blood.digest(STD_ARCHIVE_STAMP_DOMAIN, buf.view_of())
     }
@@ -309,53 +311,15 @@ priv fn apply_std_archive_filter(
     inp.foreign_leaf_units = archived
 }
 
-/// Filter `plan.shards` and `inp.fn_units` against a verified `std` static archive.
-/// Marks any member blocked when a matched unit is `counted` or mismatches `content`/`unit_stamp`,
-/// propagates blockage along reverse `members[p].deps` edges so no unblocked sibling can pull a
-/// blocked member at link time, drops skipped `CloseNode`s (and empty `FnShard`s, recomputing
-/// `spec_digest` on shrunk buckets), and returns `.Some(verified.archive_path)` only when at least
-/// one unit was skipped.
-priv fn filter_std_archive_plan(
-    mut plan: ShardPlan,
-    mut inp: DirectEmitInput,
-    verified: VerifiedStdArchive,
-    kind: blood.drive_core.LinkKind,
-    const_trap_none: bool,
-    rt_prefix: str,
-    spec: BackingObjSpec,
-) -> Option<str> needs { std.os.Libc } {
-    let nm = verified.index.members.len()
-    for m in verified.index.members {
-        for q in m.deps { if q.to_u64() >= nm { return Option.None } }
-    }
-    let idx = verified.index.clone()
-    let arch_by_sym = std_archive_take_sym_map(mut idx.units, nm)?
-    let empty_sources = Map.new<blood.link.UnitId, compiler.UnitSource>()
-    let filtered = plan_std_archive_filter(plan, mut inp, idx, arch_by_sym, kind, const_trap_none, rt_prefix, spec, empty_sources)?
-    apply_std_archive_filter(mut plan, mut inp, move filtered, true)
-    Option.Some(verified.archive_path.clone())
-}
-
 /// Walk the sealed `std` archive under `aref.sysroot` through pinned `open_dir_at_nofollow`
 /// descriptors, read and validate `index.pack`, compute the filtered emit plan without mutating
 /// `plan` or `inp`, and resolve the archive for `aref.stage_dir` before committing the filtered
 /// plan: with `BLOOD_VERIFY` inactive, a cache hit returns `<cache_dir>/std-archive/<name>`
-/// leaving `stage_dir` empty, while a miss populates that pinned private cache or stages a
-/// BLAKE3-verified `0600` stream copy into `stage_dir`. Returns `.None` without copying if
-/// `aref.stage_dir` is empty, no unit is skipped, or validation fails.
-priv fn std_archive_try_apply(
-    mut plan: ShardPlan,
-    mut inp: DirectEmitInput,
-    aref: StdArchiveRef,
-    purpose: blood.drive_core.EmitPurpose,
-    kind: blood.drive_core.LinkKind,
-    const_trap_none: bool,
-    cc: CcIdentity,
-) -> Option<str> needs { std.os.Libc } {
-    let empty_sources = Map.new<blood.link.UnitId, compiler.UnitSource>()
-    std_archive_try_apply_with_sources(mut plan, mut inp, aref, purpose, kind, const_trap_none, cc, empty_sources)
-}
-
+/// leaving `stage_dir` empty, while a miss populates that pinned private cache (unless
+/// `aref.frozen` or `inp.host_cache_access` is `.ReadOnly`) or stages a BLAKE3-verified `0600`
+/// stream copy into `stage_dir`. An empty `stage_dir` or no skipped units
+/// returns `.None` before copying; validation failure returns `.None` without committing the
+/// filtered plan.
 priv fn std_archive_try_apply_with_sources(
     mut plan: ShardPlan,
     mut inp: DirectEmitInput,
@@ -386,7 +350,8 @@ priv fn std_archive_try_apply_with_sources(
     let nm = index.members.len()
     let arch_by_sym = std_archive_take_sym_map(mut index.units, nm)?
     let filtered = plan_std_archive_filter(plan, mut inp, index, arch_by_sym, kind, const_trap_none, aref.rt_prefix, spec, sources)?
-    let staged_path = std_archive_stage_verified_at(key_fd, index.archive_name, index.archive_digest, aref.stage_dir, aref.frozen)?
+    let frozen = aref.frozen || inp.host_cache_access is .ReadOnly
+    let staged_path = std_archive_stage_verified_at(key_fd, index.archive_name, index.archive_digest, aref.stage_dir, frozen)?
     apply_std_archive_filter(mut plan, mut inp, move filtered, purpose is blood.drive_core.EmitPurpose.Release)
     Option.Some(staged_path)
 }

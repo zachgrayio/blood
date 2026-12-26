@@ -845,4 +845,49 @@ pub fn str_char(input: u32, site: u64) -> str {
     rt_str_from_parts(w, 0u64, (0x80u64 | n) << 56u64)
 }
 
+@overflow(trap)
+priv fn str_buf_from_parts(
+    data: u64,
+    len: u64,
+    cap: u64,
+) -> buf<u8> = @intrinsic("rt_buf_from_parts")
+
+/// Transfers a non-empty heap-owned `str`'s backing block into an owned `buf<u8>` with length
+/// `len` and capacity `cap`, disarming `s` to empty so dropping `s` does not free the block.
+///
+/// Borrowing `mut s` keeps the caller's slot alive past the zero stores, and clearing `STR_CAP`
+/// first leaves no window with two owners. Returns `.None` without mutating `s` under the BIR VM
+/// (`std.perf.steps() != 0`) or when `s` is inline SSO, static (`cap == 0`), or borrowed
+/// (`STR_CAP_BORROWED`), so the caller copies `0..s.len()`. An empty heap-owned `str` returns
+/// `.Some(empty)` without disarming `s` so normal drop frees the reserved block. A malformed
+/// positive-capacity header with null `data` is cleared to empty and returns `.Some(empty)`
+/// without calling `rt_buf_from_parts`; a malformed `len > cap` or `cap >= BUF_CAP_LIMIT` traps
+/// `TRAP_BOUNDS_CHECK` before disarming.
+@inline
+@overflow(wrap)
+fn str_into_buf(mut s: str) -> Option<buf<u8>> {
+    if std.perf.steps() != 0 { return .None }
+    let slot: u64 = str_slot_addr(mut s)
+    let cap: u64 = rt_load_u64(slot, STR_CAP * 8)
+    if cap.to_i64() <= 0 { return .None }
+    let data: u64 = if std.os.target_os() == 3 {
+        cell_load_at<u32>(slot).to_u64()
+    } else {
+        rt_load_u64(slot, STR_DATA * 8)
+    }
+    if data == 0 {
+        rt_store_u64(slot, STR_CAP * 8, 0)
+        rt_store_u64(slot, STR_LEN * 8, 0)
+        rt_store_u64(slot, STR_DATA * 8, 0)
+        return .Some(std.buf.new<u8>())
+    }
+    let len: u64 = rt_load_u64(slot, STR_LEN * 8)
+    if len == 0 { return .Some(std.buf.new<u8>()) }
+    if len > cap || cap >= BUF_CAP_LIMIT { rt_trap(TRAP_BOUNDS_CHECK, 0) }
+    rt_store_u64(slot, STR_CAP * 8, 0)
+    rt_store_u64(slot, STR_LEN * 8, 0)
+    rt_store_u64(slot, STR_DATA * 8, 0)
+    .Some(str_buf_from_parts(data, len, cap))
+}
+
 namespace std;

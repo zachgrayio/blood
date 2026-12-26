@@ -518,7 +518,7 @@ impl blood_core.Stage<WaveRecorder> for FullBakeStage {
         let row = inst_contract(mut ctx, id)?
         let label = inst_label(mut ctx, id)?
         let .Const { ty, .. } = row.sig.node else { fail blood_core.ReadFault.Inconsistent }
-        bake_cone(mut ctx, row, ty, label, target, false)?
+        bake_cone(mut ctx, row, ty, label, target)?
     }
 }
 
@@ -786,6 +786,8 @@ test "a Contract hints the slot headers of a Check that checks a body, never of 
     assert !ahead_reads(ahead_struct(false, .Default), .None, false)
     assert ahead_reads(ahead_struct(true, .Default), .None, false)
     assert ahead_reads(ahead_struct(false, .Union), .None, false)
+    assert ahead_reads(ahead_struct(false, .C { nopad: true }), .None, false)
+    assert !ahead_reads(ahead_struct(false, .C { nopad: false }), .None, false)
     // A header publishes no graph, so its Access reads no loan.
     let header = FrontTypesAnswer.Header { sig_hash: blood.zero_hash() }
     let none: Vec<bool> = []
@@ -1115,7 +1117,7 @@ test "warm frontier_batch drops retained lanes before launching when wave.gap is
             let (fld_read, fld_row) = wave.shared_front.fields.get_cloned(id) ?? fail NotFound {}
             f.lanes[0].memo.signatures.insert(id, HotSignature { read: sig_read, row: move sig_row, verified: 0 })
             f.lanes[0].memo.fields.insert(id, HotFields { read: fld_read, row: move fld_row, verified: 0 })
-            f.lanes[0].memo.programs.insert(id, HotProgram { read: sig_read, wire: [], index: 0, std_syms: [] })
+            f.lanes[0].memo.programs.insert(id, HotProgram { read: sig_read, wire: [], index: 0 })
             f.lanes[0].programs.push([])
 
             // Re-settle `id` with `.RunOnly`, leaving `wave.gap` set (`share_front == false`).
@@ -2790,7 +2792,7 @@ priv fn dag_test_program_wire() -> Vec<u8> fails { std.Malformed } {
 }
 
 priv fn dag_test_program_output(wire: Vec<u8>, label: str) -> blood_core.Output {
-    let prog = DeriverProgram { label: label.clone(), wire: wire.clone(), std_syms: [] }
+    let prog = DeriverProgram { label: label.clone(), wire: wire.clone() }
     blood_core.Output { facet: .Behavior, answer: .Ready(blood_core.packed(prog)) }
 }
 
@@ -2873,11 +2875,11 @@ test "dag_evict does not resurrect a retired Behavior digest box for a new item"
     assert state.progs.pos.contains(pa.item) && state.progs.pos.contains(pb.item)
     assert dag_program(v1, a) is .Some(old) && old.item == pa.item && dag_program(v1, b) is .None
     assert dag_program(v2, a) is .None && dag_program(v2, b) is .Some(cur) && cur.item == pb.item
-    assert horizon_program_head(0, v1, a, false) is .Some(_) && horizon_program_head(0, v2, b, false) is .Some(_)
+    assert horizon_program_head(0, v1, a, .Skip) is .Some(_) && horizon_program_head(0, v2, b, .Skip) is .Some(_)
     let _ = sched.ep_live.remove(ep1)
     dag_reclaim(sched, mut state)
     assert !state.progs.pos.contains(pa.item) && state.progs.pos.contains(pb.item) && state.progs.raws.len() == 1
-    assert horizon_program_head(0, v2, b, false) is .Some((rb, _, _)) && rb.selector == pb.read.selector
+    assert horizon_program_head(0, v2, b, .Skip) is .Some((rb, _)) && rb.selector == pb.read.selector
     // Re-warming after full reclaim installs cleanly and is not dropped by a later reclaim.
     dag_evict(mut sched, mut state, facets.view_of(), member_product(b, .Behavior))
     dag_publish(mut sched, mut state, 0, mut wave)
@@ -2888,7 +2890,7 @@ test "dag_evict does not resurrect a retired Behavior digest box for a new item"
     dag_warm_programs(mut sched, mut state, mut wave, false)
     dag_publish(mut sched, mut state, 0, mut wave)
     dag_reclaim(sched, mut state)
-    assert state.progs.raws.len() == 1 && sched.by_digest.len() == 1 && horizon_program_head(0, sched.view, c, false) is .Some(_)
+    assert state.progs.raws.len() == 1 && sched.by_digest.len() == 1 && horizon_program_head(0, sched.view, c, .Skip) is .Some(_)
 }
 
 /// Evicting one alias of a shared Behavior digest keeps the box and `by_digest` entry alive (and
@@ -2925,7 +2927,7 @@ test "dag_evict keeps a shared Behavior digest alive for surviving aliases and i
     dag_publish(mut sched, mut state, 0, mut wave)
     dag_reclaim(sched, mut state)
     assert state.progs.pos.contains(raw) && state.progs.raws.len() == 1
-    assert dag_program(sched.view, a) is .None && horizon_program_head(0, sched.view, b, false) is .Some(_)
+    assert dag_program(sched.view, a) is .None && horizon_program_head(0, sched.view, b, .Skip) is .Some(_)
     // A new alias `c` shares the live box; evicting non-canonical `c` leaves `by_digest` on `b`.
     wave.computed.insert(member_product(c, .Behavior), [dag_test_program_output(wire, "aliased")])
     sched.warm.push(c)
@@ -4575,5 +4577,92 @@ test "dag_return_for_wave keeps indexed backing pages across sidecar restore and
             assert audit_failed
             assert (try blood_core.SnapshotSource.fetch(o1.view(), fence.head, k_a)) is .Err(.Unavailable)
         }
+    }
+}
+
+priv fn rank_cap_src(pf: str, tf: str) -> str {
+    let s = "fn c0(x: u64) -> u64 { x }\n"
+    for i in 1..12 { s.push("fn c$i(x: u64) -> u64 { c${i - 1}(x) + 1 }\n") }
+    s.push("$pf\n$tf\n")
+    s
+}
+
+priv fn check_rank_cap_gate(mut c: Cache, mut w: Wave) needs { std.sys.Fs } fails { QueryFault } {
+    let f = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64), solve_width: 1 }
+    // Empty frontier skips `clean_prefix` (leaves `wave.cut` unset, e.g. during `retire_deferred`).
+    w.cut = .None
+    assert frontier_advance_rank_cap(mut f, mut c, mut w)? is .None
+    assert w.cut is .None
+    // Anchored cut keeps `rank_floor` across a partial drain, then opens on a repeat stall.
+    for (lo, rank) in [(1u64, 10u32), (2u64, 10u32), (3u64, 20u32)] {
+        let idx = f.enqueue(member_product(blood_core.DefId { hi: 99, lo }, .Access), 1)
+        f.rank_wait.push(ReadyTask { rank, arrival: idx })
+    }
+    f.at[5] = f.bands[5].len()
+    w.cut = .Some(4)
+    for (want_cap, want_wait) in [(10u32, 1u64), (10u32, 1u64), (std.u32.MAX, 0u64)] {
+        assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+        assert f.rank_cap == want_cap
+        assert f.rank_wait.heap.len() == want_wait
+        f.at[5] += 1
+    }
+    // After draining, advancing `cut` re-arms gating; > `RANKED_LINK_DIRTY_MAX` skips it.
+    assert frontier_advance_rank_cap(mut f, mut c, mut w)? is .None
+    let _ = f.enqueue(member_product(blood_core.DefId { hi: 99, lo: 4 }, .Access), 1)
+    w.cut = .Some(5)
+    assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+    assert f.rank_cap == 5
+    for lo in 10..(12 + RANKED_LINK_DIRTY_MAX) {
+        let _ = w.invalidated.insert(member_product(blood_core.DefId { hi: 99, lo }, .Access))
+    }
+    w.cut = .None
+    assert frontier_advance_rank_cap(mut f, mut c, mut w)? == .Some(5)
+    assert f.rank_cap == std.u32.MAX
+    assert w.cut is .None
+}
+
+/// Ranked warm waves settle lower-rank invalidated claims (and an invalidated own `Check`) before
+/// replaying or hint-proving callers, stay live on new cycles, and avoid empty/bounce/wide scans.
+test "ranked frontier defers claims above clean_prefix and avoids walking unchanged cones" {
+    let p0 = "fn probe(x: u64) -> u64 { x + 1 }"
+    let t0 = "fn top(x: u64) -> u64 { c11(x) + probe(x) }"
+    let t2 = "fn top(x: u64) -> u64 { c11(x) + probe(x) + 2 }"
+    let tb = "fn top(x: u64) -> u64 { c11(x) + (if probe(x) { 2 } else { 3 }) }"
+    let wt = "\nfn w(x: u64) -> u64 { x + 2 }"
+    let steps: Vec<(str, str)> = [
+        (p0.clone(), "fn top(x: u64) -> u64 { c11(x) + probe(x) + 1 }"),
+        ("fn probe(x: u64) -> bool { x == 1 }", tb),
+        (p0.clone(), t0.clone()),
+        (p0.clone(), t2.clone()),
+        (p0.clone(), "$t2\nfn w(x: u64) -> u64 { x + 1 }"),
+        (p0.clone(), "$t2$wt"),
+    ]
+    for workers in [1u64, 4u64] {
+        provide { std.sim.SimDisk } { provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            req.workers = workers
+            req.copy_answers = false
+            assert real_check(rank_cap_src(p0, t0), req)?.is_clean()
+            for (pf, tf) in steps {
+                let warm = real_check(rank_cap_src(pf, tf), req)?
+                assert warm.is_clean()
+                assert warm.reader.wave.ranked
+                assert warm.result.stats.rebuilds == 0
+                assert warm.result.stats.work.proof_reads == 0
+            }
+            let pc = "fn probe(x: u64) -> u64 { if x == 0 { 0 } else { top(x - 1) } }"
+            for n in [0u64, 1u64] {
+                let tc = "fn top(x: u64) -> u64 { if x == 0 { c11($n) } else { probe(x - 1) } }$wt"
+                let cyc = real_check(rank_cap_src(pc, tc), req)?
+                assert cyc.is_clean()
+                assert cyc.reader.wave.ranked
+                if workers == 1 && n == 1 {
+                    check_rank_cap_gate(mut cyc.reader.cache, mut cyc.reader.wave)?
+                }
+            }
+        } }
     }
 }

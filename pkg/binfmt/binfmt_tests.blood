@@ -1224,6 +1224,8 @@ test "codesign signs ad hoc and verifies every field" {
     assert signed.signature.pages == 1
     assert signed.signature.datasize == 20 + 88 + 17 + 32
     assert signed.image.len() == 0x480 + signed.signature.datasize
+    let flags_off: u64 = 0x480 + CS_SUPERBLOB_HEADER_LEN + CS_CD_FLAGS_OFF
+    assert u32_be(signed.image.view_of(), flags_off) == .Some(CS_ADHOC | CS_LINKER_SIGNED)
     let verified: VerifiedSignature = verify_adhoc(signed.image.view_of()) ?? (fail TestError.Bad)
     assert verified.identifier == "com.example.tool"
     assert verified.pages == 1
@@ -1879,8 +1881,16 @@ test "x86 scanner counts a truncated prefix as undecodable" {
     let scan: IsaScan = scan_x86_64(b"\xc5")
     assert scan.hits.len() == 0
     assert scan.undecodable == 1
+    assert !is_baseline_compatible(scan)
     let evex: IsaScan = scan_x86_64(b"\x62\xf1")
+    assert evex.hits.len() == 0
     assert evex.undecodable == 1
+    assert !is_baseline_compatible(evex)
+    let mixed = scan_x86_64(b"\x90\xc5")
+    assert mixed.instructions == 1
+    assert mixed.hits.len() == 0
+    assert mixed.undecodable == 1
+    assert !is_baseline_compatible(mixed)
 }
 
 /// In 64-bit mode a VEX prefix with `~R`/`~X` at zero names r8..15 and ymm8..15, so those forms are
@@ -2444,16 +2454,16 @@ test "x86 scanner classifies POPCNT MOVBE CRC32 and SSSE3/SSE4 maps" {
     let hpi: IsaHit = pcmpistri.hits.get(0) ?? (fail TestError.Bad)
     assert hpi.kind is IsaKind.Sse42
 
-    // Unrecognised 0F 38/0F 3A opcodes stay non-baseline without claiming to be SSE4.1.
+    // Legacy AES-NI, PCLMULQDQ and SHA-NI report their own non-baseline variants.
     let aes: IsaScan = scan_x86_64(b"\x66\x0f\x38\xdc\xc0")
     let ha: IsaHit = aes.hits.get(0) ?? (fail TestError.Bad)
-    assert ha.kind is IsaKind.LegacyExt
+    assert ha.kind is IsaKind.Aes
     let pclmul: IsaScan = scan_x86_64(b"\x66\x0f\x3a\x44\xc0\x00")
     let hpcl: IsaHit = pclmul.hits.get(0) ?? (fail TestError.Bad)
-    assert hpcl.kind is IsaKind.LegacyExt
+    assert hpcl.kind is IsaKind.Pclmul
     let sha: IsaScan = scan_x86_64(b"\x0f\x38\xc8\xc0")
     let hsha: IsaHit = sha.hits.get(0) ?? (fail TestError.Bad)
-    assert hsha.kind is IsaKind.LegacyExt
+    assert hsha.kind is IsaKind.Sha
     assert !is_baseline_compatible(popcnt)
 }
 
@@ -2528,6 +2538,73 @@ test "x86 scanner classifies prefix-dependent SSE3 two-byte opcodes" {
     assert decode_instruction(b"\xf2\x0f\x7c", 0).len == 0
     let trunc: IsaScan = scan_x86_64(b"\xf2\x0f\x7c")
     assert trunc.instructions == 0 && trunc.undecodable == 3 && trunc.hits.len() == 0
+    assert !is_baseline_compatible(trunc)
+}
+
+/// SSE4a `EXTRQ`/`INSERTQ` on `66`/`F2 0F 78` carry two `imm8` operands, `66`/`F2 0F 79` are
+/// register-only without immediates, and both report `LegacyExt` while `NP`/`F3` and memory
+/// ModRM forms stay 0-immediate.
+test "x86 scanner decodes SSE4a EXTRQ and INSERTQ lengths and flags LegacyExt" {
+    // 66 0F 78 C0 04 02 = extrq $2, $4, %xmm0 (6 bytes).
+    let extrq_immediate = decode_instruction(b"\x66\x0f\x78\xc0\x04\x02", 0)
+    assert extrq_immediate.len == 6
+    assert extrq_immediate.kind is .Some(.LegacyExt)
+    assert extrq_immediate.opcode == 0x78
+
+    // F2 0F 78 C1 04 02 = insertq $2, $4, %xmm1, %xmm0 (6 bytes); F2 overrides 66.
+    let insertq_immediate = decode_instruction(b"\xf2\x0f\x78\xc1\x04\x02", 0)
+    assert insertq_immediate.len == 6
+    assert insertq_immediate.kind is .Some(.LegacyExt)
+    assert insertq_immediate.opcode == 0x78
+    let insertq_66_f2 = decode_instruction(b"\x66\xf2\x0f\x78\xc1\x04\x02", 0)
+    assert insertq_66_f2.len == 7
+    assert insertq_66_f2.kind is .Some(.LegacyExt)
+
+    // Register-only 0F 79 forms take no immediates.
+    let extrq_register = decode_instruction(b"\x66\x0f\x79\xc1", 0)
+    assert extrq_register.len == 4
+    assert extrq_register.kind is .Some(.LegacyExt)
+    assert extrq_register.opcode == 0x79
+    let insertq_register = decode_instruction(b"\xf2\x0f\x79\xc1", 0)
+    assert insertq_register.len == 4
+    assert insertq_register.kind is .Some(.LegacyExt)
+    assert insertq_register.opcode == 0x79
+
+    // Trailing imm8 bytes must not be decoded as a separate VEX opcode or swallow a following ret.
+    let with_vex_immediate = scan_x86_64(b"\x66\x0f\x78\xc0\xc5\xf8\xc3")
+    assert with_vex_immediate.instructions == 2
+    assert with_vex_immediate.undecodable == 0
+    assert with_vex_immediate.hits.len() == 1
+    assert with_vex_immediate.hits[0].kind is .LegacyExt
+    assert !is_baseline_compatible(with_vex_immediate)
+
+    // Truncated EXTRQ/INSERTQ (missing one or both imm8 bytes) are undecodable and not baseline.
+    assert decode_instruction(b"\x66\x0f\x78\xc0", 0).len == 0
+    assert decode_instruction(b"\x66\x0f\x78\xc0\x04", 0).len == 0
+    assert decode_instruction(b"\xf2\x0f\x78\xc1\x04", 0).len == 0
+    let truncated_extrq = scan_x86_64(b"\x66\x0f\x78\xc0")
+    assert truncated_extrq.undecodable == 1
+    assert !is_baseline_compatible(truncated_extrq)
+    let truncated_insertq = scan_x86_64(b"\xf2\x0f\x78\xc1\x04")
+    assert truncated_insertq.undecodable == 2
+    assert !is_baseline_compatible(truncated_insertq)
+
+    // NP (VMREAD/VMWRITE), F3 (including F3 overriding 66), and memory ModRM stay 0-immediate.
+    let vmread = decode_instruction(b"\x0f\x78\xc0", 0)
+    assert vmread.len == 3
+    assert vmread.kind is .None
+    let vmwrite = decode_instruction(b"\x0f\x79\xc0", 0)
+    assert vmwrite.len == 3
+    assert vmwrite.kind is .None
+    let f3_override = decode_instruction(b"\x66\xf3\x0f\x78\xc0", 0)
+    assert f3_override.len == 5
+    assert f3_override.kind is .None
+    let memory_form = decode_instruction(b"\x66\x0f\x78\x00\x04\x02", 0)
+    assert memory_form.len == 4
+    assert memory_form.kind is .None
+    let memory_form_79 = decode_instruction(b"\x66\x0f\x79\x00", 0)
+    assert memory_form_79.len == 4
+    assert memory_form_79.kind is .None
 }
 
 /// PE RVAs use virtual_size (falling back to raw size only when it is zero), so a section's
@@ -3028,8 +3105,6 @@ test "codesign accepts trailing NUL padding and rejects non-NUL or invalid Super
     set_u32_le(mut padded, sig_cmd + LINKEDIT_DATA_DATASIZE_OFF, datasize.to_u32())
     let linkedit_size: u64 = dataoff + datasize - 0x400
     set_u64_le(mut padded, linkedit_cmd + SEGMENT64_FILESIZE_OFF, linkedit_size)
-    // Match Apple `ld` (`CS_LINKER_SIGNED | CS_ADHOC`).
-    set_u32_be(mut padded, cd + CS_CD_FLAGS_OFF, 0x0002_0002u32)
     refresh_fixture_page0(mut padded, dataoff, slot)
     let verified: VerifiedSignature = verify_adhoc(padded.view_of()) ?? (fail TestError.Bad)
     assert verified.dataoff == dataoff
@@ -3230,7 +3305,7 @@ priv fn sample_export_trie() -> Vec<u8> {
 
 /// `dyld_exported_symbols` decodes `LC_DYLD_EXPORTS_TRIE`, `LC_DYLD_INFO`, and
 /// `LC_DYLD_INFO_ONLY`, allows a coexisting zero-size export range, respects `slice_offset`, and
-/// fails closed with `.None` on cyclic, over-deep, truncated, or malformed tries.
+/// fails closed with `.None` on cyclic, truncated, or malformed tries.
 test "macho64 dyld_exported_symbols walks valid tries and rejects malformed ones" {
     let trie: Vec<u8> = sample_export_trie()
     let want: Vec<str> = ["_a", "_b", "_c"]
@@ -3277,7 +3352,6 @@ test "macho64 dyld_exported_symbols walks valid tries and rejects malformed ones
         [0u8],
         [0u8, 1u8, 97u8],
         [0u8, 1u8, 97u8, 0u8, 0x80u8],
-        [0u8, 1u8, 0u8, 4u8, 0u8, 0u8],
         [0u8, 1u8, 97u8, 0u8, 99u8],
         [5u8, 0u8, 0u8],
         [1u8, 0u8, 0u8],
@@ -3294,10 +3368,15 @@ test "macho64 dyld_exported_symbols walks valid tries and rejects malformed ones
         push_uleb128(mut deep, deep.len() + if deep.len() + 1 < 128 { 1 } else { 2 })
         d += 1
     }
-    deep.push_u8(0); deep.push_u8(0)
-    let deep_v: Vec<u8> = deep.into_vec()
-    let deep_img: Vec<u8> = export_trie_fixture(LC_DYLD_EXPORTS_TRIE, 16, deep_v.view_of(), deep_v.len().to_u32())
-    assert dyld_exported_symbols(deep_img.view_of(), macho_ok(deep_img.view_of())?) is .None
+    deep.push_u8(2); deep.push_u8(0); deep.push_u8(0x10); deep.push_u8(0)
+    let deep_v = deep.into_vec()
+    let deep_img = export_trie_fixture(
+        LC_DYLD_EXPORTS_TRIE, 16, deep_v.view_of(), deep_v.len().to_u32(),
+    )
+    let deep_syms = dyld_exported_symbols(deep_img.view_of(), macho_ok(deep_img.view_of())?)
+        ?? fail TestError.Bad
+    assert deep_syms.len() == 1
+    assert deep_syms[0].len() == 130
 }
 
 /// `parse_macho64` rejects duplicate singleton load commands (`LC_SYMTAB`, `LC_CODE_SIGNATURE`,
@@ -3936,8 +4015,8 @@ test "dynamic_info enforces DT_STRSZ, name length, and DT_NEEDED entry cap" {
     assert dynamic_info(raw.view_of(), f) is .None
 }
 
-test "defined_external_symbols rejects oversized symbol name and cumulative alias overflow" {
-    // 1 nlist_64 (16B) at offset 0 + 4098B strtab (NUL + 4097 's' + NUL) at offset 16
+test "defined_external_symbols accepts long names and rejects cumulative alias overflow" {
+    // 1 nlist_64 (16B) at offset 0 + 4099B strtab (NUL + 4097 's' + NUL) at offset 16
     let b = std.bytes.Bytes.with_capacity(4200u64)
     b.push_u32_le(1u32)  // n_strx = 1
     b.push_byte(0x0Fu8)  // N_EXT | N_SECT
@@ -3952,7 +4031,9 @@ test "defined_external_symbols rejects oversized symbol name and cumulative alia
     f.slice_offset = 0u64
     f.slice_size = b.len()
     f.symtab = .Some(Symtab { symoff: 0u32, nsyms: 1u32, stroff: 16u32, strsize: 4099u32 })
-    assert defined_external_symbols(b.view_of(), f) is .None
+    let long_syms = defined_external_symbols(b.view_of(), f) ?? fail TestError.Bad
+    assert long_syms.len() == 1
+    assert long_syms[0].len() == 4097
 
     // 1025 aliased entries pointing to a 4096-byte symbol (> 4 MiB total)
     let a = std.bytes.Bytes.with_capacity(21_000u64)
@@ -3966,6 +4047,105 @@ test "defined_external_symbols rejects oversized symbol name and cumulative alia
     f.slice_size = a.len()
     f.symtab = .Some(Symtab { symoff: 0u32, nsyms: 1025u32, stroff: stroff, strsize: 4098u32 })
     assert defined_external_symbols(a.view_of(), f) is .None
+}
+
+priv fn trie_exports(trie: [u8]) -> Option<Vec<str>> {
+    let img = export_trie_fixture(LC_DYLD_EXPORTS_TRIE, 16, trie, trie.len().to_u32())
+    let file = parse_macho64(img.view_of())?
+    dyld_exported_symbols(img.view_of(), file)
+}
+
+test "macho64 exports handle large valid tables while enforcing scaled output budgets" {
+    let f = macho_ok(macho_fixture(0, false).view_of())?
+    f.slice_offset = 0
+    // 500 distinct 9,000-byte names (4.5 MB > 4 MiB floor) in LC_SYMTAB.
+    let s = ByteSink.with_capacity(4_510_000)
+    for i in 0..500u64 { put_nlist64(mut s, s.reserve(16), (1 + i * 9001).to_u32(), 0x0F, 1, 0) }
+    let pad = Vec.filled<u8>(8998, 's')
+    s.push_u8(0)
+    for i in 0..500u64 {
+        s.push_bytes(pad.view_of())
+        s.push_u8((97 + i / 26).to_u8()); s.push_u8((97 + i % 26).to_u8()); s.push_u8(0)
+    }
+    f.slice_size = s.len()
+    f.symtab = .Some(Symtab { symoff: 0, nsyms: 500, stroff: 8000, strsize: 4_500_501 })
+    let syms = defined_external_symbols(s.view(), f) ?? fail TestError.Bad
+    assert syms.len() == 500
+    assert syms[0].len() == 9000
+    assert syms[0] != syms[499]
+    // Scaled symtab cap: 4 aliases of 1.5 MiB (6 MiB) pass; 5 (7.5 MiB > 4 * 1.5 MiB) fail.
+    let one_len: u64 = 1_572_864
+    let al = ByteSink.with_capacity(one_len + 128)
+    for _ in 0..5u64 { put_nlist64(mut al, al.reserve(16), 1, 0x0F, 1, 0) }
+    al.push_u8(0); al.push_bytes(Vec.filled<u8>(one_len, 'x').view_of()); al.push_u8(0)
+    f.slice_size = al.len()
+    f.symtab = .Some(Symtab { symoff: 0, nsyms: 4, stroff: 80, strsize: (one_len + 2).to_u32() })
+    assert (defined_external_symbols(al.view(), f) ?? []).len() == 4
+    f.symtab = .Some(Symtab { symoff: 0, nsyms: 5, stroff: 80, strsize: (one_len + 2).to_u32() })
+    assert defined_external_symbols(al.view(), f) is .None
+    // Strict export trie: 66,608 nodes (> 65,536) and 66,000 * 67 = 4,422,000 B (> 4 MiB).
+    let t = ByteSink.with_capacity(600_000)
+    t.push_u8(0); t.push_u8(1); t.push_bytes(Vec.filled<u8>(64, 'p').view_of())
+    t.push_u8(0); push_uleb128_3(mut t, 70)
+    t.push_u8(0); t.push_u8(6)
+    for g in 0..6u64 {
+        t.push_u8((1 + g).to_u8()); t.push_u8(0); push_uleb128_3(mut t, 102 + g * 502)
+    }
+    for g in 0..6u64 {
+        t.push_u8(0); t.push_u8(100)
+        for b in 0..100u64 {
+            t.push_u8((1 + b).to_u8()); t.push_u8(0)
+            push_uleb128_3(mut t, 3_114 + (g * 100 + b) * 552)
+        }
+    }
+    for br in 0..600u64 {
+        t.push_u8(0); t.push_u8(110)
+        for l in 0..110u64 {
+            t.push_u8((1 + l).to_u8()); t.push_u8(0)
+            push_uleb128_3(mut t, 334_314 + (br * 110 + l) * 4)
+        }
+    }
+    for _ in 0..66_000u64 { t.push_u8(2); t.push_u8(0); t.push_u8(0x10); t.push_u8(0) }
+    let tsyms = trie_exports(t.into_vec().view_of()) ?? fail TestError.Bad
+    assert tsyms.len() == 66_000
+    assert tsyms[0].len() == 67
+    // Scaled trie cap (~300 KB * 16 = ~4.8 MB): 15 leaves (4.5 MB) pass, 17 (5.1 MB) fail.
+    assert (trie_exports(broom_export_trie(300_000, 1, 15).view_of()) ?? []).len() == 15
+    assert trie_exports(broom_export_trie(300_000, 1, 17).view_of()) is .None
+    // Invalid UTF-8 charges decoded length (400 * 4096 * 3 > 4 MiB); overscanning fails.
+    let bad_u = broom_export_trie(4096, 2, 200)
+    for k in 2..4098u64 { bad_u[k] = 0xFF }
+    assert trie_exports(bad_u.view_of()) is .None
+    let overscan: [u8; 20] = [0, 2, 97, 0, 8, 98, 0, 11, 10, 8, 1, 7, 8, 1, 99, 99, 99, 99, 0, 0]
+    assert trie_exports(overscan) is .None
+}
+
+test "macho64 dyld_exported_symbols accepts empty-label edges and rejects empty-edge cycles" {
+    // 0: "_foo" -> 8; 8: "" -> 17, "bar" -> 28; 17: "" -> 21;
+    // 21: term(0x00, 0x10), "x" -> 32; 28: term(0x00, 0x20); 32: term(0x10, 0x10, 0x20).
+    let shared: [u8; 37] = [
+        0, 1, '_', 'f', 'o', 'o', 0, 8,
+        0, 2, 0, 17, 'b', 'a', 'r', 0, 28,
+        0, 1, 0, 21,
+        2, 0x00, 0x10, 1, 'x', 0, 32,
+        2, 0x00, 0x20, 0,
+        3, 0x10, 0x10, 0x20, 0,
+    ]
+    assert trie_exports(shared) == .Some(["_foo", "_foox", "_foobar"])
+    // Root empty-label edge into a non-terminal leaf and into a terminal leaf.
+    assert trie_exports([0u8, 1, 0, 4, 0, 0]) == .Some([])
+    assert trie_exports([0u8, 1, 0, 4, 2, 0x00, 0x10, 0]) == .Some([""])
+    // Self-loop, 2-node cycle, shared DAG target, truncated offset, and bad terminal flags.
+    let bad: Vec<Vec<u8>> = [
+        [0, 1, 0, 0],
+        [0, 1, 0, 4, 0, 1, 0, 0],
+        [0, 2, 0, 6, 0, 6, 0, 0],
+        [0, 1, 0],
+        [0, 1, 0, 4, 2, 0x18, 0x10, 0],
+    ]
+    for bt in bad {
+        assert trie_exports(bt.view_of()) is .None
+    }
 }
 
 test "VEX/EVEX 0x77 requires ModRM outside VEX map 1 pp 0 and LC_BUILD_VERSION checks ntools" {

@@ -1390,8 +1390,8 @@ test "provide_names_host preserves depth-64 soundness, skewed revisits, cycles, 
 /// holding it grants `0` ambient capabilities (neither `Cap.Ffi` nor `Cap.Poll`), and providing it
 /// outside a root costs `Cap.Ffi | Cap.Unsafe`. Verify that in `ffi`-enabled, `ffi`-less, and
 /// external `allow_ffi` packages:
-/// - direct `priv handle` reads (via `term_wake_raw`), raw `u64` calls, and non-root `provide`
-///   blocks (including `@inline` closures and nested clamps) are rejected without `term.TermWakeSys`;
+/// - direct `priv handle` reads are rejected even when holding `term.TermWakeSys`; raw `u64` calls
+///   and non-root `provide` blocks (including `@inline` closures and nested clamps) need the service;
 /// - `needs { term.TermWakeSys }` cannot escalate to `std.os.Libc`, another `std.` `extern service`,
 ///   or `std.sys.Poll.Live`;
 /// - `needs { std.os.Libc }` cannot conjure `term.TermWakeSys` (via `w.wake()` or raw generation);
@@ -1459,7 +1459,8 @@ test "term.TermWakeSys isolates Law S1 authority from std.os.Libc and Poll.Live"
     assert cs_status_pkg(w, "namespace app; fn ok() -> i32 needs { std.os.Libc } { provide { std.os.OtherSys } { std.os.OtherSys.ping() } }", lib_path, "app.ok", ffi_pkg, rows) == "ok"
     assert cs_status_pkg(w, "namespace app; fn ok() -> i32 needs { std.os.Libc } { std.os.term_wake_close() }", lib_path, "app.ok", ffi_pkg, rows) == "ok"
     assert cs_status_pkg(w, "namespace app; fn ok(w: term.Waker) -> i32 needs { term.TermWakeSys } { term.Waker.wake(w) }", lib_path, "app.ok", ffi_pkg, rows) == "ok"
-    assert cs_status_pkg(w, "namespace app; fn ok(w: term.Waker) -> i32 needs { term.TermWakeSys } { term.TermWakeSys.wake(std.os.term_wake_raw(w.handle)) }", lib_path, "app.ok", ffi_pkg, rows) == "ok"
+    assert cs_status_pkg(w, "namespace app; fn bypass(w: term.Waker) -> i32 needs { term.TermWakeSys } { term.TermWakeSys.wake(std.os.term_wake_raw(w.handle)) }", lib_path, "app.bypass", ffi_pkg, rows) == "rej:sealed_field_read:handle"
+    assert cs_status_pkg(w, "namespace app; fn ok(h: std.os.TermWakeHandle) -> i32 needs { term.TermWakeSys } { term.TermWakeSys.wake(std.os.term_wake_raw(h)) }", lib_path, "app.ok", ffi_pkg, rows) == "ok"
     assert cs_status_pkg(w, "namespace app; fn ok(w: term.Waker) -> i32 needs { term.TermWakeSys } { term.Waker.wake(w) }", lib_path, "app.ok", no_ffi_pkg, rows) == "ok"
     assert cs_status_pkg(w, root_wire, main_path, "app.main", ffi_pkg, rows) == "ok"
     assert cs_status_pkg(w, "namespace app; fn main() { let h = std.os.term_wake_inert(); let _ = provide { term.TermWakeSys, std.os.Libc } { term.TermWakeSys.wake(std.os.term_wake_raw(h)) + std.os.term_wake_close() }; }", main_path, "app.main", ffi_pkg, rows) == "ok"
@@ -2406,4 +2407,84 @@ test "issue #1821: methods, associated fns, trait ops, and service ops named mai
 
     let bad = cs_status_pkg(w, "namespace repro; pub fn bad() { main() }", "apps/repro/main.blood", "repro.bad", pkg, row_pkgs)
     assert bad.starts_with("rej:service_wiring:") && bad.contains("program root")
+}
+
+test "providing an @indirect extern or unsafe layer without outer std.Unsafe explains the scope" {
+    let w = cs_world("std", "namespace std\nservice Unsafe {}\n", "std/u.blood")?
+    let cs = "namespace std.sys\nservice Clock { fn now() -> u64 }\n"
+    let cl = "layer Clock.Live: Clock { fn now() -> u64 = @intrinsic(\"monotonic_ns\") }\n"
+    let ts = "pub struct Thread {}\npub fn Thread.spawn(f: () -> u64) -> u64 { f() }\n"
+    cs_world_add(mut w, "std.sys", "${cs}${cl}${ts}", "std/sys/c.blood")?
+    let rows = Vec.filled(w.env.sigs.len(), blood.PackageId.of_root("std"))
+    cs_world_add(mut w, "r", std.text.join([
+        "namespace r\npub shareable extern service Ind { @indirect fn go(p: u64) -> u64 }",
+        "service C { fn g() -> u64 }\nlayer Raw: C needs { std.Unsafe } { fn g() -> u64 { 1 } }",
+        "layer WrapInd: C needs { Ind } { fn g() -> u64 { Ind.go(1) } }",
+        "layer RawClock: C needs { std.Unsafe, std.sys.Clock } { fn g() -> u64 { 1 } }",
+        "bundle Clamp = { std.sys.Clock.Live }\nfn plain(f: fn() -> u64) -> u64 { f() }",
+    ], "\n"), "apps/r/r.blood")?
+    let pkg = blood.PkgMeta {
+        id: blood.PackageId.of_root("apps/r"), trust: .User, allow_ffi: true, is_root: true,
+        caps: blood.Cap.Ffi.bit(), root: "apps/r", entry: "r.main",
+    }
+    for _ in rows.len()..w.env.sigs.len() { rows.push(pkg.id) }
+    let (trusts, mp) = (cs_row_trusts(pkg, rows), "apps/r/m.blood")
+    let (mf, rt) = ("namespace r\npub fn main() -> u64", "namespace r\ntest \"t\"")
+    let (u, raw) = ("provide { std.Unsafe }", "provide { Raw } { C.g() }")
+    let (ind, rf) = ("${mf} { provide { Ind } { Ind.go(1) } }", "${mf} { ${raw} }")
+    let (rc, wi) = ("${mf} { provide { RawClock } { 1 } }", "${mf} { provide { WrapInd } { 1 } }")
+    let (why, no_u) = (" (its `@indirect` ops call raw addresses)", "without `std.Unsafe` in scope")
+    let outer = "wrap it in an outer `${u} { ... }` (listing both in one `provide` is not enough)"
+    let (ind_msg, rl) = ("cannot provide `r.Ind` ${no_u}${why}: ${outer}", "cannot provide layer")
+    let ct = "an enclosing `provide` bundle narrows capabilities; wrap the outermost "
+    let clamp_msg = "${rl} `r.Raw` ${no_u}: ${ct}enclosing `provide` bundle in `${u} { ... }`"
+    let sh = "cannot provide `r.Ind` in `r.other.main` without `std.Unsafe`${why}"
+    let st = "only the manifest entry `r.main`, a test, or a needs-free `@export`/`@c_fn`"
+    let clk = blood.PkgMeta { caps: pkg.caps | blood.Cap.Clock.bit(), ..pkg.clone() }
+    let cases: Vec<(str, str, blood.PkgMeta, str)> = [
+        ("${mf} { provide { std.Unsafe, Ind } { 1 } }", "r.main", pkg.clone(), ind_msg.clone()),
+        ("${rt} { let _ = ${raw} }", "r.t", pkg.clone(), "${rl} `r.Raw` ${no_u}: ${outer}"),
+        (wi, "r.main", pkg.clone(), "${rl} `r.WrapInd` ${no_u}: ${outer}"),
+        (rc.clone(), "r.main", clk, "${rl} `r.RawClock` ${no_u}: ${outer}"),
+        (ind.clone(), "r.other.main", pkg.clone(), "${sh}: ${st} may open `std.Unsafe`"),
+        ("${mf} { provide { Clamp } { ${u} { ${raw} } } }", "r.main", pkg.clone(), clamp_msg),
+    ]
+    for (src, home, p, want) in cases {
+        assert cs_status_trusts(w, src, mp, home, p, rows, trusts) == "rej:service_wiring:${want}"
+    }
+    let out = "${mf} { ${u} { provide { Clamp } { ${raw} } } }"
+    assert cs_status_trusts(w, out, mp, "r.main", pkg, rows, trusts) == "ok"
+    assert cs_status(w, ind, mp, "r.main") == "rej:service_wiring:"
+    let diags_cases: Vec<(str, str, blood.PkgMeta, str)> = [
+        (ind, "r.main", pkg.clone(), "word"),
+        (rc, "r.main", pkg.clone(), "caps"),
+        (rf.clone(), "r.main", blood.PkgMeta { allow_ffi: false, caps: 0, ..pkg.clone() }, "caps"),
+        (rf.clone(), "r.main", blood.PkgMeta { is_external: true, ..pkg.clone() }, "caps"),
+        ("namespace r\npub fn main() { ${u} {} }", "r.other.main", pkg.clone(), "unsafe"),
+        ("namespace r\npub fn helper() -> u64 { ${raw} }", "r.helper", pkg.clone(), "fn"),
+        (rf, "r.main", blood.PkgMeta { is_root: false, ..pkg.clone() }, "fn"),
+        ("${mf} { plain({ => ${raw} }) }", "r.main", pkg.clone(), "closure"),
+        ("${mf} { std.sys.Thread.spawn({ => ${raw} }) }", "r.main", pkg, "parallel"),
+    ]
+    for (src, home, p, want) in diags_cases {
+        let ds = try { let _ = cs_check_pkg(w, src, mp, home, p, rows, trusts)?; [] }
+            catch { blood.Rejected { diags } => diags, _ => ? }
+        assert ds.len() == 1
+        assert ds[0].code is .ServiceWiring
+        if want == "word" {
+            assert ds[0].args.len() == 1
+            assert ds[0].args[0] is .Word
+            let pres = blood.Presentation { name: "r.main", docs: "", locals: [], slots: ["r.Ind"] }
+            let names = blood.drive_core.slot_names_of(.Some(pres))
+            assert blood.diag.diag_hint(ds[0], names) == ""
+            let row = blood.drive_core.diag_row(blood.drive.Why.Rejected { diags: ds }, names)
+            assert blood.drive_core.diag_row_message(row) == "rejected service_wiring: ${ind_msg}"
+            continue
+        }
+        assert (match blood.service_refusal_arg(ds[0]) {
+            .Some(.PackageCaps) => "caps", .Some(.UnsafeNotHeld) => "unsafe",
+            .Some(.LayerFunction) => "fn", .Some(.LayerClosure) => "closure",
+            .Some(.LayerParallel) => "parallel", _ => "other",
+        }) == want
+    }
 }

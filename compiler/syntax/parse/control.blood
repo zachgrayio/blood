@@ -139,17 +139,23 @@ priv fn reject_match_trailing_closure(
     }
     if peek_newline(c) { return }
     let after = skip_balanced_braces(c, open) ?? return
-    if !brace_opens_arms(c, after) { return }
+    if !brace_has_fat_arrow(c, after, .ArmHead) { return }
     if !block_binders_follow(c)
         && !(brace_field_shape(mut c, open, c.quote_depth > 0, true) is .Other) { return }
     fail parse_gap_span(peek_span(c), .Syntax, MATCH_TRAILING_CLOSURE_MSG)
 }
 
-/// Whether the same-line brace at `open` starts a `match` arm: a depth-0 `=>` before anything that
-/// could put a legacy `(T) => R` type in an ordinary block (`:`, `->`, `<`, `=`) or end a statement.
-priv fn brace_opens_arms(c: ParseCursor, open: u64) -> bool {
+@derive(Copy)
+priv enum BraceArrowScan { ArmHead, Full }
+
+/// Whether the `{ ... }` at `open` holds a `=>` outside nested `()`, `[]`, or `{}`. `ArmHead`
+/// requires a same-line `{` and stops early on `:`, `->`, `<`, `=`, or `;` (keeping blocks and
+/// typed headers out of arm mode); `Full` accepts a newline-leading `{` and scans the whole block
+/// so guarded arms like `x if x < 1 => true` are still detected.
+priv fn brace_has_fat_arrow(c: ParseCursor, open: u64, mode: BraceArrowScan) -> bool {
     let n = c.tokens.len()
-    if open >= n || c.tokens[open].newline || !(c.tokens[open].kind is .Punct { p: .LBrace }) { return false }
+    if open >= n || !(c.tokens[open].kind is .Punct { p: .LBrace }) { return false }
+    if mode is .ArmHead && c.tokens[open].newline { return false }
     loop (i: u64 = open + 1, depth: u64 = 0) {
         if i >= n { break false }
         match c.tokens[i].kind {
@@ -160,7 +166,8 @@ priv fn brace_opens_arms(c: ParseCursor, open: u64) -> bool {
                 continue(i + 1, depth - 1)
             }
             .Punct { p: .FatArrow } if depth == 0 => break true
-            .Punct { p: .Colon | .Arrow | .Lt | .Assign | .Semi } if depth == 0 => break false
+            .Punct { p: .Colon | .Arrow | .Lt | .Assign | .Semi }
+                if depth == 0 && mode is .ArmHead => break false
             _ => continue(i + 1, depth)
         }
     }
@@ -268,7 +275,7 @@ priv fn parse_loop_kind(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprKin
         loop {
             if eat_punct(mut c, Punct.RParen) { break }
             let name = parse_ident(mut c)?
-            let ty: Option<SurfaceTyId> = if eat_punct(mut c, Punct.Colon) { Option.Some(parse_type(mut c, mut tree)?) } else { Option.None }
+            let ty: Option<SurfaceTyId> = if eat_punct(mut c, Punct.Colon) { Option.Some(parse_type_in(mut c, mut tree, .Local)?) } else { Option.None }
             expect_punct(mut c, Punct.Assign)?;
             let value = parse_expr(mut c, mut tree)?
             init.push(SurfaceInit { name, ty, value });
@@ -407,9 +414,12 @@ pub fn parse_brace_rest(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surfa
             }
             let pat: Option<SurfacePatId> = if is_assert || at_kw(c, Keyword.Wild) || at_punct(c, Punct.LParen) || at_punct(c, Punct.LBracket) || let_path_pattern(c) || let_literal_pattern(c) { Option.Some(parse_pat(mut c,mut tree)?) } else { Option.None }
             let name: str = if pat is Option.Some { "" } else { parse_ident(mut c)? }
-            let ty: Option<SurfaceTyId> = if eat_punct(mut c, Punct.Colon) { Option.Some(parse_type(mut c,mut tree)?) } else { Option.None }
+            let ty: Option<SurfaceTyId> = if eat_punct(mut c, Punct.Colon) { Option.Some(parse_type_in(mut c, mut tree, .Local)?) } else { Option.None }
             expect_punct(mut c, Punct.Assign)?;
+            let view_pos = c.pos
+            let view_kw = at_kw(c, Keyword.View)
             let value = parse_expr(mut c,mut tree)?
+            let bare_view = view_kw && c.pos == view_pos + 1
             let head: LetHead = match pat {
                 Option.Some(p) => if is_assert {
                     if at_kw(c, Keyword.Else) {
@@ -436,7 +446,12 @@ pub fn parse_brace_rest(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surfa
             c.binds.push(BlockPrefix { stmts, lo: at, head, ty, value });
             stmts = Vec.new();
             let semi = eat_punct(mut c, Punct.Semi)
-            if !semi && !peek_newline(c) && !at_punct(c, Punct.RBrace) { fail parse_gap(peek_lo(c), STMT_SEP_MSG) }
+            if !semi && !peek_newline(c) && !at_punct(c, Punct.RBrace) {
+                if !has_else && bare_view && view_init_operand_follows(c, c.tokens[view_pos].span) {
+                    fail parse_gap_span(c.tokens[view_pos].span, Code.Syntax, "`view` goes on the type, not the value: write `let x: view T = ...`")
+                }
+                fail parse_gap(peek_lo(c), STMT_SEP_MSG)
+            }
             prev_stmt = if semi || has_else { BlockPrevStmt.None } else { block_prev_stmt(c, tree, value) }
         } else {
             let drop_kind = if at_punct(c, Punct.Minus) && peek_newline(c) {
@@ -689,11 +704,26 @@ priv fn let_mut_marker_follows(c: ParseCursor) -> bool {
     wordlike(next) && (!(next is Tok.Keyword) || next is Tok.Keyword { k: Keyword.Wild | Keyword.View | Keyword.SelfType })
 }
 
+/// Whether the token after a bare `let ... = view` on the same line begins an operand, leaving
+/// adjacent `view"..."` tagged strings and statement boundaries alone.
+priv fn view_init_operand_follows(c: ParseCursor, view_span: TextSpan) -> bool {
+    if defer_follows(c) is .Some { return false }
+    let next = peek_kind(c)
+    if next is Tok.Quoted { return peek_lo(c) > view_span.hi }
+    if next is Tok.Keyword { k: Keyword.For | Keyword.While } { return true }
+    assert_operand_start(next)
+}
+
 /// `let E.V { a, .. } = x else { .. }`, `let P { x, y } = p`, `let .Some(v) = x else { .. }`,
-/// and `let Some(v) = x else { .. }`: a `let` opening with `.`, or a path followed by `.`, `{`,
-/// or `(`, is a pattern; `let x =` and `let x: T =` stay names.
+/// `let Some(v) = x else { .. }`, and `let None | Some(_) = x else { .. }`: a `let` opening with
+/// `.`, or a path followed by `.`, `{`, `(`, or `|`, is a pattern; `let x =` and `let x: T =` stay
+/// names.
 priv fn let_path_pattern(c: ParseCursor) -> bool {
-    at_punct(c, Punct.Dot) || ((peek_kind(c) is Tok.Word || peek_kind(c) is Tok.Context { k: ContextWord.Prop } || at_kw(c, Keyword.SelfType)) && next_kind(c) is Tok.Punct { p: Punct.Dot | Punct.LBrace | Punct.LParen })
+    if at_punct(c, .Dot) { return true }
+    if c.angle_tail is .Some || c.pos >= c.tokens.len() { return false }
+    let next = next_kind(c)
+    if !(next is Tok.Punct { p: .Dot | .LBrace | .LParen | .Pipe }) { return false }
+    at_kw(c, .SelfType) || is_name_word(c.tokens[c.pos], .Name, next)
 }
 
 /// A `let` head that starts with a literal is a pattern too: a literal test, which the checker

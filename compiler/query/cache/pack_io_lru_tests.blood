@@ -119,9 +119,12 @@ test "parse_query_cache_cap_mb handles default, disabled, valid, and malformed v
     assert parse_query_cache_cap_mb("0") == 0u64
     assert parse_query_cache_cap_mb("00") == 0u64
     assert parse_query_cache_cap_mb("off") == 0u64
-    assert parse_query_cache_cap_mb("OFF") == 0u64
+    assert parse_query_cache_cap_mb(" off ") == 0u64
     assert parse_query_cache_cap_mb("none") == 0u64
-    assert parse_query_cache_cap_mb("  None  ") == 0u64
+    assert parse_query_cache_cap_mb("  none  ") == 0u64
+    // Disabled-token parsing matches `env_value_disabled` (exact lowercase).
+    assert parse_query_cache_cap_mb("OFF") == DEFAULT_QUERY_CACHE_BYTES
+    assert parse_query_cache_cap_mb("  None  ") == DEFAULT_QUERY_CACHE_BYTES
     assert parse_query_cache_cap_mb("1") == 1_048_576u64
     assert parse_query_cache_cap_mb("64") == 67_108_864u64
     assert parse_query_cache_cap_mb(" 256 ") == 268_435_456u64
@@ -292,15 +295,25 @@ test "bounded LRU evicts blocks and objects deterministically, tracks bytes with
             assert cache.objects.len() == 0 && cache.objects_bytes == 0
             assert cache.blocks.len() == 1 && cache.blocks_bytes == 1000
 
-            // Lowering cap trims immediately; 0 disables eviction.
+            // Lowering cap trims immediately; 0 disables resident retention and clears both caches.
             cache_block_insert(mut cache, 11, Vec.filled(1000, 8u8), true)
             cache.set_cache_cap_bytes(1200)
             assert !cache.blocks.contains(10) && cache.blocks.contains(11) && cache.blocks_bytes == 1000
+            cache_object_insert(mut cache, k_big, pack_test_output(9, 100))
+            assert cache.objects.len() == 1 && cache.objects_bytes == 100
             cache.set_cache_cap_bytes(0)
+            assert cache.blocks.len() == 0 && cache.verified_blocks.len() == 0 && cache.blocks_bytes == 0
+            assert cache.objects.len() == 0 && cache.objects_lru.index.len() == 0 && cache.objects_bytes == 0
+            cache_block_insert(mut cache, 12, Vec.filled(8000, 9u8), true)
+            cache_object_insert(mut cache, k_big, pack_test_output(9, 100))
+            assert cache.blocks.len() == 0 && cache.verified_blocks.len() == 0 && cache.blocks_bytes == 0
+            assert cache.objects.len() == 0 && cache.objects_bytes == 0
+
+            // Retain & clear keep byte counts exact once a non-zero cap is restored.
+            cache.set_cache_cap_bytes(16384)
+            cache_block_insert(mut cache, 11, Vec.filled(1000, 8u8), true)
             cache_block_insert(mut cache, 12, Vec.filled(8000, 9u8), true)
             assert cache.blocks.len() == 2 && cache.blocks_bytes == 9000
-
-            // Retain & clear keep byte counts exact.
             cache_blocks_retain_le(mut cache, 11)
             assert cache.blocks.len() == 1 && cache.blocks.contains(11) && cache.blocks_bytes == 1000
             cache_blocks_clear(mut cache)
@@ -344,6 +357,15 @@ test "evicted blocks reload via mmap, verify corruption on disk, and unverified 
         replace_memo(mut writer, t2, .Some(Memo { probe: blood_core.Probe { product: p2, domain: request.domains.check }, reads: [], peers: [], outputs: [f2] }))?
         wave.computed.insert(p1, [out1.clone()])
         wave.computed.insert(p2, [out2.clone()])
+        let extra_ps: Vec<blood_core.Product> = [pack_test_product(3), pack_test_product(4)]
+        for i in 0..extra_ps.len() {
+            let ep = extra_ps[i]
+            let eo = blood_core.Output { facet: .DevInput, answer: .Ready(pack_test_compressible((33u64 + i).to_u8(), ANSWER_BLOCK + 128)) }
+            let et = writer.ordinals.task(ep)?
+            let ef = stage_blob(mut writer, ep, eo, blood_core.projection(eo), .None)?
+            replace_memo(mut writer, et, .Some(Memo { probe: blood_core.Probe { product: ep, domain: request.domains.check }, reads: [], peers: [], outputs: [ef] }))?
+            wave.computed.insert(ep, [move eo])
+        }
         engine_install(mut writer, request, pin.fence, mut wave)
         assert writer.stats.install_failures == 0
         writer.close()
@@ -370,6 +392,28 @@ test "evicted blocks reload via mmap, verify corruption on disk, and unverified 
         // Reloading evicted block 1 succeeds with identical bytes and counts a block reload.
         assert read_blob(mut reader, k1, b1)? == out1
         assert reader.stats.work.answer_blocks > loads_after_1 + 1
+
+        // Zero cap clears resident entries, skips prefetch (>= BLOCK_PREFETCH_MIN blocks), and
+        // serves read_blob and blob_bytes without retaining blocks, verified_blocks, or objects.
+        let m3 = read_memo(mut reader, blood_core.Probe { product: extra_ps[0], domain: request.domains.check })? ?? fail NotFound {}
+        let m4 = read_memo(mut reader, blood_core.Probe { product: extra_ps[1], domain: request.domains.check })? ?? fail NotFound {}
+        reader.set_cache_cap_bytes(0)
+        assert reader.blocks.len() == 0 && reader.verified_blocks.len() == 0 && reader.objects.len() == 0
+        let before_pf = reader.stats.work.answer_blocks
+        let b3 = m3.outputs[0].blob.block
+        let b4 = m4.outputs[0].blob.block
+        assert b3 != b1.block && b3 != b2.block && b4 != b1.block && b4 != b2.block && b4 != b3
+        prefetch_blocks(mut reader, [b1.block, b2.block, b3, b4])?
+        assert reader.stats.work.answer_blocks == before_pf && reader.blocks.len() == 0
+        assert read_blob(mut reader, k1, b1)? == out1
+        assert reader.stats.work.answer_blocks == before_pf + 1
+        assert reader.blocks.len() == 0 && reader.verified_blocks.len() == 0 && reader.blocks_bytes == 0
+        assert reader.objects.len() == 0 && reader.objects_bytes == 0
+        let raw1: Vec<u8> = []
+        blob_bytes(mut reader, b1, mut raw1)?
+        assert raw1.len() == b1.len.to_u64() && blood_core.facet_digest(raw1.view_of()) == b1.digest && reader.stats.work.answer_blocks == before_pf + 2
+        assert reader.blocks.len() == 0 && reader.verified_blocks.len() == 0 && reader.blocks_bytes == 0
+        reader.set_cache_cap_bytes(1024)
 
         // Evict block 1 again, close mappings (avoiding Windows sharing errors and POSIX-unspecified
         // live MAP_PRIVATE visibility of in-place writes), flip one byte inside its span on disk,

@@ -1,12 +1,5 @@
 namespace blood.drive;
 
-priv fn qv2_dir_has_file(mut disk: blood.drive_core.Disk, path: str) -> bool needs { std.os.Libc } {
-    if disk.is_system() {
-        return try { std.os.exists(path)? } catch { std.os.Errno { .. } => false }
-    }
-    qv2_mem_has_file(disk, path)
-}
-
 priv fn qv2_backslash_is_sep(system: bool, flavor: std.path.PathFlavor) -> bool {
     !system || flavor is .Windows
 }
@@ -107,19 +100,30 @@ priv fn qv2_mem_traversal_ok(mut disk: blood.drive_core.Disk, probe: str) -> boo
     true
 }
 
+/// Whether relative `arg` joined onto `cwd` maps inside `root`, falling back to canonical `root`
+/// and `cwd` keys when either crosses a symlink or junction.
+priv fn qv2_cwd_arg_in_root(
+    disk: blood.drive_core.Disk,
+    flavor: std.path.PathFlavor,
+    root: str,
+    arg: str,
+) -> bool needs { std.os.Libc } {
+    let .Some(cwd) = blood.drive_core.call_cwd() else { return false }
+    if qv2_rel_under(flavor, root, cwd, arg) is .Some { return true }
+    let .Some(root_key) = checkout_dir_key(disk, root) else { return false }
+    let .Some(cwd_key) = checkout_dir_key(disk, cwd) else { return false }
+    qv2_rel_under(flavor, root_key, cwd_key, arg) is .Some
+}
+
 /// Resolve `arg` to a cleaned directory probe path when it names an existing directory under
 /// `launch_dir` (or under `cwd` when `arg` is relative and maps inside `root`).
 priv fn qv2_resolve_dir_probe(mut disk: blood.drive_core.Disk, root: str, launch_dir: str, arg: str) -> Option<str> needs { std.os.Libc } {
     let system = disk.is_system()
     let flavor = std.path.host_flavor()
     let is_abs = qv2_is_abs_arg(system, flavor, arg)
-    if system && !is_abs && launch_dir != "." {
-        if blood.drive_core.call_cwd() is Option.Some(cwd) {
-            if qv2_rel_under(flavor, root, cwd, arg) is Option.Some(_) {
-                let cwd_clean = qv2_clean_probe(disk, arg)
-                if qv2_is_dir(mut disk, cwd_clean) { return Option.Some(cwd_clean) }
-            }
-        }
+    if system && !is_abs && launch_dir != "." && qv2_cwd_arg_in_root(disk, flavor, root, arg) {
+        let cwd_clean = qv2_clean_probe(disk, arg)
+        if qv2_is_dir(mut disk, cwd_clean) { return Option.Some(cwd_clean) }
     }
     let probe = qv2_probe_path(system, flavor, launch_dir, arg)
     if !system && !qv2_mem_traversal_ok(mut disk, probe) { return Option<str>.None }
@@ -326,10 +330,37 @@ priv fn qv2_anchor_rel(flavor: std.path.PathFlavor, root: str, rel: str, is_dir:
     expected
 }
 
+/// Resolve `arg` to a cleaned file probe path when it names an existing regular file under
+/// `launch_dir` (or under `cwd` when `arg` is relative and maps inside `root`).
+priv fn qv2_resolve_file_probe(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    launch_dir: str,
+    arg: str,
+) -> Option<str> needs { std.os.Libc } {
+    let system = disk.is_system()
+    let flavor = std.path.host_flavor()
+    let is_abs = qv2_is_abs_arg(system, flavor, arg)
+    if system && !is_abs && launch_dir != "." && qv2_cwd_arg_in_root(disk, flavor, root, arg) {
+        let cwd_clean = qv2_clean_probe(disk, arg)
+        if cli_disk_is_regular_file(disk, cwd_clean) { return .Some(cwd_clean) }
+    }
+    let probe = qv2_probe_path(system, flavor, launch_dir, arg)
+    if !system && !qv2_mem_traversal_ok(mut disk, probe) { return .None }
+    let clean = qv2_clean_probe(disk, probe)
+    if cli_disk_is_regular_file(disk, clean) { .Some(clean) } else { .None }
+}
+
 /// Mark an existing directory operand on `Command.Check` with a trailing `/` and normalize
-/// `..`, redundant slashes, and symlinked prefixes so `qv2_target` resolves it once to its
-/// canonical checkout-relative prefix, refusing existing directories outside `root`.
-priv fn qv2_normalize_check_arg(mut disk: blood.drive_core.Disk, root: str, launch_dir: str, arg: str) -> Result<str, str> needs { std.os.Libc } {
+/// `..`, redundant slashes, and symlinked prefixes on directories and existing `.blood` files so
+/// `qv2_target` resolves them once to their canonical checkout-relative target, refusing existing
+/// directories (and `..` files) outside `root`.
+priv fn qv2_normalize_check_arg(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    launch_dir: str,
+    arg: str,
+) -> Result<str, str> needs { std.os.Libc } {
     let system = disk.is_system()
     let flavor = std.path.host_flavor()
     let bs_sep = qv2_backslash_is_sep(system, flavor)
@@ -340,36 +371,35 @@ priv fn qv2_normalize_check_arg(mut disk: blood.drive_core.Disk, root: str, laun
         // every parent it climbs through. Existing files are anchored under `root`; a missing
         // parent or nonexistent file is refused so it can never fold into another target.
         if qv2_has_parent_segment(bs_sep, arg) {
-            let explicit_dir = qv2_ends_with_sep(bs_sep, arg)
-            let is_abs = qv2_is_abs_arg(system, flavor, arg)
-            if system && !is_abs && launch_dir != "." {
-                if blood.drive_core.call_cwd() is Option.Some(cwd) {
-                    if qv2_rel_under(flavor, root, cwd, arg) is Option.Some(_) {
-                        let cwd_clean = qv2_clean_probe(disk, arg)
-                        if !explicit_dir && qv2_dir_has_file(mut disk, cwd_clean) {
-                            if qv2_dir_rel_under_root(disk, root, cwd_clean) is Option.Some(rel) {
-                                return Result<str, str>.Ok { value: qv2_anchor_rel(flavor, root, rel, false) }
-                            }
-                            return Result<str, str>.Err { error: "$arg is outside the current checkout ($root); run `blood check` inside $arg or pass a target in $root" }
+            if !qv2_ends_with_sep(bs_sep, arg) {
+                if qv2_resolve_file_probe(mut disk, root, launch_dir, arg) is .Some(clean_file) {
+                    if qv2_dir_rel_under_root(disk, root, clean_file) is .Some(rel) {
+                        let value = if !system {
+                            rel
+                        } else {
+                            qv2_anchor_rel(flavor, root, rel, false)
                         }
+                        return .Ok(value)
                     }
+                    let hint = "run `blood check` inside $arg or pass a target in $root"
+                    return .Err("$arg is outside the current checkout ($root); $hint")
                 }
             }
-            if !explicit_dir {
-                let probe = qv2_probe_path(system, flavor, launch_dir, arg)
-                if !system && !qv2_mem_traversal_ok(mut disk, probe) {
-                    return Result<str, str>.Err { error: "$arg does not exist" }
-                }
-                let clean_file = qv2_clean_probe(disk, probe)
-                if qv2_dir_has_file(mut disk, clean_file) {
-                    if qv2_dir_rel_under_root(disk, root, clean_file) is Option.Some(rel) {
-                        let value = if !system { rel } else { qv2_anchor_rel(flavor, root, rel, false) }
-                        return Result<str, str>.Ok { value }
-                    }
-                    return Result<str, str>.Err { error: "$arg is outside the current checkout ($root); run `blood check` inside $arg or pass a target in $root" }
+            return .Err("$arg does not exist")
+        }
+        // On a system disk, re-anchor existing `.blood` files reached through a symlinked ancestor
+        // (such as `/tmp` -> `/private/tmp`) so lexical `qv2_target` strips the canonical `root`.
+        // Require the resolved target to keep `.blood` so a symlink to an extensionless file
+        // cannot turn into a symbol selector; outside-root, missing, and symbol args stay verbatim.
+        if system && arg.ends_with(".blood") {
+            if qv2_resolve_file_probe(mut disk, root, launch_dir, arg) is .Some(clean_file) {
+                if qv2_dir_rel_under_root(disk, root, clean_file) is .Some(rel)
+                    && rel.ends_with(".blood")
+                {
+                    if qv2_target(root, arg) == rel { return .Ok(arg.clone()) }
+                    return .Ok(qv2_anchor_rel(flavor, root, rel, false))
                 }
             }
-            return Result<str, str>.Err { error: "$arg does not exist" }
         }
         return Result<str, str>.Ok { value: arg.clone() }
     }

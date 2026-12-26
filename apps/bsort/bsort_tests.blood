@@ -102,6 +102,78 @@ priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
     b
 }
 
+/// Parses UTF-8 `words` into `Options` for tests, wrapping `cli_parse_raw_args`.
+priv fn cli_parse_args(
+    prog: str,
+    words: Vec<str>,
+    seed: u64,
+    limits: CliContext,
+) -> Options fails { SortFault } {
+    let raw = cli_raw_of_words(words.view_of())
+    cli_parse_raw_args(prog, raw.view_of(), seed, limits)?
+}
+
+priv fn cli_raw_of_words(words: [str]) -> Vec<std.bytes.Bytes> {
+    let out = Vec.with_capacity<std.bytes.Bytes>(words.len())
+    for w in words {
+        out.push(bytes_from_str(w))
+    }
+    out
+}
+
+/// Count and index one delimiter-aligned slice.
+priv fn rdx_index(data: [u8], lo: u64, hi: u64, delim: u8, plan: Primary) -> Stripe {
+    rdx_index_counted(data, lo, hi, delim, plan, rdx_count(data[lo..hi], delim))
+}
+
+/// Returns `data`'s records in reverse order, appending `delim` if the final record is
+/// unterminated.
+priv fn eng_gather_rev(data: [u8], delim: u8) -> std.bytes.Bytes {
+    if data.len() == 0 { return std.bytes.Bytes.new() }
+    let need = data.len() + 1
+    let out = std.bytes.Bytes.zeroed(need)
+    let written = {
+        let dst = out.slice_mut(0, need)
+        eng_gather_rev_into(data, 0, data.len(), delim, mut dst)
+    }
+    out.truncate(written)
+    out
+}
+
+/// Runs `bsort` on UTF-8 `words` for tests without re-raising a caught signal against the
+/// host process.
+priv fn exec_words(words: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Signals,
+    std.os.Libc,
+    std.tasks.Tasks,
+    DarwinHostMem,
+} {
+    let (code, _) = exec_with_prog_status(CLI_PROG, words)
+    code
+}
+
+/// Runs `bsort` on UTF-8 `words` for tests and returns its status with any caught signal.
+priv fn exec_with_prog_status(
+    prog: str,
+    words: Vec<str>,
+) -> (u8, Option<i32>) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Signals,
+    std.os.Libc,
+    std.tasks.Tasks,
+    DarwinHostMem,
+} {
+    let raw = cli_raw_of_words(words.view_of())
+    exec_raw_with_prog_status(prog, raw.view_of())
+}
+
 priv fn set_str(s: str, mut b: std.bytes.Bytes) {
     b.clear()
     b.push_str(s)
@@ -140,9 +212,7 @@ priv fn radix_raw(data: [u8], opts: Options) -> Vec<u8> needs { std.tasks.Tasks 
             return out.into_vec()
         },
         .Reversed { .. } => {
-            let tile = EmitTile { lo: 0, hi: 0, bytes: std.bytes.Bytes.with_capacity(data.len() + 1) }
-            eng_gather_rev(data, 0, data.len(), delim, mut tile)
-            return tile.bytes.into_vec()
+            return eng_gather_rev(data, delim).into_vec()
         },
         .Indexed { stripes } => move stripes,
     }
@@ -2067,7 +2137,8 @@ test "rdx_sort_bounded respects skip-count guards, skewed sample windows, and ex
     assert d_actual == 16_382
     assert rdx_estimate_lines(dv, '\n') == dn
     assert rdx_index(dv, 0, dn, '\n', rdx_primary(o_buf)).rows.len() == d_actual
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    // Run on the native pool: the 300 KB rdx_sort_bounded loop exceeds the 64 MiB VM byte cap.
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         for w in [1u64, 4] {
             assert rdx_sort_bounded(sv, o_def, w, actual - 1) is .None
             assert rdx_sort_bounded(sv, o_num, w, 10_000) is .None
@@ -2110,14 +2181,12 @@ test "engine gather, copy, tile-end, and prefix8 kernels handle boundary lengths
     }
     rsrc.push_str("tail_no_nl")
     let rdata = rsrc.view_of()
-    let tile = EmitTile { lo: 0, hi: 0, bytes: std.bytes.Bytes.with_capacity(rdata.len() + 1) }
-    eng_gather_rev(rdata, 0, rdata.len(), '\n', mut tile)
-    let got = tile.bytes.view_of()
+    let got_buf = eng_gather_rev(rdata, '\n')
+    let got = got_buf.view_of()
     assert got.len() == rdata.len() + 1
     assert std.bytes.eq(got[0..11], b"tail_no_nl\n")
-    let tile2 = EmitTile { lo: 0, hi: 0, bytes: std.bytes.Bytes.with_capacity(got.len() + 1) }
-    eng_gather_rev(got, 0, got.len(), '\n', mut tile2)
-    let back = tile2.bytes.view_of()
+    let back_buf = eng_gather_rev(got, '\n')
+    let back = back_buf.view_of()
     assert back.len() == rdata.len() + 1
     assert back[rdata.len()] == '\n'
     assert std.bytes.eq(back[0..rdata.len()], rdata)
@@ -2297,8 +2366,16 @@ test "file sinks, lazy empty-input -o, preallocate, overlap detection, and outpu
         std.sys.write_text(same, "b\na\n")?
         std.sys.write_text(other, "c\nd\n")?
         let empty_paths: Vec<std.path.OsPath> = []
-        assert !io_same_id((1, 0), (1, 0))
-        assert io_same_id((1, 42), (1, 42))
+        let ts0 = std.time.Timestamp { ns: 0 }
+        let zero_dir = std.sys.Stat { kind: .Dir, len: 0, modified: ts0, inode: 0, dev: 1 }
+        let zero_file = std.sys.Stat { kind: .File, len: 0, modified: ts0, inode: 0, dev: 1 }
+        let id42 = std.sys.Stat { kind: .File, len: 0, modified: ts0, inode: 42, dev: 1 }
+        assert !io_stats_may_alias(zero_dir, zero_dir)
+        assert io_stats_may_alias(zero_file, zero_file)
+        assert io_stats_may_alias(id42, id42)
+        assert !io_stats_may_alias(id42, std.sys.Stat { dev: 2, ..id42 })
+        assert !io_stats_may_alias(std.sys.Stat { inode_hi: 1, ..id42 }, std.sys.Stat { inode_hi: 2, ..id42 })
+        assert io_stats_may_alias(std.sys.Stat { inode_hi: 7, ..zero_file }, std.sys.Stat { inode_hi: 7, ..zero_file })
         assert io_output_overlaps_inputs_os(os_path(same), [os_path(same)])
         assert !io_output_overlaps_inputs_os(os_path(same), [os_path(other)])
         assert !io_output_overlaps_inputs_os(os_path(same), empty_paths)
@@ -2538,7 +2615,7 @@ test "mapped passthrough handles sparse and oversized -z records and declines be
         let input = td.join("input")?
         let output = td.join("output")?
         let opts = parse_args(["-z", "-o", output.clone(), input.clone()])?
-        let limits = RunLimits { work: 1024, per_line: 32, workers: 1, delim: 0 }
+        let limits = RunLimits { work: 1024, per_line: 32, delim: 0 }
         let payload = std.text.repeat("middle\n", 300)
         std.sys.write_text(input, "z\0$payload\0a")?
         assert main_mapped(opts, limits)?
@@ -2571,7 +2648,7 @@ test "mapped passthrough handles sparse and oversized -z records and declines be
         write_raw(f_in, body.view_of())?
         std.sys.write_text(f_out, "untouched\n")?
         let opts_two = cli_parse_args("bsort", ["-z", "-S1K", "-o", f_out.clone(), f_in.clone()], 0, CliContext {})?
-        assert !main_mapped(opts_two, ext_limits(opts_two, eng_effective_workers(opts_two)))?
+        assert !main_mapped(opts_two, ext_limits(opts_two))?
         let untouched = std.sys.Fs.read(f_out)?
         assert eq_bytes(untouched.view_of(), "untouched\n")
         assert exec_words(["-z", "-S1K", "-T", td.path(), "-o", f_out.clone(), f_in]) == 0
@@ -3100,5 +3177,153 @@ test "seeded filtered hash, version, and radix key packers stay zero-allocation 
         assert rdx_number_fast_at(av, 0, av.len()) == want_num
         assert rdx_version_0(av) == rdx_version_ext(av, 0).0
         assert rdx_human_key(av, flags.ignore_case) == rdx_human_key_slow(av, flags.ignore_case)
+    }
+}
+
+priv shareable service WidthCounter {
+    fn reset()
+    fn bump()
+    fn count() -> u64
+}
+
+priv fn release_width_counter(move calls: std.sync.Atomic<u64>) {
+    let _ = std.sync.Atomic.into_inner(move calls)
+}
+
+priv layer WidthCounter.Memory: WidthCounter {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    defer release_width_counter(move calls)
+    fn reset() { calls.store(0, .Release) }
+    fn bump() { let _ = calls.fetch_add(1, .AcqRel) }
+    fn count() -> u64 { calls.load(.Acquire) }
+}
+
+priv layer CountWidthTasks: std.tasks.Tasks needs { std.tasks.Tasks, WidthCounter } {
+    fn width() -> u64 {
+        WidthCounter.bump()
+        std.tasks.Tasks.width()
+    }
+    ..
+}
+
+priv fn run_counting_width(words: Vec<str>, input: str) -> (str, u64) needs {
+    std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.tasks.Tasks, WidthCounter,
+} {
+    WidthCounter.reset()
+    let (code, out, err) = capture_in_tasks(words, input)
+    assert_ok_status(code, err)
+    (out, WidthCounter.count())
+}
+
+test "small files, empty inputs, and short stdin defer Tasks.width until the parallel threshold" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc,
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic, WidthCounter.Memory,
+    } {
+        provide { std.tasks.Tasks = CountWidthTasks } {
+            let td = std.r#test.TempDir.with_prefix("bsort-lazy-pool")?
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let empty_p = td.join("empty.txt")?
+            let small_p = td.join("small.txt")?
+            let below_p = td.join("below.txt")?
+            let edge_p = td.join("edge.txt")?
+            let limit = RDX_PAR_LANE_BYTES * 2
+            let below = std.text.repeat("a", limit - 2)
+            below.push("\n")
+            let edge = std.text.repeat("a", limit - 1)
+            std.sys.write_text(empty_p, "")?
+            std.sys.write_text(small_p, "b\na\n")?
+            std.sys.write_text(below_p, below)?
+            std.sys.write_text(edge_p, edge)?
+
+            let (o0, w0) = run_counting_width([empty_p], "")
+            assert o0 == ""
+            assert w0 == 0
+            let (o1, w1) = run_counting_width([small_p.clone()], "")
+            assert o1 == "a\nb\n"
+            assert w1 == 0
+            let (o2, w2) = run_counting_width([], "")
+            assert o2 == ""
+            assert w2 == 0
+            let (o3, w3) = run_counting_width([], "b\na\n")
+            assert o3 == "a\nb\n"
+            assert w3 == 0
+            // 262,143 B terminated stays under 256 KiB; unterminated normalizes to 256 KiB.
+            let (o4, w4) = run_counting_width([below_p], "")
+            assert o4.len() == limit - 1
+            assert w4 == 0
+            let (o5, w5) = run_counting_width([edge_p], "")
+            assert o5.len() == limit
+            assert w5 >= 1
+            let (o6, w6) = run_counting_width([], below)
+            assert o6.len() == limit - 1
+            assert w6 == 0
+            let (o7, w7) = run_counting_width([], edge)
+            assert o7.len() == limit
+            assert w7 >= 1
+            // Explicit -S still queries width for per_line unless --parallel is set.
+            let (o8, w8) = run_counting_width(["-S", "64K", small_p.clone()], "")
+            assert o8 == "a\nb\n"
+            assert w8 >= 1
+            let (o9, w9) = run_counting_width(["-S", "64K", "--parallel=1", small_p], "")
+            assert o9 == "a\nb\n"
+            assert w9 == 0
+        }
+    }
+}
+
+priv layer OverrideFileIdFs(
+    target_a: str,
+    lo_a: u64,
+    hi_a: u64,
+    lo_b: u64,
+    hi_b: u64,
+    stdin_kind: std.sys.FileKind,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_follow_os(path)?
+        if !(st.kind is .File) { return st }
+        if std.bytes.eq(path.view_of(), std.bytes.of_str(target_a).view_of()) {
+            std.sys.Stat { dev: 9, inode: lo_a, inode_hi: hi_a, ..st }
+        } else {
+            std.sys.Stat { dev: 9, inode: lo_b, inode_hi: hi_b, ..st }
+        }
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let _ = fd
+        std.sys.Stat { kind: stdin_kind, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: lo_b, inode_hi: hi_b, dev: 9 }
+    }
+    ..
+}
+
+test "overlap detection compares full 128-bit FileId and stages conservatively on missing FileId" {
+    provide { std.sys.MemFs } {
+        let a = "/a.txt"
+        let b = "/b.txt"
+        let missing = "/new.txt"
+        std.sys.Fs.write(a, b"2\n1\n")?
+        std.sys.Fs.write(b, b"4\n3\n")?
+        let empty_paths: Vec<std.path.OsPath> = []
+        // ReFS-style zero low word with matching non-zero inode_hi aliases (and matches stdin).
+        provide { std.sys.Fs = OverrideFileIdFs(a, 0, 7, 0, 7, .File) } {
+            assert io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+            assert io_output_overlaps_inputs_os(os_path(a), empty_paths)
+        }
+        // Same low word with distinct inode_hi does not alias.
+        provide { std.sys.Fs = OverrideFileIdFs(a, 42, 1, 42, 2, .File) } {
+            assert !io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+            assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
+        }
+        // Missing FileId (0, 0) treats two existing regular files (or regular-file stdin) as
+        // overlapping, while leaving missing outputs and non-file stdin (pipe/tty) non-overlapping.
+        provide { std.sys.Fs = OverrideFileIdFs(a, 0, 0, 0, 0, .File) } {
+            assert io_output_overlaps_inputs_os(os_path(a), [os_path(b)])
+            assert io_output_overlaps_inputs_os(os_path(a), [os_path("-")])
+            assert !io_output_overlaps_inputs_os(os_path(missing), [os_path(b)])
+        }
+        provide { std.sys.Fs = OverrideFileIdFs(a, 0, 0, 0, 0, .Other) } {
+            assert !io_output_overlaps_inputs_os(os_path(a), empty_paths)
+        }
     }
 }

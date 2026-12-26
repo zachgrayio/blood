@@ -89,7 +89,9 @@ priv struct X86SimdState {
     priv avx512vbmi2: bool = false
     priv avx512vnni: bool = false
     priv avx512bitalg: bool = false
+    priv pclmul: bool = false
     priv pclmul_off: bool = false
+    priv soft_float: bool = false
     priv evex512_off: bool = false
 }
 
@@ -111,7 +113,9 @@ pub fn cc_flag_skips_next(f: str) -> bool {
 
 priv fn parse_arch_modifier(tok: str) -> Option<FeatureEntry> {
     if tok.len == 0u64 { return Option.None }
-    if tok.starts_with("no") && tok.len > 2u64 {
+    // `soft-float` is restricting and LLVM ignores `+nosoft-float`, so never rewrite it into
+    // `Disable("soft-float")` (which would fail open and clear `soft_float`).
+    if tok.starts_with("no") && tok.len > 2u64 && tok != "nosoft-float" {
         Option.Some(FeatureEntry { feat: tok[2..tok.len].clone(), toggle: FeatureToggle.Disable })
     } else {
         Option.Some(FeatureEntry { feat: tok.clone(), toggle: FeatureToggle.Enable })
@@ -219,13 +223,17 @@ priv fn scan_cc_flags(cc_flags: [str]) -> ScannedCcFlags {
 
 priv fn x86_cpu_tier(cpu: str) -> u8 {
     match cpu {
-        "x86-64-v4" | "znver4" | "znver5" | "skylake-avx512"
-            | "icelake" | "icelake-client" | "icelake-server" | "tigerlake"
-            | "sapphirerapids" | "emeraldrapids" | "emerald-rapids"
+        "x86-64-v4" | "znver4" | "znver5"
+            | "skylake-avx512" | "skx" | "cascadelake" | "cooperlake" | "cannonlake"
+            | "icelake-client" | "icelake-server" | "tigerlake" | "rocketlake"
+            | "sapphirerapids" | "emeraldrapids"
             | "graniterapids" | "graniterapids-d" => 3u8
-        "x86-64-v3" | "znver1" | "znver2" | "znver3" | "haswell" | "broadwell"
-            | "skylake" | "kabylake" | "coffeelake" | "alderlake" | "raptorlake" => 2u8
-        "x86-64-v2" | "core2" | "nehalem" | "westmere" | "sandybridge" | "ivybridge" => 1u8
+        "x86-64-v3" | "znver1" | "znver2" | "znver3"
+            | "haswell" | "core-avx2" | "broadwell" | "skylake"
+            | "alderlake" | "raptorlake" | "meteorlake" | "arrowlake" | "arrowlake-s"
+            | "lunarlake" | "gracemont" | "sierraforest" => 2u8
+        "x86-64-v2" | "core2" | "penryn" | "nehalem" | "westmere"
+            | "sandybridge" | "corei7-avx" | "ivybridge" | "core-avx-i" => 1u8
         _ => 0u8
     }
 }
@@ -248,12 +256,19 @@ priv fn x86_cpu_init_state(cpu: str) -> X86SimdState {
         avx512dq: tier >= 3u8,
         avx512cd: tier >= 3u8,
         avx512vl: tier >= 3u8,
+        pclmul: x86_cpu_has_pclmul(cpu),
         pclmul_off: false,
+        soft_float: false,
         evex512_off: false,
     }
     match cpu {
+        "core2" => { st.sse41 = false; st.sse42 = false }
+        "penryn" => st.sse42 = false
+        "sandybridge" | "corei7-avx" => st.avx = true
+        "ivybridge" | "core-avx-i" => { st.avx = true; st.f16c = true }
+        "cascadelake" | "cooperlake" => st.avx512vnni = true
         "znver4" | "znver5"
-            | "icelake-client" | "icelake-server" | "tigerlake"
+            | "icelake-client" | "icelake-server" | "tigerlake" | "rocketlake"
             | "sapphirerapids" | "emeraldrapids"
             | "graniterapids" | "graniterapids-d" => {
             st.avx512vbmi2 = true; st.avx512vnni = true; st.avx512bitalg = true
@@ -277,7 +292,7 @@ priv fn x86_clear_avx512(mut st: X86SimdState) {
 priv fn x86_clear_general_regs(mut st: X86SimdState) {
     st.sse = false; st.sse2 = false; st.sse3 = false; st.ssse3 = false
     st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false
-    st.fma = false; st.avx2 = false
+    st.fma = false; st.avx2 = false; st.pclmul = false
     x86_clear_avx512(mut st)
 }
 
@@ -311,7 +326,8 @@ priv fn x86_apply_feature(mut st: X86SimdState, feat: str, toggle: FeatureToggle
             "avx512vnni" => { x86_enable_avx512f(mut st); st.avx512vnni = true }
             "avx512vbmi2" => { x86_enable_avx512f(mut st); st.avx512bw = true; st.avx512vbmi2 = true }
             "avx512bitalg" => { x86_enable_avx512f(mut st); st.avx512bw = true; st.avx512bitalg = true }
-            "pclmul" => st.pclmul_off = false
+            "pclmul" => { st.pclmul = true; st.pclmul_off = false }
+            "soft-float" => st.soft_float = true
             "evex512" => st.evex512_off = false
             "general-regs-only" => x86_clear_general_regs(mut st)
             _ => ()
@@ -319,7 +335,11 @@ priv fn x86_apply_feature(mut st: X86SimdState, feat: str, toggle: FeatureToggle
         // Matches LLVM ClearImpliedBits: disabling a prerequisite clears all upward dependents.
         FeatureToggle.Disable => match feat {
             "sse" | "general-regs-only" => x86_clear_general_regs(mut st)
-            "sse2" => { st.sse2 = false; st.sse3 = false; st.ssse3 = false; st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
+            "sse2" => {
+                st.sse2 = false; st.sse3 = false; st.ssse3 = false; st.sse41 = false
+                st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false
+                st.avx2 = false; st.pclmul = false; x86_clear_avx512(mut st)
+            }
             "sse3" => { st.sse3 = false; st.ssse3 = false; st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
             "ssse3" => { st.ssse3 = false; st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
             "sse4.1" => { st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
@@ -336,7 +356,8 @@ priv fn x86_apply_feature(mut st: X86SimdState, feat: str, toggle: FeatureToggle
             "avx512vbmi2" => st.avx512vbmi2 = false
             "avx512vnni" => st.avx512vnni = false
             "avx512bitalg" => st.avx512bitalg = false
-            "pclmul" => st.pclmul_off = true
+            "pclmul" => { st.pclmul = false; st.pclmul_off = true }
+            "soft-float" => st.soft_float = false
             "evex512" => st.evex512_off = true
             _ => ()
         }
@@ -359,6 +380,7 @@ priv fn x86_eval_tier(base_cpu: str, driver: [FeatureEntry], overrides: [Feature
     for j in 0..overrides.len() {
         x86_apply_feature(mut st, overrides[j].feat, overrides[j].toggle)
     }
+    if st.soft_float { return 0u8 }
     if st.avx512bw && !st.pclmul_off && !st.evex512_off { 3u8 }
     else if st.avx2 && !st.pclmul_off { 2u8 }
     else if st.ssse3 { 1u8 }
@@ -567,11 +589,12 @@ priv fn arm_arch_feature(base: str) -> str {
 }
 
 /// Maps a disabled lowercase AArch64 `+no<ext>` modifier to its LLVM target-feature token(s),
-/// expanding driver shorthands (`crypto` -> aes/sha2/sha3/sm4 and `sve2-{aes,bitperm,sha3,sm4}`
-/// -> both `sve-*` and `sve2-*`) so LLVM backends clear the full feature set Clang clears.
+/// expanding driver shorthands (`crypto`/`aes`/`sha2` -> aes/sha2/sha3/sm4, matching
+/// [[arm_apply_feature]]'s fail-closed `.ArchSpec` rule, and `sve2-{aes,bitperm,sha3,sm4}` ->
+/// both `sve-*` and `sve2-*`) so LLVM backends clear the full feature set Clang clears.
 priv fn arm_disable_arch_ext(feat: str) -> str {
     match feat {
-        "crypto" => "-crypto,-aes,-sha2,-sha3,-sm4"
+        "crypto" | "aes" | "sha2" => "-crypto,-aes,-sha2,-sha3,-sm4"
         "sve2-aes" => "-sve-aes,-sve2-aes"
         "sve2-bitperm" => "-sve-bitperm,-sve2-bitperm"
         "sve2-sha3" => "-sve-sha3,-sve2-sha3"
@@ -969,20 +992,39 @@ priv fn x86_apply_crypto_entry(mut st: X86CryptoEval, e: FeatureEntry) {
         "sha" | "sha2" => { st.sha1 = on; st.sha256 = on }
         "sha1" => st.sha1 = on
         "sha256" => st.sha256 = on
-        "crypto" => { st.aes = on; st.simd.pclmul_off = !on; st.sha1 = on; st.sha256 = on }
+        "crypto" => {
+            st.aes = on
+            st.simd.pclmul_off = !on
+            if !on { st.simd.pclmul = false }
+            st.sha1 = on
+            st.sha256 = on
+        }
         _ => ()
     }
 }
 
+priv fn eval_x86_crypto_state(
+    base_cpu: str,
+    cpu_mods: [FeatureEntry],
+    feat_entries: [FeatureEntry],
+) -> X86CryptoEval {
+    let st = X86CryptoEval { simd: x86_cpu_init_state(base_cpu) }
+    for e in cpu_mods { x86_apply_crypto_entry(mut st, e) }
+    for e in feat_entries { x86_apply_crypto_entry(mut st, e) }
+    st
+}
+
 priv fn eval_x86_crypto(attrs: TargetCpuAttrs) -> TargetCryptoState {
-    let st = X86CryptoEval { simd: x86_cpu_init_state("znver4") }
-    for e in parse_cpu_modifiers(attrs.cpu) { x86_apply_crypto_entry(mut st, e) }
-    for e in parse_attr_features(attrs.features) { x86_apply_crypto_entry(mut st, e) }
+    let st = eval_x86_crypto_state(
+        "znver4",
+        parse_cpu_modifiers(attrs.cpu).view_of(),
+        parse_attr_features(attrs.features).view_of(),
+    )
     TargetCryptoState {
         ssse3: st.simd.ssse3,
         avx2: st.simd.avx2,
         aes: st.simd.sse2 && st.aes,
-        clmul: st.simd.sse2 && !st.simd.pclmul_off,
+        clmul: st.simd.sse2 && !st.simd.pclmul_off && !st.simd.soft_float,
         sha1: st.simd.sse41 && st.sha1,
         sha256: st.simd.sse41 && st.sha256,
     }
@@ -1017,8 +1059,10 @@ priv fn arm_apply_crypto_entry(mut st: ArmCryptoEval, raw_feat: str, toggle: Fea
             st.sha3 = .Disabled
         }
         "sha512" => st.sha512 = on
-        // FeatureSHA3 implies FeatureSHA2 (and NEON/FP) in LLVM ClearImpliedBits; `aes` stays separate.
+        // FeatureSHA3 implies FeatureSHA2 (and NEON/FP) in LLVM ClearImpliedBits; `aes` stays
+        // separate for LLVM target-features, while `.ArchSpec` `+noaes` also clears `sha2`.
         "fp-armv8" | "neon" | "sha2" => if !on { st.sha3 = .Disabled }
+        "aes" => if !on && source is .ArchSpec { st.sha3 = .Disabled }
         "crypto" => {
             if on {
                 st.pmull = true
@@ -1159,4 +1203,57 @@ pub fn target_has_avx512_vbmi2(target: LlvmTarget, attrs: TargetCpuAttrs, width_
     if !is_x86_64_target(target) { return false }
     let st = x86_eval_attrs(attrs)
     st.avx512f && st.avx512bw && st.avx512vbmi2 && x86_width_ok(st, width_bytes)
+}
+
+/// Concrete x86-64 LLVM `-target-cpu` names that statically enable `PCLMULQDQ` (unlike the
+/// generic `x86-64`, `x86-64-v2`, `x86-64-v3`, and `x86-64-v4` psABI levels). Verified on Clang
+/// 19+ (older drivers reject newer `-march=` names). Only literal `"native"`, `"generic"`, and
+/// unknown names fail closed to CPUID dispatch (`BLOOD_CPU=native` resolves to a concrete CPU
+/// and feature list before IR emission when the probe succeeds).
+priv fn x86_cpu_has_pclmul(cpu: str) -> bool {
+    match cpu {
+        "westmere" | "sandybridge" | "ivybridge" | "haswell" | "broadwell" | "skylake"
+            | "corei7-avx" | "core-avx-i" | "core-avx2"
+            | "cannonlake" | "icelake-client" | "icelake-server" | "tigerlake" | "rocketlake"
+            | "alderlake" | "raptorlake" | "meteorlake" | "arrowlake" | "arrowlake-s"
+            | "lunarlake" | "gracemont" | "sierraforest"
+            | "skylake-avx512" | "skx" | "cascadelake" | "cooperlake"
+            | "sapphirerapids" | "emeraldrapids" | "graniterapids" | "graniterapids-d"
+            | "silvermont" | "slm" | "goldmont" | "goldmont-plus" | "tremont" | "knl" | "knm"
+            | "bdver1" | "bdver2" | "bdver3" | "bdver4" | "btver2"
+            | "znver1" | "znver2" | "znver3" | "znver4" | "znver5" => true
+        _ => false
+    }
+}
+
+/// Parses comma-separated LLVM `-target-feature` tokens strictly, returning `.None` on any empty
+/// segment (rejected by LLVM's IR verifier) or invalid token; `""` parses as an empty list.
+priv fn parse_strict_attr_features(features: str) -> Option<Vec<FeatureEntry>> {
+    let out: Vec<FeatureEntry> = []
+    if features == "" { return .Some(out) }
+    for raw in features.split(",") {
+        if !is_valid_target_feature_token(raw) { return .None }
+        let .Some(e) = parse_target_feature(raw) else { return .None }
+        out.push(e)
+    }
+    .Some(out)
+}
+
+/// Whether the x86-64 target statically guarantees `PCLMULQDQ` (plus `SSE2`, without
+/// `+soft-float`) from `attrs` alone, allowing inline `@llvm.x86.pclmulqdq` without a runtime
+/// CPUID check. Splits `attrs.features` strictly on `,` (matching LLVM `SubtargetFeatures`) and
+/// fails closed on any non-empty invalid token, `cpu` modifiers, literal `"native"` (whereas
+/// `BLOOD_CPU=native` resolves to a concrete CPU and features before IR emission when the probe
+/// succeeds), psABI levels (`x86-64`..`x86-64-v4`), or disabled `clmul`. On x86-64, `+crypto`
+/// is ignored (it neither enables `PCLMULQDQ` nor disables a capable CPU), while `-crypto`
+/// disables it.
+pub fn target_has_pclmul(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
+    if !is_x86_64_target(target) { return false }
+    let cpu = attrs.cpu.trim()
+    let feats = attrs.features.trim()
+    if cpu == "" && feats == "" { return false }
+    if split_cpu_spec(cpu).1 is .Some(_) { return false }
+    let .Some(entries) = parse_strict_attr_features(feats) else { return false }
+    let st = eval_x86_crypto_state(cpu, [], entries.view_of())
+    st.simd.sse2 && st.simd.pclmul && !st.simd.pclmul_off && !st.simd.soft_float
 }

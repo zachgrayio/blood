@@ -1483,3 +1483,167 @@ test "mutex_lock_no_hint_at traps on poisoned and same-thread re-entered locks" 
         }
     }
 }
+
+priv fn mutex_eq_same<T: std.Eq>(lock: Mutex<u64>, a: T, b: T) -> bool {
+    lock.with { mut _calls => a == b }
+}
+
+priv fn mutex_eq_same_locked<T: std.Portable + std.Eq>(lock: Mutex<T>, want: T) -> bool {
+    lock.with { mut cur => cur == want }
+}
+
+priv fn mutex_eq_same_opt<T: std.Eq>(lock: Mutex<u64>, a: Option<T>, b: Option<T>) -> bool {
+    lock.with { mut _calls => a == b }
+}
+
+priv fn mutex_accept_storable<T: std.Storable>(_x: T) -> bool { true }
+
+priv fn mutex_check_storable<T: std.Storable>(lock: Mutex<u64>, a: T) -> bool {
+    lock.with { mut _calls => mutex_accept_storable<T>(a) }
+}
+
+priv fn mutex_push_storable<T: std.Storable + std.Portable>(lock: Mutex<Vec<T>>, move item: T) -> u64 {
+    lock.with { mut items =>
+        items.push(move item)
+        items.len()
+    }
+}
+
+priv fn mutex_swap_storable<T: std.Storable + std.Portable>(lock: Mutex<T>, move next: T) -> T {
+    lock.with { mut cur => std.mem.replace<T>(mut cur, move next) }
+}
+
+priv fn mutex_flag_storable<T: std.Eq + std.Storable>(lock: Mutex<u64>, a: T, b: T) -> bool {
+    let matched = false
+    lock.with { mut _calls => { matched = a == b } }
+    matched
+}
+
+test "Mutex.with accepts generic Eq and Storable bounds (direct, nested, and non-Copy)" {
+    let lock = Mutex.new<u64>(0u64)
+    assert mutex_eq_same<u64>(lock, 2u64, 2u64)
+    assert !mutex_eq_same<u64>(lock, 2u64, 3u64)
+    assert mutex_eq_same_opt<u64>(lock, .Some(9u64), .Some(9u64))
+    assert !mutex_eq_same_opt<u64>(lock, .Some(9u64), .None)
+    assert mutex_eq_same<str>(lock, "alpha", "alpha")
+    assert !mutex_eq_same_opt<str>(lock, .Some("alpha"), .None)
+    assert mutex_check_storable<u64>(lock, 4u64)
+    assert mutex_check_storable<str>(lock, "alpha")
+    assert mutex_flag_storable<u64>(lock, 5u64, 5u64)
+    let _ = Mutex.into_inner<u64>(move lock)
+
+    let typed = Mutex.new<u64>(11u64)
+    assert mutex_eq_same_locked<u64>(typed, 11u64)
+    assert !mutex_eq_same_locked<u64>(typed, 12u64)
+    let _ = Mutex.into_inner<u64>(move typed)
+
+    let slock = Mutex.new<str>("alpha")
+    assert mutex_eq_same_locked<str>(slock, "alpha")
+    assert !mutex_eq_same_locked<str>(slock, "beta")
+    assert mutex_swap_storable<str>(slock, "beta") == "alpha"
+    assert Mutex.into_inner<str>(move slock) == "beta"
+
+    let vlock = Mutex.new<Vec<u64>>(Vec.new<u64>())
+    assert mutex_push_storable<u64>(vlock, 42u64) == 1u64
+    let items = Mutex.into_inner<Vec<u64>>(move vlock)
+    assert items.len() == 1u64 && items[0] == 42u64
+
+    let svlock = Mutex.new<Vec<str>>(Vec.new<str>())
+    assert mutex_push_storable<str>(svlock, "one") == 1u64
+    let sitems = Mutex.into_inner<Vec<str>>(move svlock)
+    assert sitems.len() == 1u64 && sitems[0] == "one"
+}
+
+priv fn mutex_raw_poisoned_entry_trap_body() {
+    let word = Atomic.new(MUTEX_POISONED)
+    let wa = atomic_addr_of(word)
+    std.rt.mutex_lock_raw(wa)
+    let _ = Atomic.into_inner(move word)
+}
+
+priv fn mutex_raw_poisoned_while_parked_trap_body() {
+    let word = Atomic.new(MUTEX_UNLOCKED)
+    let held = Atomic.new<u32>(0)
+    let nap = Atomic.new<u32>(0)
+    let wa = atomic_addr_of(word)
+    let held_a = atomic_addr_of(held)
+    let nap_a = atomic_addr_of(nap)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f = fork {
+                std.rt.mutex_lock_raw(wa)
+                std.rt.atomic_store_at<u32>(held_a, 1, .Release)
+                for _ in 0..1000 {
+                    if std.rt.atomic_load_at<u32>(wa, .Acquire) == MUTEX_LOCKED_CONTENDED { break }
+                    std.rt.park_u32_timeout_raw(nap_a, 0, 1_000_000)
+                }
+                std.rt.park_u32_timeout_raw(nap_a, 0, 10_000_000)
+                let _ = std.rt.atomic_swap_at(wa, MUTEX_POISONED, .AcqRel)
+                std.rt.wake_all_u32_raw(wa)
+            }
+            while std.rt.atomic_load_at<u32>(held_a, .Acquire) == 0 {
+                std.rt.park_u32_timeout_raw(nap_a, 0, 100_000)
+            }
+            std.rt.mutex_lock_raw(wa)
+            let _ = std.tasks.Task.join(move f)
+        }
+    }
+    let _ = Atomic.into_inner(move nap)
+    let _ = Atomic.into_inner(move held)
+    let _ = Atomic.into_inner(move word)
+}
+
+test "mutex_lock_raw traps on poisoned locks at entry and while parked" {
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg(
+            "std.sync.mutex_trap_unrecoverable",
+            mutex_raw_poisoned_entry_trap_body,
+        )
+        if mutex_pool_n(2) >= 2 {
+            std.test.expect_trap_msg(
+                "std.sync.mutex_trap_unrecoverable",
+                mutex_raw_poisoned_while_parked_trap_body,
+            )
+        }
+    }
+}
+
+test "mutex_unwind_raw skips TLS linking at depth 0 and links a self-owned node when depth > 0" {
+    let word = Atomic.new(MUTEX_UNLOCKED)
+    let wa = atomic_addr_of(word)
+    std.rt.mutex_lock_raw(wa)
+    let base = unwind_head()
+    let saved_depth = unwind_depth()
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved_depth)
+
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 0)
+    let at_zero = std.rt.mutex_unwind_raw(wa) { unwind_head() }
+    assert at_zero == base && unwind_head() == base && word.load(.Acquire) == MUTEX_LOCKED
+
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 3)
+    let (h, prev, st, owner, depth, wakes) = std.rt.mutex_unwind_raw(wa) {
+        let cur = unwind_head()
+        assert cur != 0 && cur != base
+        (
+            cur,
+            unwind_word(cur, MUTEX_NODE_PREV),
+            unwind_word(cur, MUTEX_NODE_STATE),
+            unwind_word(cur, MUTEX_NODE_OWNER),
+            unwind_word(cur, MUTEX_NODE_DEPTH),
+            unwind_word(cur, MUTEX_NODE_WAKE_A) | unwind_word(cur, MUTEX_NODE_WAKE_B),
+        )
+    }
+    assert prev == base && st == wa
+    assert owner == h + MUTEX_NODE_OWNER && depth == 3 && wakes == 0
+    assert unwind_head() == base && word.load(.Acquire) == MUTEX_LOCKED
+
+    let code = try {
+        std.rt.mutex_unwind_raw<u64>(wa) {
+            assert unwind_head() != base
+            fail MutexBoom { code: 7 }
+        }
+    } catch { MutexBoom { code } => code }
+    assert code == 7 && unwind_head() == base && word.load(.Acquire) == MUTEX_LOCKED
+    std.rt.mutex_unlock_raw(wa)
+    assert Atomic.into_inner(move word) == MUTEX_UNLOCKED
+}

@@ -64,8 +64,8 @@ priv fn type_inputs(mut c: ParseCursor, mut tree: Surface, close: Punct) -> Vec<
     params
 }
 
-priv fn type_ret(mut c: ParseCursor, mut tree: Surface, allow_fat_arrow: bool) -> Option<SurfaceTyId> fails { Rejected } {
-    if eat_punct(mut c, Punct.Arrow) { Option.Some(parse_type_inner(mut c, mut tree, allow_fat_arrow)?) } else { Option.None }
+priv fn type_ret(mut c: ParseCursor, mut tree: Surface) -> Option<SurfaceTyId> fails { Rejected } {
+    if eat_punct(mut c, .Arrow) { .Some(parse_type_in(mut c, mut tree, .Result)?) } else { .None }
 }
 
 /// The forwarded failure row is the marker word `E`, read in row position and never as a
@@ -220,26 +220,36 @@ priv fn emit_type(mut tree: Surface, span: TextSpan, move kind: SurfaceTypeKind)
     let id: SurfaceTyId = Ordinal.of(tree.types.len()); tree.types.push(SurfaceType { span, kind }); id
 }
 
+@derive(Copy)
+priv enum TypePosition { Param, Field, Local, Result, Other }
+
+priv fn mut_type_message(pos: TypePosition) -> str {
+    match pos {
+        .Param => "mutability goes before the parameter name: write `mut x: T` instead of `x: mut T`",
+        .Field => "fields cannot be marked `mut`; drop `mut` (fields are mutable through a mutable binding)",
+        .Local => "local types cannot be marked `mut`; drop `mut` (locals are mutable until borrowed)",
+        .Result => "a return type cannot be `mut`; drop `mut` (Blood has no `mut` return type)",
+        .Other => "`mut` is not allowed in this type; it only marks a parameter (`mut x: T`) or a callable input (`(mut T) -> R`)",
+    }
+}
+
+/// Consume one type whose leading `mut` diagnostic reflects the enclosing syntax slot;
+/// nested types (such as `Vec<mut T>`) still report `TypePosition.Other`.
+priv fn parse_type_in(mut c: ParseCursor, mut tree: Surface, pos: TypePosition) -> SurfaceTyId fails { Rejected } {
+    if at_kw(c, .Mut) { fail parse_gap(peek_lo(c), mut_type_message(pos)) }
+    parse_type(mut c, mut tree)?
+}
+
 /// Consume one type with concrete recursive calls; children always precede their parent.
+/// Stops before `=>`, so brace-closure headers and match-guard typed holes share this entry point.
 pub fn parse_type(mut c: ParseCursor, mut tree: Surface) -> SurfaceTyId fails { Rejected } {
-    parse_type_inner(mut c, mut tree, true)?
-}
-
-/// Consume one type without reading an unenclosed trailing `=>` as a legacy closure type arrow,
-/// so brace-closure parameter annotations stop cleanly before their body `=>` (while enclosed
-/// `(...)`, `[...]`, and `<...>` types still parse via `parse_type`).
-pub fn parse_type_no_fat_arrow(mut c: ParseCursor, mut tree: Surface) -> SurfaceTyId fails { Rejected } {
-    parse_type_inner(mut c, mut tree, false)?
-}
-
-priv fn parse_type_inner(mut c: ParseCursor, mut tree: Surface, allow_fat_arrow: bool) -> SurfaceTyId fails { Rejected } {
     let lo = peek_lo(c)
-    let (head, allow_arrow) = parse_type_head(mut c, mut tree, allow_fat_arrow)?
+    let (head, allow_arrow) = parse_type_head(mut c, mut tree)?
     if allow_arrow && eat_punct(mut c, Punct.Arrow) {
         if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "type nesting exceeds maximum parser depth") }
         c.depth = c.depth + 1
         defer { c.depth = c.depth - 1 }
-        let ret = parse_type_inner(mut c, mut tree, allow_fat_arrow)?
+        let ret = parse_type_in(mut c, mut tree, .Result)?
         let from_clause = type_ceiling(mut c)?
         let forwards_fails = type_forwards(mut c)?
         emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Closure {
@@ -255,37 +265,37 @@ priv fn parse_type_inner(mut c: ParseCursor, mut tree: Surface, allow_fat_arrow:
 /// `view <atom>` and `dyn <atom>`) so `view A -> B` binds as `(view A) -> B`, and `false` for
 /// explicit callable heads (`(...) ->`, `fn(...)`, `||`, `|...|`) whose own syntax governs `->`,
 /// preserving existing `view fn(A) -> B`, `view |A| -> B`, and `view (mut A) -> B` spellings.
-priv fn parse_type_head(mut c: ParseCursor, mut tree: Surface, allow_fat_arrow: bool) -> (SurfaceTyId, bool) fails { Rejected } {
+priv fn parse_type_head(mut c: ParseCursor, mut tree: Surface) -> (SurfaceTyId, bool) fails { Rejected } {
     if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "type nesting exceeds maximum parser depth") }
     c.depth = c.depth + 1
     defer { c.depth = c.depth - 1 }
     let lo = peek_lo(c)
-    if at_punct(c, Punct.LParen) && type_arrow_follows(c, allow_fat_arrow) {
+    if at_punct(c, .LParen) && type_arrow_follows(c) {
         skip_token(mut c);
         let params = type_inputs(mut c, mut tree, Punct.RParen)?;
         skip_token(mut c);
-        let ret = parse_type_inner(mut c, mut tree, allow_fat_arrow)?;
+        let ret = parse_type_in(mut c, mut tree, .Result)?
         let from_clause = type_ceiling(mut c)?;
         let forwards_fails = type_forwards(mut c)?;
         (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Closure { params, ret: Option.Some(ret), from_clause, forwards_fails }), false)
     } else if eat_kw(mut c, Keyword.Fn) {
         expect_punct(mut c, Punct.LParen)?;
         let params = type_inputs(mut c, mut tree, Punct.RParen)?;
-        let ret = type_ret(mut c, mut tree, allow_fat_arrow)?;
+        let ret = type_ret(mut c, mut tree)?
         (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Fn { params, ret }), false)
     } else if eat_punct(mut c, Punct.Or) {
-        let ret = type_ret(mut c, mut tree, allow_fat_arrow)?;
+        let ret = type_ret(mut c, mut tree)?
         let from_clause = type_ceiling(mut c)?;
         let forwards_fails = type_forwards(mut c)?;
         (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Closure { params: Vec.new(), ret, from_clause, forwards_fails }), false)
     } else if eat_punct(mut c, Punct.Pipe) {
         let params = type_inputs(mut c, mut tree, Punct.Pipe)?;
-        let ret = type_ret(mut c, mut tree, allow_fat_arrow)?;
+        let ret = type_ret(mut c, mut tree)?
         let from_clause = type_ceiling(mut c)?;
         let forwards_fails = type_forwards(mut c)?;
         (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.Closure { params, ret, from_clause, forwards_fails }), false)
     } else if eat_view_type(mut c) {
-        let (elem, allow_arrow) = parse_type_head(mut c, mut tree, allow_fat_arrow)?;
+        let (elem, allow_arrow) = parse_type_head(mut c, mut tree)?
         (emit_type(mut tree, parsed_span(c, lo), move SurfaceTypeKind.View { elem }), allow_arrow)
     } else {
         (parse_type_atom(mut c, mut tree)?, true)
@@ -311,8 +321,10 @@ priv fn parse_type_atom(mut c: ParseCursor, mut tree: Surface) -> SurfaceTyId fa
     } else if at_type_head(c, TypeHead.Dyn) {
         let at = lo
         skip_token(mut c)
-        let nk = peek_kind(c)
-        if !(nk is Tok.Word || nk is Tok.Context { k: ContextWord.Prop } || nk is Tok.TypeHead { .. } || nk is Tok.Keyword { k: Keyword.SelfType }) {
+        let valid_head = c.angle_tail is .None
+            && c.pos < c.tokens.len()
+            && is_dyn_path_head(c.tokens[c.pos], next_kind(c))
+        if !valid_head {
             fail parse_gap(at, "`dyn` names a trait, as in `dyn Shape`")
         }
         if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "type nesting exceeds maximum parser depth") }
@@ -325,7 +337,8 @@ priv fn parse_type_atom(mut c: ParseCursor, mut tree: Surface) -> SurfaceTyId fa
         SurfaceTypeKind.Any { ty: inner }
     } else if at_type_head(c, TypeHead.Simd) && next_kind(c) is Tok.Punct { p: Punct.Lt } {
         type_simd(mut c)?
-    } else if eat_type_head(mut c, TypeHead.Buf) {
+    } else if at_type_head(c, TypeHead.Buf) && next_kind(c) is Tok.Punct { p: Punct.Lt } {
+        skip_token(mut c)
         expect_punct(mut c, Punct.Lt)?;
         let outer_generic = c.generic_depth
         open_generics(mut c);
@@ -350,7 +363,7 @@ priv fn parse_type_atom(mut c: ParseCursor, mut tree: Surface) -> SurfaceTyId fa
     } else if at_kw(c, Keyword.SelfType) {
         skip_token(mut c); SurfaceTypeKind.Path { name: "Self", args: Vec.new() }
     } else if at_kw(c, Keyword.Mut) {
-        fail parse_gap(lo, "mutability goes before the parameter name: write `mut x: T` instead of `x: mut T`")
+        fail parse_gap(lo, mut_type_message(.Other))
     } else {
         let name = parse_name_path(mut c, WordPosition.TypeHead)?;
         let args: Vec<SurfaceTyId> = if at_punct(c, Punct.Lt) { parse_expr_type_args(mut c, mut tree)? } else { Vec.new() };
@@ -359,12 +372,11 @@ priv fn parse_type_atom(mut c: ParseCursor, mut tree: Surface) -> SurfaceTyId fa
     emit_type(mut tree, parsed_span(c, lo), move kind)
 }
 
-/// Whether the parenthesis at the cursor closes right before `->` (or `=>` when `allow_fat_arrow`
-/// is set): `(A, B) -> R` is a closure type, where `(A, B)` alone is a tuple and `(A)` a
-/// grouped type. A signature's own arrow follows its parameter list's `)`, which parse_type never
-/// reads. `allow_fat_arrow` is `false` inside `parse_type_no_fat_arrow`, which typed hole
-/// annotations use, so an unenclosed `=>` stops the type there.
-priv fn type_arrow_follows(c: ParseCursor, allow_fat_arrow: bool) -> bool {
+/// Whether the parenthesis at the cursor closes right before `->`: `(A, B) -> R` is a closure
+/// type, where `(A, B)` alone is a tuple and `(A)` a grouped type. A signature's own arrow
+/// follows its parameter list's `)`, which `parse_type` never reads, and `=>` is never a type
+/// arrow so brace-closure headers and match-guard typed holes stop before it.
+priv fn type_arrow_follows(c: ParseCursor) -> bool {
     let n = c.tokens.len()
     loop (i: u64 = c.pos, depth: u64 = 0) {
         if i >= n { break false }
@@ -375,7 +387,7 @@ priv fn type_arrow_follows(c: ParseCursor, allow_fat_arrow: bool) -> bool {
             else if depth == 1 {
                 if i + 1 >= n { break false }
                 let after = c.tokens[i + 1].kind
-                break after is Tok.Punct { p: Punct.Arrow } || (allow_fat_arrow && after is Tok.Punct { p: Punct.FatArrow })
+                break after is .Punct(.Arrow)
             } else { continue(i + 1, depth - 1) }
         } else { continue(i + 1, depth) }
     }

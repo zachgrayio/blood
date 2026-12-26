@@ -166,6 +166,14 @@ test "checker requires still refuses a loop written inside a clause" {
         std.meta.ExprNode.Bool { value: true }], [fx_e(1)], []))
 }
 
+/// Whether the clause ops written so far are refused as something a rule can't hold, at expression `id`.
+priv fn clause_refused_at(env: Env, s: State, id: u32) -> bool {
+    try { requires_pure(env, s, StageMark { ops: 0, blocks: 0 }, .None)?; false } catch {
+        blood.Unsupported { feature: .Construct { what: .Requires }, site, .. } => fx_site_is(site, id)
+        _ => false
+    }
+}
+
 test "checker requires rejects writes even to a mutable local" {
     let env = requires_fx([std.meta.ExprNode.Param { index: 0 }, std.meta.ExprNode.Bool { value: true }], [fx_e(1)], [])
     let s = rq_empty_state(env)
@@ -175,8 +183,7 @@ test "checker requires rejects writes even to a mutable local" {
     let dst = s.b.local(blood.Ordinal.of(local.to_u64()))?
     let src = s.b.pure(boolean, blood.cfg.Scalar.Lit { bits: 0 }, [])?
     let _ = v_emit(mut s, fx_e(1), blood.cfg.Op.Fill { dst, src })?
-    assert try { requires_pure(env, s, StageMark { ops: 0, blocks: 0 }, Option.None)?; false } catch {
-        blood.Rejected { diags } => diags[0].code is blood.Code.InvalidConstExpression, _ => ? }
+    assert clause_refused_at(env, s, 1)
 }
 
 /// Golden definition 70be97690f65 is a self-contained scalar function with contracts.
@@ -223,8 +230,7 @@ test "checker requires refuses moves in an intrinsic argument" {
     let boolean = ty(mut s, blood.TyNode.Bool, fx_at(1))?
     let dst = s.b.temp(boolean)
     let _ = v_emit(mut s, fx_e(1), blood.cfg.Op.Intrinsic { dst, row: blood.intrinsics.IntrinsicId.BufLen, args: [] })?
-    assert try { requires_pure(env, s, StageMark { ops: 0, blocks: 0 }, Option.None)?; false } catch {
-        blood.Rejected { diags } => diags[0].code is blood.Code.ContractViolationStatic && fx_site_is(diags[0].site, 0), _ => ? }
+    assert clause_refused_at(env, s, 0)
 }
 
 test "checker requires refuses a mutating use in a clause" {
@@ -235,8 +241,7 @@ test "checker requires refuses a mutating use in a clause" {
     let place = s.b.local(blood.Ordinal.of(local.to_u64()))?
     v_at(mut s, 1)
     let _ = s.b.read(place, blood.cfg.Use.Mut)?
-    assert try { requires_pure(env, s, StageMark { ops: 0, blocks: 0 }, Option.None)?; false } catch {
-        blood.Rejected { diags } => diags[0].code is blood.Code.ContractViolationStatic && fx_site_is(diags[0].site, 1), _ => ? }
+    assert clause_refused_at(env, s, 1)
 }
 
 /// R2: the real golden skip_ws has an ensures binder and a body-local loop binder.
@@ -456,10 +461,7 @@ test "guards and contracts judge the emitted callee even when the source names a
     let s = fx_state(env)
     let dst = s.b.temp(blood.Ordinal.of(0))
     let _ = v_emit(mut s, fx_e(1), blood.cfg.Op.Call { dst, callee: blood.Callee.Slot { slot: 1 }, type_args: [], evidence: [], args: [], conventions: [] })?
-    assert try { requires_pure(env, s, StageMark { ops: 0, blocks: 0 }, Option.None)?; false } catch {
-        blood.Unsupported { feature, .. } => feature is blood.Feature.Construct { what: blood.Construct.Requires }
-        _ => ?
-    }
+    assert clause_refused_at(env, s, 1)
     assert try { pat_guard_call(env, s, s.b.g.ops.rows[0], fx_at(1))?; false } catch {
         blood.Rejected { diags } => diags[0].code is blood.Code.InvalidPatternGuard
     }
@@ -490,6 +492,49 @@ test "a float dot cast before a later type error still reports requires" {
     let std_src = "namespace std;\nfn std.f64.to_u8(x: f64) -> u8 = @intrinsic(\"cast\")\n"
     let app_src = "namespace app;\nstruct Box { n: f64 }\nfn bad(b: Box) -> f64 requires b.n.to_u8() == 0u8 && b.nope { b.n }\n"
     assert rq_named_outcome(std_src, app_src) == "unsup:construct: requires"
+}
+
+priv const CONTRACT_PROBE: str = """
+    namespace app;
+    struct Bad { }
+    struct Box { n: u64 }
+    service Clock { fn late() -> bool; }
+    fn Box.over(b: Box, limit: u64) -> bool { b.n > limit }
+    fn Box.risky(b: Box) -> bool fails { Bad } { if b.n > 9u64 { fail Bad { } } else { true } }
+    fn Box.bump(mut b: Box) -> bool { b.n = 1u64; true }
+    fn made() -> Box { Box { n: 0u64 } }
+    fn taken(move b: Box) -> bool { b.n > 3u64 }
+
+"""
+
+test "a mistake in a rule keeps the error it gets in a body" {
+    let mistakes: Vec<(str, str)> = [
+        ("b.nope()", "rej:dot_call"),
+        ("b.over(b.nope())", "rej:dot_call"),
+        ("b.over(1u64) && b.nope()", "rej:dot_call"),
+        ("b.over()", "rej:argument_arity_mismatch"),
+        ("b.over(true)", "rej:type_mismatch"),
+        ("({ let over: bool = b.nope(); over })", "rej:dot_call"),
+    ]
+    for (rule, want) in mistakes {
+        assert rq_named_outcome("namespace std;\n", "${CONTRACT_PROBE}fn f(b: Box) requires $rule { () }") == want
+        assert rq_named_outcome("namespace std;\n", "${CONTRACT_PROBE}fn f(b: Box) -> bool { $rule }") == want
+    }
+    assert rq_named_outcome("namespace std;\n", "${CONTRACT_PROBE}fn f(b: Box) -> Box ensures { r => r.nope() } { Box { n: b.n } }") == "rej:dot_call"
+}
+
+test "an effect in a rule is refused as one, not with what it would need in a body" {
+    let effects: Vec<str> = [
+        "b.risky()", "b.risky()?", "(if b.n > 1u64 { fail Bad { } } else { true })",
+        "b.bump()", "({ b.n = 2u64; true })", "({ let ok = b.bump(); ok })",
+        "made().bump()", "({ made().n = 2u64; true })", "taken(b)", "({ let _first = move two[0]; true })",
+        "Clock.late()", "({ let _ = fork { true }; true })",
+        "b.risky() && b.nope()", "({ let ok: bool = b.nope(); b.n = 2u64; ok })",
+    ]
+    for rule in effects {
+        assert rq_named_outcome("namespace std;\n", "${CONTRACT_PROBE}fn f(b: Box, two: [Box; 2]) requires $rule { () }") == "unsup:construct: requires"
+        assert rq_named_outcome("namespace std;\n", "${CONTRACT_PROBE}fn f(b: Box, two: [Box; 2]) -> bool { $rule }").starts_with("rej:")
+    }
 }
 
 test "a self-recursive companion dot call reaches contract totality" {
@@ -821,8 +866,8 @@ test "b716: ensures rejects straight-line return in open entry block" {
 test "b716: ensures rejects straight-line fail in open entry block" {
     let std_src = "namespace std;\n"
     let base = "namespace t;\nstruct E {}\n"
-    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } ensures |r| (fail E {}) { 1i32 }\n") == "rej:invalid_const_expression"
-    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } ensures |r| r == 1i32 ensures |r| (fail E {}) { 1i32 }\n") == "rej:invalid_const_expression"
+    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } ensures |r| (fail E {}) { 1i32 }\n") == "unsup:construct: requires"
+    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } ensures |r| r == 1i32 ensures |r| (fail E {}) { 1i32 }\n") == "unsup:construct: requires"
 }
 
 test "b716: ensures rejects block with let followed by return or fail in open entry block" {
@@ -830,17 +875,17 @@ test "b716: ensures rejects block with let followed by return or fail in open en
     let base = "namespace t;\nstruct E {}\n"
     assert rq_named_outcome(std_src, "${base}fn f() -> i32 ensures |r| ({ let _ = 1i32; return 99i32 }) { 1i32 }\n") == "unsup:construct: requires"
     assert rq_named_outcome(std_src, "${base}fn f() -> i32 ensures |r| ({ let x = 99i32; return x }) { 1i32 }\n") == "unsup:construct: requires"
-    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } ensures |r| ({ let _ = 1i32; fail E {} }) { 1i32 }\n") == "rej:invalid_const_expression"
-    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } ensures |r| ({ let x = E {}; fail x }) { 1i32 }\n") == "rej:invalid_const_expression"
+    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } ensures |r| ({ let _ = 1i32; fail E {} }) { 1i32 }\n") == "unsup:construct: requires"
+    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } ensures |r| ({ let x = E {}; fail x }) { 1i32 }\n") == "unsup:construct: requires"
 }
 
 test "b716: requires rejects straight-line return and fail via requires_pure" {
     let std_src = "namespace std;\n"
     let base = "namespace t;\nstruct E {}\n"
     assert rq_named_outcome(std_src, "${base}fn f() -> i32 requires return 99i32 { 1i32 }\n") == "unsup:construct: requires"
-    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } requires (fail E {}) { 1i32 }\n") == "rej:invalid_const_expression"
+    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } requires (fail E {}) { 1i32 }\n") == "unsup:construct: requires"
     assert rq_named_outcome(std_src, "${base}fn f() -> i32 requires true requires return 99i32 { 1i32 }\n") == "unsup:construct: requires"
-    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } requires true requires (fail E {}) { 1i32 }\n") == "rej:invalid_const_expression"
+    assert rq_named_outcome(std_src, "${base}fn f() -> i32 fails { E } requires true requires (fail E {}) { 1i32 }\n") == "unsup:construct: requires"
 }
 
 test "b716: ensures rejects assert false and break/continue while valid clauses pass" {
@@ -868,26 +913,19 @@ test "b716: requires_pure inspects open entry block below start.blocks" {
         requires_pure(env, s, mark, Option.Some(bb))?
     }
 
-    // Return, Nonlocal, Trap, and Fallible on entry fail with Construct.Requires.
+    // Return, Nonlocal, Trap, Fallible and Raise on entry fail with Construct.Requires.
     let bad_unsup: Vec<blood.cfg.Term> = [
         blood.cfg.Term.Return { value: t0 },
         blood.cfg.Term.Nonlocal { kind: blood.cfg.NonlocalKind.Return, value: Option.Some(t0) },
         blood.cfg.Term.Trap { kind: compiler.BirTrapKind.AssertionFailed },
         blood.cfg.Term.Fallible { ok: next_bb, failures: [] },
+        .Raise { row: blood.Ordinal.of(0), value: t0, trace: .New },
     ]
     for term in bad_unsup {
         s.b.blocks[0].term = term.clone()
         assert try { requires_pure(env, s, mark, Option.Some(bb))?; false } catch {
             blood.Unsupported { feature, .. } => feature is blood.Feature.Construct { what: blood.Construct.Requires }
-            blood.Rejected { .. } => false
         }
-    }
-
-    // Raise on entry fails with InvalidConstExpression.
-    s.b.blocks[0].term = blood.cfg.Term.Raise { row: blood.Ordinal.of(0), value: t0, trace: blood.cfg.Trace.New }
-    assert try { requires_pure(env, s, mark, Option.Some(bb))?; false } catch {
-        blood.Rejected { diags } => diags[0].code is blood.Code.InvalidConstExpression
-        blood.Unsupported { .. } => false
     }
 
     // loop_head on entry fails with Construct.Requires.
@@ -895,7 +933,6 @@ test "b716: requires_pure inspects open entry block below start.blocks" {
     s.b.blocks[0].loop_head = Option.Some(1u32)
     assert try { requires_pure(env, s, mark, Option.Some(bb))?; false } catch {
         blood.Unsupported { feature, .. } => feature is blood.Feature.Construct { what: blood.Construct.Requires }
-        blood.Rejected { .. } => false
     }
 }
 

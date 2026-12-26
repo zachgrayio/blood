@@ -1,30 +1,23 @@
 /// Unified direct `UnitInput` & `ConstUnitInput` lowering backed by a shared read-only `DirectEmitEnv`.
 namespace blood.link;
 
-/// `%`-named type rows one runtime declaration line names outside quoted literals/comments, in order.
-priv fn db_decl_type_rows(line: str, self_row: u64, idx: Map<str, u64>) -> Vec<u64> {
-    let out: Vec<u64> = []; let quoted = false; let comment = false; let i: u64 = 0
-    while i < line.len {
-        let b = line.byte(i)
-        if !quoted && b == ';' { comment = true }
-        if !comment && b == '"' { quoted = !quoted }
-        if quoted && b == '\\' && i + 1 < line.len { i = i + 2; continue }
-        if !quoted && !comment && b == '%' {
-            let end = compiler.shard_token_end(line, i)
-            if idx.lookup_str(line[i..end]) is Option.Some(at) && at != self_row && !out.contains(at) { out.push(at) }
-            i = end; continue
-        }
-        i = i + 1
-    }
-    out
-}
-
-/// Each runtime declaration row's symbol index and transitively reached type rows.
+/// Each runtime declaration row's symbol index and transitively reached `NamedType` rows
+/// from `UnitRtDecl.type_deps`.
 pub fn direct_env_build_rt_index(rt_table: Vec<compiler.UnitRtDecl>) -> (Map<str, u64>, Vec<Vec<u64>>) {
     let n = rt_table.len()
     let idx = Map.with_capacity<str, u64>(n)
     for i in 0..n { idx.insert(rt_table[i].sym.clone(), i) }
-    let deps: Vec<Vec<u64>> = [db_decl_type_rows(rt_table[i].line, i, idx) for i in 0..n]
+    let deps: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let row_deps: Vec<u64> = []
+        for dep in rt_table[i].type_deps {
+            if idx.lookup_str(dep) is Option.Some(at) && at != i
+                && rt_table[at].kind is compiler.UnitRtKind.NamedType && !row_deps.contains(at) {
+                row_deps.push(at)
+            }
+        }
+        deps.push(row_deps)
+    }
     let mark: Vec<u64> = Vec.filled(n, 0u64); let gen: u64 = 0u64; let grew = true
     while grew {
         grew = false
@@ -658,17 +651,7 @@ priv fn db_walk_fn(
 }
 
 priv fn db_leaf_matches_callee(lf: compiler.BirFunction, c: compiler.UnitCallee) -> bool {
-    if lf.def != c.def || lf.return_type != c.return_type || lf.params.len() != c.params.len() { return false }
-    let fails_ok: bool = match (lf.fails, c.fails) {
-        (Option.None, Option.None) => true
-        (Option.Some(lfen), Option.Some(cfen)) => lfen.def == cfen.def
-        _ => false
-    }
-    if !fails_ok { return false }
-    for i in 0..lf.params.len() {
-        if lf.params[i].ty != c.params[i].ty || !std.Eq.eq(lf.params[i].convention, c.params[i].convention) { return false }
-    }
-    compiler.checks_requires(lf) == c.caller_site
+    c.signature_mismatch(lf) is .None && compiler.checks_requires(lf) == c.caller_site
 }
 
 /// Remap a function's type/def ids via `relocate` (`reloc.blood`), canonicalizing debug names/spans

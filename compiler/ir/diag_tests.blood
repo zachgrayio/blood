@@ -97,7 +97,7 @@ test "diag_fix names the type an unknown field was asked of and the fields it ha
 test "unsupported_fix names guidance for Region, Ownership and Closure, and Unsupported carries rule off Site" {
     assert unsupported_fix(Feature.Region).contains(".clone()") && unsupported_fix(Feature.Region).contains("from {}")
     assert unsupported_fix(Feature.Ownership).contains("-> view T")
-    assert unsupported_fix(Feature.Closure).contains("second-class")
+    assert unsupported_fix(.Closure).contains("captures nothing")
     assert unsupported_fix(Feature.Construct { what: Construct.ByteSlice }) == ""
     let field_def = unsupported_fix(Feature.Construct { what: Construct.FieldDefault })
     assert field_def.contains("closed value") && field_def.contains("helper `fn`")
@@ -108,6 +108,8 @@ test "unsupported_fix names guidance for Region, Ownership and Closure, and Unsu
     assert TRAIT_OBJECT_FIX.contains("`enum`") && TRAIT_OBJECT_FIX.contains("<T: Trait>") && TRAIT_OBJECT_FIX.contains("`service`")
     let plain = Unsupported { feature: Feature.Other, site: Site.Whole }
     assert plain.rule == 0
+    let depth_fix = unsupported_fix(.Link { stop: .NominalDepth })
+    assert depth_fix.contains("polymorphic recursion") && depth_fix.contains("fixed across cycles") && depth_fix.contains("recursive-group limit")
     let ruled = Unsupported { feature: Feature.Link(.BadFrame), site: Site.Whole, rule: 108 }
     assert ruled.site is Site.Whole && ruled.rule == 108
 }
@@ -129,6 +131,20 @@ test "worker_violation_fix omits internal ticket ids from user-facing fix text" 
     }
     let unhydrated_fix = diag_fix(unhydrated_ext)
     assert unhydrated_fix.contains("an `extern service` not declared") && !unhydrated_fix.contains("12345")
+    let det_cap = worker_violation_fix(WorkerViolation.DetachedCapture.name(), "")
+    let det_layer = worker_violation_fix(WorkerViolation.DetachedLayerState { field: "" }.name(), "count")
+    let det_layer_plain = worker_violation_fix(WorkerViolation.DetachedLayerState { field: "" }.name(), "")
+    let det_svc = worker_violation_fix(WorkerViolation.DetachedService.name(), "")
+    assert det_cap.contains("cannot capture") && det_cap.contains("Portable")
+    assert det_layer.contains("state `count`") && det_layer.contains("provide")
+    assert det_layer_plain.contains("stateful layer")
+    assert det_svc.contains("shareable") && det_svc.contains("stateless") && det_svc.contains("std.tasks.Tasks")
+    let det_layer_diag = Diag {
+        code: .WorkerViolation,
+        site: .Whole,
+        args: [.Word { text: WorkerViolation.DetachedLayerState { field: "" }.name() }, .Word { text: "count" }],
+    }
+    assert diag_fix(det_layer_diag).contains("state `count`")
     for row in PARTIAL_GAPS {
         let rule = partial_gap_rule(row.gap, 4u32)
         assert partial_gap_local(rule) == Option.Some(4u32) && partial_gap_text(row.gap, "x") == "x: ${row.body}"
@@ -145,12 +161,14 @@ test "SecondClassClosure site word overrides default fix, Feature.Closure guides
     let custom_clo = Diag { code: Code.SecondClassClosure, site: Site.Whole, args: [DiagArg.Word { text: "pass a closure literal instead, such as `{ x => my_fn(x) }`" }] }
     assert diag_fix(custom_clo) == ""
     let default_clo = Diag { code: Code.SecondClassClosure, site: Site.Whole, args: [] }
-    assert diag_fix(default_clo).contains("{ x => my_fn(x) }")
-    assert unsupported_fix(Feature.Closure).contains("{ x => my_fn(x) }")
-    assert unsupported_fix(Feature.Closure).contains("{ (a) -> u64 => a + 1 }")
+    assert diag_fix(default_clo) == "a parameter written `T -> R` can only be called, or passed on to another one. To store or return it, declare the parameter itself as `fn(T) -> R`: callers can then pass only functions and closures with no captures, `needs` or `fails`"
+    let closure_fix = unsupported_fix(.Closure)
+    assert closure_fix.starts_with("a closure or function can be stored or returned only as a `fn(T) -> R`, and only if it captures nothing: `let f: fn(u64) -> u64 = { x => x + 1 }`. ")
+    assert closure_fix.contains("goes straight into a call whose parameter is written `f: T -> R`, without `move` or `mut`")
+    assert closure_fix.contains("let it move a `.clone()`, or move the value outside the closure")
+    assert closure_fix.contains("{ x => my_fn(x) }")
     let cap_param = ServiceRefusal.Capture { service: "std.sys.Fs", kind: CaptureKind.ClosureParam }
     assert service_refusal_message(cap_param).contains("`T -> U`")
-    assert unsupported_fix(Feature.Closure).contains("`fork { ... }`") && unsupported_fix(Feature.Closure).contains("named `fn`")
     let ekm = Diag { code: Code.EffectKindMismatch, site: Site.Whole, args: [] }
     let ekm_fix = diag_fix(ekm)
     assert ekm_fix.contains("never a layer") && !ekm_fix.contains("or a layer")
@@ -265,6 +283,7 @@ test "DiagArg.ImplOwner packs with tag 6, round-trips, and extracts owner" {
         (.Foreign, 2, "foreign"),
         (.TypeParam, 3, "type_param"),
         (.TraitSelf, 4, "trait_self"),
+        (.LocalNonDerivable, 5, "local_non_derivable"),
     ]
     let out: buf<u8> = std.buf.new<u8>()
     for (owner, _, name) in cases {
@@ -288,9 +307,9 @@ test "DiagArg.ImplOwner packs with tag 6, round-trips, and extracts owner" {
         .ImplOwner { owner, generic } => owner == .TypeParam && generic
         _ => false
     }
-    let bad_owner: Vec<u8> = [5]
+    let bad_owner: Vec<u8> = [6]
     assert diag_unpack_malformed<TraitImplOwner>(bad_owner.view_of())
-    let bad_args: Vec<Vec<u8>> = [[6], [6, 0], [6, 5], [6, 0, 2], [7]]
+    let bad_args: Vec<Vec<u8>> = [[6], [6, 0], [6, 6, 0], [6, 0, 2], [7]]
     for bad in bad_args { assert diag_unpack_malformed<DiagArg>(bad.view_of()) }
     let d = Diag {
         code: .TraitImpl,
@@ -317,4 +336,32 @@ test "DiagArg.ImplOwner packs with tag 6, round-trips, and extracts owner" {
     }
     assert trait_impl_owner_arg(bare) is .None && !trait_impl_is_generic(bare)
     assert diag_fix(d) == ""
+}
+
+test "worker_capture_fix and LinearCapture name the capture without leaking raw ordinals" {
+    let cell = "`c` of type `std.cell.Cell<u64>`"
+    let view_fix = worker_capture_fix(cell, .View)
+    assert view_fix == "cannot borrow $cell in a concurrent task: the type must be `Shareable`"
+    let pbox = "`p` of type `t.PinnedBox`"
+    let move_fix = worker_capture_fix(pbox, .Move)
+    assert move_fix == "cannot move $pbox into a concurrent task: the type must be `Portable`"
+    let mut_fix = worker_capture_fix("`n` of type `u64`", .Mut)
+    assert mut_fix.contains("cannot mutate `n` of type `u64` in a concurrent task:")
+    assert mut_fix.contains("after the task finishes")
+    assert !mut_fix.contains("fork")
+    let lin_key = WorkerViolation.LinearCapture.name()
+    let lin_plain = worker_violation_fix(lin_key, "")
+    let lin_named = worker_violation_fix(lin_key, "`h` of type `t.Handle`")
+    assert lin_named == "capture `h` of type `t.Handle`: $lin_plain"
+    let ty = TyTree { types: Types { nodes: [.Bool] }, root: Ordinal.of(0) }
+    let raw_lin = Diag {
+        code: .WorkerViolation, site: .Whole,
+        args: [.Word(lin_key), .Num(42), .Ty(ty.clone()), .Conv(.View)],
+    }
+    assert diag_fix(raw_lin) == lin_plain
+    let raw_cap = Diag {
+        code: .WorkerViolation, site: .Whole,
+        args: [.Word(WorkerViolation.CaptureNotPortable.name()), .Num(42), .Ty(ty), .Conv(.Move)],
+    }
+    assert diag_fix(raw_cap) == worker_violation_fix(WorkerViolation.CaptureNotPortable.name(), "")
 }

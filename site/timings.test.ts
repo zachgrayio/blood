@@ -1,7 +1,7 @@
 import {expect, test} from "bun:test"
 import {benchmarks, passPatterns, versus, type Run} from "./timings"
 
-const report = await benchmarks(process.env.HOME_TIMING_CACHE ?? "../dist/home-src")
+const report = await benchmarks(process.env.HOME_TIMING_CACHE ?? "./dist/home-src")
 test("the results keep every loss and tie", () => {
   const suites = [report.grep, report.tools, report.compression, report.json, report.numbers, report.images]
   const losses = [...suites, report.size].map(({rows}) => rows.filter(r => !r.tie && r.blood > r.rival).map(r => r.label))

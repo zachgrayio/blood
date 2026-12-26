@@ -1,4 +1,4 @@
-import {useCallback, useLayoutEffect, useMemo, useRef, useState} from "react"
+import {useCallback, useLayoutEffect, useMemo, useRef, useState, type PointerEvent} from "react"
 import {Try} from "./Try"
 import {BloodStamp} from "./bloodUi"
 import {disc, KAWAII, kawaiiFace, kawaiiHeart, kawaiiSparkle, noise, paper, seed, sq, tau, unit, type Ink} from "./Halftone"
@@ -656,7 +656,8 @@ function Numbers({value, select}: {value: number, select: (n: number) => void}) 
     const box = rowRef.current!.getBoundingClientRect()
     return clamp(((x - box.left) / box.width) * COUNT - 0.5, 0, COUNT - 1)
   }
-  const releaseDrag = () => {
+  const releaseDrag = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.pointerId !== dragRef.current.id) return
     if (dragRef.current.exact !== null || dragRef.current.moved) {
       dragRef.current = {id: -1, startX: 0, moved: false, exact: null}
       delete rowRef.current?.dataset.dragging

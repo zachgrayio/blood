@@ -840,3 +840,97 @@ test "DEFAULT (expr) validation accepts scalar expressions and rejects disallowe
     }
     let _ = bind_view("CREATE VIEW v_re AS SELECT ('a' REGEXP 'b' ESCAPE '!')")?
 }
+
+test "single-pass schema paren scan preserves quoting, comments, options, and predicates" {
+    let cases: [str] = [
+        "()",
+        "(a, 'b,)', \"c,)\", [d,)], `e,)`, x'2c29', f -- ),\n, /* ), */ g(1, (2, 3)) /* ) */)",
+        "(a INT CHECK (a IN (1, 2)), b TEXT DEFAULT 'it''s, (ok)', PRIMARY KEY (a, b))",
+    ]
+    for sql in cases {
+        let b: [u8] = sql
+        let want_close = find_close_paren(b, 0)
+        let want_items = split_items(b, 1, want_close)
+        let .Items { close, items } = split_paren_items(b, 0, 32_767) else {
+            assert false
+            return
+        }
+        assert close == want_close
+        assert items.len() == want_items.len()
+        for i in 0..want_items.len() {
+            assert items[i] == want_items[i]
+        }
+    }
+    assert split_paren_items("(a, (b, c)", 0, 16) is .Unclosed
+    assert split_paren_items("(a, 'unclosed)", 0, 16) is .Unclosed
+    assert split_paren_items("(a /* unclosed)", 0, 16) is .Unclosed
+    assert split_paren_items("(a, b)", 0, 2) is .Items
+    assert split_paren_items("(a, b, c)", 0, 2) is .TooMany(8)
+    assert split_paren_items("(a, b, c", 0, 2) is .Unclosed
+    assert split_paren_items("()", 0, 0) is .TooMany(1)
+
+    let pk1: Vec<IndexKey> = []
+    let (cols1, opts1) = table_columns_with_options(
+        "CREATE TABLE t(id INT, v ANY, PRIMARY KEY(id)) STRICT, WITHOUT ROWID", mut pk1,
+    )
+    assert cols1.len() == 2
+    assert opts1.strict
+    assert opts1.without_rowid
+    assert pk1.len() == 1
+
+    // Malformed column list still reports trailing options when the outer ')' is present.
+    let pk2: Vec<IndexKey> = []
+    let (cols2, opts2) = table_columns_with_options(
+        "CREATE TABLE t(123) WITHOUT ROWID", mut pk2,
+    )
+    assert cols2.len() == 0
+    assert opts2.without_rowid
+    assert !opts2.strict
+
+    let pk3: Vec<IndexKey> = []
+    let (cols3, opts3) = table_columns_with_options("CREATE TABLE t(a INT", mut pk3)
+    assert cols3.len() == 0
+    assert !opts3.without_rowid
+    assert !opts3.strict
+
+    // Partial index predicate is extracted in the same pass as layout (including quoted ')').
+    let tbl = write_table("CREATE TABLE t(a INT, b TEXT)")?.table
+    let s = Schema { tables: [tbl], indexes: [], views: [], hash_key: default_hash_key() }
+    let defs: Vec<CachedDef> = []
+    let ix = DbIndex {
+        name: "ix", table: "t", root: 2, unique: false,
+        layout: IndexLayout { arity: 0, keys: [] },
+        sql: "CREATE INDEX ix ON t(a /* ) */, b) WHERE b != ')' AND a > 0;",
+    }
+    let (lay, pred) = index_layout(s, ix, 4, mut defs)
+    assert lay.keys.len() == 2
+    assert pred == "b != ')' AND a > 0"
+
+    let ix_expr = DbIndex {
+        name: "ix_e", table: "t", root: 3, unique: false,
+        layout: IndexLayout { arity: 0, keys: [] },
+        sql: "CREATE INDEX ix_e ON t(lower(b)) WHERE a > 0",
+    }
+    let (lay_e, pred_e) = index_layout(s, ix_expr, 4, mut defs)
+    assert lay_e.arity == 1
+    assert lay_e.keys.len() == 0
+    assert pred_e == "a > 0"
+
+    // Over-limit comma-dense lists stop retaining spans yet still locate ')' for options/WHERE.
+    let commas = ""
+    for _ in 0..32_767 { commas.push(",") }
+    let pk_big: Vec<IndexKey> = []
+    let (cols_big, opts_big) = table_columns_with_options(
+        "CREATE TABLE big(${commas}) WITHOUT ROWID", mut pk_big,
+    )
+    assert cols_big.len() == 0
+    assert opts_big.without_rowid
+    let ix_big = DbIndex {
+        name: "ix_big", table: "t", root: 4, unique: false,
+        layout: IndexLayout { arity: 0, keys: [] },
+        sql: "CREATE INDEX ix_big ON t(${commas}) WHERE a = 1",
+    }
+    let (lay_big, pred_big) = index_layout(s, ix_big, 4, mut defs)
+    assert lay_big.arity == 0
+    assert pred_big == "a = 1"
+}

@@ -1,5 +1,5 @@
 /// K2 lint target resolution tests.
-namespace blood.drive;
+namespace blood.drive
 
 priv fn lft_k2_member(lo: u64, move pkg: str, move ns: str, move label: str, move full: str, move path: str) -> LintMember {
     let empty_def = blood.Def {
@@ -243,21 +243,19 @@ test "lint_k2_fix_left matches expression rewrites by symbol, rule, and expr id"
     report.push(blood.lint.LintFinding { rule: .NeedlessClone, severity: .Warning, def_name: "app.f", site: .Expr { id: 1u32 }, message: "m1" })
     report.push(blood.lint.LintFinding { rule: .NeedlessClone, severity: .Warning, def_name: "app.f", site: .Expr { id: 2u32 }, message: "m2" })
     report.push(blood.lint.LintFinding { rule: .DeadProvideArena, severity: .Advice, def_name: "app.f", site: .Expr { id: 3u32 }, message: "adv" })
-    let none = LintFixPlan { edits: [], unmarked: [] }
+    let none = LintFixPlan { edits: [] }
     assert lint_k2_fix_left(report, none) == 2u64
     let wrong_rule = LintFixPlan {
         edits: [lft_edit("app.f", 0, 1, "x", .Some(.RedundantSelfCopy), .Some(1))],
-        unmarked: [],
     }
     assert lint_k2_fix_left(report, wrong_rule) == 2u64
-    let one = LintFixPlan { edits: [lft_edit("app.f", 0, 1, "x", .Some(.NeedlessClone), .Some(1))], unmarked: [] }
+    let one = LintFixPlan { edits: [lft_edit("app.f", 0, 1, "x", .Some(.NeedlessClone), .Some(1))] }
     assert lint_k2_fix_left(report, one) == 1u64
     let both = LintFixPlan {
         edits: [
             lft_edit("app.f", 0, 1, "x", .Some(.NeedlessClone), .Some(1)),
             lft_edit("app.f", 2, 3, "y", .Some(.NeedlessClone), .Some(2)),
         ],
-        unmarked: [],
     }
     assert lint_k2_fix_left(report, both) == 0u64
 }
@@ -299,8 +297,9 @@ test "lint --fix expression rewrites preserve embedded LF and CRLF in captured l
         assert ma1 == mixed_want
         assert mr2.code == 0u8 && ma2 == ma1 && mr2.text.contains("\"count\":0")
 
-        // 2. LF-only file whose raw string contains `\r\n` (so `ws_line_ending` chooses `\r\n`):
-        //    captured LF lines and literal bytes stay verbatim without introducing spurious `\r`.
+        // 2. LF-only file whose raw string contains `\r\n` (majority LF, so `ws_line_ending`
+        //    chooses `\n`; case 1 covers `\r\n` with LF captures): bytes stay verbatim without
+        //    adding spurious `\r`.
         let l_root = "$dir/lf-app"
         let l_db = "$dir/lf-db"
         b2b_put(l_root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
@@ -330,6 +329,34 @@ test "lint --fix expression rewrites preserve embedded LF and CRLF in captured l
         let ca1 = b2b_read(c_root, "lib.blood")
         assert cr1.code == 0u8 && cr1.text.contains("\"written\": true") && ca1 == crlf_want
         for i in 0..ca1.len() { if ca1.byte(i) == '\n' { assert i > 0u64 && ca1.byte(i - 1u64) == '\r' } }
+
+        // 4. Single CRLF in a majority-LF file keeps LF on comment-bearing rewrite templates.
+        let d_root = "$dir/dom-lf-app"
+        let d_hdr = "namespace std.mem\r\nservice Arena {}\nnamespace app\n"
+        let d_src = "${d_hdr}pub fn f(x: u64) -> u64 {\n"
+        d_src.push("    provide { std.mem.Arena } {\n        // note\n        x\n    }\n}\n")
+        let d_want = "${d_hdr}pub fn f(x: u64) -> u64 {\n"
+        d_want.push("    {\n        // note\n        x\n    }\n}\n")
+        b2b_put(d_root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(d_root, "lib.blood", d_src)
+        let d_cmd: Command = .Lint { targets: ["lib.blood"], fix: .Some(.Commit) }
+        let dr1 = b2b_lint(d_root, b2b_inv("$dir/dom-lf-db", d_cmd), id)
+        assert dr1.code == 0
+        assert b2b_read(d_root, "lib.blood") == d_want
+
+        // 5. Majority-CRLF file normalizes comment-bearing rewrite template newlines to CRLF.
+        let e_root = "$dir/dom-crlf-app"
+        let e_hdr = "namespace std.mem\r\nservice Arena {}\r\nnamespace app\r\n"
+        let e_src = "${e_hdr}pub fn f(x: u64) -> u64 {\r\n"
+        e_src.push("    provide { std.mem.Arena } {\n        // note\n        x\n    }\r\n}\r\n")
+        let e_want = "${e_hdr}pub fn f(x: u64) -> u64 {\r\n"
+        e_want.push("    {\r\n        // note\r\n        x\r\n    }\r\n}\r\n")
+        b2b_put(e_root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(e_root, "lib.blood", e_src)
+        let e_cmd: Command = .Lint { targets: ["lib.blood"], fix: .Some(.Commit) }
+        let er1 = b2b_lint(e_root, b2b_inv("$dir/dom-crlf-db", e_cmd), id)
+        assert er1.code == 0
+        assert b2b_read(e_root, "lib.blood") == e_want
     }
 }
 
@@ -508,5 +535,242 @@ test "lint package-name targets reject path spellings, renamed member directorie
         let sel_empty = lint_k2_select(k2_members.view_of(), [""], root.clone(), observed, program, fmt)
         assert sel_empty is Result.Err(empty_err) && empty_err.code != 0u8
         assert lint_k2_target_paths([""], root.clone(), observed, [], program, fmt) is .Full
+    }
+}
+
+test "lint target helpers skip fetched .blood/pkgs unless explicitly named" {
+    let ext_dir = ".blood/pkgs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let ext_file = "$ext_dir/lib.blood"
+    let local_file = "main.blood"
+    let ws_pkg_file = "pkg/ui/lib.blood"
+    let fmt = blood.diag.RenderFormat.Compact
+
+    assert lint_in_target_dir(local_file, ".")
+    assert lint_in_target_dir(ws_pkg_file, ".")
+    assert !lint_in_target_dir(ext_file, ".")
+    assert !lint_in_target_dir(ext_file, "")
+    assert !lint_in_target_dir(ext_file, ".blood")
+    assert lint_in_target_dir(ext_file, ".blood/pkgs")
+    assert lint_in_target_dir(ext_file, ext_dir)
+
+    let observed = Map.new<str, blood_core.ContentDigest>()
+    observed.insert(local_file.clone(), blood.query.as_digest(blood.ingest.source_digest("namespace demo\npub fn local() -> u64 { 1 }\n")))
+    observed.insert(ws_pkg_file.clone(), blood.query.as_digest(blood.ingest.source_digest("namespace ui\npub fn show() -> u64 { 2 }\n")))
+    observed.insert(ext_file.clone(), blood.query.as_digest(blood.ingest.source_digest("namespace extdep\npub struct ExtBox { pub v: u64 }\n")))
+    let root_id = blood.PackageId.of_root("")
+    let ext_id = blood.PackageId.of_root(ext_dir)
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(root_id, "demo")
+    names.insert(ext_id, "extdep")
+    let program = blood.drive_core.PkgProgram {
+        root: .None,
+        files: [
+            blood.drive_core.ManifestFile { path: local_file.clone(), batch: "demo" },
+            blood.drive_core.ManifestFile { path: ws_pkg_file.clone(), batch: "demo" },
+            blood.drive_core.ManifestFile { path: ext_file.clone(), batch: "extdep" },
+        ],
+        pkgs: [
+            blood.PkgMeta { id: root_id, trust: .User, allow_ffi: false, root: "", entry: "" },
+            blood.PkgMeta { id: ext_id, trust: .User, allow_ffi: false, is_external: true, root: ext_dir.clone(), entry: "" },
+        ],
+        names,
+        member_dirs: ["", "./pkg/ui", "pkg/ui"],
+    }
+
+    let dot = lint_k2_target_paths(["."], ".", observed, [], program, fmt)
+    assert dot is .Paths(dot_paths) && dot_paths.paths.contains(local_file) && dot_paths.paths.contains(ws_pkg_file) && !dot_paths.paths.contains(ext_file) && dot_paths.wire_paths == ["."]
+
+    // Existing directory holding only `.blood/pkgs/` files yields 0 eligible files, not `.Missing`;
+    // a truly absent directory still returns `.Missing`.
+    let dot_blood = lint_k2_target_paths([".blood/"], ".", observed, [], program, fmt)
+    assert dot_blood is .Paths(dot_blood_paths) && dot_blood_paths.paths.len() == 0 && dot_blood_paths.wire_paths == [".blood"]
+    assert lint_k2_target_paths(["missing/"], ".", observed, [], program, fmt) is .Missing
+
+    let pkgs_dir = lint_k2_target_paths([".blood/pkgs"], ".", observed, [], program, fmt)
+    assert pkgs_dir is .Paths(pkgs_paths) && pkgs_paths.paths.len() == 1 && pkgs_paths.paths.contains(ext_file)
+    let ext_dir_tp = lint_k2_target_paths([ext_dir.clone()], ".", observed, [], program, fmt)
+    assert ext_dir_tp is .Paths(ext_dir_paths) && ext_dir_paths.paths.len() == 1 && ext_dir_paths.paths.contains(ext_file)
+    let ext_file_tp = lint_k2_target_paths([ext_file.clone()], ".", observed, [], program, fmt)
+    assert ext_file_tp is .Paths(ext_file_paths) && ext_file_paths.paths.len() == 1 && ext_file_paths.paths.contains(ext_file)
+    let ext_pkg_tp = lint_k2_target_paths(["extdep"], ".", observed, [], program, fmt)
+    assert ext_pkg_tp is .Paths(ext_pkg_paths) && ext_pkg_paths.paths.len() == 1 && ext_pkg_paths.paths.contains(ext_file)
+
+    let demo_tp = lint_k2_target_paths(["demo"], ".", observed, [], program, fmt)
+    assert demo_tp is .Paths(demo_paths) && demo_paths.paths.contains(local_file) && !demo_paths.paths.contains(ext_file)
+
+    // `lint_k2_select` enforces the same exclusion for bare and directory targets while keeping
+    // explicitly named external symbols in mixed target lists.
+    let members: Vec<LintMember> = [
+        lft_k2_member(1, "demo", "demo", "local", "demo.local", local_file.clone()),
+        lft_k2_member(2, "extdep", "extdep", "ExtBox", "extdep.ExtBox", ext_file.clone()),
+        lft_k2_member(3, "extdep", "extdep", "dead_ext", "extdep.dead_ext", ext_file.clone()),
+    ]
+    let sel_bare = lint_k2_select(members.view_of(), [], ".", observed, program, fmt)
+    assert sel_bare is .Ok(sb) && sb.names.len() == 1 && sb.names.contains("demo.local")
+    let sel_mixed = lint_k2_select(members.view_of(), [".", "extdep.ExtBox"], ".", observed, program, fmt)
+    assert sel_mixed is .Ok(sm) && sm.names.len() == 2 && sm.names.contains("demo.local") && sm.names.contains("extdep.ExtBox") && !sm.names.contains("extdep.dead_ext")
+
+    let empty_obs = Map.new<str, blood_core.ContentDigest>()
+    let warm_bare = lint_k2_bare_local_targets(program, empty_obs)
+    assert warm_bare is .Some(warm_paths) && warm_paths.paths.contains(local_file) && warm_paths.paths.contains(ws_pkg_file) && !warm_paths.paths.contains(ext_file) && warm_paths.wire_paths.len() == 0
+
+    let only_ext_obs = Map.new<str, blood_core.ContentDigest>()
+    only_ext_obs.insert(ext_file.clone(), blood.query.as_digest(blood.ingest.source_digest("namespace extdep\npub struct ExtBox { pub v: u64 }\n")))
+    let only_ext_names = Map.new<blood.PackageId, str>()
+    only_ext_names.insert(ext_id, "extdep")
+    let only_ext_prog = blood.drive_core.PkgProgram {
+        root: .None,
+        files: [blood.drive_core.ManifestFile { path: ext_file.clone(), batch: "extdep" }],
+        pkgs: [blood.PkgMeta { id: ext_id, trust: .User, allow_ffi: false, is_external: true, root: ext_dir.clone(), entry: "" }],
+        names: only_ext_names,
+        member_dirs: [],
+    }
+    let only_ext_bare = lint_k2_bare_local_targets(only_ext_prog, only_ext_obs)
+    assert only_ext_bare is .Some(only_ext_paths) && only_ext_paths.paths.len() == 0 && only_ext_paths.wire_paths.len() == 0
+    let only_ext_dot = lint_k2_target_paths(["."], ".", only_ext_obs, [], only_ext_prog, fmt)
+    assert only_ext_dot is .Paths(oed) && oed.paths.len() == 0 && oed.wire_paths == ["."]
+
+    let local_only_obs = Map.new<str, blood_core.ContentDigest>()
+    local_only_obs.insert(local_file.clone(), blood.query.as_digest(blood.ingest.source_digest("namespace demo\npub fn local() -> u64 { 1 }\n")))
+    let local_only_names = Map.new<blood.PackageId, str>()
+    local_only_names.insert(root_id, "demo")
+    let local_only_prog = blood.drive_core.PkgProgram {
+        root: .None,
+        files: [blood.drive_core.ManifestFile { path: local_file.clone(), batch: "demo" }],
+        pkgs: [blood.PkgMeta { id: root_id, trust: .User, allow_ffi: false, root: "", entry: "" }],
+        names: local_only_names,
+        member_dirs: [""],
+    }
+    assert lint_k2_bare_local_targets(local_only_prog, local_only_obs) is .None
+}
+
+test "lint and lint --fix skip read-only external .blood/pkgs dependencies unless explicitly passed" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target() is .Windows | .Wasm { return }
+        let tmp_base = blood.drive_core.env_text("TMPDIR")
+        let dir = std.os.temp_dir(if tmp_base != "" { tmp_base } else { "/tmp" }, "lft-ext-pkgs")?
+        defer { pf_cleanup(dir) }
+        let saved_env = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT"])
+        defer { bp_restore_env(saved_env) }
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$dir/cache")
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
+        blood.drive_core.host_setenv("BLOOD_GIT", "")
+
+        let ext_repo = pcli_init_repo(
+            dir,
+            "extdep",
+            "Package { name: \"extdep\", version: \"1.0.0\" }\n",
+            "namespace extdep\npub struct ExtBox { pub v: u64 }\npub fn used_ext() -> u64 { let n = 2u64; n.clone() }\npub fn dead_ext() -> u64 { 1 }\n",
+            "v1.0.0",
+        )?
+        let app = "$dir/app"
+        std.sys.Fs.make_dir_all(app)?
+        pf_write("$app/package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        pf_write("$app/main.blood", "namespace app\n@derive(Copy)\npub struct Point { pub x: u64, pub y: u64 }\npub fn main() -> u64 { let v = extdep.used_ext(); v.clone() }\npriv fn dead_local() -> u64 { 3 }\n")
+        let added = exec_pkg_from_with_opts(
+            app,
+            .Add { req: PkgAddRequest { spec: "file://$ext_repo", tag: .Some("v1.0.0") } },
+            false,
+            false,
+            .Compact,
+        )
+        assert added.code == 0
+        let (_, _, lk) = pkg_cli_read_opt_lock("$app/package.lock")?
+        let ext_hash = match pkg_locked_by_name(lk, "extdep") {
+            .Some(d) => d.hash
+            .None => { assert false; "" }
+        }
+        assert ext_hash.starts_with("blake3:")
+        let ext_hex = ext_hash[7..ext_hash.len()]
+        let ext_rel_dir = ".blood/pkgs/$ext_hex"
+        let ext_rel_file = "$ext_rel_dir/main.blood"
+        let ext_cache_root = "$dir/cache"
+        let ext_cache_file = "$ext_hex/main.blood"
+        assert !std.sys.Fs.exists("$app/.blood/pkgs")?
+        let orig_ext = b2b_read(ext_cache_root, ext_cache_file)
+        assert orig_ext.contains("n.clone()")
+        let db = "$dir/db"
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 0x51, b: 0x52, c: 0x53, d: 0x54 }, "")?
+
+        // 1. Bare lint covers local files only.
+        let bare = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: [], fix: .None }) }, id)
+        assert bare.code == 1 && bare.text.contains("\"def_name\":\"app.main\"") && bare.text.contains("\"redundant_self_copy\"") && bare.text.contains("\"count\":1")
+        assert !bare.text.contains("ExtBox") && !bare.text.contains("used_ext")
+
+        // 2. Directory lint from the root skips fetched dependencies too.
+        let dot = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: ["."], fix: .None }) }, id)
+        assert dot.code == 1 && dot.text.contains("\"def_name\":\"app.main\"") && dot.text.contains("\"count\":1")
+        assert !dot.text.contains("ExtBox") && !dot.text.contains("used_ext")
+
+        // 3. Bare --dead skips unreachable external definitions.
+        let dead = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: [], fix: .None, dead: true }) }, id)
+        assert dead.text.contains("dead_local") && dead.text.contains("main.blood") && !dead.text.contains("dead_ext") && !dead.text.contains("ExtBox") && !dead.text.contains(".blood/pkgs")
+
+        // 3b. Targeted --dead: `.` skips external defs, symbol-only and manifest-only stay scoped,
+        // and mixed `.` + explicit external symbol keeps the requested external symbol without siblings.
+        let dead_dot = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: ["."], fix: .None, dead: true }) }, id)
+        assert dead_dot.text.contains("dead_local") && !dead_dot.text.contains("dead_ext") && !dead_dot.text.contains("ExtBox") && !dead_dot.text.contains(".blood/pkgs")
+        let dead_sym = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: ["Point"], fix: .None, dead: true }) }, id)
+        assert dead_sym.text.contains("\"dead_count\":1") && dead_sym.text.contains("app.Point") && !dead_sym.text.contains("dead_local") && !dead_sym.text.contains("dead_ext") && !dead_sym.text.contains("ExtBox")
+        let dead_manifest = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: ["package.blood"], fix: .None, dead: true }) }, id)
+        assert dead_manifest.code == 0 && dead_manifest.text.contains("\"dead_count\":0") && !dead_manifest.text.contains("dead_local") && !dead_manifest.text.contains("dead_ext")
+        let dead_mixed = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: [".", "extdep.ExtBox"], fix: .None, dead: true }) }, id)
+        assert dead_mixed.text.contains("\"dead_count\":3") && dead_mixed.text.contains("dead_local") && dead_mixed.text.contains("extdep.ExtBox") && !dead_mixed.text.contains("dead_ext")
+
+        // 4. Explicit directory, file, and package targets still reach the fetched dependency.
+        let explicit_targets: Vec<str> = [ext_rel_dir.clone(), ext_rel_file.clone(), "extdep"]
+        for t in explicit_targets {
+            let res = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: [t.clone()], fix: .None }) }, id)
+            assert res.text.contains("ExtBox")
+        }
+
+        // 5. Bare --fix rewrites the local file and leaves the cached tree byte-identical.
+        let fix_bare = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: [], fix: .Some(.Commit) }) }, id)
+        assert fix_bare.code == 0 && fix_bare.text.contains("\"written\": true")
+        let after_bare = b2b_read(app, "main.blood")
+        assert after_bare.contains("let v = extdep.used_ext(); v }") && !after_bare.contains(".clone()")
+        assert b2b_read(ext_cache_root, ext_cache_file) == orig_ext
+
+        // 6. Warm bare lint on the sealed checkout reports zero findings.
+        let warm = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: [], fix: .None }) }, id)
+        assert warm.code == 0 && warm.text.contains("\"count\":0")
+        let warm_compact = b2b_lint(app, CliInvocation { format: .Compact, ..b2b_inv(db, .Lint { targets: [], fix: .None }) }, id)
+        assert warm_compact.code == 0 && warm_compact.text.contains("ok: 0 lint findings") && !warm_compact.text.contains("ExtBox")
+
+        // 7. Directory --fix rewrites a new local fixable finding without touching the cached tree.
+        let before_extra = b2b_read(app, "main.blood")
+        b2b_put(app, "main.blood", "${before_extra}pub fn extra(x: u64) -> u64 { x.clone() }\n")
+        let fix_dot = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: ["."], fix: .Some(.Commit) }) }, id)
+        assert fix_dot.code == 0 && fix_dot.text.contains("\"written\": true")
+        let after_dot = b2b_read(app, "main.blood")
+        assert after_dot.contains("pub fn extra(x: u64) -> u64 { x }")
+        assert b2b_read(ext_cache_root, ext_cache_file) == orig_ext
+
+        // 8. Explicit --fix on the cached tree is refused with `path_denied` and unchanged.
+        let fix_ext = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(db, .Lint { targets: [ext_rel_file.clone()], fix: .Some(.Commit) }) }, id)
+        assert fix_ext.code == 1 && fix_ext.text.contains("\"path_denied\"")
+        assert b2b_read(ext_cache_root, ext_cache_file) == orig_ext
+
+        // 9. External-only checkout (zero local files): bare and `.` lint/--dead/--fix emit nothing
+        // and do not touch the cached tree, unknown `--entry` names are still rejected, and mixed
+        // `. extdep.ExtBox` still reports the explicitly named external symbol.
+        b2b_put(app, "workspace.blood", "Workspace { members: [] }\n")
+        let empty_db = "$dir/db-empty"
+        let empty_bare = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(empty_db, .Lint { targets: [], fix: .None }) }, id)
+        assert empty_bare.code == 0 && empty_bare.text.contains("\"count\":0") && !empty_bare.text.contains("ExtBox")
+        let empty_dot = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(empty_db, .Lint { targets: ["."], fix: .None }) }, id)
+        assert empty_dot.code == 0 && empty_dot.text.contains("\"count\":0") && !empty_dot.text.contains("ExtBox")
+        let empty_dead = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(empty_db, .Lint { targets: [], fix: .None, dead: true }) }, id)
+        assert empty_dead.code == 0 && empty_dead.text.contains("\"dead_count\":0") && empty_dead.text.contains("\"paths\":[]") && empty_dead.text.contains("\"excluded\":[\"") && !empty_dead.text.contains("dead_ext")
+        let empty_dead_dot = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(empty_db, .Lint { targets: ["."], fix: .None, dead: true }) }, id)
+        assert empty_dead_dot.code == 0 && empty_dead_dot.text.contains("\"dead_count\":0") && empty_dead_dot.text.contains("\"paths\":[\".\"]") && empty_dead_dot.text.contains("\"excluded\":[\"") && !empty_dead_dot.text.contains("dead_ext")
+        let empty_dead_mixed = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(empty_db, .Lint { targets: [".", "extdep.ExtBox"], fix: .None, dead: true }) }, id)
+        assert empty_dead_mixed.text.contains("\"dead_count\":1") && empty_dead_mixed.text.contains("extdep.ExtBox") && !empty_dead_mixed.text.contains("dead_ext")
+        let empty_bad_entry = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(empty_db, .Lint { targets: [], fix: .None, dead: true, entries: ["nonexistent"] }) }, id)
+        assert empty_bad_entry.code == 2 && empty_bad_entry.text.contains("\"not_found\"") && empty_bad_entry.text.contains("nonexistent")
+        let empty_fix = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(empty_db, .Lint { targets: [], fix: .Some(.Commit) }) }, id)
+        assert empty_fix.code == 0 && empty_fix.text.contains("\"count\":0") && b2b_read(ext_cache_root, ext_cache_file) == orig_ext
+        let empty_ext = b2b_lint(app, CliInvocation { format: .Json, ..b2b_inv(empty_db, .Lint { targets: ["extdep"], fix: .None }) }, id)
+        assert empty_ext.code == 1 && empty_ext.text.contains("\"def_name\":\"extdep.ExtBox\"")
     }
 }

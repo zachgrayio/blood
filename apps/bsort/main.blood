@@ -65,17 +65,6 @@ priv fn main_reraise_signal(sig: i32) needs { std.sys.Process } {
     }
 }
 
-/// Embedded callers never re-raise a signal against the host process.
-priv fn exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
-    let (code, _) = exec_with_prog_status(CLI_PROG, words)
-    code
-}
-
-priv fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
-    let (code, _) = exec_raw_with_prog_status(CLI_PROG, raw)
-    code
-}
-
 priv const DARWIN_CTL_HW: i32 = 6
 priv const DARWIN_HW_MEMSIZE: i32 = 24
 
@@ -172,11 +161,6 @@ priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes]) -> (u8, Opt
     }
 }
 
-priv fn exec_with_prog_status(prog: str, words: Vec<str>) -> (u8, Option<i32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
-    let raw: Vec<std.bytes.Bytes> = cli_raw_of_words(words.view_of())
-    exec_raw_with_prog_status(prog, raw.view_of())
-}
-
 /// Shell-convention exit status for a process terminated by `sig`.
 priv fn main_signal_exit(sig: std.sys.Signal) -> u8 {
     (128 + std.sys.Signal.number(sig)).to_u8()
@@ -231,12 +215,13 @@ priv fn exec_opts(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     if !opts.merge {
         let total = io_total_input_size(opts.files)
-        let limits = ext_limits(opts, eng_effective_workers(opts))
-        if opts.files.len() == 1 && total >= main_MMAP_MIN && !overlaps {
-            if main_mapped(opts, limits)? { return 0 }
-        }
-        if total > 0 && total <= limits.work {
-            if total <= limits.work / (limits.per_line + 1) && opts.files.len() <= limits.work - total {
+        if total > 0 {
+            let limits = ext_limits(opts)
+            if opts.files.len() == 1 && total >= main_MMAP_MIN && !overlaps {
+                if main_mapped(opts, limits)? { return 0 }
+            }
+            let fits_lines = total <= limits.work / (limits.per_line + 1)
+            if total <= limits.work && fits_lines && opts.files.len() <= limits.work - total {
                 main_memory(opts, total)?
                 return 0
             }
@@ -290,7 +275,8 @@ priv fn main_mapped(opts: Options, limits: RunLimits) -> bool needs { std.sys.Fs
             defer { let _closed: bool = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }; () }
             let data: [u8] = std.ReadMap.view_of(map)
             if data.len > limits.work - limits.per_line {
-                let end = rdx_find_byte_par(data, limits.delim, limits.workers)
+                let workers = ext_run_workers(opts, limits, data.len())
+                let end = rdx_find_byte_par(data, limits.delim, workers)
                 if end < data.len - 1 {
                     if opts.buffer_size != 0 || data.len > std.u32.MAX.to_u64() { return false }
                     return main_sparse(opts, data, end, limits)?
@@ -304,7 +290,7 @@ priv fn main_mapped(opts: Options, limits: RunLimits) -> bool needs { std.sys.Fs
                 return true
             }
             let rows = (limits.work - data.len) / limits.per_line
-            match rdx_sort_bounded(data, opts, eng_effective_workers(opts), rows) {
+            match rdx_sort_bounded(data, opts, eng_sort_workers(opts, data.len()), rows) {
                 .Some(run) => {
                     main_emit(opts, data, run)?
                     true
@@ -343,7 +329,7 @@ priv fn main_sparse(opts: Options, data: [u8], first_end: u64, limits: RunLimits
 /// Indexes `data`'s records across the run's workers, sorts them in place, and writes them through
 /// the run's output.
 priv fn main_sort_emit(opts: Options, data: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
-    let run = rdx_sort(data, opts, eng_effective_workers(opts))
+    let run = rdx_sort(data, opts, eng_sort_workers(opts, data.len()))
     main_emit(opts, data, run)?
 }
 

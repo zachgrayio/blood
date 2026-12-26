@@ -7,7 +7,7 @@ priv fn item_field(mut c: ParseCursor, mut tree: Surface) -> SurfaceField fails 
     let private = vis is .Private
     let name = parse_ident(mut c)?
     expect_punct(mut c, .Colon)?
-    let ty = parse_type(mut c, mut tree)?
+    let ty = parse_type_in(mut c, mut tree, .Field)?
     let default: Option<SurfaceExprId> = if eat_punct(mut c, .Assign) {
         .Some(parse_expr(mut c, mut tree)?)
     } else {
@@ -45,7 +45,7 @@ priv fn item_positional_fields(mut c: ParseCursor, mut tree: Surface) -> Vec<Sur
     let fields: Vec<SurfaceField> = Vec.new()
     while !eat_punct(mut c, Punct.RParen) {
         let lo = peek_lo(c)
-        let ty = parse_type(mut c, mut tree)?
+        let ty = parse_type_in(mut c, mut tree, .Field)?
         fields.push(SurfaceField { name: "${fields.len()}", ty, span: parsed_span(c, lo) });
         parse_sep(mut c, Punct.RParen, "comma")?;
     };
@@ -96,7 +96,7 @@ priv fn item_fn(mut c: ParseCursor, mut tree: Surface, move name: str, lo: u32, 
     let variadic_from = ps.variadic_from
     let ptr_params = ps.ptr_params
     let params = ps.params
-    let ret: Option<SurfaceTyId> = if eat_punct(mut c, Punct.Arrow) { Option.Some(parse_type(mut c, mut tree)?) } else { Option.None }
+    let ret = type_ret(mut c, mut tree)?
     let from_at = peek_lo(c)
     let from_clause = item_from(mut c)?
     let forwards = !(owner is ItemOwner.Service || owner is ItemOwner.Trait || is_extern) && item_forwards_fails(tree, params)
@@ -217,7 +217,7 @@ priv fn item_param_list(mut c: ParseCursor, mut tree: Surface, allow_variadic: b
             fail parse_gap(param_lo, "duplicate parameter `${param}`, first declared at byte ${prior}")
         }
         expect_punct(mut c, Punct.Colon)?;
-        let ty = parse_type(mut c, mut tree)?
+        let ty = parse_type_in(mut c, mut tree, .Param)?
         if caller_after_default is Option.Some(at) && nonfinal_caller_at is Option.None {
             nonfinal_caller_at = Option.Some(at)
         }
@@ -338,7 +338,13 @@ pub fn parse_item(mut c: ParseCursor, mut tree: Surface) fails { Rejected } {
         Tok.Context { k: ContextWord.Impl } => "",
         Tok.Keyword { k: Keyword.Test } => item_test_name(mut c, "test")?,
         Tok.Context { k: ContextWord.Prop } => item_test_name(mut c, "property")?,
-        Tok.Keyword { k: Keyword.Fn | Keyword.Struct | Keyword.Enum | Keyword.Const } | Tok.Context { k: ContextWord.Trait | ContextWord.Service | ContextWord.Layer | ContextWord.Bundle | ContextWord.Type } => parse_type_path(mut c)?,
+        Tok.Keyword { k: Keyword.Fn | Keyword.Const } | Tok.Context { k: ContextWord.Layer | ContextWord.Bundle } => parse_type_path(mut c)?,
+        Tok.Keyword { k: Keyword.Struct | Keyword.Enum } | Tok.Context { k: ContextWord.Trait | ContextWord.Service | ContextWord.Type } => {
+            if peek_kind(c) is Tok.Keyword { k: Keyword.SelfType } && !(next_kind(c) is Tok.Punct { p: Punct.Dot }) {
+                fail parse_gap(peek_lo(c), "`Self` is a reserved type name and cannot be declared, even as `r#Self`")
+            }
+            parse_type_path(mut c)?
+        },
         _ => fail parse_gap(kw_lo, "unsupported item")
     };
     let name_span = if c.pos == name_start { TextSpan { lo: 0, hi: 0 } } else { parsed_span(c, c.tokens[name_start].span.lo) }
@@ -508,7 +514,17 @@ priv fn item_members_rest(mut c: ParseCursor, mut tree: Surface, owner: ItemOwne
         item.private_item = vis is .Private
         item.vis = vis
         item.vis_span = .Some(vis_span)
+        item.head = vis_span.lo
         item.attrs = objc_attr.rest
+        if objc_attr.attr_lo is .Some(attr_lo) {
+            match std.mem.replace(mut item.extern_binding, .None) {
+                .Some(sym) => {
+                    sym.attr_lo = .Some(attr_lo)
+                    item.extern_binding = .Some(move sym)
+                }
+                .None => ()
+            }
+        }
         members.push(Ordinal.of(tree.members.len()));
         tree.members.push(item)
     };

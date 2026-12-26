@@ -138,86 +138,6 @@ priv fn cfg_pass_index_with_source(g: blood.cfg.Cfg, d: blood.Def, dot_mode: Sou
     cfg_pass_index_core(g, d.exprs, writes, counted_law)
 }
 
-priv fn cfg_intrinsic_writes(g: blood.cfg.Cfg, uses: Vec<blood.cfg.UseSite>, row: blood.intrinsics.IntrinsicId, args: Vec<blood.cfg.Arg>, mut written: Set<blood.LocalId>) {
-    let spec = blood.intrinsics.row_at(row)
-    for i in 0..args.len() {
-        if !blood.intrinsics.writes_elements_at(spec, i) { continue }
-        if cfg_arg_uses_local(g, uses, args[i]) is .Some(local) { let _ = written.insert(local) }
-    }
-}
-
-priv fn cfg_place_local(g: blood.cfg.Cfg, pid: blood.cfg.PlaceId) -> Option<blood.LocalId> {
-    let pi = blood.Ordinal.index(pid)
-    if pi < g.places.rows.len() && g.places.rows[pi].root is blood.cfg.Root.Local { local } { .Some(local) } else { .None }
-}
-
-priv fn cfg_arg_uses_local(g: blood.cfg.Cfg, uses: Vec<blood.cfg.UseSite>, arg: blood.cfg.Arg) -> Option<blood.LocalId> {
-    let place_opt: Option<blood.cfg.PlaceId> = match arg {
-        blood.cfg.Arg.Site { site } => {
-            let ui = blood.Ordinal.index(site)
-            if ui < uses.len() { .Some(uses[ui].place) } else { .None }
-        }
-        blood.cfg.Arg.Temp { temp } => {
-            for op in g.ops.rows {
-                if op is blood.cfg.Op.Read { dst, site } && dst == temp {
-                    let ui = blood.Ordinal.index(site)
-                    break if ui < uses.len() { .Some(uses[ui].place) } else { .None }
-                }
-            } else { .None }
-        }
-    }
-    if place_opt is .Some(pid) { cfg_place_local(g, pid) } else { .None }
-}
-
-priv fn cfg_call_mut_writes(g: blood.cfg.Cfg, uses: Vec<blood.cfg.UseSite>, args: Vec<blood.cfg.Arg>, conventions: Vec<blood.Binder>, mut written: Set<blood.LocalId>) {
-    for k in 0..args.len() {
-        if k < conventions.len() && conventions[k] is blood.Binder.Mut {
-            if cfg_arg_uses_local(g, uses, args[k]) is .Some(local) { let _ = written.insert(local) }
-        }
-    }
-}
-
-priv fn cfg_call_mut_writes_with_defs(g: blood.cfg.Cfg, defs: Vec<Option<blood.cfg.OpId>>, args: Vec<blood.cfg.Arg>, conventions: Vec<blood.Binder>, mut written: Set<blood.LocalId>) {
-    for k in 0..args.len() {
-        if k < conventions.len() && conventions[k] is blood.Binder.Mut {
-            if cfg_arg_local_with_defs(g, defs, args[k]) is .Some(local) { let _ = written.insert(local) }
-        }
-    }
-}
-
-priv fn cfg_collect_closure_writes(g: blood.cfg.Cfg, parent_locals: Set<blood.LocalId>, mut written: Set<blood.LocalId>) {
-    let body_init: Set<blood.LocalId> = []
-    for op in g.ops.rows {
-        match op {
-            blood.cfg.Op.Bind { local } => if parent_locals.contains(local) || !body_init.insert(local) { let _ = written.insert(local) }
-            blood.cfg.Op.Fill { dst } => if g.places.rows[blood.Ordinal.index(dst)].root is blood.cfg.Root.Local { local } && (parent_locals.contains(local) || !body_init.insert(local)) { let _ = written.insert(local) }
-            blood.cfg.Op.Intrinsic { row, args } => cfg_intrinsic_writes(g, g.uses.rows, row, args, mut written)
-            blood.cfg.Op.Call { args, conventions } => cfg_call_mut_writes(g, g.uses.rows, args, conventions, mut written)
-            _ => ()
-        }
-    }
-    for site in g.uses.rows {
-        if site.how is blood.cfg.Use.Mut && g.places.rows[blood.Ordinal.index(site.place)].root is blood.cfg.Root.Local { local } {
-            let _ = written.insert(local)
-        }
-    }
-    if g.closures.rows.len() == 0 { return }
-    let known = parent_locals.clone()
-    for l in body_init.items_view() { let _ = known.insert(l) }
-    cfg_closures_writes(g, known, mut written)
-}
-
-priv fn cfg_closures_writes(g: blood.cfg.Cfg, parent_locals: Set<blood.LocalId>, mut written: Set<blood.LocalId>) {
-    for cl in g.closures.rows {
-        for k in 0..cl.captures.len() {
-            if k < cl.capture_modes.len() && cl.capture_modes[k] is blood.Binder.Mut {
-                let _ = written.insert(cl.captures[k])
-            }
-        }
-        cfg_collect_closure_writes(cl.body, parent_locals, mut written)
-    }
-}
-
 priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, writes: CfgSourceWrites, counted_law: bool) -> CfgPassIndex {
     let out = CfgPassIndex {
         joins: Vec.filled(g.temps.rows.len(), Vec.new<(blood.cfg.BlockId, blood.cfg.TempId)>()),
@@ -285,25 +205,18 @@ priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, wri
         }
     }
     let has_writes = exprs.len() != 0 && (writes.names.len() != 0 || writes.params.len() != 0)
-    for site in g.uses.rows {
-        if has_writes && blood.Ordinal.index(site.op) < g.spans.rows.len() && g.places.rows[blood.Ordinal.index(site.place)].root is blood.cfg.Root.Local { local } &&
-            !out.written_locals.contains(local) && g.op_span(site.op) is .Some(e) && cfg_source_reads_written(exprs, e, writes) {
-            let _ = out.written_locals.insert(local)
-        }
-        if site.how is blood.cfg.Use.Mut && g.places.rows[blood.Ordinal.index(site.place)].root is blood.cfg.Root.Local { local } {
-            let _ = out.written_locals.insert(local)
-        }
-    }
-    for op in g.ops.rows {
-        match op {
-            blood.cfg.Op.Intrinsic { row, args } => cfg_intrinsic_writes(g, g.uses.rows, row, args, mut out.written_locals)
-            blood.cfg.Op.Call { args, conventions } => cfg_call_mut_writes_with_defs(g, out.defs, args, conventions, mut out.written_locals)
-            _ => ()
+    if has_writes {
+        for site in g.uses.rows {
+            if blood.Ordinal.index(site.op) < g.spans.rows.len() && g.places.rows[blood.Ordinal.index(site.place)].root is .Local { local } &&
+                !out.written_locals.contains(local) && g.op_span(site.op) is .Some(e) && cfg_source_reads_written(exprs, e, writes) {
+                let _ = out.written_locals.insert(local)
+            }
         }
     }
+    blood.cfg.collect_body_mutations(g, g.uses.rows, out.defs, mut out.written_locals)
     if g.closures.rows.len() != 0 {
         for li in 0..g.locals.rows.len() { let _ = initialized.insert(blood.Ordinal.of(li)) }
-        cfg_closures_writes(g, initialized, mut out.written_locals)
+        blood.cfg.collect_closures_writes(g, initialized, mut out.written_locals)
     }
     out
 }

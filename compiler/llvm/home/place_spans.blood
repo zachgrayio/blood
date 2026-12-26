@@ -301,8 +301,18 @@ priv fn pure_reads_only(m: BirModule, mut memo: AbiMemo, c: FnCtx, regs: Vec<Reg
         }
         let ok = match c.f.blocks[b].insts[j].op {
             BirOp.Const { dst, .. } => c.f.blocks[b].insts[j].ownership is Option.None && !writes_shared_dest(regs, dst)
-            BirOp.LoadPlace { dst, .. } => (c.f.blocks[b].insts[j].ownership is Option.None || c.f.blocks[b].insts[j].ownership is Option.Some { value: OwnershipOp.Read { .. } })
-                && !writes_shared_dest(regs, dst)
+            .LoadPlace { dst, .. } => {
+                // A non-owning `Copy` load takes the same non-retaining lowering as `Read`
+                // (`push_place_load` with `retain = false`); fail closed on unknown types and
+                // mismatched ownership destinations.
+                let ok_own = match c.f.blocks[b].insts[j].ownership {
+                    .None | .Some(.Read) => true
+                    .Some(.Copy { dst: copy_dst, .. }) => copy_dst == dst && dst.to_u64() < nr
+                        && !owns_buf_or_unknown(m, body_reg_ty(c, dst), mut memo)
+                    _ => false
+                }
+                ok_own && !writes_shared_dest(regs, dst)
+            }
             BirOp.ExtractField { dst, base_ty, .. } => c.f.blocks[b].insts[j].ownership is Option.None
                 && dst.to_u64() < nr && base_ty.to_u64() < m.types.len()
                 && !owns_buf(m, base_ty, mut memo) && !owns_buf(m, body_reg_ty(c, dst), mut memo)
@@ -374,6 +384,9 @@ priv fn inline_enum_field_ok(m: BirModule, mut memo: AbiMemo, c: FnCtx, enum_has
     let vi = variant_idx.to_u64()
     if vi >= ed.variants.len() || is_cell(ed, m, variant_idx) { return false }
     if field_idx >= ed.variants[vi].fields.len() || ed.variants[vi].fields[field_idx].ty != dst_ty { return false }
+    if compact_c_words(m, memo, variant_layout_repr(m, ed, variant_idx), dst_ty) is .Some {
+        return false
+    }
     let kind = enum_abi_kind(m, mut memo, enum_hash) ?? return false
     let el = enum_layout(m, mut memo, enum_hash) ?? return false
     if el.total.align < r_sa.align { return false }

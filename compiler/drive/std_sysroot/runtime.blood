@@ -106,51 +106,6 @@ priv fn k2_layer1_fn_takes_evidence(
     .Ok(false)
 }
 
-priv fn k2_std_copy_file_mode_at(
-    src_dir: std.os.DirFd,
-    dst_dir: std.os.DirFd,
-    leaf: str,
-    mode: u32,
-) needs { std.os.Libc } fails { std.os.Errno } {
-    let name_bytes = std.bytes.of_str(leaf)
-    let is_win = std.os.windows()
-    std.os.validate_single_leaf_bytes_in(is_win, name_bytes.view_of())?
-    let rflags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
-    let src_fd = src_dir.open_at_bytes(name_bytes.view_of(), rflags, 0u32)?
-    defer std.os.close_quiet(move src_fd)
-    let st = std.sys.stat_meta(src_fd.borrow().fstat()?)
-    if !(st.kind is std.sys.FileKind.File) { fail std.os.Errno { code: std.os.EINVAL } }
-    let wflags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
-    let dst_fd = dst_dir.open_at_bytes(name_bytes.view_of(), wflags, mode)?
-    let buf = std.bytes.Bytes.zeroed(65536u64)
-    let werr: Option<std.os.Errno> = try {
-        loop {
-            let n: u64 = {
-                let slice: [u8] = buf.slice_mut(0u64, 65536u64)
-                std.os.read(src_fd, mut slice)?
-            }
-            if n == 0u64 { break }
-            std.os.write_all(dst_fd, buf.view_range(0u64, n))?
-        }
-        std.os.fchmod(dst_fd.borrow().raw_fd(), mode)?
-        std.os.sync(dst_fd)?
-        Option<std.os.Errno>.None
-    } catch {
-        e => Option<std.os.Errno>.Some(e)
-    }
-    let cerr: Option<std.os.Errno> = try { std.os.close(move dst_fd)?; Option<std.os.Errno>.None } catch {
-        e => Option<std.os.Errno>.Some(e)
-    }
-    if werr is Option.Some(e) {
-        let _ = try dst_dir.unlink_at(leaf, 0)
-        fail e
-    }
-    if cerr is Option.Some(e) {
-        let _ = try dst_dir.unlink_at(leaf, 0)
-        fail e
-    }
-}
-
 priv fn k2_std_mkdir_open_at(parent: std.os.DirFd, leaf: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
     if !k2_std_is_single_leaf(leaf) { fail std.os.Errno { code: std.os.EINVAL } }
     let bytes = std.bytes.of_str(leaf)
@@ -528,8 +483,10 @@ priv fn k2_std_stage_dev_runtime_at(
         defer std.os.DirFd.close_quiet(move target_fd)
         let key_fd = k2_std_mkdir_open_at(target_fd, key_hex)?
         defer std.os.DirFd.close_quiet(move key_fd)
-        k2_std_copy_file_mode_at(src_fd, key_fd, lib_name, MODE_SO_STAGED)?
-        k2_std_copy_file_mode_at(src_fd, key_fd, blood.dev.LAYER1_EXPORTS_NAME, MODE_PACK_STAGED)?
+        let copy_buf = std.bytes.Bytes.zeroed(65536)
+        let exp_name: [u8] = blood.dev.LAYER1_EXPORTS_NAME
+        copy_fd_synced(src_fd, lib_name, key_fd, lib_name, .Some(MODE_SO_STAGED), mut copy_buf)?
+        copy_fd_synced(src_fd, exp_name, key_fd, exp_name, .Some(MODE_PACK_STAGED), mut copy_buf)?
         std.os.DirFd.sync(key_fd)?
         std.os.DirFd.sync(target_fd)?
         std.os.DirFd.sync(dr_fd)?

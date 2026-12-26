@@ -915,12 +915,12 @@ test "vm: bc_inst bails BufGet and non-move BufPush to BC_SLOW for BC_CLONE_CELL
 /// Outcome of one `Vec<List>` clone-cell probe run: verdict (0 ok, 1 HeapBudgetExceeded,
 /// 2 other trap), steps, native allocs, and the shapes/CellId of the returned `(original, readback)`.
 priv struct VmCellProbe {
-    outcome: u64,
-    steps: u64,
-    allocs: u64,
-    orig_shape: u64,
-    read_shape: u64,
-    same_id: bool,
+    priv outcome: u64,
+    priv steps: u64,
+    priv allocs: u64,
+    priv orig_shape: u64,
+    priv read_shape: u64,
+    priv same_id: bool,
 }
 
 /// Shape of a `List`: `0` for `Nil`, else `tag | x << 8 | next_tag << 40` for `Cons(x, next)`.
@@ -1631,4 +1631,60 @@ test "vm: vm_int_alu sign-extends sub-64 and 64-bit operands and reports typed A
     assert shl_oob == 0u64 && shlf_oob is .ShiftOob
     let (shr64, shrf64) = vm_int_alu(BC_SHR, 128 | 64, 0, 0x8000_0000_0000_0000u64, 1u64)
     assert shr64 == 0xc000_0000_0000_0000u64 && shrf64 is .Ok
+}
+
+test "heap_read_fast BC_BUFLEN declines missing and overlong banks" {
+    let h = heap_new()
+    let ok_b = heap_put_bytes_cap(mut h, [7u8], 1u64, 1u64)
+    let ok_p = heap_put(mut h, .Buf([.Bits(9u64)]))
+    let hb = heap_id(heap_entry(mut h, .Bytes { bank: 9u32, len: 1u64 }))?
+    let hp = heap_id(heap_entry(mut h, .Prefix { bank: BufBank { raw: 9u32 }, kind: .Fixed(1u64) }))?
+    let hbo = heap_id(heap_entry(mut h, .Bytes { bank: 0u32, len: 2u64 }))?
+    let hpo = heap_id(heap_entry(mut h, .Prefix { bank: BufBank { raw: 0u32 }, kind: .Fixed(2u64) }))?
+    let hd = heap_id(heap_entry(mut h, .Diff { next: heap_id(ok_p)?, index: 0u64, old: .Bits(1u64), len: 1u64 }))?
+    let w_len = bc_word(BC_BUFLEN, 0, 1, 0, 0)
+    for cid in [hb, hp, hbo, hpo] {
+        let ff = eval_frame_with([.Bits(0), .Unit], move [.Cell(cid)], 0, 0)
+        assert !heap_read_fast(w_len, mut ff, mut h, 0)
+        assert ff.kinds[1] is .Unit
+    }
+    for cid in [heap_id(ok_b)?, heap_id(ok_p)?, hd] {
+        let ff = eval_frame_with([.Bits(0), .Unit], move [.Cell(cid)], 0, 0)
+        assert heap_read_fast(w_len, mut ff, mut h, 0)
+        assert ff.words[1] == 1u64
+    }
+}
+
+test "vm: PerfCounter.NowNs gaps while const_stack is non-empty on fast and traced paths" {
+    let entry = interp_function(0, [interp_block(0, [.LoadConstDef { dst: 0, def_hash: 10 }], interp_ret(0))], [0], [], [])
+    let init_ops: Vec<compiler.BirOp> = [.PerfCounter { dst: 0, counter: .NowNs }]
+    let init_fn = interp_function(10, [interp_block(0, init_ops, interp_ret(0))], [0], [], [])
+    let m = interp_module([entry])
+    m.consts = [compiler.BirConstDef { def: 10, ty: 0, init_fn: init_fn.function, value: .None, blob: .None, baked: .None }]
+    let callees = eval_callees(m)
+    for traced in [false, true] {
+        let h = heap_new()
+        let clk = eval_clock(m, Budget { max_steps: 256 }, Option<u8>.None, Reach {})
+        let cap = TraceCapture {}
+        cap.ring.on = traced
+        let bc = bc_new(m)
+        let dl = TestDeadline { started: std.rt.monotonic_ns(), limit_ms: 0 }
+        let refused = try {
+            let _ = eval_run_deadline(m, callees, 0, [], mut h, meta_hosts_empty(), mut cap, mut bc, mut clk, mut dl)?
+            false
+        } catch {
+            Gap { what } => what == "std.perf.now_ns is not allowed during const evaluation"
+            Trap { .. } => false
+        }
+        assert refused
+        assert clk.const_stack.len() == 0
+        assert clk.const_memo[0] is .None
+    }
+    let clk_ok = eval_clock(m, Budget { max_steps: 50 }, Option<u8>.None, Reach {})
+    clk_ok.steps = 7
+    let h_ok = heap_new()
+    let dl_ok = TestDeadline { started: std.rt.monotonic_ns(), limit_ms: 0 }
+    assert eval_perf_tag(BC_PERF_NOW_NS, clk_ok, h_ok, dl_ok)? > 7
+    clk_ok.const_stack = [0]
+    assert eval_perf_tag(BC_PERF_STEPS, clk_ok, h_ok, dl_ok)? == 7
 }

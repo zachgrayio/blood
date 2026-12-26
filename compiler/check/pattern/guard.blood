@@ -17,6 +17,10 @@ pub fn pat_guard(env: Env, mut s: State, r: Request, move scope: Vec<Binding>, e
     let operators = s.elab.pending_ops.len()
     let boolean = ty(mut s, blood.TyNode.Bool, site(e))?
     pat_guard_source(env, env.d.exprs[e.id], site(e))?
+    pat_guard_control(env.d.exprs[e.id], e)?
+    // Seed the span at the guard itself so a terminator emitted without `v_at` cannot inherit a
+    // preceding arm's `return` or `assert` span.
+    v_at(mut s, e.id.to_u32())
     let saved_guard = s.in_guard
     let n = try {
         s.in_guard = true
@@ -24,11 +28,19 @@ pub fn pat_guard(env: Env, mut s: State, r: Request, move scope: Vec<Binding>, e
         expr(env, mut s, child_scoped(r, e, move scope, Mode.from_hint(.Some(boolean), .Slot { site: site(e) })))?
     } catch {
         blood.Rejected { diags } => {
-            for d in diags { if d.site is blood.Site.Expr { id } { if id.to_u64() < env.d.exprs.len() { pat_guard_source(env, env.d.exprs[id.to_u64()], d.site)? } } }
+            for d in diags {
+                if d.site is blood.Site.Expr { id } && id.to_u64() < env.d.exprs.len() {
+                    pat_guard_source(env, env.d.exprs[id.to_u64()], d.site)?
+                    pat_guard_control(env.d.exprs[id.to_u64()], e)?
+                }
+            }
             fail blood.Rejected { diags }
         }
         blood.Unsupported { feature, site: at, rule } => {
-            if at is blood.Site.Expr { id } { if id.to_u64() < env.d.exprs.len() { pat_guard_source(env, env.d.exprs[id.to_u64()], at)? } }
+            if at is blood.Site.Expr { id } && id.to_u64() < env.d.exprs.len() {
+                pat_guard_source(env, env.d.exprs[id.to_u64()], at)?
+                pat_guard_control(env.d.exprs[id.to_u64()], e)?
+            }
             fail blood.Unsupported { feature, site: at, rule }
         }
     }
@@ -84,13 +96,12 @@ pub fn pat_guard(env: Env, mut s: State, r: Request, move scope: Vec<Binding>, e
     }
     if start_bb is Option.Some(sb) {
         let si = blood.Ordinal.index(sb)
-        if si < first_block { pat_guard_block(s, si, site(e))? }
+        if si < first_block { pat_guard_block(env, s, si, e)? }
     }
     for bi in first_block..s.b.blocks.len() {
-        pat_guard_block(s, bi, site(e))?
+        pat_guard_block(env, s, bi, e)?
     }
-    expect_node(env, mut s, n, boolean, site(e), blood.Code.TypeMismatch)?
-    n
+    expect_bool_condition(env, mut s, n, boolean, e)?
 }
 
 /// A `match` or `catch` arm's guard, written into blocks of its own. It reads views of the arm's
@@ -113,7 +124,7 @@ pub fn pat_arm_guard(env: Env, mut s: State, r: Request, plan: PatPlan, e: std.m
 /// Eager emission and deferred gap fills must prove the same reads and calls pure.
 pub fn pat_guard_emitted(env: Env, s: State, op: blood.cfg.Op, at: blood.Site, guard: blood.Site) fails { blood.Rejected, blood.Unsupported } {
     match op {
-        blood.cfg.Op.Enter | blood.cfg.Op.Leave => fail reject(guard, blood.Code.InvalidPatternGuard, [])
+        blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.Assert => fail reject(guard, blood.Code.InvalidPatternGuard, [])
         blood.cfg.Op.Call => pat_guard_call(env, s, op, at)?
         blood.cfg.Op.Intrinsic { dst, row, args } => if !requires_intrinsic_ok(s, dst, row, args, PredicateContext.Guard) { fail missing(at, blood.Construct.Guard) }
         blood.cfg.Op.Read { site: use_site } => {
@@ -132,14 +143,22 @@ pub fn pat_guard_call(env: Env, s: State, call: blood.cfg.Op, at: blood.Site) fa
     }
 }
 
-/// Reject a block visited by a guard when it heads a loop or terminates by leaving/raising.
-priv fn pat_guard_block(s: State, bi: u64, at: blood.Site) fails { blood.Rejected } {
+/// Reject a block visited by a guard when it heads a loop, terminates by leaving, raising, or
+/// trapping outside a bounds check, or has a terminator span from forbidden guard control flow
+/// (such as `assert false` in an unwired function, which emits no `Op.Assert`).
+priv fn pat_guard_block(env: Env, s: State, bi: u64, e: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let at = site(e)
     if s.b.blocks[bi].loop_head is Option.Some { fail reject(at, blood.Code.InvalidPatternGuard, []) }
     match s.b.blocks[bi].term {
         blood.cfg.Term.Fallible | blood.cfg.Term.Raise
         | blood.cfg.Term.Return | blood.cfg.Term.Nonlocal | blood.cfg.Term.Interrupt => fail reject(at, blood.Code.InvalidPatternGuard, [])
+        blood.cfg.Term.Trap { kind } => if !(kind is compiler.BirTrapKind.BoundsCheck) { fail reject(at, blood.Code.InvalidPatternGuard, []) }
         blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Unreachable
-        | blood.cfg.Term.Trap | blood.cfg.Term.Open => ()
+        | blood.cfg.Term.Open => ()
+    }
+    if s.b.blocks[bi].term_span is Option.Some(origin) {
+        if origin.to_u64() >= env.d.exprs.len() { fail missing(blood.Site.Expr { id: origin }, blood.Construct.Malformed) }
+        pat_guard_control(env.d.exprs[origin.to_u64()], e)?
     }
 }
 
@@ -177,7 +196,20 @@ pub fn pat_guard_source(env: Env, source: std.meta.ExprNode, at: blood.Site) fai
                 pat_guard_signature(env, t.path, t.sig, at)?
             }
         }
-        std.meta.ExprNode.CallClosure | std.meta.ExprNode.Assign | std.meta.ExprNode.Fail | std.meta.ExprNode.Propagate | std.meta.ExprNode.Try | std.meta.ExprNode.FailValue | std.meta.ExprNode.Return | std.meta.ExprNode.Break | std.meta.ExprNode.Recur => fail reject(at, blood.Code.InvalidPatternGuard, [])
+        std.meta.ExprNode.FailValue { value, on_fail } => match on_fail {
+            // `fail_operand` returns only `Call`/`CallClosure`; `pat_guard`'s CFG and block scans
+            // still reject fallible open dots, escaping jumps, and impure fallbacks.
+            .Default => if fail_operand(env.d, value)? is .Some(call) {
+                if call.id >= env.d.exprs.len() { fail missing(site(call), .Malformed) }
+                pat_guard_source(env, env.d.exprs[call.id], site(call))?
+            }
+            .Result => fail reject(at, blood.Code.InvalidPatternGuard, [])
+        }
+        std.meta.ExprNode.CallClosure | std.meta.ExprNode.Assign | std.meta.ExprNode.Fail
+        | std.meta.ExprNode.Propagate | std.meta.ExprNode.Try | std.meta.ExprNode.Return
+        | std.meta.ExprNode.Break | std.meta.ExprNode.Recur => {
+            fail reject(at, blood.Code.InvalidPatternGuard, [])
+        }
         // A guard only reads: an arm it fails goes on to the next with the subject whole.
         std.meta.ExprNode.Move => fail reject(at, blood.Code.InvalidPatternGuard, [])
         _ => ()

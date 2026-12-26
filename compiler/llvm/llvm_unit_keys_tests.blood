@@ -665,7 +665,7 @@ priv fn assert_rt_decl_err(input: UnitInput, needle: str) {
     assert reason.contains(needle)
 }
 
-test "verify_unit_input and check_batch_unit_in reject collisions with distinct rt_decl_emit_key accessors" {
+test "verify_unit_input rejects collisions with distinct rt_decl_emit_key accessors" {
     let acc = "@__blood_tls_addr_arena_base"
     let acc_sym = unit_sym(acc)?
     let shared_darwin = runtime_decls_for_target(.Shared, .Aarch64MacOs)
@@ -702,7 +702,7 @@ test "verify_unit_input and check_batch_unit_in reject collisions with distinct 
     assert_rt_decl_err(vs_callee, "unit symbol collides with runtime decl: $acc")
 
     let vs_const = seed.clone()
-    vs_const.consts.push(UnitConstRef { def: 4, const_sym: acc_sym.clone(), ty: 1, static_text: .None, baked_bufs: [] })
+    vs_const.consts.push(UnitConstRef { def: 4, const_sym: acc_sym, ty: 1, static_text: .None, baked_bufs: [] })
     vs_const.rt_decls.push(tls_row.clone())
     assert_rt_decl_err(vs_const, "unit symbol collides with runtime decl: $acc")
 
@@ -721,37 +721,8 @@ test "verify_unit_input and check_batch_unit_in reject collisions with distinct 
 
     let dup_ba = move seed
     dup_ba.rt_decls.push(explicit_acc)
-    dup_ba.rt_decls.push(tls_row.clone())
+    dup_ba.rt_decls.push(tls_row)
     assert_rt_decl_err(dup_ba, "duplicate runtime decl in UnitInput: $acc")
-
-    // Batch verification rejects `acc` in shared `tables.const_syms` and shared `rt.syms`.
-    let per0 = fixture_unit_input(w, 0, .Off, false)?
-    let per2 = fixture_unit_input(w, 2, .Off, false)?
-    let base = UnitInput { decl_attrs: "", callees: [], leaves: [], ..per0 }
-    let c0 = fixture_callee(w.module, 0)?
-    let c1 = fixture_callee(w.module, 1)?
-    let c2 = fixture_callee(w.module, 2)?
-    let rt_def = c1.def
-    let ok_callees: Vec<UnitCallee> = [c0.clone(), c1.clone(), c2.clone()]
-    let ok_tables = check_unit_tables(base, ok_callees)?
-    let batch_unit = per2
-    batch_unit.rt_decls.push(move tls_row)
-    check_batch_unit_in(batch_unit, ok_tables, ok_callees, [], 2, empty_module())?
-
-    let const_base = base.clone()
-    const_base.consts.push(UnitConstRef { def: 9, const_sym: acc_sym.clone(), ty: 1, static_text: .None, baked_bufs: [] })
-    let const_tables = check_unit_tables(const_base, ok_callees)?
-    let const_err = try { check_batch_unit_in(batch_unit, const_tables, ok_callees, [], 2, empty_module())?; "" } catch { BodyGap { reason } => reason }
-    assert const_err.contains("unit symbol collides with runtime decl: $acc")
-
-    let rt_base = UnitInput { runtime: [BirName { def: rt_def, name: "rdek_rt" }], ..base }
-    let rt_c1 = c1
-    rt_c1.syms.fn_sym = acc_sym
-    let rt_callees: Vec<UnitCallee> = [c0, rt_c1, c2]
-    let rt_tables = check_unit_tables(rt_base, rt_callees)?
-    let rt_unit = UnitInput { runtime: [BirName { def: rt_def, name: "rdek_rt" }], ..batch_unit }
-    let rt_err = try { check_batch_unit_in(rt_unit, rt_tables, rt_callees, [1], 2, empty_module())?; "" } catch { BodyGap { reason } => reason }
-    assert rt_err.contains("unit symbol collides with runtime decl: $acc")
 }
 
 /// A BirInst with no origin or body span, for op-type index verification tests.
@@ -1021,14 +992,14 @@ test "an @export from a unit with no arena_alloc frees overflow via arena_releas
     assert !wrapper.contains("@free(")
     let ir = "source_filename = \"export_leak_probe\"\n"
     for s in sites { if s.key != "@__blood_rt_tls" { ir.push("${s.key} = private constant [2 x i8] c\"s\\00\"\n") } }
-    ir.push("@__blood_arena_base = thread_local global ptr null, align 8\n@__blood_arena_wm = thread_local global i64 0, align 8\n")
-    ir.push("@__blood_rt_tls = thread_local global { i64, [63 x i64] } { i64 4294967296, [63 x i64] zeroinitializer }, align 16\n")
+    ir.push("@__blood_arena_base = thread_local global ptr null, align 8\n@__blood_arena_wm = thread_local global i64 0, align 8\n@__blood_arena_drops = thread_local global ptr null, align 8\n")
+    ir.push("@__blood_rt_tls = thread_local global [512 x i8] zeroinitializer, align 16\n")
     ir.push("@__blood_arena_cap = global i64 4096, align 8\n@g_base = global ptr null, align 8\n")
     let rel_sym = unit_sym("@probe_arena_release")?
     write_arena_scratch_reset(mut ir, "internal ", Option<UnitSym>.Some { value: rel_sym })
     assert !ir.contains("chain_loop") && !ir.contains("spare_loop")
     assert ir.contains("call fastcc i8 @probe_arena_release()")
-    write_arena_foreign_exit(mut ir, "internal ", 8, LlvmTarget.X86_64Linux, Option<UnitSym>.None)
+    write_arena_foreign_exit(mut ir, "internal ", 8, LlvmTarget.X86_64Linux)
     ir.push("declare i64 @mmap(i64, i64, i32, i32, i32, i64)\ndeclare i32 @munmap(i64, i64)\ndeclare void @c_on_arena_release(ptr)\n")
     ir.push("declare ptr @llvm.threadlocal.address.p0(ptr)\ndeclare hidden void @__blood_trap_arena_out_of_memory(ptr) cold noreturn nounwind\n")
     ir.push("define internal fastcc i8 @probe_arena_release() #0 {\nentry:\n  %bp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %b = load ptr, ptr %bp, align 8\n  call void @c_on_arena_release(ptr %b)\n  ret i8 0\n}\n")

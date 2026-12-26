@@ -1,4 +1,4 @@
-/// End-to-end tests for the read-only `blood lsp` Phase 1a backend (`b1185`).
+/// End-to-end tests for the read-only `blood lsp` backend.
 namespace blood.drive;
 
 priv fn lt_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -171,7 +171,7 @@ test "lsp_backend: scratch isolation, diagnostics, Phase.Access, hover/def/symbo
         }
 
         // 6. Restore clean `b.blood`, then introduce a syntax error: emits diagnostic and
-        //    preserves last-good snapshot for Hover via `lookup_mapped` (omitting stale range).
+        //    preserves last-good snapshot for Hover via `map_unchanged_offset_to_old` (omitting stale range).
         let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_b.clone(), 4i64, src_b.clone()) })
         let bad_syn_b = "namespace demo.b;\n\npub fn compute() -> u64 {\n    demo.a.answer() +\n}\n"
         let rep_syn = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_b.clone(), 5i64, bad_syn_b.clone()) })
@@ -918,10 +918,41 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
             _ => assert false
         }
         let fixed_helper = lt_find_byte(fixed_src, "helper(9)") + 2u64
+        let err_uri = main_uri.clone()
         match lsp_backend_handle(mut be, .Definition { id: id_rpc, doc: lt_doc(main_uri, 3i64, fixed_src), byte_offset: fixed_helper, token: 5u64 }) {
             .Definition { result: .Some(loc), .. } => assert loc.uri == helper_uri
             _ => assert false
         }
+
+        // 4. Unknown name and isolated syntax error fast-reject via `.Rejected`, keeping std
+        // unloaded and returning the unmodified session to `be.resident` for reuse.
+        let unk_src = "namespace app;\n\npub fn main() -> u64 { helpr(9) }\n"
+        let d3 = lt_doc(err_uri.clone(), 4i64, unk_src)
+        let r3 = lsp_backend_handle(mut be, .DidChange { doc: d3 })
+        match lt_diags_for(r3, err_uri) {
+            .Some((_, diags)) => {
+                assert diags.len() >= 1
+                assert diags[0].message.contains("helper")
+            }
+            .None => assert false
+        }
+        assert be.std_lib.files is .None
+        let s3 = blood.query.ResidentState.stats(be.resident)
+        assert s3.session_hits == 1
+        assert s3.session_misses == 3
+
+        let syn_src = "namespace app;\n\npub fn main() -> u64 { helper(9) +\n"
+        let d4 = lt_doc(err_uri.clone(), 5i64, syn_src)
+        let r4 = lsp_backend_handle(mut be, .DidChange { doc: d4 })
+        match lt_diags_for(r4, err_uri) {
+            .Some((_, diags)) => assert diags.len() >= 1
+            .None => assert false
+        }
+        assert be.std_lib.files is .None
+        let s4 = blood.query.ResidentState.stats(be.resident)
+        assert s4.session_hits == 2
+        assert s4.session_misses == 3
+
         assert lt_tree_eq(lt_tree_snapshot(db)?.view_of(), db_before.view_of())
         assert lt_tree_eq(lt_tree_snapshot(sysroot)?.view_of(), sysroot_before.view_of())
     }
@@ -1041,12 +1072,13 @@ test "lsp_backend: full-stage fallback after staged-only head still attaches std
         assert !(std.sys.Fs.exists("${k2_cache_dir(db)}/HEAD") ?? true)
         let db_before = lt_tree_snapshot(db)?
 
-        // A new top-level function in an existing file makes checkout_edit_with_disk fall back
+        // A new non-plain declaration in an existing file makes checkout_edit_with_disk fall back
         // to the full-stage importer; the refresh must still attach frozen std proofs.
         let be = lsp_backend_new(LspBackendConfig { root: app.clone(), db: db.clone(), std_store: .Some(sysroot.clone()), identity: id.clone() })
         defer lsp_backend_close(mut be)
         let main_uri = blood.lsp.path_to_uri("$app/src/main.blood")?
-        let edited_src = "namespace app;\n\npub fn main() -> u64 {\n    std.dbl(3)\n}\n\npub fn added_helper(x: u64) -> u64 {\n    std.dbl(x) + 1u64\n}\n"
+        let edited_src = "namespace app;\n\npub fn main() -> u64 {\n    std.dbl(3)\n}\n\n"
+        edited_src.push("pub struct Added { x: u64 }\n")
         provide { LtProofStore("$resolved_sysroot/") } {
             let r0 = provide { LtProofCountFs } {
                 lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1i64, edited_src) })
@@ -1254,7 +1286,7 @@ pub fn via_helper<T: std.Marker>(x: T) -> u64 {
         let decls: Vec<V2Decl> = []
         let sites = ImportSites {}
         let sf = qv2_source_map(program, cap.digests)
-        assert checkout_edit_with_disk(mut disk, app, mut owner, cmd, req, ix, cap.omitted, cap.delta, .WhenClean, qv2_source_request(cmd, app), be_w.std_lib, .None, .Check, sf, mut chg, mut prof, mut fb, mut decls, mut sites) is .Some(_)
+        assert checkout_edit_with_disk(mut disk, app, mut owner, cmd, req, ix, cap.omitted, cap.delta, .WhenClean, qv2_source_request(cmd, app), be_w.std_lib, .None, .Check, sf, mut chg, mut prof, mut fb, mut decls, mut sites) is .Patch
         if sites.reuse is .Some((ck, _)) && decls.len() == 0u64 {
             decls = lsp_catalog_user_decls(req.cache_dir, sites.reuse_slot, ck, program.files.view_of(), up_paths, up_pkgs) ?? []
         }
@@ -1269,6 +1301,8 @@ pub fn via_helper<T: std.Marker>(x: T) -> u64 {
         assert read.defs.any(|d| d.loaded && d.name.label == "StepIter")
         assert read.defs.any(|d| d.loaded && d.name.label == "HelperIter")
         assert read.defs.any(|d| d.loaded && d.name.label == "Score")
+        assert be_w.uri_by_rel.len() == 1 && be_w.uri_by_rel.contains_str("src/main.blood")
+        lt_assert_sparse_expr_targets(be_w)
 
         // 2a. Structural arity-erased equivalence (no `fallback_wide`): `u.only_unit()` resolves
         //     uniquely to `TagOnlyUnit`, while `u.tag_it()` sees both `TagUnit` and `TagTuple`
@@ -1388,7 +1422,13 @@ pub fn broken(b: MyBox) -> u64 {
         let ds2 = daemon_state_new()
         defer daemon_state_close(mut ds2)
         let inv2 = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
-        let chk2 = qv2_run_resident(mut ds2, inv2, app.clone(), mut lib2, id.clone(), mut prof)?
+        // Keep the pre-existing mixed-ID backing store so LSP exercises its full-catalog fallback.
+        let saved_snap = bp_save_env(["BLOOD_STD_SNAPSHOT"])
+        blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
+        let chk2 = {
+            defer { bp_restore_env(saved_snap) }
+            qv2_run_resident(mut ds2, inv2, app.clone(), mut lib2, id.clone(), mut prof)?
+        }
         assert chk2.code == 0u8
 
         let be_u = lsp_backend_new(LspBackendConfig { root: app.clone(), db: db.clone(), std_store: .Some(sysroot_v2.clone()), identity: id.clone() })
@@ -1780,22 +1820,28 @@ test "lsp_backend: outside-workspace, untitled, symlink-escape, and non-member u
     }
 }
 
-test "lsp_backend: overlays never overwrite mounted external dependencies under .blood/pkgs" {
+test "lsp_backend: overlays never replace cached external dependencies under .blood/pkgs" {
     if std.os.target_os() > 1u8 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-ext-dep")?
         defer { std.os.remove_all(dir) ?? () }
         let root = "$dir/app"
-        let dep_rel = ".blood/pkgs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/src/dep.blood"
+        let pkg_cache = "$dir/cache"
+        let saved_env = bp_save_env(["BLOOD_PKG_CACHE"])
+        defer { bp_restore_env(saved_env) }
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", pkg_cache)
+        let dep_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let dep_rel = ".blood/pkgs/$dep_hex/src/dep.blood"
+        let dep_cache_file = "$pkg_cache/$dep_hex/src/dep.blood"
         std.os.mkdir_all("$root/src")?
-        std.os.mkdir_all("$root/.blood/pkgs/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/src")?
+        std.os.mkdir_all("$pkg_cache/$dep_hex/src")?
         let local_disk = "namespace app;\npub fn main() -> u8 { 0 }\n"
         let local_ov = "namespace app;\npub fn main() -> u8 { 1 }\n"
         let dep_disk = "namespace dep;\npub fn locked() -> u8 { 7 }\n"
         let dep_tamper = "namespace dep;\npub fn locked() -> u8 { \"tampered\" }\n"
         lt_put("$root/package.blood", "Package { name: \"app\", src: \"src\" }\n")?
         lt_put("$root/src/main.blood", local_disk)?
-        lt_put("$root/$dep_rel", dep_disk)?
+        lt_put(dep_cache_file, dep_disk)?
 
         let program = blood.drive_core.PkgProgram {
             root: .None,
@@ -1837,6 +1883,14 @@ test "lsp_backend: overlays never overwrite mounted external dependencies under 
             .None => assert false
         }
         assert !be.uri_by_rel.contains_str(dep_rel)
+        let expected_dep_uri = blood.lsp.path_to_uri(dep_cache_file)?
+        let redirect_map: Map<str, str> = Map.new()
+        redirect_map.insert(dep_rel.clone(), dep_uri.clone())
+        assert lsp_uri_for_rel(be, redirect_map, dep_rel) == .Some(expected_dep_uri)
+        assert lsp_uri_for_rel(be, redirect_map, ".blood/pkgs/short/src/dep.blood") is .None
+        assert lsp_uri_for_rel(be, redirect_map, ".blood/pkgs/$dep_hex") is .None
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$root/cache")
+        assert lsp_uri_for_rel(be, redirect_map, dep_rel) is .None
     }
 }
 
@@ -3978,5 +4032,203 @@ test "lsp_backend: implicit enum variants: dot calls and diagnostics (#2763)" {
             assert lt_def_at(mut fx.be, fx.lib_uri, 2, bad_src, off) is .None
         }
         assert lt_hover_at(mut fx.be, fx.lib_uri, 2, bad_src, bad_nope_off) is .None
+        lt_assert_sparse_expr_targets(fx.be)
+    }
+}
+
+priv fn lt_assert_sparse_expr_targets(be: LspBackend) {
+    assert !be.expr_targets.is_empty()
+    for di in be.expr_targets.keys_view() {
+        assert di < be.defs.len()
+        assert !be.defs[di].is_upstream_std && be.uri_by_rel.contains_str(be.defs[di].path)
+    }
+    for targets in be.expr_targets.values_view() {
+        assert !targets.is_empty()
+    }
+}
+
+test "lsp_backend: expr_targets lives on LspBackend, prunes empty maps, and clears with index" {
+    // 64-bit LP64/LLP64 ceiling (matches compiler/codegen/hot_sizes_tests.blood).
+    assert std.mem.size_of<LspDefInfo>() <= 248
+    provide { std.os.Libc } {
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 9, b: 8, c: 7, d: 6 }, "")?
+        let be = lsp_backend_new(LspBackendConfig { identity: id })
+        defer lsp_backend_close(mut be)
+        let span = blood.lsp.ByteSpan.new(0, 10)
+        let sel = blood.lsp.ByteSpan.new(0, 1)
+        let caller_id = blood_core.DefId { hi: 1, lo: 1 }
+        let target_id = blood_core.DefId { hi: 1, lo: 2 }
+        be.defs = [
+            LspDefInfo {
+                id: caller_id, def_index: 0, name: "caller", display: "demo.caller",
+                path: "src/lib.blood", tag: "fn", is_upstream_std: false, has_span: true,
+                sig: "fn caller()", doc: "", span, selection_span: sel,
+            },
+            LspDefInfo {
+                id: target_id, def_index: 1, name: "Role", display: "demo.Role",
+                path: "src/role.blood", tag: "enum", is_upstream_std: false, has_span: true,
+                sig: "enum Role", doc: "", span, selection_span: sel,
+            },
+        ]
+        let def_id_to_idx: Map<blood_core.DefId, u64> = Map.new()
+        def_id_to_idx.insert(caller_id, 0)
+        def_id_to_idx.insert(target_id, 1)
+
+        let wants: Map<u32, LspImplicitWant> = Map.new()
+        wants.insert(3, LspImplicitWant { variant: "Leader", kind: .DotCall })
+        let hit = blood.lsp.LookupHit {
+            def_index: 0,
+            expr_id: .Some(3),
+            span: blood.lsp.ByteSpan.new(4, 9),
+        }
+
+        // Removal-only pass leaves no empty inner map behind.
+        let miss_hits = LspExprHits {}
+        miss_hits.resolved_enums.insert(3, .None)
+        lsp_apply_implicit_expr_targets(
+            be.defs.view_of(), mut be.expr_targets, 0, def_id_to_idx, wants, miss_hits,
+        )
+        assert be.expr_targets.is_empty()
+        assert lsp_resolve_target(be, hit, false) is .None
+
+        // Resolved target populates only def 0 and resolves through LspBackend.expr_targets.
+        let ok_hits = LspExprHits {}
+        ok_hits.resolved_enums.insert(3, .Some(target_id))
+        lsp_apply_implicit_expr_targets(
+            be.defs.view_of(), mut be.expr_targets, 0, def_id_to_idx, wants, ok_hits,
+        )
+        assert be.expr_targets.len() == 1 && !be.expr_targets.contains(1)
+        assert lsp_resolve_target(be, hit, false) == .Some(1)
+
+        // Clearing the sole target prunes the inner map entry.
+        lsp_apply_implicit_expr_targets(
+            be.defs.view_of(), mut be.expr_targets, 0, def_id_to_idx, wants, miss_hits,
+        )
+        assert be.expr_targets.is_empty()
+        assert lsp_resolve_target(be, hit, false) is .None
+
+        // Out-of-bounds targets are ignored, and lsp_clear_index drops all stored maps.
+        let stale: Map<u32, u64> = Map.new()
+        stale.insert(3, 99)
+        be.expr_targets.insert(0, move stale)
+        assert lsp_resolve_target(be, hit, false) is .None
+        lsp_clear_index(mut be)
+        assert be.expr_targets.is_empty() && be.defs.is_empty()
+    }
+}
+
+test "lsp_backend: initialize resolves external workspace store read-only and refuses in-checkout cache" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-ws-store")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let cache = "$dir/cache"
+        std.os.mkdir_all(root)?
+        lt_put("$root/package.blood", "Package { name: \"app\" }\n")?
+        let id = k2r_identity()?
+
+        // Absent slot stays empty without creating cache dirs or `.blood`.
+        let be_absent = lsp_backend_new(LspBackendConfig { cache_root: .Some(cache.clone()), identity: id.clone() })
+        lsp_handle_initialize(mut be_absent, .None, .Some(root.clone()), .Utf16)
+        assert be_absent.cfg.db == ""
+        assert (try std.os.lstat(cache)).is_err()
+        assert !blood.drive_core.has_dot_blood_entry(root)
+
+        // Existing slot is selected (and `--slot` selects its own slot).
+        let ws = blood.drive_core.WorkspaceStore.resolve(root, .Some("editor"), .ReadWrite, .Some(cache.clone()))?
+        let be_hit = lsp_backend_new(LspBackendConfig { slot: .Some("editor"), cache_root: .Some(cache.clone()), identity: id.clone() })
+        lsp_handle_initialize(mut be_hit, .None, .Some(root.clone()), .Utf16)
+        assert be_hit.cfg.db == ws.store_dir
+
+        // In-checkout cache_root and in-checkout env db fall back to empty (scratch store).
+        let be_in = lsp_backend_new(LspBackendConfig { cache_root: .Some("$root/cache"), identity: id.clone() })
+        lsp_handle_initialize(mut be_in, .None, .Some(root.clone()), .Utf16)
+        assert be_in.cfg.db == ""
+
+        let be_env = lsp_backend_new(LspBackendConfig { db: "$root/db", db_from_env: true, identity: id })
+        lsp_handle_initialize(mut be_env, .None, .Some(root.clone()), .Utf16)
+        assert be_env.cfg.db == ""
+    }
+}
+
+test "lsp_backend: hover resolves nav_by_uri type refs, Self, headers, generics, and pattern heads (#5457)" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-hover-nav")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"hover_repro\" }\n")?
+        let src = std.text.join([
+            "namespace hover_repro",
+            "/// A color enum.",
+            "pub enum Color { Red, Blue }",
+            "/// A paintable trait.",
+            "pub trait Paint { fn code(this: Self) -> i32 }",
+            "impl Paint for Color {",
+            "    fn code(this: Self) -> i32 { match this { Color.Red => 1i32, Color.Blue => 2i32 } }",
+            "}",
+            "/// A wrapper struct.",
+            "pub struct Holder { pub primary: Color }",
+            "/// A generic box.",
+            "pub struct Wrap<T> { pub inner: T }",
+            "/// Uses Color in signature and return type.",
+            "pub fn pick(c: Color, h: Holder, w: Wrap<Color>) -> Color {",
+            "    let x: Color = h.primary",
+            "    let _ = w",
+            "    let _ = x",
+            "    c",
+            "}",
+            "",
+        ], "\n")
+        lt_put("$root/src/lib.blood", src)?
+        let uri = blood.lsp.path_to_uri("$root/src/lib.blood")?
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src.clone()) })
+        let cases = [
+            ("impl Paint for Color", 5u64, "trait Paint", "A paintable trait."),
+            ("impl Paint for Color", 15u64, "enum Color", "A color enum."),
+            ("fn code(this: Self) -> i32 {", 14u64, "enum Color", "A color enum."),
+            ("Color.Red =>", 0u64, "enum Color", "A color enum."),
+            ("pub primary: Color", 13u64, "enum Color", "A color enum."),
+            ("c: Color,", 3u64, "enum Color", "A color enum."),
+            ("h: Holder,", 3u64, "struct Holder", "A wrapper struct."),
+            ("Wrap<Color>", 5u64, "enum Color", "A color enum."),
+            ("-> Color {", 3u64, "enum Color", "A color enum."),
+            ("let x: Color =", 7u64, "enum Color", "A color enum."),
+            ("pub fn pick(", 7u64, "fn pick", "Uses Color"),
+        ]
+        for (needle, delta, want_sig, want_doc) in cases {
+            assert lt_hover_has(mut be, uri, src, lt_find_byte(src, needle) + delta, want_sig, want_doc)
+        }
+        // Hover range matches the tight type-reference span, not the enclosing struct.
+        let field_color = lt_find_byte(src, "pub primary: Color") + 13
+        let field_hover = lt_hover_at(mut be, uri, 1, src, field_color)
+        assert field_hover is .Some(h) && h.range is .Some(r) && r.start.line == r.end.line && r.end.character - r.start.character == 5
+        // Lexical local uses do not invent a definition hover.
+        assert lt_hover_at(mut be, uri, 1, src, lt_find_byte(src, "let _ = x") + 8) is .None
+        // Last-good snapshot preserves unchanged nav hover (without stale range) and skips edits.
+        let broken = "${src}pub fn broken(\n"
+        let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 2, broken.clone()) })
+        let stale_hover = lt_hover_at(mut be, uri, 2, broken, field_color)
+        assert stale_hover is .Some(h) && h.range is .None && h.contents.value.contains("enum Color")
+        assert lt_hover_at(mut be, uri, 2, broken, src.len() + 7) is .None
+        // Broken edit above `Holder` shifts the suffix; hover still maps `Color` and skips the edit.
+        let shifted = std.text.replace(src, "/// A wrapper struct.", "pub fn broken(\n/// A wrapper struct.")
+        let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 3, shifted.clone()) })
+        let shifted_color = lt_find_byte(shifted, "pub primary: Color") + 13
+        let shifted_hover = lt_hover_at(mut be, uri, 3, shifted, shifted_color)
+        assert shifted_hover is .Some(h) && h.range is .None && h.contents.value.contains("enum Color")
+        assert lt_hover_at(mut be, uri, 3, shifted, lt_find_byte(shifted, "pub fn broken(") + 7) is .None
+        // Broken edit inside a type reference suppresses hover in the edit and keeps later refs mapped.
+        let mid_edit = std.text.replace(src, "pub primary: Color", "pub primary: Co(lor")
+        let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 4, mid_edit.clone()) })
+        assert lt_hover_at(mut be, uri, 4, mid_edit, lt_find_byte(mid_edit, "Co(lor") + 2) is .None
+        let after_edit = lt_hover_at(mut be, uri, 4, mid_edit, lt_find_byte(mid_edit, "h: Holder,") + 3)
+        assert after_edit is .Some(h) && h.range is .None && h.contents.value.contains("struct Holder")
     }
 }

@@ -2408,3 +2408,108 @@ test "trimmed WITHOUT ROWID secondary scan charges TrimSeen from Vec.cap and re-
         }
     }
 }
+
+test "unfiltered ORDER BY on an indexed column with LIMIT uses a trimmed index scan" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/isp_order_only.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, rank INTEGER, tag TEXT, gone INTEGER NOT NULL, pad TEXT); CREATE INDEX by_rank ON t(rank); CREATE INDEX by_tag_nc ON t(tag COLLATE NOCASE); CREATE INDEX by_gone_part ON t(gone) WHERE gone = 0; CREATE TABLE td(id INTEGER PRIMARY KEY, k INTEGER); CREATE INDEX by_k_desc ON td(k DESC); CREATE TABLE wr(id INTEGER PRIMARY KEY, rank INTEGER NOT NULL, v TEXT) WITHOUT ROWID; CREATE INDEX wr_by_rank ON wr(rank); CREATE INDEX wr_by_id ON wr(id, rank); CREATE TABLE emp(id INTEGER PRIMARY KEY, rank INTEGER); CREATE INDEX emp_rank ON emp(rank); BEGIN;")?
+            for i in 1..601 {
+                let r = 601 - i
+                let g: i64 = if i % 10 == 0 { 1 } else { 0 }
+                let _ = db.exec("INSERT INTO t VALUES($i, $r, 't$r', $g, 'padding-value-for-pages');")?
+                let _ = db.exec("INSERT INTO wr VALUES($i, $r, 'v$i');")?
+            }
+            let _ = db.exec("INSERT INTO t VALUES(601, NULL, 'Alpha', 0, 'p'), (602, NULL, 'beta', 0, 'p'), (603, 0, 'alpha2', 0, 'p');")?
+            let _ = db.exec("INSERT INTO td VALUES(1, 30), (2, NULL), (3, 10), (4, 20); COMMIT;")?
+        }
+        // Rowid table: ASC, DESC, OFFSET, covering and non-covering projections read far fewer pages than NOT INDEXED.
+        {
+            let ro_ix = Database.open("/isp_order_only.db")?
+            defer Database.close(move ro_ix)
+            let r0 = ro_ix.session.pager.requests
+            let (asc3, p_asc) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t ORDER BY rank ASC LIMIT 3")?
+            let ix_reqs = ro_ix.session.pager.requests - r0
+            assert p_asc is .IndexScan
+
+            let ro_sc = Database.open("/isp_order_only.db")?
+            defer Database.close(move ro_sc)
+            let s0 = ro_sc.session.pager.requests
+            let (ref_asc3, p_ref) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED ORDER BY rank ASC LIMIT 3")?
+            let sc_reqs = ro_sc.session.pager.requests - s0
+            assert p_ref is .TableScan
+            assert asc3 == ref_asc3
+            assert ix_reqs * 2 < sc_reqs
+
+            let (desc3, p_desc) = isp_query_tsv(mut ro_ix, "SELECT id, rank, pad FROM t ORDER BY rank DESC LIMIT 3")?
+            let (ref_desc3, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank, pad FROM t NOT INDEXED ORDER BY rank DESC LIMIT 3")?
+            assert p_desc is .IndexScan
+            assert desc3 == ref_desc3
+
+            let (off3, p_off) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t ORDER BY rank ASC LIMIT 3 OFFSET 4")?
+            let (ref_off3, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED ORDER BY rank ASC LIMIT 3 OFFSET 4")?
+            assert p_off is .IndexScan
+            assert off3 == ref_off3
+
+            let (z, p_z) = isp_query_tsv(mut ro_ix, "SELECT id FROM t ORDER BY rank LIMIT 0")?
+            assert z == "" && p_z is .LimitZero
+
+            // DESC index scanned both forward (DESC) and reverse (ASC), including NULLs.
+            let (dd, p_dd) = isp_query_tsv(mut ro_ix, "SELECT id, k FROM td ORDER BY k DESC LIMIT 2")?
+            assert p_dd is .IndexScan && dd == "1\t30\n4\t20\n"
+            let (da, p_da) = isp_query_tsv(mut ro_ix, "SELECT id, k FROM td ORDER BY k ASC LIMIT 2")?
+            assert p_da is .IndexScan && da == "2\t\n3\t10\n"
+
+            // Empty indexed table stays clean in both directions.
+            assert isp_query_tsv(mut ro_ix, "SELECT id FROM emp ORDER BY rank ASC LIMIT 3")?.0 == ""
+            assert isp_query_tsv(mut ro_ix, "SELECT id FROM emp ORDER BY rank DESC LIMIT 3")?.0 == ""
+
+            // Non-native NULLS FIRST/LAST fall back to table scan and match NOT INDEXED.
+            let (nl, p_nl) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t ORDER BY rank ASC NULLS LAST LIMIT 3")?
+            let (ref_nl, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED ORDER BY rank ASC NULLS LAST LIMIT 3")?
+            assert p_nl is .TableScan && nl == ref_nl
+            let (nf, p_nf) = isp_query_tsv(mut ro_ix, "SELECT rank FROM t ORDER BY rank DESC NULLS FIRST LIMIT 3")?
+            let (ref_nf, _) = isp_query_tsv(mut ro_sc, "SELECT rank FROM t NOT INDEXED ORDER BY rank DESC NULLS FIRST LIMIT 3")?
+            assert p_nf is .TableScan && nf == ref_nf
+
+            // Collation: matching NOCASE uses index; BINARY mismatch falls back to table scan.
+            let (nc, p_nc) = isp_query_tsv(mut ro_ix, "SELECT id, tag FROM t ORDER BY tag COLLATE NOCASE ASC LIMIT 3")?
+            let (ref_nc, _) = isp_query_tsv(mut ro_sc, "SELECT id, tag FROM t NOT INDEXED ORDER BY tag COLLATE NOCASE ASC LIMIT 3")?
+            assert p_nc is .IndexScan && nc == ref_nc
+            let (bin, p_bin) = isp_query_tsv(mut ro_ix, "SELECT id, tag FROM t ORDER BY tag ASC LIMIT 3")?
+            let (ref_bin, _) = isp_query_tsv(mut ro_sc, "SELECT id, tag FROM t NOT INDEXED ORDER BY tag ASC LIMIT 3")?
+            assert p_bin is .TableScan && bin == ref_bin
+
+            // Partial index and residual WHERE on an unindexed column are not picked as order-only scans.
+            let (_, p_part) = isp_query_tsv(mut ro_ix, "SELECT id FROM t ORDER BY gone LIMIT 3")?
+            assert p_part is .TableScan
+            let (wh, p_wh) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t WHERE gone = 1 ORDER BY rank ASC LIMIT 3")?
+            let (ref_wh, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED WHERE gone = 1 ORDER BY rank ASC LIMIT 3")?
+            assert p_wh is .TableScan && wh == ref_wh
+
+            // LIMIT + OFFSET exceeding probe_budget falls back to table scan without wasting probes.
+            assert probe_budget(ro_ix.session.pager) == INDEX_PROBE_CAP
+            let (big, p_big) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM t ORDER BY rank DESC LIMIT 300")?
+            let (ref_big, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM t NOT INDEXED ORDER BY rank DESC LIMIT 300")?
+            assert p_big is .TableScan && big == ref_big
+
+            // Fallible projection (abs) is not trimmed so skipped rows cannot hide errors.
+            let (_, p_abs) = isp_query_tsv(mut ro_ix, "SELECT abs(rank) FROM t ORDER BY rank ASC LIMIT 3")?
+            assert p_abs is .TableScan
+
+            // WITHOUT ROWID: secondary index used for ORDER BY rank LIMIT, clustered PK preferred for ORDER BY id LIMIT.
+            let (wa, p_wa) = isp_query_tsv(mut ro_ix, "SELECT id, rank, v FROM wr ORDER BY rank ASC LIMIT 3")?
+            let (ref_wa, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank, v FROM wr NOT INDEXED ORDER BY rank ASC LIMIT 3")?
+            assert p_wa is .IndexScan && wa == ref_wa
+            let (wd, p_wd) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM wr ORDER BY rank DESC LIMIT 3 OFFSET 2")?
+            let (ref_wd, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM wr NOT INDEXED ORDER BY rank DESC LIMIT 3 OFFSET 2")?
+            assert p_wd is .IndexScan && wd == ref_wd
+            let (wp, p_wp) = isp_query_tsv(mut ro_ix, "SELECT id FROM wr ORDER BY id DESC LIMIT 3")?
+            assert p_wp is .PrimaryIndex && wp == "600\n599\n598\n"
+            let (wbig, p_wbig) = isp_query_tsv(mut ro_ix, "SELECT id, rank FROM wr ORDER BY rank ASC LIMIT 300")?
+            let (ref_wbig, _) = isp_query_tsv(mut ro_sc, "SELECT id, rank FROM wr NOT INDEXED ORDER BY rank ASC LIMIT 300")?
+            assert p_wbig is .PrimaryIndex && wbig == ref_wbig
+        }
+    }
+}

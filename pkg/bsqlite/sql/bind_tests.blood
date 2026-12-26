@@ -1,0 +1,77 @@
+namespace bsqlite
+
+test "empty qualifier skips unaliased derived tables and star expansion matches SQLite" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bind.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t1(a INT, b INT); INSERT INTO t1 VALUES (1, 2); CREATE TABLE t2(A INT, c INT); INSERT INTO t2 VALUES (9, 3); CREATE TABLE t3(a INT, d INT); INSERT INTO t3 VALUES (1, 4);")?
+        let _ = db.exec("CREATE TABLE td(c INT); INSERT INTO td VALUES (6); CREATE TABLE tr(rowid INT, c INT); INSERT INTO tr VALUES (7, 8); CREATE TABLE tj(json INT); INSERT INTO tj VALUES (8); CREATE TABLE te(z INT); INSERT INTO te VALUES (5); CREATE VIEW v1 AS SELECT a FROM t1;")?
+
+        let not_found: [str] = [
+            "SELECT \"\".* FROM (SELECT 1 AS a)",
+            "SELECT \"\".a FROM (SELECT 1 AS a)",
+            "SELECT \"\".* FROM (VALUES (1))",
+            "SELECT \"\".column1 FROM (VALUES (1))",
+            "SELECT a FROM (SELECT 1 AS a) WHERE \"\".a = 1",
+            "SELECT a FROM (SELECT 1 AS a) ORDER BY \"\".a",
+            "SELECT (SELECT \"\".a + 0) FROM (SELECT 1 AS a)",
+        ]
+        for sql in not_found { assert (try db.query(sql)) is .Err(.NotFound) }
+
+        assert db.query("SELECT \"\".* FROM (SELECT 1 AS a) AS \"\"")?.rows[0].vals[0] is .Int(1)
+        let r_et = db.query("SELECT \"\".* FROM (SELECT 1 AS a), te AS \"\"")?
+        assert r_et.columns.len() == 1
+        assert r_et.rows[0].vals[0] is .Int(5)
+        assert db.query("WITH \"\" AS (SELECT 5 AS z) SELECT (SELECT \"\".z FROM (SELECT 99 AS z)) FROM \"\"")?.rows[0].vals[0] is .Int(5)
+        assert db.query("SELECT (SELECT \"\".z + 0) FROM (SELECT 1 AS z), te AS \"\"")?.rows[0].vals[0] is .Int(5)
+        assert db.query("WITH \"\" AS (SELECT 5 AS z) SELECT (SELECT (SELECT \"\".z + 0) FROM (SELECT 99 AS z)) FROM \"\"")?.rows[0].vals[0] is .Int(5)
+        assert db.query("SELECT (SELECT \"\".a + 0) FROM (SELECT 1 AS a) AS \"\"")?.rows[0].vals[0] is .Int(1)
+
+        let ambig: [str] = [
+            "SELECT * FROM t1, t1",
+            "SELECT t1.* FROM t1, t1",
+            "SELECT * FROM t1 AS x, t2 AS X",
+            "SELECT x.* FROM t1 AS x, t2 AS x WHERE 0",
+            "SELECT * FROM t1 AS x, v1 AS x",
+            "SELECT * FROM (SELECT 1 AS a) AS x, (SELECT 2 AS a) AS x",
+            "SELECT x.* FROM (SELECT 1 AS a) AS x, (SELECT 2 AS a) AS x",
+            "SELECT * FROM (SELECT 1 AS a) AS \"\", (SELECT 2 AS a) AS \"\"",
+            "SELECT * FROM te AS \"\", te AS \"\"",
+            "WITH c AS (SELECT 1 AS a) SELECT * FROM c, (SELECT 2 AS a) AS c",
+            "SELECT * FROM (SELECT 1 AS a, 2 AS a) AS x, (SELECT 3 AS \"a:1\") AS x",
+            "SELECT * FROM json_each('[1]') AS x, tj AS x",
+            "SELECT * FROM sqlite_schema AS x, sqlite_master AS x",
+            "SELECT * FROM t1 AS x JOIN t2 AS x USING (a) JOIN t3 AS x ON 1=1",
+            "SELECT y.* FROM t1 AS x LEFT JOIN t2 AS y USING (a) LEFT JOIN t3 AS y ON 1=1",
+            "SELECT y.a FROM t1 AS x LEFT JOIN t2 AS y USING (a) LEFT JOIN t3 AS y ON 1=1",
+            "SELECT (SELECT y.a + 0) FROM t1 AS x LEFT JOIN t2 AS y USING (a) LEFT JOIN t3 AS y ON 1=1",
+            "SELECT (SELECT x.rowid + 0) FROM t1 AS x LEFT JOIN t2 AS x USING (a)",
+        ]
+        for sql in ambig { assert (try db.query(sql)) is .Err(.Ambiguous) }
+
+        let ok_len: [(str, u64)] = [
+            ("SELECT x.* FROM t1 AS x, td AS x", 3),
+            ("SELECT * FROM t1 AS x, tr AS x", 4),
+            ("SELECT * FROM (SELECT 1 AS a), (SELECT 2 AS a)", 2),
+            ("SELECT * FROM t1 AS x, (SELECT 2 AS a) AS x", 3),
+            ("WITH c AS (SELECT 1 AS a) SELECT c.* FROM t1 AS c, c", 3),
+            ("SELECT * FROM json_each('[1]') AS x, (SELECT 1 AS key) AS x", 9),
+            ("SELECT * FROM te AS \"\", (SELECT 1 AS z) AS \"\"", 2),
+            ("SELECT y.* FROM t1 AS x, t2 AS y, t1 AS x", 2),
+            ("SELECT * FROM t1 AS x LEFT JOIN t2 AS x USING (a)", 3),
+        ]
+        for (sql, want) in ok_len { assert db.query(sql)?.columns.len() == want }
+
+        let r_u = db.query("SELECT x.* FROM t1 AS x LEFT JOIN t2 AS x USING (a)")?
+        assert r_u.columns[2].name == "A"
+        assert r_u.rows[0].vals[2] is .Int(1)
+        assert r_u.rows[0].vals[3] is .Null
+        let r_ux = db.query("SELECT x.A FROM t1 AS x LEFT JOIN t2 AS x USING (a)")?
+        assert r_ux.columns[0].name == "a"
+        assert r_ux.rows[0].vals[0] is .Int(1)
+        assert db.query("SELECT y.* FROM t1 AS x LEFT JOIN t2 AS y USING (a) LEFT JOIN t3 AS y USING (a)")?.rows[0].vals[2] is .Null
+        assert db.query("SELECT x.* FROM t1 AS x LEFT JOIN (SELECT 9 AS a) AS x USING (a)")?.rows[0].vals[2] is .Null
+        assert db.query("SELECT (SELECT x.a + 0) FROM t1 AS x LEFT JOIN t2 AS x USING (a)")?.rows[0].vals[0] is .Int(1)
+        assert db.query("SELECT (SELECT y.a + 0) FROM t1 AS x LEFT JOIN t2 AS y USING (a) LEFT JOIN t3 AS y USING (a)")?.rows[0].vals[0] is .Null
+    }
+}

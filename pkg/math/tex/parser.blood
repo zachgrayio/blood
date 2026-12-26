@@ -10,8 +10,10 @@ priv struct Parser {
     priv columns: Vec<Node.ColumnEntry>
     priv row_gaps: Vec<Node.Dimension>
     priv row_rules: Vec<u32>
+    priv tag: Option<Tag>
     priv depth: u64
     priv alpha: MathAlphabet
+    priv limits: Limits
 }
 
 @derive(Copy, Eq)
@@ -35,7 +37,7 @@ priv fn peek_token(data: [u8], mut p: Parser) -> Token fails { ParseError } {
     if p.peeked is .Some(t) {
         return t
     }
-    let t = lex_next(data, mut p.lex)?
+    let t = lex_next_with_limits(data, mut p.lex, p.limits)?
     p.peeked = .Some(t)
     t
 }
@@ -45,7 +47,7 @@ priv fn next_token(data: [u8], mut p: Parser) -> Token fails { ParseError } {
         p.peeked = .None
         return t
     }
-    lex_next(data, mut p.lex)?
+    lex_next_with_limits(data, mut p.lex, p.limits)?
 }
 
 priv fn unpeek_token(mut p: Parser) {
@@ -59,15 +61,15 @@ priv fn unpeek_token(mut p: Parser) {
 }
 
 priv fn push_node(mut p: Parser, node: Node, offset: u64) -> NodeId fails { ParseError } {
-    if p.nodes.len() >= MAX_NODES {
+    if p.nodes.len() >= p.limits.max_nodes {
         fail ParseError { kind: .TooManyNodes, offset }
     }
     p.nodes.push(node)
     NodeId { raw: (p.nodes.len() - 1).to_u32() }
 }
 
-priv fn push_arena_range<T: Copy>(mut dst: Vec<T>, items: Vec<T>, offset: u64) -> NodeRange fails { ParseError } {
-    if dst.len() > MAX_LIST_CHILDREN || items.len() > MAX_LIST_CHILDREN - dst.len() {
+priv fn push_arena_range<T: Copy>(mut dst: Vec<T>, items: Vec<T>, max_len: u64, offset: u64) -> NodeRange fails { ParseError } {
+    if dst.len() > max_len || items.len() > max_len - dst.len() {
         fail ParseError { kind: .TooManyNodes, offset }
     }
     let start = dst.len().to_u32()
@@ -77,11 +79,11 @@ priv fn push_arena_range<T: Copy>(mut dst: Vec<T>, items: Vec<T>, offset: u64) -
 }
 
 priv fn push_children(mut p: Parser, items: Vec<NodeId>, offset: u64) -> NodeRange fails { ParseError } {
-    push_arena_range(mut p.children, items, offset)?
+    push_arena_range(mut p.children, items, p.limits.max_list_children, offset)?
 }
 
 priv fn enter_depth(mut p: Parser, offset: u64) -> () fails { ParseError } {
-    if p.depth >= MAX_DEPTH {
+    if p.depth >= p.limits.max_depth {
         fail ParseError { kind: .DepthExceeded, offset }
     }
     p.depth += 1
@@ -214,19 +216,50 @@ priv fn parse_seq(data: [u8], mut p: Parser, stop: StopKind, open_off: u64) -> N
                     items.push(id)
                     continue
                 }
+                if command_is(data, span, "color") {
+                    let color_offset = tok.offset.to_u64()
+                    let _ = next_token(data, mut p)?
+                    let parsed_color = parse_color_arg(data, mut p)?
+                    let id = push_node(mut p, .SetColor(parsed_color), color_offset)?
+                    items.push(id)
+                    continue
+                }
+                if command_is(data, span, "tag") {
+                    if !(stop is .Top) {
+                        fail ParseError { kind: .UnexpectedToken, offset: tok.offset.to_u64() }
+                    }
+                    consume_top_level_tags(data, mut p, stop)?
+                    continue
+                }
             }
             _ => {}
         }
         if items.len() == 0 {
             start_off = tok.offset.to_u64()
         }
-        let id = parse_scripted_atom(data, mut p)?
+        let id = parse_scripted_atom(data, mut p, stop)?
         items.push(id)
     }
     make_row(mut p, items, start_off)?
 }
 
-priv fn parse_scripted_atom(data: [u8], mut p: Parser) -> NodeId fails { ParseError } {
+priv fn consume_top_level_tags(data: [u8], mut p: Parser, stop: StopKind) fails { ParseError } {
+    if !(stop is .Top) {
+        return
+    }
+    loop {
+        let tok = peek_token(data, mut p)?
+        if tok.kind is .Command { span } && command_is(data, span, "tag") {
+            let tag_offset = tok.offset.to_u64()
+            let _ = next_token(data, mut p)?
+            parse_tag(data, mut p, tag_offset)?
+        } else {
+            break
+        }
+    }
+}
+
+priv fn parse_scripted_atom(data: [u8], mut p: Parser, stop: StopKind) -> NodeId fails { ParseError } {
     let tok = peek_token(data, mut p)?
     let base: ParsedAtom = match tok.kind {
         .Caret | .Underscore => {
@@ -240,6 +273,7 @@ priv fn parse_scripted_atom(data: [u8], mut p: Parser) -> NodeId fails { ParseEr
     let sup: Option<NodeId> = .None
     let explicit_limits: Option<LimitMode> = .None
     loop {
+        consume_top_level_tags(data, mut p, stop)?
         let t = peek_token(data, mut p)?
         match t.kind {
             .Command { span } => {
@@ -381,9 +415,11 @@ priv fn lookup_alphabet_cmd(data: [u8], span: TextSpan) -> Option<MathAlphabet> 
 
 priv fn lookup_accent_cmd(data: [u8], span: TextSpan) -> Option<AccentKind> {
     if command_is(data, span, "hat") { return .Some(.Hat) }
+    if command_is(data, span, "widehat") { return .Some(.WideHat) }
     if command_is(data, span, "bar") || command_is(data, span, "overline") { return .Some(.Bar) }
     if command_is(data, span, "vec") { return .Some(.Vec) }
     if command_is(data, span, "tilde") { return .Some(.Tilde) }
+    if command_is(data, span, "widetilde") { return .Some(.WideTilde) }
     if command_is(data, span, "dot") { return .Some(.Dot) }
     if command_is(data, span, "ddot") { return .Some(.Ddot) }
     if command_is(data, span, "acute") { return .Some(.Acute) }
@@ -392,7 +428,80 @@ priv fn lookup_accent_cmd(data: [u8], span: TextSpan) -> Option<AccentKind> {
     if command_is(data, span, "check") { return .Some(.Check) }
     if command_is(data, span, "mathring") { return .Some(.Ring) }
     if command_is(data, span, "underline") { return .Some(.Underline) }
+    if command_is(data, span, "overbrace") { return .Some(.Overbrace) }
+    if command_is(data, span, "underbrace") { return .Some(.Underbrace) }
     .None
+}
+
+priv fn lookup_phantom_command(data: [u8], span: TextSpan) -> Option<Node.PhantomKind> {
+    if command_is(data, span, "phantom") { return .Some(.Full) }
+    if command_is(data, span, "hphantom") { return .Some(.Horizontal) }
+    if command_is(data, span, "vphantom") { return .Some(.Vertical) }
+    .None
+}
+
+priv fn lookup_cancel_command(data: [u8], span: TextSpan) -> Option<Node.CancelKind> {
+    if command_is(data, span, "cancel") { return .Some(.Up) }
+    if command_is(data, span, "bcancel") { return .Some(.Down) }
+    if command_is(data, span, "xcancel") { return .Some(.Cross) }
+    .None
+}
+
+priv fn Color.from_rgba_u32(bits: u32) -> Color {
+    Color {
+        r: ((bits >> 24) & 0xFF).to_u8(),
+        g: ((bits >> 16) & 0xFF).to_u8(),
+        b: ((bits >> 8) & 0xFF).to_u8(),
+        a: (bits & 0xFF).to_u8(),
+    }
+}
+
+priv fn parse_color_arg(data: [u8], mut p: Parser) -> Color fails { ParseError } {
+    unpeek_token(mut p)
+    skip_ws_and_comments(data, mut p.lex)?
+    let open_offset = p.lex.pos
+    let raw: str = ""
+    let _ = lex_text_group_with_limits(data, mut p.lex, mut raw, p.depth, p.limits)?
+    let trimmed = std.bytes.trim_ascii(raw)
+    if trimmed.len() == 0 {
+        fail ParseError { kind: .InvalidColor, offset: open_offset }
+    }
+    if color.parse_hex(trimmed) is .Some(bits) {
+        return Color.from_rgba_u32(bits)
+    }
+    if color.parse_rgb(trimmed) is .Some(bits) {
+        return Color.from_rgba_u32(bits)
+    }
+    if color.lookup_named(trimmed) is .Some(bits) {
+        return Color.from_rgba_u32(bits)
+    }
+    fail ParseError { kind: .InvalidColor, offset: open_offset }
+}
+
+priv fn parse_tag(data: [u8], mut p: Parser, tag_offset: u64) fails { ParseError } {
+    if p.tag is .Some {
+        fail ParseError { kind: .DuplicateTag, offset: tag_offset }
+    }
+    let next = peek_token(data, mut p)?
+    let style = if next.kind is .Char { codepoint } && codepoint == 0x2A {
+        let _ = next_token(data, mut p)?
+        Tag.Style.Bare
+    } else {
+        Tag.Style.Parenthesized
+    }
+    unpeek_token(mut p)
+    let span = lex_text_group_with_limits(data, mut p.lex, mut p.text, p.depth, p.limits)?
+    p.tag = .Some(Tag { span, style })
+}
+
+priv fn parse_optional_bracket_arg(data: [u8], mut p: Parser) -> Option<NodeId> fails { ParseError } {
+    let open = peek_token(data, mut p)?
+    if !(open.kind is .LBracket) {
+        return .None
+    }
+    let _ = next_token(data, mut p)?
+    let inner = parse_seq(data, mut p, .Bracket, open.offset.to_u64())?
+    .Some(inner)
 }
 
 priv fn alignment_from_byte(b: u8) -> Option<Node.Alignment> {
@@ -708,7 +817,7 @@ priv fn parse_array_columns(data: [u8], mut p: Parser) -> ParsedArrayColumns fai
     if !(tok.kind is .LBrace) {
         fail ParseError { kind: .MissingArgument, offset: open_off }
     }
-    if p.depth >= MAX_DEPTH {
+    if p.depth >= p.limits.max_depth {
         fail ParseError { kind: .DepthExceeded, offset: open_off }
     }
     let _ = next_token(data, mut p)?
@@ -729,14 +838,14 @@ priv fn parse_array_columns(data: [u8], mut p: Parser) -> ParsedArrayColumns fai
         } else if b == 0x25 {
             skip_comment(data, mut p.lex)?
         } else if alignment_from_byte(b) is .Some(align) {
-            if col_count >= MAX_MATRIX_CELLS {
+            if col_count >= p.limits.max_matrix_cells {
                 fail ParseError { kind: .TooManyMatrixCells, offset: p.lex.pos }
             }
             entries.push(.Column { align })
             col_count += 1
             p.lex.pos += 1
         } else if b == 0x7C {
-            if rule_count >= MAX_MATRIX_CELLS {
+            if rule_count >= p.limits.max_matrix_cells {
                 fail ParseError { kind: .TooManyMatrixCells, offset: p.lex.pos }
             }
             entries.push(.Rule)
@@ -757,7 +866,7 @@ priv fn parse_hlines(data: [u8], mut p: Parser, mut total_hlines: u64) -> u32 fa
     loop {
         let tok = peek_token(data, mut p)?
         if tok.kind is .Command { span } && command_is(data, span, "hline") {
-            if total_hlines >= MAX_ITEMS {
+            if total_hlines >= p.limits.max_items {
                 fail ParseError { kind: .TooManyNodes, offset: tok.offset.to_u64() }
             }
             let _ = next_token(data, mut p)?
@@ -776,7 +885,7 @@ priv fn parse_env_name(data: [u8], mut p: Parser) -> str fails { ParseError } {
     if !(tok.kind is .LBrace) {
         fail ParseError { kind: .MissingArgument, offset: open_off }
     }
-    if p.depth >= MAX_DEPTH {
+    if p.depth >= p.limits.max_depth {
         fail ParseError { kind: .DepthExceeded, offset: open_off }
     }
     let _ = next_token(data, mut p)?
@@ -909,7 +1018,7 @@ priv fn finish_matrix_node(
     if rows > 0 && max_cols == 0 {
         max_cols = 1
     }
-    if rows > 0 && max_cols.to_u64() > MAX_MATRIX_CELLS / rows {
+    if rows > 0 && max_cols.to_u64() > p.limits.max_matrix_cells / rows {
         fail ParseError { kind: .TooManyMatrixCells, offset: open_off }
     }
     let flat: Vec<NodeId> = []
@@ -933,22 +1042,22 @@ priv fn finish_matrix_node(
     let range = push_children(mut p, flat, open_off)?
     let needs_table = (kind is .Array) || !(align is .Center) || parsed.has_gap
     let table: Option<u32> = if needs_table {
-        if p.tables.len() >= MAX_NODES {
+        if p.tables.len() >= p.limits.max_nodes {
             fail ParseError { kind: .TooManyNodes, offset: open_off }
         }
         let empty_range = NodeRange { start: 0, len: 0 }
         let col_range = if col_entries.len() > 0 {
-            push_arena_range(mut p.columns, col_entries, open_off)?
+            push_arena_range(mut p.columns, col_entries, p.limits.max_list_children, open_off)?
         } else {
             empty_range
         }
         let gap_range = if parsed.has_gap {
-            push_arena_range(mut p.row_gaps, parsed.row_gaps, open_off)?
+            push_arena_range(mut p.row_gaps, parsed.row_gaps, p.limits.max_list_children, open_off)?
         } else {
             empty_range
         }
         let rule_range = if parsed.has_hline {
-            push_arena_range(mut p.row_rules, parsed.hlines, open_off)?
+            push_arena_range(mut p.row_rules, parsed.hlines, p.limits.max_list_children, open_off)?
         } else {
             empty_range
         }
@@ -1149,16 +1258,23 @@ priv fn parse_atom(data: [u8], mut p: Parser) -> ParsedAtom fails { ParseError }
             }
             if command_is(data, span, "sqrt") {
                 enter_depth(mut p, off)?
-                let degree: Option<NodeId> = .None
-                let p_tok = peek_token(data, mut p)?
-                if p_tok.kind is .LBracket {
-                    let _ = next_token(data, mut p)?
-                    let deg = parse_seq(data, mut p, .Bracket, p_tok.offset.to_u64())?
-                    degree = .Some(deg)
-                }
+                let degree = parse_optional_bracket_arg(data, mut p)?
                 let body = parse_arg(data, mut p, .Grouped)?
                 leave_depth(mut p)
                 let id = push_node(mut p, .Sqrt { degree, body }, off)?
+                return ParsedAtom { id, default_limits: .NoLimits, is_op: false }
+            }
+            if command_is(data, span, "xrightarrow") || command_is(data, span, "xleftarrow") {
+                let direction = if command_is(data, span, "xleftarrow") {
+                    Node.ArrowDirection.Left
+                } else {
+                    Node.ArrowDirection.Right
+                }
+                enter_depth(mut p, off)?
+                let below = parse_optional_bracket_arg(data, mut p)?
+                let above = parse_arg(data, mut p, .Grouped)?
+                leave_depth(mut p)
+                let id = push_node(mut p, .ExtensibleArrow { direction, above, below }, off)?
                 return ParsedAtom { id, default_limits: .NoLimits, is_op: false }
             }
             if command_is(data, span, "left") {
@@ -1181,10 +1297,41 @@ priv fn parse_atom(data: [u8], mut p: Parser) -> ParsedAtom fails { ParseError }
                 let id = push_node(mut p, .Delimited { left, right, body }, off)?
                 return ParsedAtom { id, default_limits: .NoLimits, is_op: false }
             }
-            if command_is(data, span, "text") || command_is(data, span, "textrm") {
+            let name_start = span.start.to_u64()
+            let name_end = name_start + span.len.to_u64()
+            if is_text_group_command(data[name_start..name_end]) {
                 unpeek_token(mut p)
-                let tspan = lex_text_group_bounded(data, mut p.lex, mut p.text, p.depth)?
+                let tspan = lex_text_group_with_limits(data, mut p.lex, mut p.text, p.depth, p.limits)?
                 let id = push_node(mut p, .TextRun { span: tspan }, off)?
+                return ParsedAtom { id, default_limits: .NoLimits, is_op: false }
+            }
+            if lookup_phantom_command(data, span) is .Some(kind) {
+                enter_depth(mut p, off)?
+                let body = parse_arg(data, mut p, .Grouped)?
+                leave_depth(mut p)
+                let id = push_node(mut p, .Phantom { kind, body }, off)?
+                return ParsedAtom { id, default_limits: .NoLimits, is_op: false }
+            }
+            if command_is(data, span, "boxed") {
+                enter_depth(mut p, off)?
+                let body = parse_arg(data, mut p, .Grouped)?
+                leave_depth(mut p)
+                let id = push_node(mut p, .Boxed(body), off)?
+                return ParsedAtom { id, default_limits: .NoLimits, is_op: false }
+            }
+            if lookup_cancel_command(data, span) is .Some(kind) {
+                enter_depth(mut p, off)?
+                let body = parse_arg(data, mut p, .Grouped)?
+                leave_depth(mut p)
+                let id = push_node(mut p, .Cancel { kind, body }, off)?
+                return ParsedAtom { id, default_limits: .NoLimits, is_op: false }
+            }
+            if command_is(data, span, "textcolor") {
+                enter_depth(mut p, off)?
+                let parsed_color = parse_color_arg(data, mut p)?
+                let body = parse_arg(data, mut p, .Grouped)?
+                leave_depth(mut p)
+                let id = push_node(mut p, .Color { color: parsed_color, body }, off)?
                 return ParsedAtom { id, default_limits: .NoLimits, is_op: false }
             }
             if lookup_alphabet_cmd(data, span) is .Some(alpha) {
@@ -1196,7 +1343,9 @@ priv fn parse_atom(data: [u8], mut p: Parser) -> ParsedAtom fails { ParseError }
                 let body = parse_arg(data, mut p, .Grouped)?
                 leave_depth(mut p)
                 let id = push_node(mut p, .Accent { kind, body }, off)?
-                return ParsedAtom { id, default_limits: .NoLimits, is_op: false }
+                let is_brace = kind is .Overbrace | .Underbrace
+                let default_limits = if is_brace { LimitMode.Limits } else { LimitMode.NoLimits }
+                return ParsedAtom { id, default_limits, is_op: is_brace }
             }
             if command_is(data, span, "substack") {
                 return parse_substack(data, mut p, off)?
@@ -1209,7 +1358,7 @@ priv fn parse_atom(data: [u8], mut p: Parser) -> ParsedAtom fails { ParseError }
             if command_is(data, span, "begin") {
                 return parse_matrix(data, mut p, off)?
             }
-            if command_is(data, span, "limits") || command_is(data, span, "nolimits") || command_is(data, span, "middle") || command_is(data, span, "hline") || (is_style_command(data, span) is .Some(_)) {
+            if command_is(data, span, "limits") || command_is(data, span, "nolimits") || command_is(data, span, "middle") || command_is(data, span, "hline") || command_is(data, span, "color") || command_is(data, span, "tag") || (is_style_command(data, span) is .Some) {
                 fail ParseError { kind: .UnexpectedToken, offset: off }
             }
             if lookup_operator(name) is .Some(lim_mode) {
@@ -1229,13 +1378,10 @@ priv fn parse_atom(data: [u8], mut p: Parser) -> ParsedAtom fails { ParseError }
     }
 }
 
-pub fn parse_bytes(data: [u8]) -> MathDoc fails { ParseError } {
-    let limit = MAX_INPUT_BYTES
-    if data.len() > limit {
-        fail ParseError { kind: .InputTooLarge, offset: limit }
-    }
-    let lex = Lexer { pos: 0, end: data.len(), emitted: 0 }
-    let p = Parser {
+pub fn parse_bytes(data: [u8], limits: Limits = Limits {}) -> MathDoc fails { ParseError } {
+    let clamped = limits.clamped()
+    let lex = new_bounded_lexer(data, clamped)?
+    let parser = Parser {
         lex,
         peeked: .None,
         nodes: [],
@@ -1245,10 +1391,11 @@ pub fn parse_bytes(data: [u8]) -> MathDoc fails { ParseError } {
         columns: [],
         row_gaps: [],
         row_rules: [],
+        tag: .None,
         depth: 0,
-        alpha: .Default
+        alpha: .Default,
+        limits: move clamped,
     }
-    let parser = p
     let root = parse_seq(data, mut parser, .Top, 0)?
     MathDoc {
         root,
@@ -1259,10 +1406,11 @@ pub fn parse_bytes(data: [u8]) -> MathDoc fails { ParseError } {
         columns: move parser.columns,
         row_gaps: move parser.row_gaps,
         row_rules: move parser.row_rules,
+        tag: parser.tag,
     }
 }
 
-pub fn parse(src: str) -> MathDoc fails { ParseError } {
+pub fn parse(src: str, limits: Limits = Limits {}) -> MathDoc fails { ParseError } {
     let data: [u8] = src
-    parse_bytes(data)?
+    parse_bytes(data, limits)?
 }

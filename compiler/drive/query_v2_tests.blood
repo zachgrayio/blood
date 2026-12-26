@@ -295,7 +295,7 @@ test "qv2_export_symbols skips decoded non-export roots like V1 and fails closed
             let plain_id = qv2_id(mut owner, decls[plain_at].name)?
             let exported_id = qv2_id(mut owner, decls[exported_at].name)?
             let cs = blood.query.QuerySession.check(move owner, request)?
-            // An explicit non-export entry yields Some([]), matching V1 rather than refusing.
+            // A decoded non-export root is skipped and yields `[]` rather than refusing here.
             assert (qv2_export_symbols(mut cs, [plain_id])?).len() == 0
             let both = qv2_export_symbols(mut cs, [plain_id, exported_id])?
             assert both.len() == 1 && both[0] == "app_exported"
@@ -558,9 +558,7 @@ test "query v2 profile: charge the native batch once, then reuse its objects" {
 
         let direct = qv2_test_profile()
         assert qv2_run(inv, root, mut lib, id, mut direct)?.code == 0
-        if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" && blood.drive_core.VerifyMode.from_env() is .Remember &&
-            blood.drive_core.env_text("BLOOD_DEV_STATS") != "1" && blood.drive_core.env_text("BLOOD_DEV_FRESH") != "1" &&
-            blood.drive_core.env_text("BLOOD_KEEP_STAGE") != "1" {
+        if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" && !build_cache_env_bypassed() {
             assert direct.stats[blood.drive_core.ProfileStage.Emit.wire_ordinal()].calls == 0
         }
         for stage in compilers { assert direct.stats[stage.wire_ordinal()].calls == 0 }
@@ -575,6 +573,36 @@ test "query v2 profile: charge the native batch once, then reuse its objects" {
         assert kept.calls == 1 && kept.hits == emit.misses && kept.misses == 0
         for stage in compilers { assert warm.stats[stage.wire_ordinal()].calls == 0 }
         qv2_check_coverage(mut warm)
+    }
+}
+
+test "query v2 profile: --emit-ir releases the query session before export" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-emit-ir-rel")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$root/main.blood", std.bytes.of_str("namespace app\nfn main() -> u8 { 37 }\n"))?
+        let cmd = Command.Build { entry: "app.main", out: "$dir/ir", emit_ir: true }
+        let inv = CliInvocation { db: "$dir/db", branch: "main", format: .Json, cmd }
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let lib = QueryStd {}
+        let prof = qv2_test_profile()
+        let out = qv2_run(inv, root, mut lib, id, mut prof)?
+        assert out.code == 0
+        let released: Vec<blood.drive_core.ProfileStage> = [.ArtifactPrep, .Close, .ReleaseForEmit, .Emit]
+        for stage in released { assert prof.stats[stage.wire_ordinal()].calls == 1 }
+        let skipped: Vec<blood.drive_core.ProfileStage> = [.ProductPrep, .NominalLabels, .Clang, .LibLlvm]
+        for stage in skipped { assert prof.stats[stage.wire_ordinal()].calls == 0 }
+        let release_seq: Option<u64> = .None
+        let emit_seq: Option<u64> = .None
+        for span in prof.spans {
+            if span.name == blood.drive_core.ProfileStage.ReleaseForEmit.name() { release_seq = .Some(span.open_seq) }
+            if span.name == blood.drive_core.ProfileStage.Emit.name() { emit_seq = .Some(span.open_seq) }
+        }
+        assert release_seq is .Some(rel_seq) && emit_seq is .Some(emit_span_seq) && rel_seq < emit_span_seq
+        qv2_check_coverage(mut prof)
     }
 }
 
@@ -800,7 +828,7 @@ test "--json through qv2_run: comment edits reuse pin evidence across compact ru
         std.sys.Fs.write("$root/m0.blood", std.bytes.of_str("namespace app.m0;\n/// doc\npub fn f0() -> u64 { 42 }\n"))?
         let b1 = std.json.decode<V2Report>(std.text.trim(qv2_run(js, root, mut lib, id, mut prof)?.text))?
         assert b1.ok && !b1.seal_hit && b1.work.blobs_read == 0 && b1.answers != w0.answers
-        let frz = CliInvocation { db: db.clone(), branch: "main", format: .Json, frozen: true, cmd: .Check { names: [] } }
+        let frz = CliInvocation { db: db.clone(), branch: "main", format: .Json, read_only_store: true, cmd: .Check { names: [] } }
         std.sys.Fs.remove("$cache/evidence")?
         std.sys.Fs.remove("$cache/evidence-pin")?
         let rf = std.json.decode<V2Report>(std.text.trim(qv2_run(frz, root, mut lib, id, mut prof)?.text))?
@@ -900,6 +928,42 @@ test "query v2 admits only the commands its run implements and rejects removed f
     let pinned = qv2_inv(.Test { req: TestRequest { targets: [] } })
     pinned.branch_explicit = true
     assert query_v2_validate(pinned) is QueryAdmission.Unsupported
+}
+
+test "qv2_run refuses unsupported verbs without creating a store" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-refuse-unsupported")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        std.os.mkdir_all(root)?
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let cases: Vec<(CliInvocation, str)> = [
+            (tgt_inv(db, .Test { req: TestRequest { targets: ["main.blood"], engine: .Vm } }), "`blood test`"),
+            (parse_args(["test", "--engine", "vm", "main.blood"], db, .Compact)?, "`blood test`"),
+            (parse_args(["guide"], db, .Compact)?, "`blood guide`"),
+            (parse_args(["run"], db, .Compact)?, "`blood run`"),
+            (parse_args(["new", "demo"], db, .Compact)?, "`blood new`"),
+            (tgt_inv(db, .Guide {}), "this command is not handled"),
+        ]
+        for (inv, needle) in cases {
+            let lib = QueryStd {}
+            let prof = blood.drive_core.RunProfile.off()
+            let out = qv2_run(inv, root, mut lib, id, mut prof)?
+            assert out.code == 2u8 && out.text.contains(needle)
+        }
+        let frozen_json = CliInvocation {
+            read_only_store: true,
+            format: .Json,
+            ..tgt_inv(db, .Test { req: TestRequest { targets: ["main.blood"] } })
+        }
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let jout = qv2_run(frozen_json, root, mut lib, id, mut prof)?
+        assert jout.code == 2u8 && jout.text.contains("\"ok\":false") && jout.text.contains("`blood test`")
+        assert !lib.frozen
+        assert !(std.sys.Fs.exists(db)?)
+    }
 }
 
 test "query --json reports a workspace it cannot discover as a query-v2 refusal" {
@@ -1039,7 +1103,11 @@ fn qv2_std_open(mut disk: blood.drive_core.Disk, dir: str, image: blood.Hash) ->
     } catch {
         NotFound {} => false
         blood.drive_core.IoFailed { path, code } => {
-            if std_store_is_absent_errno(code) { false } else { fail blood.drive_core.IoFailed { path, code } }
+            if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                false
+            } else {
+                fail blood.drive_core.IoFailed { path, code }
+            }
         }
     }
     if !has_manifest { qv2_std_seal(mut disk, dir, image)? }
@@ -1688,7 +1756,7 @@ test "copied external, shared parent, and symlinked .blood stores cannot redirec
 
         // A valid but different B fails closed under `--frozen` without moving either marker.
         std.sys.Fs.write("$b/src/main.blood", std.bytes.of_str(ok_b))?
-        let frozen_res = qv2_run(CliInvocation { frozen: true, ..chk_copy.clone() }, root_b.clone(), mut lib, id.clone(), mut prof)?
+        let frozen_res = qv2_run(CliInvocation { read_only_store: true, ..chk_copy.clone() }, root_b.clone(), mut lib, id.clone(), mut prof)?
         assert frozen_res.code == 1u8 && frozen_res.text.contains("checkout differs")
         assert k2_checkout_root(mut disk, ext_copy, "main") == .Some(canon_a.clone())
         assert k2_cache_marker_read(mut disk, ext_copy, "main", "checkout-store") == .Some(canon_ext.clone())
@@ -1838,7 +1906,7 @@ test "copied external, shared parent, and symlinked .blood stores cannot redirec
         assert qv2_run(chk_sa.clone(), root_pb.clone(), mut lib, id.clone(), mut prof)?.code == 1u8
         assert k2_checkout_root_raw(mut disk, shared_a, "main") == .Some("work/a")
         std.sys.Fs.write("$pb/src/main.blood", std.bytes.of_str(ok_b))?
-        let frozen_pb = qv2_run(CliInvocation { frozen: true, ..chk_sa.clone() }, root_pb.clone(), mut lib, id.clone(), mut prof)?
+        let frozen_pb = qv2_run(CliInvocation { read_only_store: true, ..chk_sa.clone() }, root_pb.clone(), mut lib, id.clone(), mut prof)?
         assert frozen_pb.code == 1u8 && frozen_pb.text.contains("checkout differs")
         assert k2_checkout_root_raw(mut disk, shared_a, "main") == .Some("work/a")
         assert qv2_run(chk_sa, root_pb, mut lib, id.clone(), mut prof)?.code == 0u8
@@ -1880,13 +1948,13 @@ test "copied external, shared parent, and symlinked .blood stores cannot redirec
             assert ref_exp.code == 2u8 && ref_exp.text.contains("symlinked")
             let ref_load = drive_run_default(mut disk, ["load", b_sym.clone()], b_sym_db.clone(), id.clone())
             assert ref_load.code == 2u8 && ref_load.text.contains("symlinked")
-            let ref_frz = drive_run_default(mut disk, ["--frozen", "check"], b_sym_db.clone(), id.clone())
+            let ref_frz = drive_run_default(mut disk, ["--read-only-store", "check"], b_sym_db.clone(), id.clone())
             assert ref_frz.code == 2u8 && ref_frz.text.contains("symlinked")
             let ref_json = drive_run_default(mut disk, ["--json", "check"], b_sym_db.clone(), id.clone())
             assert ref_json.code == 2u8 && ref_json.text.contains("\"error\":\"symlinked_store\"")
             let ref_dot = drive_run_default(mut disk, ["check"], b_dot_db.clone(), id.clone())
             assert ref_dot.code == 2u8 && ref_dot.text.contains("symlinked")
-            let ref_dot_frz = drive_run_default(mut disk, ["--frozen", "check"], b_dot_db.clone(), id.clone())
+            let ref_dot_frz = drive_run_default(mut disk, ["--read-only-store", "check"], b_dot_db.clone(), id.clone())
             assert ref_dot_frz.code == 2u8 && ref_dot_frz.text.contains("symlinked")
             let ref_dang = drive_run_default(mut disk, ["check"], b_dang_db, id.clone())
             assert ref_dang.code == 2u8 && ref_dang.text.contains("symlinked")
@@ -1898,7 +1966,7 @@ test "copied external, shared parent, and symlinked .blood stores cannot redirec
             let chk_sym = CliInvocation { db: b_sym_db.clone(), branch: "main", db_explicit: true, format: .Compact, cmd: .Check { names: [] } }
             assert qv2_run(chk_sym.clone(), sym_root.clone(), mut lib, id.clone(), mut prof)?.code == 1u8
             std.sys.Fs.write("$b_sym/src/main.blood", std.bytes.of_str(ok_b))?
-            let frz_sym = qv2_run(CliInvocation { frozen: true, ..chk_sym }, sym_root, mut lib, id.clone(), mut prof)?
+            let frz_sym = qv2_run(CliInvocation { read_only_store: true, ..chk_sym }, sym_root, mut lib, id.clone(), mut prof)?
             assert frz_sym.code == 1u8 && frz_sym.text.contains("checkout differs")
             let ref_clean = drive_run_default(mut disk, ["check"], b_sym_db, id)
             assert ref_clean.code == 2u8 && ref_clean.text.contains("symlinked")
@@ -1931,6 +1999,85 @@ test "copied external, shared parent, and symlinked .blood stores cannot redirec
             assert query_v2_root_from(mut disk, .Check { names: [] }, ext_link, "main", false, b) == canon_b
             assert query_v2_root_from(mut disk, .Check { names: [] }, ext_store_link, "main", true, b) == canon_a
         }
+    }
+}
+
+test "cli refuses a symlinked k2-cache and check leaves a symlinked memo.tmp target alone" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-k2-cache-sym")?
+        defer { std.os.remove_all(dir) ?? () }
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(9102), "")?
+        let manifest = "Package { name: \"app\", version: \"0.1.0\", src: \"src\" }\n"
+        let src = "namespace app\npub fn main() -> u64 { 1 }\n"
+
+        // Live symlink at `.blood/store-main/k2-cache` is refused and its target stays empty.
+        let outside = "$dir/outside"
+        let proj = "$dir/proj"
+        let db = "$proj/.blood/store-main"
+        std.os.mkdir_all(outside)?
+        std.os.mkdir_all("$proj/src")?
+        std.os.mkdir_all(db)?
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(src))?
+        kf_make_symlink(outside, "$db/k2-cache")?
+        assert cli_symlinked_store_refusal(disk, db, .Compact) is .Some
+        let ref_chk = drive_run_default(
+            mut disk, ["--db", db.clone(), "check", proj.clone()], db, id,
+        )
+        assert ref_chk.code == 2 && ref_chk.text.contains("symlinked")
+        let ref_json = drive_run_default(
+            mut disk, ["--json", "--db", db.clone(), "check", proj], db, id,
+        )
+        assert ref_json.code == 2 && ref_json.text.contains("\"error\":\"symlinked_store\"")
+        assert std.sys.Fs.list(outside)?.len() == 0
+
+        // Dangling symlink at `.blood/store-main/k2-cache` is refused without creating its target.
+        let missing = "$dir/missing-cache"
+        let proj_dang = "$dir/proj-dang"
+        let db_dang = "$proj_dang/.blood/store-main"
+        std.os.mkdir_all("$proj_dang/src")?
+        std.os.mkdir_all(db_dang)?
+        std.sys.Fs.write("$proj_dang/package.blood", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("$proj_dang/src/main.blood", std.bytes.of_str(src))?
+        kf_make_symlink(missing, "$db_dang/k2-cache")?
+        assert cli_symlinked_store_refusal(disk, db_dang, .Compact) is .Some
+        let ref_dang = drive_run_default(
+            mut disk, ["--db", db_dang.clone(), "check", proj_dang], db_dang, id,
+        )
+        assert ref_dang.code == 2 && ref_dang.text.contains("symlinked")
+        assert (try std.sys.Fs.lstat(missing)) is .Err
+
+        // Planted `memo.tmp` symlinks under `k2-cache`, `k2-cache/build`, and
+        // `k2-tests/bundle/cohort` never overwrite the victim file on `qv2_run` check.
+        let victim = "$dir/victim.txt"
+        let keep = std.bytes.of_str("keep-me")
+        std.sys.Fs.write(victim, keep)?
+        let proj_tmp = "$dir/proj-tmp"
+        let db_tmp = "$proj_tmp/.blood/store-main"
+        std.os.mkdir_all("$proj_tmp/src")?
+        std.sys.Fs.write("$proj_tmp/package.blood", std.bytes.of_str(manifest))?
+        std.sys.Fs.write("$proj_tmp/src/main.blood", std.bytes.of_str(src))?
+        for rel in ["k2-cache", "k2-cache/build", "k2-tests/bundle/cohort"] {
+            std.os.mkdir_all("$db_tmp/$rel")?
+            kf_make_symlink(victim, "$db_tmp/$rel/memo.tmp")?
+        }
+        let lib = QueryStd {}
+        let prof = qv2_test_profile()
+        let inv = CliInvocation {
+            db: db_tmp.clone(), branch: "main", db_explicit: true, format: .Compact,
+            cmd: .Check([]), verb: "check",
+        }
+        let rep = qv2_run(inv, proj_tmp, mut lib, id, mut prof)?
+        assert rep.code == 0
+        assert std.sys.Fs.read(victim)? == keep
+        assert (try std.sys.Fs.lstat("$db_tmp/k2-cache/memo.tmp")) is .Err
+        let _ = blood.query.read_seal("$db_tmp/k2-cache")?
+        let pack_st = (try std.sys.Fs.lstat("$db_tmp/k2-cache/memo.pack")).ok()
+        assert pack_st is .Some(st) && st.kind is .File
     }
 }
 
@@ -2812,7 +2959,7 @@ test "frozen check rejects comment-only edits while frozen cross-target commands
 
         // A comment-only edit changes no semantic records, yet `--frozen` must refuse it.
         std.sys.Fs.write("$root/src/main.blood", std.bytes.of_str("$src// comment-only drift\n"))?
-        let frozen_chk = CliInvocation { frozen: true, ..chk }
+        let frozen_chk = CliInvocation { read_only_store: true, ..chk }
         let dirty = qv2_run(frozen_chk, root, mut lib, id, mut prof)?
         assert dirty.code == 1 && dirty.text.contains("checkout differs")
 
@@ -2825,7 +2972,7 @@ test "frozen check rejects comment-only edits while frozen cross-target commands
         let cross = CliInvocation {
             db: "$dir/db",
             branch: "main",
-            frozen: true,
+            read_only_store: true,
             format: .Compact,
             cmd: .Build {
                 entry: "app.main",
@@ -2941,7 +3088,7 @@ test "build persists selected-build cache after check, keeps --frozen read-only,
             lc_chmod_tree("u+w", "$fdb/k2-cache")
         }
         let pf1 = qv2_test_profile()
-        let f_inv = CliInvocation { db: fdb.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/out-frozen" } }
+        let f_inv = CliInvocation { db: fdb.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/out-frozen" } }
         assert qv2_run(f_inv, root, mut lib, id, mut pf1)?.code == 0
         assert pf1.stats[blood.drive_core.ProfileStage.ReceiptWrite.wire_ordinal()].bytes == 0
         assert lc_tree("$fdb/k2") == fk2_tree && lc_tree("$fdb/k2-cache") == fcache_tree
@@ -3104,7 +3251,7 @@ test "build after check uses private build cursor when workspace seal holds test
         // 6. --frozen build over the matching checked tree leaves the private build cursor untouched.
         std.sys.Fs.write("$root/src/main.blood", std.bytes.of_str(src_v1))?
         let build_seal_1 = std.sys.Fs.read("$db/k2-cache/build/selection.index")?
-        let frz = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/out-frozen" } }
+        let frz = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/out-frozen" } }
         let p_frz = qv2_test_profile()
         assert qv2_run(frz, root, mut lib, id, mut p_frz)?.code == 0
         assert std.sys.Fs.read("$db/k2-cache/build/selection.index")? == build_seal_1
@@ -3146,8 +3293,9 @@ test "build after check uses private build cursor when workspace seal holds test
         assert tp2.query is Option.Some(q) && (q.fallback is blood.drive_core.QueryFallback.NoFallback)
         assert tp2.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0
 
-        // 8. A .Compiler root discovers LoadPurpose.Tool (which takes tests), so a build keeps
-        //    borrowing the workspace seal and never creates k2-cache/build.
+        // 8. A .Compiler root discovers LoadPurpose.Ordinary on unfrozen builds, so a build after
+        //    check routes onto k2-cache/build without touching the workspace seal, while --frozen
+        //    build stays on the checked Tool head and leaves k2-cache/build untouched.
         let ctool = "$dir/ctool"
         std.os.mkdir_all("$ctool/compiler")?
         std.sys.Fs.write("$ctool/workspace.blood", std.bytes.of_str("Workspace { members: [\"compiler\"] }\n"))?
@@ -3156,8 +3304,9 @@ test "build after check uses private build cursor when workspace seal holds test
         std.sys.Fs.write("$ctool/compiler/main_tests.blood", std.bytes.of_str("namespace blood.drive;\ntest \"t\" { () }\n"))?
         let clib = QueryStd {}
         let cdb = "$dir/cdb"
+        let cout = "$dir/cout"
         let cchk = CliInvocation { db: cdb.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
-        let cbld = CliInvocation { db: cdb.clone(), branch: "main", format: .Json, cmd: .Build { entry: "blood.drive.main", out: "$dir/cout" } }
+        let cbld = CliInvocation { db: cdb.clone(), branch: "main", format: .Json, cmd: .Build { entry: "blood.drive.main", out: cout.clone() } }
         let cp0 = qv2_test_profile()
         assert qv2_run(cchk, ctool, mut clib, id, mut cp0)?.code == 0
         let ck2_head = std.sys.Fs.read("$cdb/k2/HEAD")?
@@ -3166,12 +3315,49 @@ test "build after check uses private build cursor when workspace seal holds test
         let cb1_raw = qv2_run(cbld, ctool, mut clib, id, mut cp1)?
         assert cb1_raw.code == 0
         let cb1 = std.json.decode<V2Report>(cb1_raw.text.trim())?
-        assert cb1.ok && cb1.rechecked == 0
-        assert cp1.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0
-        assert std.sys.Fs.exists("$cdb/k2-cache/selected-build/HEAD")?
-        assert !(std.sys.Fs.exists("$cdb/k2-cache/build") ?? true)
+        assert cb1.ok
+        assert std.sys.Fs.exists("$cdb/k2-cache/build/selection.index")?
+        assert std.sys.Fs.exists("$cdb/k2-cache/build/cursor/HEAD")?
+        assert !(std.sys.Fs.exists("$cdb/k2-cache/selected-build") ?? true)
         assert std.sys.Fs.read("$cdb/k2/HEAD")? == ck2_head
         assert std.sys.Fs.read("$cdb/k2-cache/HEAD")? == cws_head
+        std.sys.Fs.remove(cout)?
+        let cp2 = qv2_test_profile()
+        let cb2_raw = qv2_run(cbld, ctool, mut clib, id, mut cp2)?
+        assert cb2_raw.code == 0
+        let cb2 = std.json.decode<V2Report>(cb2_raw.text.trim())?
+        assert cb2.ok && cb2.rechecked == 0 && cb2.producers == 0
+        assert cp2.query is .Some(q) && (q.fallback is .NoFallback)
+        assert cp2.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0
+        let cbuild_seal = std.sys.Fs.read("$cdb/k2-cache/build/selection.index")?
+        let cfrz = CliInvocation { db: cdb.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "blood.drive.main", out: "$dir/cout-frozen" } }
+        let cp_frz = qv2_test_profile()
+        assert qv2_run(cfrz, ctool, mut clib, id, mut cp_frz)?.code == 0
+        assert std.sys.Fs.read("$cdb/k2-cache/build/selection.index")? == cbuild_seal
+
+        // 8b. A staged .Compiler workspace omitting test_deps members still builds (including
+        //     --emit-ir) while check rejects the missing workspace test dependency.
+        let cboot = "$dir/cboot"
+        std.os.mkdir_all("$cboot/compiler")?
+        std.os.mkdir_all("$cboot/pkg/helper")?
+        std.sys.Fs.write("$cboot/workspace.blood", std.bytes.of_str("Workspace { members: [\"compiler\", \"pkg/helper\"] }\n"))?
+        std.sys.Fs.write("$cboot/compiler/package.blood", std.bytes.of_str("Package { name: \"blood\", trust: .Compiler, entry: \"blood.drive.main\", deps: [Dep { name: \"helper\", caps: [] }], test_deps: [Dep { name: \"missing_verify\" }] }\n"))?
+        std.sys.Fs.write("$cboot/compiler/main.blood", std.bytes.of_str("namespace blood.drive;\npub fn main() -> u8 { helper.val() }\n"))?
+        std.sys.Fs.write("$cboot/compiler/main_tests.blood", std.bytes.of_str("namespace blood.drive;\ntest \"t\" { missing_verify.nope() }\n"))?
+        std.sys.Fs.write("$cboot/pkg/helper/package.blood", std.bytes.of_str("Package { name: \"helper\", caps: [], test_deps: [Dep { name: \"missing_verify\" }] }\n"))?
+        std.sys.Fs.write("$cboot/pkg/helper/lib.blood", std.bytes.of_str("namespace helper;\npub fn val() -> u8 { 1 }\n"))?
+        std.sys.Fs.write("$cboot/pkg/helper/lib_tests.blood", std.bytes.of_str("namespace helper;\ntest \"h\" { missing_verify.nope() }\n"))?
+        let blib = QueryStd {}
+        let bdb = "$dir/cboot-db"
+        let bp_chk = qv2_test_profile()
+        let bchk = qv2_run(CliInvocation { db: bdb.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, cboot, mut blib, id, mut bp_chk)?
+        assert bchk.code != 0 && bchk.text.contains("missing_verify") && bchk.text.contains("is not a workspace member")
+        let bp_bld = qv2_test_profile()
+        let bbld = qv2_run(CliInvocation { db: bdb.clone(), branch: "main", format: .Compact, cmd: .Build { entry: "blood.drive.main", out: "$dir/cboot-out" } }, cboot, mut blib, id, mut bp_bld)?
+        assert bbld.code == 0 && std.sys.Fs.exists("$dir/cboot-out")?
+        let bp_ir = qv2_test_profile()
+        let bir = qv2_run(CliInvocation { db: "$dir/cboot-ir-db", branch: "main", format: .Compact, cmd: .Build { entry: "blood.drive.main", out: "$dir/cboot-ir", emit_ir: true } }, cboot, mut blib, id, mut bp_ir)?
+        assert bir.code == 0 && std.sys.Fs.exists("$dir/cboot-ir/MANIFEST.txt")?
 
         // 9. Deleting an ordinary file from a test-free workspace never forks the borrowed
         //    selected-build writer onto the sticky private build cursor.
@@ -3256,7 +3442,10 @@ priv fn qv2_probe_checkout_edit(db: str, root: str, lib: QueryStd, id: blood.emi
     let changed = Set.new<str>()
     let prof = blood.drive_core.RunProfile.off()
     let fallback = blood.drive_core.QueryFallback.NoFallback
-    checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, .Check, qv2_source_map(program, capture.digests.clone()), mut changed, mut prof, mut fallback, mut decls, mut sites)
+    match checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, .Check, qv2_source_map(program, capture.digests.clone()), mut changed, mut prof, mut fallback, mut decls, mut sites) {
+        .Patch(ops) => .Some(move ops)
+        .Rejected | .Fallback => .None
+    }
 }
 
 test "query v2 profile: added decl records PendingDecl fallback and Telemetry sink skips sub-stages" {
@@ -3275,8 +3464,9 @@ test "query v2 profile: added decl records PendingDecl fallback and Telemetry si
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut tel_prof)?.code == 0u8
         assert tel_prof.stats[blood.drive_core.ProfileStage.CaptureStat.wire_ordinal()].calls == 0
         assert tel_prof.stats[blood.drive_core.ProfileStage.CaptureReadHash.wire_ordinal()].calls == 0
-        // Adding a new declaration in the edited file leaves it pending in CheckoutBind -> PendingDecl.
-        std.sys.Fs.write("$root/lib.blood", std.bytes.of_str("namespace app;\npub fn one() -> u64 { 1 }\npub fn two() -> u64 { 2 }\n"))?
+        // Adding a non-plain declaration in the edited file leaves it pending -> PendingDecl.
+        let two_src = "namespace app\npub fn one() -> u64 { 1 }\npub struct Two { x: u64 }\n"
+        std.sys.Fs.write("$root/lib.blood", std.bytes.of_str(two_src))?
         let p2 = qv2_test_profile()
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root, mut lib, id, mut p2)?.code == 0u8
         assert p2.stats[blood.drive_core.ProfileStage.CaptureStat.wire_ordinal()].calls > 0
@@ -3352,7 +3542,10 @@ priv fn qv2_probe_add_for(db: str, root: str, id: blood.emit.BinaryIdentity, cmd
     let ix = checkout_index(lib.key, capture.delta, capture.digests, program.files.view_of(), program.names, request, cmd, root) ?? fail NotFound {}
     let probe = Qv2AddProbe { edits: .None, fallback: .NoFallback, decls: [], changed: Set.new(), sites: ImportSites {} }
     let prof = blood.drive_core.RunProfile.off()
-    probe.edits = checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, demand, qv2_source_map(program, capture.digests.clone()), mut probe.changed, mut prof, mut probe.fallback, mut probe.decls, mut probe.sites)
+    probe.edits = match checkout_edit(mut owner, cmd, request, ix, capture.omitted, capture.delta, .WhenClean, source_request, lib, .None, demand, qv2_source_map(program, capture.digests.clone()), mut probe.changed, mut prof, mut probe.fallback, mut probe.decls, mut probe.sites) {
+        .Patch(ops) => .Some(move ops)
+        .Rejected | .Fallback => .None
+    }
     probe
 }
 
@@ -3717,7 +3910,7 @@ test "image && --frozen reuses warm memo.pack read-only instead of forcing Cold"
         lc_chmod_tree("a-w", "$db/k2")
         lc_chmod_tree("a-w", "$db/k2-cache")
         let p1 = qv2_test_profile()
-        let frz_inv = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Json, cmd: .Build { entry: "app.main", out: "$dir/out-warm", dev: true } }
+        let frz_inv = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Json, cmd: .Build { entry: "app.main", out: "$dir/out-warm", dev: true } }
         let warm_raw = qv2_run(frz_inv, root, mut lib, id, mut p1)?
         assert warm_raw.code == 0u8
         let warm = std.json.decode<V2Report>(warm_raw.text.trim())?
@@ -3731,7 +3924,7 @@ test "image && --frozen reuses warm memo.pack read-only instead of forcing Cold"
         // Explicit BLOOD_QUERY_V2_COLD=1 is still honored on image && --frozen.
         blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
         let p2 = qv2_test_profile()
-        let cold_inv = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Json, cmd: .Build { entry: "app.main", out: "$dir/out-cold", dev: true } }
+        let cold_inv = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Json, cmd: .Build { entry: "app.main", out: "$dir/out-cold", dev: true } }
         let cold_raw = qv2_run(cold_inv, root, mut lib, id, mut p2)?
         assert cold_raw.code == 0u8
         let cold = std.json.decode<V2Report>(cold_raw.text.trim())?
@@ -3755,7 +3948,7 @@ test "frozen check rejects missing HEAD or wrong branch before workspace capture
         // Missing HEAD fails before workspace discovery (even for a nonexistent checkout path).
         let bogus_root = "$dir/does-not-exist"
         let empty_db = "$dir/empty-db"
-        let missing = qv2_run(CliInvocation { db: empty_db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: [] } }, bogus_root, mut lib, id, mut prof)?
+        let missing = qv2_run(CliInvocation { db: empty_db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }, bogus_root, mut lib, id, mut prof)?
         assert missing.code == 1u8 && missing.text.contains("needs an accepted head")
         assert !(std.sys.Fs.exists(empty_db) ?? true)
 
@@ -3777,21 +3970,21 @@ test "frozen check rejects missing HEAD or wrong branch before workspace capture
         // Bare `--frozen --json` replays the admitted workspace seal without rebuilding or writing.
         let frozen_before = lc_tree(db)
         let jprof = qv2_test_profile()
-        let jraw = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Json, cmd: .Check { names: [] } }, root, mut lib, id, mut jprof)?
+        let jraw = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Json, cmd: .Check { names: [] } }, root, mut lib, id, mut jprof)?
         assert jraw.code == 0u8
         let jrep = std.json.decode<V2Report>(jraw.text.trim())?
         assert jrep.ok && jrep.seal_hit && jrep.rebuilds == 0u64 && jrep.rechecked == 0u64 && jrep.producers == 0u64
         assert lc_tree(db) == frozen_before
 
         // Wrong branch also fails before workspace discovery.
-        let wrong_branch = qv2_run(CliInvocation { db: db.clone(), branch: "other", frozen: true, format: .Compact, cmd: .Check { names: [] } }, bogus_root, mut lib, id, mut prof)?
+        let wrong_branch = qv2_run(CliInvocation { db: db.clone(), branch: "other", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }, bogus_root, mut lib, id, mut prof)?
         assert wrong_branch.code == 2u8 && wrong_branch.text.contains("belongs to another branch")
 
         // Scoped `--frozen check app/` short-circuits against the `.Workspace` seal with 0 writes.
         let before = lc_tree(db)
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db) }
         let p_hit = qv2_test_profile()
-        let scoped_ok = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: ["app/"] } }, root, mut lib, id, mut p_hit)?
+        let scoped_ok = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: ["app/"] } }, root, mut lib, id, mut p_hit)?
         assert scoped_ok.code == 0u8 && scoped_ok.text == "ok: check\n"
         assert p_hit.asks is .Some(hit) && hit.hits == 1 && hit.fresh == 0
         assert p_hit.stats[blood.drive_core.ProfileStage.Dispatch.wire_ordinal()].calls == 0
@@ -3800,7 +3993,7 @@ test "frozen check rejects missing HEAD or wrong branch before workspace capture
 
         // An explicit target inside the local `trust: .Std` member is proved by the workspace seal too.
         let p_std = qv2_test_profile()
-        let scoped_std = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: ["std/lib.blood"] } }, root, mut lib, id, mut p_std)?
+        let scoped_std = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: ["std/lib.blood"] } }, root, mut lib, id, mut p_std)?
         assert scoped_std.code == 0u8 && scoped_std.text == "ok: check\n"
         assert p_std.asks is .Some(std_hit) && std_hit.hits == 1 && std_hit.fresh == 0
         assert p_std.stats[blood.drive_core.ProfileStage.Dispatch.wire_ordinal()].calls == 0
@@ -3817,7 +4010,7 @@ test "frozen check rejects missing HEAD or wrong branch before workspace capture
         let mlib = qv2_std_open(mut mdisk, mdir, id.image)?
         assert qv2_run(CliInvocation { db: mdb.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, "$mdir/app", mut mlib, id, mut prof)?.code == 0u8
         let pm_std = qv2_test_profile()
-        let m_scoped = qv2_run(CliInvocation { db: mdb, branch: "main", frozen: true, format: .Compact, cmd: .Check { names: ["std/lib.blood"] } }, "$mdir/app", mut mlib, id, mut pm_std)?
+        let m_scoped = qv2_run(CliInvocation { db: mdb, branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: ["std/lib.blood"] } }, "$mdir/app", mut mlib, id, mut pm_std)?
         assert m_scoped.code == 1u8 && m_scoped.text.contains("uncalled_uam")
         assert pm_std.stats[blood.drive_core.ProfileStage.Dispatch.wire_ordinal()].calls == 1
 
@@ -3838,23 +4031,23 @@ test "frozen check rejects missing HEAD or wrong branch before workspace capture
         let bare_decls: Vec<V2Decl> = []
         let bare_sites = ImportSites {}
         let bare_changed = Set.new<str>()
-        assert checkout_edit(mut f_owner, f_bare, f_req.clone(), f_ix.clone(), f_cap.omitted, f_cap.delta, .WhenClean, .Traps, lib, .None, .Check, qv2_source_map(f_prog, f_cap.digests.clone()), mut bare_changed, mut f_prof, mut f_fb, mut bare_decls, mut bare_sites) is .Some(_)
+        assert checkout_edit(mut f_owner, f_bare, f_req.clone(), f_ix.clone(), f_cap.omitted, f_cap.delta, .WhenClean, .Traps, lib, .None, .Check, qv2_source_map(f_prog, f_cap.digests.clone()), mut bare_changed, mut f_prof, mut f_fb, mut bare_decls, mut bare_sites) is .Patch
         assert bare_decls.len() == 0
         let named_decls: Vec<V2Decl> = []
         let named_sites = ImportSites {}
         let named_changed = Set.new<str>()
         let f_named = Command.Check { names: ["app/lib.blood"] }
-        assert checkout_edit(mut f_owner, f_named, f_req, f_ix, f_cap.omitted, f_cap.delta, .WhenClean, .Traps, lib, .None, .Check, qv2_source_map(f_prog, f_cap.digests.clone()), mut named_changed, mut f_prof, mut f_fb, mut named_decls, mut named_sites) is .Some(_)
+        assert checkout_edit(mut f_owner, f_named, f_req, f_ix, f_cap.omitted, f_cap.delta, .WhenClean, .Traps, lib, .None, .Check, qv2_source_map(f_prog, f_cap.digests.clone()), mut named_changed, mut f_prof, mut f_fb, mut named_decls, mut named_sites) is .Patch
         assert named_decls.len() > 0
 
         // Unmatched target still returns `no matching definitions`.
-        let scoped_empty = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: ["missing/"] } }, root, mut lib, id, mut prof)?
+        let scoped_empty = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: ["missing/"] } }, root, mut lib, id, mut prof)?
         assert scoped_empty.code == 2u8 && scoped_empty.text.contains("no matching definitions")
 
         // `BLOOD_QUERY_V2_COLD=1` bypasses the 0-delta short-circuit.
         blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
         let p_cold = qv2_test_profile()
-        let scoped_cold = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: ["app/"] } }, root, mut lib, id, mut p_cold)?
+        let scoped_cold = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: ["app/"] } }, root, mut lib, id, mut p_cold)?
         assert scoped_cold.code == 0u8 && p_cold.stats[blood.drive_core.ProfileStage.Dispatch.wire_ordinal()].calls == 1
         blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
         assert lc_tree(db) == before
@@ -3862,7 +4055,7 @@ test "frozen check rejects missing HEAD or wrong branch before workspace capture
         // A comment-only edit is still rejected on scoped `--frozen check`.
         if !(std.os.target() is .Windows) { lc_chmod_tree("u+w", db) }
         std.sys.Fs.write("$root/app/lib.blood", std.bytes.of_str("$app_src// drift\n"))?
-        let dirty = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: ["app/"] } }, root, mut lib, id, mut prof)?
+        let dirty = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: ["app/"] } }, root, mut lib, id, mut prof)?
         assert dirty.code == 1u8 && dirty.text.contains("checkout differs")
     }
 }
@@ -3983,7 +4176,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
 
         let out_compact = "$dir/out-compact.bin"
         let p_c = qv2_test_profile()
-        assert qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: out_compact.clone() } }, root, mut lib, id, mut p_c)?.code == 0u8
+        assert qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: out_compact.clone() } }, root, mut lib, id, mut p_c)?.code == 0u8
         assert std.sys.Fs.exists(out_compact)?
         assert !(std.sys.Fs.exists("$db/k2-objects") ?? true)
         assert lc_tree(db) == before_tree && qv2_tree_stamps(db) == before_stamps
@@ -3991,7 +4184,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
 
         let out_json = "$dir/out-json.bin"
         let p_j = qv2_test_profile()
-        let j_raw = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Json, cmd: .Build { entry: "app.main", out: out_json.clone() } }, root, mut lib, id, mut p_j)?
+        let j_raw = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Json, cmd: .Build { entry: "app.main", out: out_json.clone() } }, root, mut lib, id, mut p_j)?
         assert j_raw.code == 0u8 && std.sys.Fs.exists(out_json)?
         assert std.json.decode<V2Report>(j_raw.text.trim())?.ok
         assert !(std.sys.Fs.exists("$db/k2-objects") ?? true)
@@ -4010,7 +4203,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
         if linux_x64 { assert can_native }
         if can_native {
             let p_d = qv2_test_profile()
-            assert qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Json, cmd: dev_cmd }, root, mut lib, id, mut p_d)?.code == 0u8
+            assert qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Json, cmd: dev_cmd }, root, mut lib, id, mut p_d)?.code == 0u8
             assert !(std.sys.Fs.exists("$db/k2-objects") ?? true)
             assert lc_tree(db) == before_tree && qv2_tree_stamps(db) == before_stamps
             assert qv2_no_k2_objs_scratch(scratch_root.clone())
@@ -4023,7 +4216,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
         qv2_set_tmp_env(blocker.clone())
         let out_ir = "$dir/out-ir"
         let p_ir = qv2_test_profile()
-        assert qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: out_ir.clone(), emit_ir: true } }, root, mut lib, id, mut p_ir)?.code == 0u8
+        assert qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: out_ir.clone(), emit_ir: true } }, root, mut lib, id, mut p_ir)?.code == 0u8
         qv2_set_tmp_env(scratch_root.clone())
         assert std.sys.Fs.exists(out_ir)?
         assert !(std.sys.Fs.exists("$db/k2-objects") ?? true)
@@ -4032,7 +4225,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
 
         // Link failure after object emission still removes the disposable scratch directory.
         let p_err = qv2_test_profile()
-        let err_res = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$blocker/out" } }, root, mut lib, id, mut p_err)?
+        let err_res = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$blocker/out" } }, root, mut lib, id, mut p_err)?
         assert err_res.code == 1u8
         assert !(std.sys.Fs.exists("$db/k2-objects") ?? true)
         assert lc_tree(db) == before_tree && qv2_tree_stamps(db) == before_stamps
@@ -4081,7 +4274,7 @@ test "frozen and cold-oracle K2 builds keep the db and k2-objects untouched and 
         let warm_stamps = qv2_tree_stamps(db)
         let out_frozen_warm = "$dir/out-frozen-warm.bin"
         let p_fw = qv2_test_profile()
-        assert qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: out_frozen_warm.clone() } }, root, mut lib, id, mut p_fw)?.code == 0u8
+        assert qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: out_frozen_warm.clone() } }, root, mut lib, id, mut p_fw)?.code == 0u8
         assert std.sys.Fs.exists(out_frozen_warm)?
         assert lc_tree(db) == warm_tree && qv2_tree_stamps(db) == warm_stamps
         assert qv2_no_k2_objs_scratch(scratch_root.clone())
@@ -4174,17 +4367,17 @@ test "load --stage-only populates a cold head without checking, keeps --frozen s
         let staged_bytes = std.sys.Fs.read(staged_marker)?
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db.clone()) }
         let p_f = qv2_test_profile()
-        let f_stage = qv2_run(CliInvocation { frozen: true, ..stage_inv.clone() }, root, mut lib, id, mut p_f)?
+        let f_stage = qv2_run(CliInvocation { read_only_store: true, ..stage_inv.clone() }, root, mut lib, id, mut p_f)?
         assert f_stage.code == 0u8
-        let f_chk_inv = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: [] } }
+        let f_chk_inv = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }
         let f_chk = qv2_run(f_chk_inv.clone(), root, mut lib, id, mut p_f)?
         assert f_chk.code == 1u8 && f_chk.text.contains("type_mismatch")
-        let f_bad_bld = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.bad", out: "$dir/bad.bin", dev: true } }, root, mut lib, id, mut p_f)?
+        let f_bad_bld = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.bad", out: "$dir/bad.bin", dev: true } }, root, mut lib, id, mut p_f)?
         assert f_bad_bld.code == 1u8
-        let f_ok_bld_inv = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.ok", out: "$dir/ok.bin", dev: true } }
+        let f_ok_bld_inv = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.ok", out: "$dir/ok.bin", dev: true } }
         let f_ok_bld = qv2_run(f_ok_bld_inv.clone(), root, mut lib, id, mut p_f)?
         assert f_ok_bld.code == 0u8
-        let f_show = qv2_prepare(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Show { names: ["app.ok"] } }, root, mut lib, id)
+        let f_show = qv2_prepare(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Show { names: ["app.ok"] } }, root, mut lib, id)
         assert f_show is .Err(error) && error.code == 1u8 && error.text.contains("accepted catalog is unavailable")
 
         // (a) Before any checked load, comment-only drift is rejected by `--frozen` and repeat `load --stage-only`.
@@ -4193,7 +4386,7 @@ test "load --stage-only populates a cold head without checking, keeps --frozen s
         assert sc_chk.code == 1u8 && sc_chk.text.contains("checkout differs")
         let sc_bld = qv2_run(f_ok_bld_inv.clone(), root, mut lib, id, mut p_f)?
         assert sc_bld.code == 1u8 && sc_bld.text.contains("checkout differs")
-        let sc_fstage = qv2_run(CliInvocation { frozen: true, ..stage_inv.clone() }, root, mut lib, id, mut p_f)?
+        let sc_fstage = qv2_run(CliInvocation { read_only_store: true, ..stage_inv.clone() }, root, mut lib, id, mut p_f)?
         assert sc_fstage.code == 1u8 && sc_fstage.text.contains("checkout differs")
         let sc_rep = qv2_run(stage_inv.clone(), root, mut lib, id, mut p_f)?
         assert sc_rep.code == 1u8 && sc_rep.text.contains("cannot replace an existing head")
@@ -4208,7 +4401,7 @@ test "load --stage-only populates a cold head without checking, keeps --frozen s
         let sp_rep = qv2_run(stage_inv.clone(), root, mut lib, id, mut p_f)?
         assert sp_rep.code == 1u8 && sp_rep.text.contains("cannot replace an existing head")
         std.sys.Fs.write("$root/package.blood", std.bytes.of_str(pkg_src))?
-        assert qv2_run(CliInvocation { frozen: true, ..stage_inv.clone() }, root, mut lib, id, mut p_f)?.code == 0u8
+        assert qv2_run(CliInvocation { read_only_store: true, ..stage_inv.clone() }, root, mut lib, id, mut p_f)?.code == 0u8
         assert lc_tree(db.clone()) == db_before
 
         // (c) Corrupt, truncated, or mismatched-head `k2-staged-checkout` fails closed under `--frozen` and repeat `--stage-only`.
@@ -4222,7 +4415,11 @@ test "load --stage-only populates a cold head without checking, keeps --frozen s
         std.sys.Fs.write(staged_marker, trunc)?
         let trunc_chk = qv2_run(f_chk_inv.clone(), root, mut lib, id, mut p_f)?
         assert trunc_chk.code == 1u8 && trunc_chk.text.contains("checkout differs")
-        let wrong_head = blood.store_v2.envelope(STAGED_CHECKOUT_TAG, blood_core.packed((blood_core.ContentDigest.zero(), blood_core.ContentDigest.zero())))
+        let zero_digest = blood_core.ContentDigest.zero()
+        let wrong_marker = StagedMarker { stamp: zero_digest, digest: zero_digest }
+        let wrong_head = blood.store_v2.envelope(
+            STAGED_CHECKOUT_TAG, blood_core.packed(wrong_marker),
+        )
         std.sys.Fs.write(staged_marker, wrong_head)?
         let mismatch_chk = qv2_run(f_chk_inv.clone(), root, mut lib, id, mut p_f)?
         assert mismatch_chk.code == 1u8 && mismatch_chk.text.contains("checkout differs")
@@ -4255,14 +4452,14 @@ test "load --stage-only populates a cold head without checking, keeps --frozen s
         let fb_cmd = Command.Build { entry: "app.ok", out: "$dir/ok2.bin", dev: true }
         assert !qv2_native(fb_cmd.clone(), blood.drive_core.host_target_triple())
         let p_fb = qv2_test_profile()
-        let fb_raw = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Json, cmd: fb_cmd }, root, mut lib, id, mut p_fb)?
+        let fb_raw = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Json, cmd: fb_cmd }, root, mut lib, id, mut p_fb)?
         assert fb_raw.code == 0u8
         assert p_fb.stats[blood.drive_core.ProfileStage.ReceiptRead.wire_ordinal()].calls == 1u64
         let fb = std.json.decode<V2Report>(fb_raw.text.trim())?
         assert fb.ok && fb.rechecked == 0u64 && fb.records == 0u64
         assert lc_tree(k2_store_dir(db.clone())) == k2_acc && lc_tree(k2_cache_dir(db.clone())) == cache_acc
         std.sys.Fs.write("$root/src/ok.blood", std.bytes.of_str("$ok_src// comment drift\n"))?
-        let fb_dirty = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.ok", out: "$dir/ok3.bin", dev: true } }, root, mut lib, id, mut p_f)?
+        let fb_dirty = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.ok", out: "$dir/ok3.bin", dev: true } }, root, mut lib, id, mut p_f)?
         assert fb_dirty.code == 1u8 && fb_dirty.text.contains("checkout differs")
 
         // A syntax error on cold `--stage-only` is still refused without advancing generation.
@@ -4765,7 +4962,7 @@ test "qv2_frozen_checkout_differs re-reads BranchGreen across transitions and re
         let marker = staged_checkout_path(db.clone())
         let owner1 = blood.store_v2.recover_tip(k2_store_dir(db.clone()))?
         let pin1 = blood.query.CacheStamp.of(owner1)
-        let f_chk = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: [] } }
+        let f_chk = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }
 
         provide { StagedStore } {
             // (a) Missing-seal -> marker-cleared -> seal-installed transition still rejects comment drift.
@@ -4820,7 +5017,7 @@ test "qv2_frozen_checkout_differs re-reads BranchGreen across transitions and re
             std.sys.Fs.write("$root/src/ok.blood", std.bytes.of_str(ok_src.clone()))?
             assert qv2_run(CliInvocation { db: db_m.clone(), branch: "main", format: .Compact, cmd: .Load { dir: root.clone(), mode: .StageOnly } }, root.clone(), mut lib, id.clone(), mut p)?.code == 0u8
             let m_path = staged_checkout_path(db_m.clone())
-            let fm_chk = CliInvocation { db: db_m.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: [] } }
+            let fm_chk = CliInvocation { db: db_m.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }
             StagedGate.reset(StagedHookState { marker_path: m_path.clone(), zero_id: true })
             assert (provide { StagedFaultFs } { staged_checkout_file(db_m.clone()).read() }) is .None
             let z_res = provide { StagedFaultFs } { qv2_run(fm_chk.clone(), root.clone(), mut lib, id.clone(), mut p)? }
@@ -4890,7 +5087,7 @@ test "clear_staged_checkout revalidates evaluated stamp under lock across normal
             assert sn.cleanup_race_fired && sn.cleanup_race_err is .None
             assert blood.store_v2.recover_tip(k2_store_dir(db_norm.clone()))?.owner().generation.value == 1u64
             assert std.sys.Fs.exists(staged_checkout_path(db_norm.clone()))?
-            let f_norm = CliInvocation { db: db_norm.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: [] } }
+            let f_norm = CliInvocation { db: db_norm.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }
             assert qv2_run(f_norm.clone(), full_root.clone(), mut lib, id.clone(), mut p)?.code == 0u8
             std.sys.Fs.write("$full_root/src/lib.blood", std.bytes.of_str("$full_src// drift\n"))?
             let dn_c = qv2_run(f_norm.clone(), full_root.clone(), mut lib, id.clone(), mut p)?
@@ -4965,12 +5162,12 @@ test "clear_staged_checkout revalidates evaluated stamp under lock across normal
             let pin_cache = k2_cache_dir(db_pin.clone())
             assert accepted_catalog(pin_cache.clone(), pin_p) is .None
             assert !(std.sys.Fs.exists(accepted_catalog_path(pin_cache)) ?? true)
-            let f_show_inv = CliInvocation { db: db_pin.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Show { names: ["app.v"] } }
+            let f_show_inv = CliInvocation { db: db_pin.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Show { names: ["app.v"] } }
             assert k2_read_prepare_frozen(f_show_inv.clone(), full_root.clone(), mut lib, id.clone()) is .None
             let f_show = qv2_prepare(f_show_inv, full_root.clone(), mut lib, id.clone())
             assert f_show is .Err(error) && error.code == 1u8 && error.text.contains("accepted catalog is unavailable")
             std.sys.Fs.write("$full_root/src/lib.blood", std.bytes.of_str("$full_src// pinned drift\n"))?
-            let dp = qv2_run(CliInvocation { db: db_pin, branch: "main", frozen: true, format: .Compact, cmd: .Check { names: [] } }, full_root, mut lib, id, mut p)?
+            let dp = qv2_run(CliInvocation { db: db_pin, branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }, full_root, mut lib, id, mut p)?
             assert dp.code == 1u8 && dp.text.contains("checkout differs")
         }
     }
@@ -5007,7 +5204,7 @@ test "load --stage-only on a zero-def namespace-only checkout with std disabled 
         let p_rep = qv2_test_profile()
         assert qv2_run(stage_inv.clone(), root.clone(), mut lib, id.clone(), mut p_rep)?.code == 0u8
         assert p_rep.stats[blood.drive_core.ProfileStage.StoreCommit.wire_ordinal()].calls == 0u64
-        let f_chk = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: [] } }
+        let f_chk = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }
         let p_f = qv2_test_profile()
         assert qv2_run(f_chk.clone(), root.clone(), mut lib, id.clone(), mut p_f)?.code == 0u8
 
@@ -5430,7 +5627,7 @@ test "checkout_edit indexed bind matches streaming across body edit, EOF edit, p
         std.sys.Fs.remove(idx_path.clone())?
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db.clone()) }
         let p_frz = qv2_test_profile()
-        assert qv2_run(CliInvocation { frozen: true, ..inv }, root, mut lib, id, mut p_frz)?.code == 0u8
+        assert qv2_run(CliInvocation { read_only_store: true, ..inv }, root, mut lib, id, mut p_frz)?.code == 0u8
         assert !(std.sys.Fs.exists(idx_path) ?? true)
         if !(std.os.target() is .Windows) { lc_chmod_tree("u+w", db) }
     }
@@ -5565,7 +5762,7 @@ test "checkout_edit lazy interior-chunk corruption retries streaming and self-he
         // reports frozen drift (`code == 1`) instead of an I/O fault, and never writes the corrupt sidecar.
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db.clone()) }
         let p_frz = qv2_test_profile()
-        let frz_res = qv2_run(CliInvocation { frozen: true, ..inv.clone() }, root.clone(), mut lib, id.clone(), mut p_frz)?
+        let frz_res = qv2_run(CliInvocation { read_only_store: true, ..inv.clone() }, root.clone(), mut lib, id.clone(), mut p_frz)?
         assert frz_res.code == 1u8 && frz_res.text.contains(FROZEN_DRIFT_MESSAGE)
         assert p_frz.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0u64
         if !(std.os.target() is .Windows) { lc_chmod_tree("u+w", db.clone()) }
@@ -6015,7 +6212,7 @@ priv fn qv2_assert_frozen_test_batch(
     let db_cold = "$dir/db-$tag-cold"
     let cold_bld = CliInvocation { db: db_cold.clone(), branch: "main", format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$tag-cold.bin" } }
     qv2_expect_code(tag, "cold_bld", qv2_run(cold_bld, root.clone(), mut lib, id.clone(), mut p)?, 0u8)
-    let cold_frz = qv2_run(CliInvocation { db: db_cold, branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$tag-cold-f.bin" } }, root.clone(), mut lib, id.clone(), mut p)?
+    let cold_frz = qv2_run(CliInvocation { db: db_cold, branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$tag-cold-f.bin" } }, root.clone(), mut lib, id.clone(), mut p)?
     qv2_expect_code(tag, "cold_frz", cold_frz, 1u8)
     assert cold_frz.text.contains("needs an accepted head")
 
@@ -6027,22 +6224,22 @@ priv fn qv2_assert_frozen_test_batch(
     let chk_tree = lc_tree(db.clone())
     if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db.clone()) }
 
-    let frz_json = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Json, cmd: .Build { entry: "app.main", out: "$dir/$tag-f1.bin" } }
+    let frz_json = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Json, cmd: .Build { entry: "app.main", out: "$dir/$tag-f1.bin" } }
     let f1_raw = qv2_run(frz_json, root.clone(), mut lib, id.clone(), mut p)?
     qv2_expect_code(tag, "f1_raw", f1_raw, 0u8)
     let .Some(f1) = (try std.json.decode<V2Report>(f1_raw.text.trim())).ok() else { assert false; return }
     assert f1.ok && f1.records == 0u64 && f1.rechecked == 0u64
     assert lc_tree(db.clone()) == chk_tree
 
-    let bad_entry = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.test_helper", out: "$dir/$tag-helper.bin" } }, root.clone(), mut lib, id.clone(), mut p)?
+    let bad_entry = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.test_helper", out: "$dir/$tag-helper.bin" } }, root.clone(), mut lib, id.clone(), mut p)?
     qv2_expect_code(tag, "bad_entry", bad_entry, 1u8)
     assert bad_entry.text.contains("expected exactly one build entry")
-    let bad_cdylib = qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app", out: "$dir/$tag-lib.so", kind: .CDylib } }, root.clone(), mut lib, id.clone(), mut p)?
+    let bad_cdylib = qv2_run(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app", out: "$dir/$tag-lib.so", kind: .CDylib } }, root.clone(), mut lib, id.clone(), mut p)?
     qv2_expect_code(tag, "bad_cdylib", bad_cdylib, 1u8)
     assert bad_cdylib.text.contains("no @export functions found")
 
     // 4. `check` -> edit non-test source (comment-only and semantic) -> `--frozen build` rejects drift.
-    let frz_compact = CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$tag-f2.bin" } }
+    let frz_compact = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$tag-f2.bin" } }
     std.sys.Fs.write(main_path.clone(), std.bytes.of_str("$main_v1// drift\n"))?
     let m_comment = qv2_run(frz_compact.clone(), root.clone(), mut lib, id.clone(), mut p)?
     qv2_expect_code(tag, "m_comment", m_comment, 1u8)
@@ -6094,7 +6291,7 @@ priv fn qv2_assert_frozen_test_batch(
     let db_stage = "$dir/db-$tag-stage"
     let stage_inv = CliInvocation { db: db_stage.clone(), branch: "main", format: .Compact, cmd: .Load { dir: root.clone(), mode: .StageOnly } }
     qv2_expect_code(tag, "stage_inv", qv2_run(stage_inv, root.clone(), mut lib, id.clone(), mut p)?, 0u8)
-    let stage_frz = CliInvocation { db: db_stage.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$tag-sf.bin" } }
+    let stage_frz = CliInvocation { db: db_stage.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$tag-sf.bin" } }
     qv2_expect_code(tag, "stage_frz_cached", qv2_run(stage_frz.clone(), root.clone(), mut lib, id.clone(), mut p)?, 0u8)
     std.os.remove_all(k2_cache_dir(db_stage.clone())) ?? ()
     let stage_tree = lc_tree(db_stage.clone())
@@ -6188,7 +6385,7 @@ priv fn qv2_assert_frozen_rejects_cmd(
     let chk_tree = lc_tree(db_chk.clone())
     if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db_chk.clone()) }
     let frz_out = "$dir/$tag-chk-f.$ext"
-    let frz_res = qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: entry.clone(), out: frz_out.clone(), kind, state_type: state_type.clone() } }, root.clone(), mut lib, id.clone(), mut p)?
+    let frz_res = qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: entry.clone(), out: frz_out.clone(), kind, state_type: state_type.clone() } }, root.clone(), mut lib, id.clone(), mut p)?
     qv2_expect_code(tag, "chk_frz", frz_res.clone(), ord_res.code)
     if frz_res.text != ord_res.text {
         provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("DIFF $tag/chk_frz:\nORD=${ord_res.text}\nFRZ=${frz_res.text}") }
@@ -6200,7 +6397,7 @@ priv fn qv2_assert_frozen_rejects_cmd(
     let db_stg = "$dir/db-$tag-stg"
     qv2_expect_code(tag, "stg", qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", format: .Compact, cmd: .Load { dir: root.clone(), mode: .StageOnly } }, root.clone(), mut lib, id.clone(), mut p)?, 0u8)
     let stg_out1 = "$dir/$tag-stg-f1.$ext"
-    let stg_res1 = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: entry.clone(), out: stg_out1.clone(), kind, state_type: state_type.clone() } }, root.clone(), mut lib, id.clone(), mut p)?
+    let stg_res1 = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: entry.clone(), out: stg_out1.clone(), kind, state_type: state_type.clone() } }, root.clone(), mut lib, id.clone(), mut p)?
     qv2_expect_code(tag, "stg_frz1", stg_res1.clone(), ord_res.code)
     if stg_res1.text != ord_res.text {
         provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("DIFF $tag/stg_frz1:\nORD=${ord_res.text}\nSTG=${stg_res1.text}") }
@@ -6210,7 +6407,7 @@ priv fn qv2_assert_frozen_rejects_cmd(
     let stg_tree = lc_tree(db_stg.clone())
     if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db_stg.clone()) }
     let stg_out2 = "$dir/$tag-stg-f2.$ext"
-    let stg_res2 = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: entry.clone(), out: stg_out2.clone(), kind, state_type: state_type.clone() } }, root, mut lib, id, mut p)?
+    let stg_res2 = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: entry.clone(), out: stg_out2.clone(), kind, state_type: state_type.clone() } }, root, mut lib, id, mut p)?
     qv2_expect_code(tag, "stg_frz2", stg_res2.clone(), ord_res.code)
     if stg_res2.text != ord_res.text {
         provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("DIFF $tag/stg_frz2:\nORD=${ord_res.text}\nSTG=${stg_res2.text}") }
@@ -6363,13 +6560,13 @@ test "frozen build refuses direct, transitive, const, and trait-impl references 
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", pos_db.clone()) }
         let pos_out = "$dir/pos-f.bin"
         let lib_bld = query_std(mut disk, std_db.clone(), id.image)?
-        qv2_expect_code("pos", "frz_bld", qv2_run(CliInvocation { db: pos_db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: pos_out.clone() } }, pos.clone(), mut lib_bld, id.clone(), mut p)?, 0u8)
+        qv2_expect_code("pos", "frz_bld", qv2_run(CliInvocation { db: pos_db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: pos_out.clone() } }, pos.clone(), mut lib_bld, id.clone(), mut p)?, 0u8)
         assert std.sys.Fs.exists(pos_out) ?? false
         assert lc_tree(pos_db.clone()) == pos_tree
         if !(std.os.target() is .Windows) { lc_chmod_tree("u+w", pos_db.clone()) }
         let lib_tst = query_std(mut disk, std_db.clone(), id.image)?
         let treq = TestRequest {}
-        let tres = k2_test_checkout(mut disk, CliInvocation { db: pos_db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Test { req: treq.clone() } }, treq, pos.clone(), pos, mut lib_tst, id.clone(), mut p)?
+        let tres = k2_test_checkout(mut disk, CliInvocation { db: pos_db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Test { req: treq.clone() } }, treq, pos.clone(), pos, mut lib_tst, id.clone(), mut p)?
         assert tres.ok && tres.passed == 1u64 && tres.failed == 0u64
 
         // 8. Negative control with mounted mini-std exercises `lib.load` + `import_query_edits` and `--json`.
@@ -6386,7 +6583,7 @@ test "frozen build refuses direct, transitive, const, and trait-impl references 
         qv2_expect_code("neg-std", "chk", qv2_run(CliInvocation { db: neg_db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, neg.clone(), mut lib_nc, id.clone(), mut p)?, 0u8)
         let neg_out = "$dir/neg-std-f.bin"
         let lib_nb = query_std(mut disk, std_db, id.image)?
-        let neg_res = qv2_run(CliInvocation { db: neg_db, branch: "main", frozen: true, format: .Json, cmd: .Build { entry: "app.main", out: neg_out.clone() } }, neg, mut lib_nb, id.clone(), mut p)?
+        let neg_res = qv2_run(CliInvocation { db: neg_db, branch: "main", read_only_store: true, format: .Json, cmd: .Build { entry: "app.main", out: neg_out.clone() } }, neg, mut lib_nb, id.clone(), mut p)?
         qv2_expect_code("neg-std", "frz_json", neg_res.clone(), 1u8)
         assert neg_res.text.contains("\"ok\":false") && neg_res.text.contains("test_helper")
         assert !(std.sys.Fs.exists(neg_out) ?? true)
@@ -6417,12 +6614,12 @@ test "frozen build refuses direct, transitive, const, and trait-impl references 
         let sch_db_chk = "$dir/db-sch-chk"
         qv2_expect_code("schema", "chk", qv2_run(CliInvocation { db: sch_db_chk.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, sch.clone(), mut lib_empty, id.clone(), mut p)?, 0u8)
         let sch_treq = TestRequest {}
-        let sch_tres = k2_test_checkout(mut disk, CliInvocation { db: sch_db_chk.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Test { req: sch_treq.clone() } }, sch_treq, sch.clone(), sch.clone(), mut lib_empty, id.clone(), mut p)?
+        let sch_tres = k2_test_checkout(mut disk, CliInvocation { db: sch_db_chk.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Test { req: sch_treq.clone() } }, sch_treq, sch.clone(), sch.clone(), mut lib_empty, id.clone(), mut p)?
         assert sch_tres.ok && sch_tres.passed == 1u64 && sch_tres.failed == 0u64
         let sch_tree = lc_tree(sch_db_chk.clone())
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", sch_db_chk.clone()) }
         let sch_frz_bin = "$dir/sch-frz.bin"
-        qv2_expect_code("schema", "frz_chk", qv2_run(CliInvocation { db: sch_db_chk.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: sch_frz_bin.clone() } }, sch.clone(), mut lib_empty, id.clone(), mut p)?, 0u8)
+        qv2_expect_code("schema", "frz_chk", qv2_run(CliInvocation { db: sch_db_chk.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: sch_frz_bin.clone() } }, sch.clone(), mut lib_empty, id.clone(), mut p)?, 0u8)
         let frz_exit = blood.drive_core.exit_code(std.sys.Process.run_status(std.sys.argv_command([sch_frz_bin]))?.status)
         if frz_exit != ord_exit { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("FAIL schema/frz_exit=$frz_exit ord_exit=$ord_exit") } }
         assert frz_exit == ord_exit
@@ -6430,7 +6627,7 @@ test "frozen build refuses direct, transitive, const, and trait-impl references 
         let sch_db_stg = "$dir/db-sch-stg"
         qv2_expect_code("schema", "stg", qv2_run(CliInvocation { db: sch_db_stg.clone(), branch: "main", format: .Compact, cmd: .Load { dir: sch.clone(), mode: .StageOnly } }, sch.clone(), mut lib_empty, id.clone(), mut p)?, 0u8)
         let sch_stg_bin = "$dir/sch-stg.bin"
-        qv2_expect_code("schema", "frz_stg", qv2_run(CliInvocation { db: sch_db_stg, branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: sch_stg_bin.clone() } }, sch, mut lib_empty, id, mut p)?, 0u8)
+        qv2_expect_code("schema", "frz_stg", qv2_run(CliInvocation { db: sch_db_stg, branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: sch_stg_bin.clone() } }, sch, mut lib_empty, id, mut p)?, 0u8)
         let stg_exit = blood.drive_core.exit_code(std.sys.Process.run_status(std.sys.argv_command([sch_stg_bin]))?.status)
         if stg_exit != ord_exit { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("FAIL schema/stg_exit=$stg_exit ord_exit=$ord_exit") } }
         assert stg_exit == ord_exit
@@ -6508,19 +6705,19 @@ test "frozen checkout authenticates .Test mark toggles after check and load --st
             let db_chk = "$dir/db-$label-chk"
             qv2_expect_code(label, "chk", qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root.clone(), mut lib, id, mut p)?, 0u8)
             std.sys.Fs.write("$root/package.blood", std.bytes.of_str(after_pkg.clone()))?
-            let frz_bld = qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-chk-f.bin" } }, root.clone(), mut lib, id, mut p)?
+            let frz_bld = qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-chk-f.bin" } }, root.clone(), mut lib, id, mut p)?
             qv2_expect_code(label, "chk_frz_bld", frz_bld.clone(), 1u8)
             assert frz_bld.text.contains("checkout differs")
-            let frz_extra = qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.test_entry", out: "$dir/$label-chk-fe.bin" } }, root.clone(), mut lib, id, mut p)?
+            let frz_extra = qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.test_entry", out: "$dir/$label-chk-fe.bin" } }, root.clone(), mut lib, id, mut p)?
             qv2_expect_code(label, "chk_frz_extra", frz_extra.clone(), 1u8)
             assert frz_extra.text.contains("checkout differs")
-            let frz_chk = qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: [] } }, root.clone(), mut lib, id, mut p)?
+            let frz_chk = qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }, root.clone(), mut lib, id, mut p)?
             qv2_expect_code(label, "chk_frz_chk", frz_chk.clone(), 1u8)
             assert frz_chk.text.contains("checkout differs")
             let disk = blood.drive_core.system_disk()
             let treq = TestRequest {}
             let frz_tst_refused: bool = try {
-                let r = k2_test_checkout(mut disk, CliInvocation { db: db_chk.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Test { req: treq.clone() } }, treq, root.clone(), root.clone(), mut lib, id, mut p)?
+                let r = k2_test_checkout(mut disk, CliInvocation { db: db_chk.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Test { req: treq.clone() } }, treq, root.clone(), root.clone(), mut lib, id, mut p)?
                 !r.ok
             } catch {
                 HostRefusal { text, .. } => text.contains("checkout differs")
@@ -6528,24 +6725,24 @@ test "frozen checkout authenticates .Test mark toggles after check and load --st
             }
             assert frz_tst_refused
             std.sys.Fs.write("$root/package.blood", std.bytes.of_str(before_pkg.clone()))?
-            qv2_expect_code(label, "chk_frz_restored", qv2_run(CliInvocation { db: db_chk, branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-chk-ok.bin" } }, root.clone(), mut lib, id, mut p)?, 0u8)
+            qv2_expect_code(label, "chk_frz_restored", qv2_run(CliInvocation { db: db_chk, branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-chk-ok.bin" } }, root.clone(), mut lib, id, mut p)?, 0u8)
 
             // Staged `load --stage-only` head (with `k2-cache` intact and deleted).
             let db_stg = "$dir/db-$label-stg"
             qv2_expect_code(label, "stg", qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", format: .Compact, cmd: .Load { dir: root.clone(), mode: .StageOnly } }, root.clone(), mut lib, id, mut p)?, 0u8)
             std.sys.Fs.write("$root/package.blood", std.bytes.of_str(after_pkg.clone()))?
-            let s_bld = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-stg-f.bin" } }, root.clone(), mut lib, id, mut p)?
+            let s_bld = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-stg-f.bin" } }, root.clone(), mut lib, id, mut p)?
             qv2_expect_code(label, "stg_frz_bld", s_bld.clone(), 1u8)
             assert s_bld.text.contains("checkout differs")
-            let s_chk = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Check { names: [] } }, root.clone(), mut lib, id, mut p)?
+            let s_chk = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Check { names: [] } }, root.clone(), mut lib, id, mut p)?
             qv2_expect_code(label, "stg_frz_chk", s_chk.clone(), 1u8)
             assert s_chk.text.contains("checkout differs")
             std.os.remove_all(k2_cache_dir(db_stg.clone())) ?? ()
-            let s_nocache = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-stg-nc.bin" } }, root.clone(), mut lib, id, mut p)?
+            let s_nocache = qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-stg-nc.bin" } }, root.clone(), mut lib, id, mut p)?
             qv2_expect_code(label, "stg_frz_nocache", s_nocache.clone(), 1u8)
             assert s_nocache.text.contains("checkout differs")
             std.sys.Fs.write("$root/package.blood", std.bytes.of_str(before_pkg))?
-            qv2_expect_code(label, "stg_frz_restored", qv2_run(CliInvocation { db: db_stg, branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-stg-ok.bin" } }, root, mut lib, id, mut p)?, 0u8)
+            qv2_expect_code(label, "stg_frz_restored", qv2_run(CliInvocation { db: db_stg, branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/$label-stg-ok.bin" } }, root, mut lib, id, mut p)?, 0u8)
         }
     }
 }
@@ -6587,16 +6784,16 @@ test "frozen and ordinary builds preserve overlapping .Test batch claims" {
         qv2_expect_code("overlap", "chk", qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, root.clone(), mut lib, id.clone(), mut p)?, 0u8)
         let chk_tree = lc_tree(db_chk.clone())
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db_chk.clone()) }
-        qv2_expect_code("overlap", "chk_frz", qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/clean-chk-f.bin" } }, root.clone(), mut lib, id.clone(), mut p)?, 0u8)
+        qv2_expect_code("overlap", "chk_frz", qv2_run(CliInvocation { db: db_chk.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/clean-chk-f.bin" } }, root.clone(), mut lib, id.clone(), mut p)?, 0u8)
         assert lc_tree(db_chk) == chk_tree
 
         let db_stg = "$dir/db-stg"
         qv2_expect_code("overlap", "stg", qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", format: .Compact, cmd: .Load { dir: root.clone(), mode: .StageOnly } }, root.clone(), mut lib, id.clone(), mut p)?, 0u8)
-        qv2_expect_code("overlap", "stg_frz1", qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/clean-stg-f1.bin" } }, root.clone(), mut lib, id.clone(), mut p)?, 0u8)
+        qv2_expect_code("overlap", "stg_frz1", qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/clean-stg-f1.bin" } }, root.clone(), mut lib, id.clone(), mut p)?, 0u8)
         std.os.remove_all(k2_cache_dir(db_stg.clone())) ?? ()
         let stg_tree = lc_tree(db_stg.clone())
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db_stg.clone()) }
-        qv2_expect_code("overlap", "stg_frz2", qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/clean-stg-f2.bin" } }, root, mut lib, id.clone(), mut p)?, 0u8)
+        qv2_expect_code("overlap", "stg_frz2", qv2_run(CliInvocation { db: db_stg.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Build { entry: "app.main", out: "$dir/clean-stg-f2.bin" } }, root, mut lib, id.clone(), mut p)?, 0u8)
         assert lc_tree(db_stg) == stg_tree
 
         // Calling `support_only()` from `src/main.blood` fails in ordinary `build` and `--frozen build`.
@@ -7129,6 +7326,81 @@ test "std-only show and map answer when a mounted checkout file cannot load, and
         assert fixed.code == 0u8 && fixed.text.contains("x")
         let check2 = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
         assert qv2_run(check2, root, mut lib, id.clone(), mut prof)?.code == 0u8
+    }
+}
+
+test "std-only show and map answer when a mounted package has a manifest or lock error, and never touch the head" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "std-manifest-fault")?
+        defer { std.os.remove_all(dir) ?? () }
+        assert qv2_std_source(dir, "namespace std.sample\npub fn ping(x: u64) -> u64 { x }\n")? == 0u8
+        let disk = blood.drive_core.system_disk()
+        let image = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+        let id = blood.emit.BinaryIdentity.from_hash(image, "")?
+        let lib = qv2_std_open(mut disk, dir, image)?
+        let prof = blood.drive_core.RunProfile.off()
+
+        // Fresh package with an unlocked external dependency.
+        let unlocked = "$dir/unlocked"
+        blood.drive_core.disk_make_dir_all(mut disk, "$unlocked/src")?
+        ing_put_text(mut disk, "$unlocked/package.blood", "Package { name: \"repro\", deps: [Dep { name: \"http\", source: .Blood }] }\n")?
+        ing_put_text(mut disk, "$unlocked/src/a.blood", "namespace app\npub fn one() -> u64 { 1 }\n")?
+        let db_unlocked = "$dir/db-unlocked"
+        let shown = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert shown.code == 0u8 && shown.text.contains("ping")
+        let mapped = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Query { cmd: .Map { req: MapRequest { patterns: ["std.*"], sig: true } } } }, unlocked, mut lib, id, mut prof)
+        assert mapped.code == 0u8 && mapped.text.contains("ping")
+        let app_show = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["app.one"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert app_show.code != 0u8 && app_show.text.contains("package.lock")
+        let prefix_show = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std_foo.bar"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert prefix_show.code != 0u8 && prefix_show.text.contains("package.lock")
+        let mixed = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping", "app.one"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert mixed.code != 0u8 && mixed.text.contains("package.lock")
+        let callers = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Callers } }, unlocked, mut lib, id, mut prof)
+        assert callers.code != 0u8 && callers.text.contains("package.lock")
+        let check_unlocked = qv2_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, unlocked, mut lib, id, mut prof)?
+        assert check_unlocked.code != 0u8 && check_unlocked.text.contains("package.lock")
+
+        // A local std/ directory fails closed instead of being shadowed by the mounted sysroot.
+        blood.drive_core.disk_make_dir_all(mut disk, "$unlocked/std")?
+        let shadowed = qv2_read_run(CliInvocation { db: db_unlocked.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, unlocked, mut lib, id, mut prof)
+        assert shadowed.code != 0u8 && shadowed.text.contains("package.lock")
+
+        // Existing accepted head stays untouched when package.blood becomes malformed.
+        let app = "$dir/app"
+        blood.drive_core.disk_make_dir_all(mut disk, "$app/src")?
+        let good_pkg = "Package { name: \"app\", version: \"0.1.0\", batches: [Batch { name: \"app\", include: [\"src/\"] }] }\n"
+        ing_put_text(mut disk, "$app/package.blood", good_pkg)?
+        ing_put_text(mut disk, "$app/src/a.blood", "namespace app\npub fn one() -> u64 { 1 }\n")?
+        let db_app = "$dir/db-app"
+        assert qv2_run(CliInvocation { db: db_app.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }, app, mut lib, id, mut prof)?.code == 0u8
+        let before = blood.store_v2.recover_tip(k2_store_dir(db_app))?.owner()
+        ing_put_text(mut disk, "$app/package.blood", "Package { name: ")?
+        let bad_pkg_std = qv2_read_run(CliInvocation { db: db_app.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, app, mut lib, id, mut prof)
+        assert bad_pkg_std.code == 0u8 && bad_pkg_std.text.contains("ping")
+        let bad_pkg_app = qv2_read_run(CliInvocation { db: db_app.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["app.one"], mode: .Sig } }, app, mut lib, id, mut prof)
+        assert bad_pkg_app.code != 0u8
+        let bad_pkg_frozen = qv2_read_run(CliInvocation { db: db_app.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, app, mut lib, id, mut prof)
+        assert bad_pkg_frozen.code != 0u8
+        assert blood.store_v2.recover_tip(k2_store_dir(db_app))?.owner() == before
+
+        // An empty folder with no manifest still refuses instead of creating a store.
+        let empty = "$dir/empty"
+        blood.drive_core.disk_make_dir_all(mut disk, empty)?
+        let empty_db = "$dir/db-empty"
+        let empty_show = qv2_read_run(CliInvocation { db: empty_db.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, empty, mut lib, id, mut prof)
+        assert empty_show.code != 0u8 && empty_show.text.contains("manifest missing")
+        assert !std.sys.Fs.exists(empty_db)?
+
+        // Directories literally named package.blood/ or workspace.blood/ are not manifests and must not create a store.
+        let dir_manifest = "$dir/dir-manifest"
+        blood.drive_core.disk_make_dir_all(mut disk, "$dir_manifest/package.blood")?
+        blood.drive_core.disk_make_dir_all(mut disk, "$dir_manifest/workspace.blood")?
+        let dir_manifest_db = "$dir/db-dir-manifest"
+        let dir_manifest_show = qv2_read_run(CliInvocation { db: dir_manifest_db.clone(), branch: "main", format: .Compact, cmd: .Show { names: ["std.sample.ping"], mode: .Sig } }, dir_manifest, mut lib, id, mut prof)
+        assert dir_manifest_show.code != 0u8 && dir_manifest_show.text.contains("manifest missing")
+        assert !std.sys.Fs.exists(dir_manifest_db)?
     }
 }
 

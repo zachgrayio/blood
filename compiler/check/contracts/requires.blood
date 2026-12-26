@@ -542,15 +542,49 @@ priv fn requires_call(env: Env, s: State, start_ops: u64, e: std.meta.Expr, cont
 /// Use the checker's visit marks rather than a second source-tree walker. Validate even calls
 /// whose ordinary checker refused before emitting Core, so needs/fails/mut stay named Requires.
 priv fn requires_seen_calls(env: Env, s: State, start_ops: u64, pending: Vec<std.meta.Expr>) fails { blood.Unsupported } {
-    for e in pending { if s.seen[e.id] { requires_call(env, s, start_ops, e, PredicateContext.Contract)? } }
+    // `slice_upper_bound` visits a `ByteSlice`'s `std.iter.inclusive_bound` marker without calling
+    // it; skip that marker (its `move` param is never invoked) while keeping inner calls checked.
+    let markers_ready = false
+    let markers: Set<u64> = Set.new()
+    for e in pending {
+        if !s.seen[e.id] { continue }
+        if for_inclusive_bound(env, e).1 {
+            if !markers_ready {
+                for j in 0..env.d.exprs.len() {
+                    if j < s.seen.len() && s.seen[j] && env.d.exprs[j] is std.meta.ExprNode.ByteSlice { end, .. } {
+                        let _ = markers.insert(end.id)
+                    }
+                }
+                markers_ready = true
+            }
+            if markers.contains(e.id) { continue }
+        }
+        requires_call(env, s, start_ops, e, PredicateContext.Contract)?
+    }
 }
 
-priv fn requires_pure_block(s: State, i: u64) fails { blood.Rejected, blood.Unsupported } {
+/// The refusal of a clause that doesn't check. An effect comes first if a call with a known callee has
+/// it, or if only an effect gets the checker's error: the `needs`, `fails` or `mut` it asks for would
+/// lead back here. Any other mistake keeps its own error, so a dot call whose method was never chosen
+/// isn't judged.
+priv fn requires_refusal(env: Env, mut s: State, start_ops: u64, pending: Vec<std.meta.Expr>, diags: Vec<blood.Diag>) -> blood.Rejected fails { blood.Unsupported } {
+    let chosen = [e for e in pending if !has_open_dot(env.open, e.id.to_u32()) || cfg_dot_patch_status(s.elab.patches, e.id.to_u32()) != 0]
+    requires_seen_calls(env, s, start_ops, chosen)?
+    let refused = stage_fail_diags(env, mut s, diags)?
+    for d in refused.diags {
+        if d.code is .ServiceWiring | .UnhandledFailure | .UndeclaredFailure | .CannotMutateImmutableBorrow | .InvalidPlace | .InvalidInoutArgument | .MoveFromIndex {
+            fail missing(d.site, .Requires)
+        }
+    }
+    refused
+}
+
+priv fn requires_pure_block(s: State, i: u64) fails { blood.Unsupported } {
     let at = stage_term_site(s, i)
     if s.b.blocks[i].loop_head is Option.Some { fail missing(at, blood.Construct.Requires) }
     match s.b.blocks[i].term {
-        blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Unreachable | blood.cfg.Term.Open => ()
-        blood.cfg.Term.Raise => fail reject(at, blood.Code.InvalidConstExpression, [])
+        blood.cfg.Term.Goto | blood.cfg.Term.Branch | blood.cfg.Term.Switch | blood.cfg.Term.Unreachable
+        | blood.cfg.Term.Trap { kind: compiler.BirTrapKind.BoundsCheck } | blood.cfg.Term.Open => ()
         _ => fail missing(at, blood.Construct.Requires)
     }
 }
@@ -561,15 +595,13 @@ priv fn requires_pure_block(s: State, i: u64) fails { blood.Rejected, blood.Unsu
 /// their totality is deferred. Direct loops remain Requires. Intrinsics retain the explicit
 /// read-only whitelist; a new intrinsic is not implicitly pure. Spec:
 /// `compiler/check/requires_tests.blood`.
-pub fn requires_pure(env: Env, s: State, start: StageMark, entry: Option<blood.cfg.BlockId>) fails { blood.Rejected, blood.Unsupported } {
+priv fn requires_pure(env: Env, s: State, start: StageMark, entry: Option<blood.cfg.BlockId>) fails { blood.Unsupported } {
     for i in start.ops..s.b.g.ops.rows.len() {
         let at = stage_op_site(s, i)
         let written: Option<std.meta.ExprNode> = match at { blood.Site.Expr { id } if id.to_u64() < env.d.exprs.len() => Option.Some(env.d.exprs[id.to_u64()].clone()), _ => Option.None }
         if written is Option.Some { value: std.meta.ExprNode.Call { args, .. } } {
             for arg in args {
-                if !(arg.convention is std.meta.Convention.Read) {
-                    fail reject(site(arg.value), blood.Code.ContractViolationStatic, [])
-                }
+                if !(arg.convention is .Read) { fail missing(site(arg.value), .Requires) }
             }
         }
         match s.b.g.ops.rows[i] {
@@ -581,13 +613,11 @@ pub fn requires_pure(env: Env, s: State, start: StageMark, entry: Option<blood.c
             }
             blood.cfg.Op.Read { site: use_id, .. } => {
                 let ui = blood.Ordinal.index(use_id)
-                if ui < s.b.uses.len() && (s.b.uses[ui].how is blood.cfg.Use.Mut || s.b.uses[ui].how is blood.cfg.Use.Move) { fail reject(at, blood.Code.ContractViolationStatic, []) }
+                if ui < s.b.uses.len() && s.b.uses[ui].how is .Mut | .Move { fail missing(at, .Requires) }
             }
-            blood.cfg.Op.Fill => if written is Option.Some(std.meta.ExprNode.Assign) { fail reject(at, blood.Code.InvalidConstExpression, []) }
+            blood.cfg.Op.Fill => if written is .Some(.Assign) { fail missing(at, .Requires) }
             blood.cfg.Op.Call => predicate_call(env, s, s.b.g.ops.rows[i], at, PredicateContext.Contract)?
             blood.cfg.Op.Intrinsic { dst, row, args: iargs, .. } => {
-                let op = blood.Name.name(row)
-                if op == "buf_set" { fail reject(at, blood.Code.InvalidConstExpression, []) }
                 if !requires_intrinsic_ok(s, dst, row, iargs, PredicateContext.Contract) {
                     fail missing(at, blood.Construct.Requires)
                 }
@@ -630,22 +660,17 @@ pub fn requires_clause(env: Env, mut s: State, e: std.meta.Expr, move scope: Vec
         let request = Request { expr: e, scope, ctx: checking(boolean, .Slot { site: site(e) }) }
         let c = expr(env, mut s, request)?
         elab_finalize(env, mut s)?
+        check_view_diags(mut s)?
         c
     } catch {
-        blood.Rejected { diags } => {
-            // An effect already seen in the clause takes precedence over a later type error.
-            requires_seen_calls(env, s, start.ops, pending)?
-            fail stage_fail_diags(env, mut s, diags)?
-        }
+        blood.Rejected { diags } => fail requires_refusal(env, mut s, start.ops, pending, diags)?
         _ => ?
     }
+    if s.recovered_diags.len() != 0 { fail requires_refusal(env, mut s, start.ops, pending, [])? }
     requires_seen_calls(env, s, start.ops, pending)?
-    try { check_view_diags(mut s)? } catch {
-        blood.Rejected { diags } => fail stage_fail_diags(env, mut s, diags)?
-    }
     stage_check_recovered(mut s)?
-    let got = known_ty(mut s, cond, site(e))?
-    unify(env, s.b.g.types, boolean, got, site(e), blood.Code.TypeMismatch)?
+    let _ = known_ty(mut s, cond, site(e))?
+    let cond = expect_bool_condition(env, mut s, cond, boolean, e)?
     requires_pure(env, s, start, entry)?
     // Contract totality reads the clause's ops in the finished graph.
     if s.cur == 0 { s.b.mark_since(start.ops) }

@@ -101,6 +101,7 @@ priv shareable extern service PoolHookCall { @indirect fn call(fp: u64, op: u64,
 
 priv const POOL_HOOK_ENTER: u64 = 1u64;
 priv const POOL_HOOK_EXIT: u64 = 2u64;
+priv const POOL_HOOK_THREAD_EXIT: u64 = 3u64;
 
 /// Address of `@c_fn("blood_rt_pool_hook")`, stored strictly by [[pool_page]] before the `AcqRel`
 /// CAS publishing `ROOT_POOL_PAGE` (and by synthetic-page unit tests in `std/rt/sync_tests.blood`).
@@ -389,6 +390,8 @@ priv const POOL_HOST_WATCHDOG_NS: u64 = 1_000_000_000
 /// `WaitForSingleObject`'s timeout meaning "until signalled", and its success result.
 priv const WIN_WAIT_FOREVER: u32 = 0xFFFF_FFFF
 priv const WIN_WAIT_OBJECT_0: u32 = 0
+/// `WaitForSingleObject`'s result when the timeout expires before the handle is signalled.
+priv const WIN_WAIT_TIMEOUT: u32 = 258
 /// `WaitForSingleObject`'s failure result, and the `GetLastError` code of a rejected handle.
 priv const WIN_WAIT_FAILED: u32 = 0xFFFF_FFFF
 priv const WIN_ERROR_INVALID_HANDLE: u32 = 6
@@ -699,6 +702,23 @@ pub const CNODE_CODE: u64 = 8u64;
 pub const CNODE_ENV: u64 = 16u64;
 /// Byte offset of the export-depth word inside a `CleanupNode`.
 pub const CNODE_DEPTH: u64 = 24u64;
+
+/// Stack-pinned node on `TLS_UNWIND_CLEANUP_HEAD` (`[prev, code, env, depth]`, matching `CNODE_*`).
+@repr(C)
+@interior_mut
+pub struct CleanupNode {
+    priv prev: u64 = 0,
+    priv code: u64 = 0,
+    priv env: u64 = 0,
+    priv depth: u64 = 0,
+}
+
+/// Returns a zeroed [[CleanupNode]] for callers in sibling `std` namespaces (such as `std.sys`).
+@inline
+pub fn cleanup_node_new() -> CleanupNode { CleanupNode {} }
+
+/// Raw stack address of a pinned [[CleanupNode]] for [[unwind_cleanup_push]] and [[unwind_cleanup_pop]].
+pub fn cleanup_node_addr(node: CleanupNode) -> u64 = @intrinsic("atomic_addr");
 priv const WCTX_PAGE: u64 = 0u64;
 priv const WCTX_SLOT: u64 = 8u64;
 priv const WCTX_ME: u64 = 16u64;
@@ -840,6 +860,24 @@ priv fn worker_teardown(flush: bool) {
     rt_state_set(STATE_ARENA_WM, 0u64);
     if (tls_get(TLS_FLAGS) & POOL_WORKER_BIT) != 0u64 { pool_arena_cap_set(0u64) }
     if base != 0u64 { arena_block_free(base) }
+}
+
+/// Number of isolated teardown steps in [[worker_release_step]].
+priv const WORKER_RELEASE_STEPS: u64 = 3
+
+/// Step `step` (`0..WORKER_RELEASE_STEPS`) of releasing a non-pool OS thread's runtime state.
+/// Callers run each step inside its own `JobSys.run` trap boundary so a trap in one does not skip
+/// the rest: `0` flushes caches and releases the arena, `1` releases an arena left behind by a
+/// trapped flush, and `2` releases the lockdep slot when active.
+@overflow(trap)
+priv fn worker_release_step(step: u64) {
+    if step == 0 {
+        worker_teardown(true)
+    } else if step == 1 {
+        if rt_state_get(STATE_ARENA_BASE) != 0 { worker_teardown(false) }
+    } else if std.rt.lockdep_active_tls() {
+        std.rt.lockdep_thread_exit()
+    }
 }
 
 /// Called after running the typed arena drops. They can refill the cache, so flush it last.
@@ -1216,12 +1254,11 @@ priv struct PoolRunFrame {
 }
 priv fn run_frame_addr(f: PoolRunFrame) -> u64 = @intrinsic("atomic_addr");
 
-/// This thread's raw [[TLS_JOB_ID]] word (`0` on a 256-byte host), saved in `prev_job_id` before a
-/// [[PoolRunFrame]] is linked and [[job_id_enter]] replaces it, so a trap at any later point
-/// restores it.
+/// This thread's raw [[TLS_JOB_ID]] word, saved in `prev_job_id` before a [[PoolRunFrame]] is
+/// linked and [[job_id_enter]] replaces it, so a trap at any later point restores it.
 @inline(always)
 @overflow(wrap)
-priv fn job_id_word() -> u64 { if rt_tls_has_ext512() { tls_get(TLS_JOB_ID) } else { 0u64 } }
+priv fn job_id_word() -> u64 { tls_get(TLS_JOB_ID) }
 
 /// Stack-pinned per-worker recovery record held above the enclosing `rt_try_run` boundary in
 /// [[pool_worker_main]] and [[blocking_worker_main]]. Tracks the active claimed job from claim
@@ -1248,7 +1285,7 @@ priv struct WorkerCtx {
     owes: u64 = 0,
 }
 priv fn worker_ctx_addr(c: WorkerCtx) -> u64 = @intrinsic("atomic_addr");
-priv fn rt_job_parts_fn(job: || -> ()) -> (u64, u64, u64) = @intrinsic("rt_job_parts");
+pub fn rt_job_parts_fn(job: () -> ()) -> (u64, u64, u64) = @intrinsic("rt_job_parts");
 
 /// Per-lock bits inside [[TLS_FLAG_UNWIND_LOCKS_MASK]] matching the four runtime locks inspected
 /// by [[unwind_recover_self_locks]].
@@ -1293,11 +1330,34 @@ priv fn unwind_self_lock_mask(page: u64) -> u64 {
 @overflow(wrap)
 pub fn rt_try_run_masked(code: u64, at: u64, add_mask: u64, prev_mask: u64) {
     let tls: u64 = rt_tls_addr<RtTls>();
-    // Direct intrinsics avoid counted helper calls around `JobSys.run`; bits 34..37 never touch `TLS_FLAG_EXT_512`.
+    // Direct intrinsics avoid counted helper calls around `JobSys.run`; bits 34..37 never touch bit 32.
     rt_store_u64(tls, TLS_FLAGS, rt_load_u64(tls, TLS_FLAGS) | add_mask);
     provide { JobSys } { JobSys.run(code, at) };
     let cur_flags: u64 = rt_load_u64(tls, TLS_FLAGS);
     rt_store_u64(tls, TLS_FLAGS, (cur_flags & (TLS_FLAG_UNWIND_LOCKS_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | prev_mask)
+}
+
+/// Runs `(code, env)` inside `JobSys.run`'s per-job trap firewall with `TLS_PENDING_BOX`,
+/// `TLS_PENDING_DROP`, and `TLS_JOB_TRAP_CODE` cleared, then clears `TLS_JOB_TRAP_CODE`, restores
+/// the caller's pending box/drop words, and returns the caught 1-based trap kind (`0` on normal
+/// return). Unlike [[rt_try_run]], does not snapshot outer pool locks or restore `PROF_TLS_ACTIVE`;
+/// intended for step-uncounted worker-lifecycle frames.
+///
+/// Registered in `compiler.unit_name_is_step_uncounted`: calls only intrinsics and `JobSys.run`.
+@cold
+pub fn rt_job_run_uncounted(code: u64, env: u64) -> u32 {
+    let tls = rt_tls_addr<RtTls>()
+    let prev_box = rt_load_u64(tls, TLS_PENDING_BOX)
+    let prev_drop = rt_load_u64(tls, TLS_PENDING_DROP)
+    rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0)
+    rt_store_u64(tls, TLS_PENDING_BOX, 0)
+    rt_store_u64(tls, TLS_PENDING_DROP, 0)
+    provide { JobSys } { JobSys.run(code, env) }
+    let trap = (rt_load_u64(tls, TLS_JOB_TRAP_CODE) & 0x7F).to_u32()
+    rt_store_u64(tls, TLS_JOB_TRAP_CODE, 0)
+    rt_store_u64(tls, TLS_PENDING_BOX, prev_box)
+    rt_store_u64(tls, TLS_PENDING_DROP, prev_drop)
+    trap
 }
 
 /// Runs a `rt_job_parts_fn` packet `(code, env, pay)` inside `JobSys.run`'s per-job trap firewall
@@ -1313,19 +1373,28 @@ priv fn rt_try_run(parts: (u64, u64, u64)) -> u8 {
     let prev_pb: u64 = tls_get(TLS_PENDING_BOX);
     let prev_pd: u64 = tls_get(TLS_PENDING_DROP);
     let page0: u64 = if std.os.target() is .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
-    let prev_mask: u64 = tls_get(TLS_FLAGS) & TLS_FLAG_UNWIND_LOCKS_MASK;
-    let outer_mask: u64 = if page0 != 0u64 { unwind_self_lock_mask(page0) } else { 0u64 };
-    let added_mask: u64 = outer_mask & (prev_mask ^ TLS_FLAG_UNWIND_LOCKS_MASK);
-    tls_set(TLS_PENDING_BOX, 0u64);
-    tls_set(TLS_PENDING_DROP, 0u64);
-    if added_mask != 0u64 {
+    let entry_flags = tls_get(TLS_FLAGS)
+    let prev_mask = entry_flags & TLS_FLAG_UNWIND_LOCKS_MASK
+    let prev_prof = if std.os.target_os() != 3 { entry_flags & PROF_TLS_ACTIVE } else { 0 }
+    let outer_mask = if page0 != 0 { unwind_self_lock_mask(page0) } else { 0 }
+    let added_mask = outer_mask & (prev_mask ^ TLS_FLAG_UNWIND_LOCKS_MASK)
+    tls_set(TLS_PENDING_BOX, 0)
+    tls_set(TLS_PENDING_DROP, 0)
+    if added_mask != 0 {
         rt_try_run_masked(parts.0, at, added_mask, prev_mask)
     } else {
         provide { JobSys } { JobSys.run(parts.0, at) }
-    };
-    let trap: u8 = tls_take_job_trap();
-    tls_set(TLS_PENDING_BOX, prev_pb);
-    tls_set(TLS_PENDING_DROP, prev_pd);
+    }
+    let trap = tls_take_job_trap()
+    if trap != 0 && std.os.target_os() != 3 {
+        if prev_prof != 0 {
+            tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) | PROF_TLS_ACTIVE)
+        } else {
+            tls_clear_reent_flags(PROF_TLS_ACTIVE)
+        }
+    }
+    tls_set(TLS_PENDING_BOX, prev_pb)
+    tls_set(TLS_PENDING_DROP, prev_pd)
     trap
 }
 
@@ -1543,8 +1612,9 @@ pub fn cpu_count() -> u64 {
 
 /// Shared OS-thread budget before [[pool_cap_for_budget]]: `max(256, min(cpus, POOL_MAX_SLOTS) * 16)`,
 /// cut to a quarter of any finite soft `RLIMIT_NPROC` and of a Linux cgroup's tightest finite
-/// `pids.max` (or [[CGROUP_PIDS_FALLBACK]] if unreadable/unresolved), at least `1`. It covers carriers and
-/// blocking workers. The rescue thread comes on top.
+/// `pids.max` (or [[CGROUP_PIDS_FALLBACK]] on read errors or unsafe cgroup paths; absent or
+/// unmounted hierarchies are ignored), at least `1`. It covers carriers and blocking workers.
+/// The rescue thread comes on top.
 @overflow(trap)
 pub fn total_os_threads_max(cpus: u64) -> u64 {
     total_os_threads_max_for_pids(cpus, cgroup_limits(.PidsOnly).0)
@@ -1571,11 +1641,12 @@ priv const CGROUP_SMALL_READ_CAP: u64 = 4096
 /// buffer is one byte larger so EOF is observed, holding large container mount tables in one
 /// `open` while staying well within the default 1 MiB arena with zero overflow slabs).
 priv const CGROUP_MOUNTINFO_READ_CAP: u64 = 131072
-/// The OS-thread limit assumed for a cgroup `pids` hierarchy this process belongs to whose limit
-/// cannot be read or whose directory cannot be resolved: never more threads than this, so an unknown
-/// limit is treated as a tight one rather than ignored.
+/// Assumed `pids.max` (before the `/ 4` cut in [[total_os_threads_max_for_pids]]) when a cgroup
+/// `pids` membership, mount table, or mounted `pids.max` fails to read ([[CG_ERROR]]) or carries
+/// an unsafe path (`..` or NUL). Absent files and unmounted hierarchies return `0` instead.
 priv const CGROUP_PIDS_FALLBACK: u64 = 256
-/// [[cgroup_read_all]] outcomes: read fully, absent (`ENOENT`), or failed (any other error, or too long).
+/// [[cgroup_read_all]] outcomes: read fully, absent (`ENOENT` or `ENOTDIR`), or failed (any other
+/// error, or longer than [[CGROUP_READ_MAX]]).
 priv const CG_OK: u8 = 0
 priv const CG_ABSENT: u8 = 1
 priv const CG_ERROR: u8 = 2
@@ -1671,7 +1742,8 @@ priv fn cgroup_live_read_to_slot(path: [u8], path_ptr: u64, out_a: u64) {
     let (rc, err) = pool_env_run_linux_retry(path_ptr, out_a, hook, flags)
     let _ = std.u64.black_box(hook.1)
     if rc < 0 {
-        rt_store_u64(out_a, 8, (if err == std.os.ENOENT { CG_ABSENT } else { CG_ERROR }).to_u64())
+        let kind = if err == std.os.ENOENT || err == std.os.ENOTDIR { CG_ABSENT } else { CG_ERROR }
+        rt_store_u64(out_a, 8, kind.to_u64())
     }
 }
 
@@ -1968,14 +2040,14 @@ priv fn cgroup_pids_walk_dir(mut dir: [u8], dlen0: u64, mount_len: u64) -> u64 n
 /// through mount table `mi`: every matching mount whose root contains `rel` maps it to a
 /// directory below that mount point, walked up to the mount point, and the smallest finite limit
 /// any of them shows wins (a subtree mount whose levels are all unlimited never hides a finite
-/// ancestor another mount exposes). No such mount (the group is not visible here) answers
-/// [[CGROUP_PIDS_FALLBACK]].
+/// ancestor another mount exposes). No such mount (the hierarchy is unmounted or no mount root
+/// contains `rel`) answers `0` (unobserved).
 priv fn cgroup_pids_for(mi: [u8], kind: u8, rel: [u8]) -> u64 needs { std.mem.Arena, CgroupRead } {
     let best: u64 = 0
     let seen = cgroup_each_mount(mi, kind, rel) { mut dir, dlen, mount_len =>
         best = cgroup_min_nonzero(best, cgroup_pids_walk_dir(mut dir, dlen, mount_len))
     }
-    if seen { best } else { CGROUP_PIDS_FALLBACK }
+    if seen { best } else { 0 }
 }
 
 /// Whether `/proc/self/cgroup` text `text` names at least one cgroup v2 (`0::`) or cgroup v1
@@ -1998,9 +2070,10 @@ priv fn cgroup_text_has_hierarchy(text: [u8]) -> bool {
 /// roots resolve correctly) and read whole in one shared outer `Arena` probe (one open for
 /// `/proc/self/cgroup` <= [[CGROUP_SMALL_READ_CAP]] and at most one open for `/proc/self/mountinfo`
 /// <= [[CGROUP_MOUNTINFO_READ_CAP]], retrying with a doubled buffer if larger; `(0, 0)` on non-Linux, or
-/// when `/proc/self/cgroup` is absent or names no `pids` / v2 hierarchy).
-/// [[CGROUP_PIDS_FALLBACK]] is folded into `pids_max` wherever a membership list, mount table,
-/// directory or limit file cannot be read or resolved, so an unknown limit is never ignored.
+/// when `/proc/self/cgroup` or `/proc/self/mountinfo` is absent, or no `pids` / v2 hierarchy is
+/// listed or mounted). [[CGROUP_PIDS_FALLBACK]] is folded into `pids_max` on read errors
+/// ([[CG_ERROR]]) in the membership list, mount table, or a mounted `pids.max`, and on unsafe
+/// (`..` or NUL) membership paths (even when `/proc/self/mountinfo` is absent).
 priv fn cgroup_limits(probe: CgroupProbe) -> (u64, u64) {
     provide { CgroupRead.Live } { cgroup_limits_with(probe) }
 }
@@ -2013,7 +2086,8 @@ priv fn cgroup_limits_with(probe: CgroupProbe) -> (u64, u64) needs { CgroupRead 
 
 /// [[cgroup_limits]]'s Linux probe body: keeps the shared `/proc/self/cgroup` and
 /// `/proc/self/mountinfo` slices in an outer `Arena` and isolates each walk's scratch in nested
-/// `Arena` regions.
+/// `Arena` regions. Absent proc files and unmounted hierarchies return `0`; read errors and
+/// unsafe membership paths fold [[CGROUP_PIDS_FALLBACK]].
 priv fn cgroup_limits_probe(probe: CgroupProbe) -> (u64, u64) needs { CgroupRead } {
     // Region memory: the probe's buffers never count as the caller's heap allocations (pool start
     // runs inside user code, under its `@budget`), and are all released when the probe returns.
@@ -2046,23 +2120,32 @@ priv fn cgroup_limits_from(mk: u8, mi: [u8], text: [u8], probe: CgroupProbe) -> 
     (best_pids, quota_cpus)
 }
 
-/// The `pids` limit one `/proc/self/cgroup` line contributes (`0`: none), given mount table `mi`
-/// read with outcome `mk`: [[CGROUP_PIDS_FALLBACK]] for a `pids` membership the mount table or an
-/// unsafe path (a `..` segment) leaves unresolved, else its resolved limit ([[cgroup_pids_for]]).
+/// The `pids` limit one `/proc/self/cgroup` line contributes (`0`: none or unobserved), given
+/// mount table `mi` read with outcome `mk`: [[CGROUP_PIDS_FALLBACK]] for an unsafe path (`..` or
+/// NUL) or a failed mount-table read, `0` when `mk == CG_ABSENT`, else [[cgroup_pids_for]].
 priv fn cgroup_member_limit(mk: u8, mi: [u8], line: [u8]) -> u64 needs { CgroupRead } {
     let (kind, ps, pe) = cgroup_line_pids_rel(line)
     if kind == 0 { return 0 }
-    if mk != CG_OK || pe == 0 { return CGROUP_PIDS_FALLBACK }
+    if pe == 0 { return CGROUP_PIDS_FALLBACK }
+    if mk == CG_ABSENT { return 0 }
+    if mk != CG_OK { return CGROUP_PIDS_FALLBACK }
     provide { std.mem.Arena } { cgroup_pids_for(mi, kind, line[ps..pe]) }
 }
 
-/// `pids.max`'s value: a decimal count, or `0` for `max` and anything unparsable.
+/// `pids.max`'s value: a decimal count with optional trailing ASCII blanks (`' '`, `'\t'`,
+/// `'\n'`, `'\r'`), or `0` for `max` and anything unparsable (including trailing junk).
 pub fn pids_max_parse(text: [u8]) -> u64 {
     let at = 0
-    try { std.bytes.parse_u64(text, 10, mut at)? } catch {
-        std.Malformed { .. } => 0,
-        std.Overflow {} => 0,
+    let value = try { std.bytes.parse_u64(text, 10, mut at)? } catch {
+        std.Malformed => return 0,
+        std.Overflow => return 0,
     }
+    while at < text.len()
+        && (text[at] == ' ' || text[at] == '\t' || text[at] == '\n' || text[at] == '\r')
+    {
+        at += 1
+    }
+    if at == text.len() { value } else { 0 }
 }
 
 /// `cpu.max`'s finite `(quota_us, period_us)` pair (defaulting missing period to `100_000 us`),
@@ -3264,7 +3347,7 @@ priv fn pool_preempt_clear_slot(st_a: u64) {
 @overflow(wrap)
 priv fn pool_preempt_bind(page: u64, slot: u64, clear_flag: bool) {
     if std.os.target_os() == 3u8 { return () }
-    if std.perf.steps() != 0u64 || !rt_tls_has_ext512() { return () }
+    if std.perf.steps() != 0 { return () }
     if pool_page_is_live(page) {
         let st_a: u64 = pool_slot_stats_addr(page, slot);
         if st_a != 0u64 {
@@ -3277,20 +3360,17 @@ priv fn pool_preempt_bind(page: u64, slot: u64, clear_flag: bool) {
 }
 
 /// Clears any pending flag at `TLS_PREEMPT_PTR`, detaches the pointer, and drops
-/// `TLS_FLAG_PREEMPT_ACTIVE` on worker exit or slot scrub.
+/// `TLS_FLAG_PREEMPT_ACTIVE` and `PROF_TLS_ACTIVE` on worker exit or slot scrub.
 @inline
 @overflow(wrap)
 priv fn pool_preempt_unbind() {
-    if std.os.target_os() == 3u8 { return () }
-    if std.perf.steps() == 0u64 && rt_tls_has_ext512() {
-        let pp: u64 = tls_get(TLS_PREEMPT_PTR);
-        if pp != 0u64 { pool_preempt_clear_slot(pp) }
-        tls_set(TLS_PREEMPT_PTR, 0u64)
+    if std.os.target_os() == 3 { return () }
+    if std.perf.steps() == 0 {
+        let pp = tls_get(TLS_PREEMPT_PTR)
+        if pp != 0 { pool_preempt_clear_slot(pp) }
+        tls_set(TLS_PREEMPT_PTR, 0)
     }
-    let fl: u64 = tls_get(TLS_FLAGS);
-    if (fl & TLS_FLAG_PREEMPT_ACTIVE) != 0u64 {
-        tls_set(TLS_FLAGS, fl & (TLS_FLAG_PREEMPT_ACTIVE ^ 0xFFFF_FFFF_FFFF_FFFFu64))
-    }
+    tls_clear_reent_flags(TLS_FLAG_PREEMPT_ACTIVE | PROF_TLS_ACTIVE)
 }
 
 /// Scans `0..min(spawned, POOL_MAX_SLOTS)` from the single rescue/Clotmon thread: when `queued` is
@@ -3354,7 +3434,7 @@ priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) {
 @overflow(wrap)
 pub fn pool_preempt_poll() {
     if std.os.target_os() == 3u8 { return () }
-    if std.perf.steps() != 0u64 || !rt_tls_has_ext512() { return () }
+    if std.perf.steps() != 0 { return () }
     let fl: u64 = tls_get(TLS_FLAGS);
     if (fl & (TLS_FLAG_PREEMPT_ACTIVE | TLS_FLAG_UNWIND_LOCKS_MASK)) != 0u64 { return () }
     let pp: u64 = tls_get(TLS_PREEMPT_PTR);
@@ -4393,8 +4473,9 @@ priv fn pool_blocking_retry_slice_ns_on(page: u64) -> u64 {
 }
 
 /// Whether no additional carrier thread can currently start on `page` (either every slot up to
-/// `POOL_WIDTH_OFF` is spawned or the shared OS-thread budget is exhausted): a waiter without a
-/// specific boxed task then helps with any job, since no new carrier can take its token.
+/// `POOL_WIDTH_OFF` is spawned or the shared OS-thread budget is exhausted): a widening waiter
+/// ([[WaitHelp.WidenWhenFull]], such as [[pool_wait_place]]) then helps with any job, since no new
+/// carrier can take its token.
 @overflow(trap)
 priv fn pool_carriers_full(page: u64) -> bool {
     let sp: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.SeqCst);
@@ -4403,8 +4484,8 @@ priv fn pool_carriers_full(page: u64) -> bool {
 }
 
 /// Once every carrier slot (or shared budget) is full, wakes live waiters deep-parked on their own
-/// subtree so they recheck: they may now help with any job ([[pool_wait_local]]). Pairs with the
-/// recheck after the deep mark in [[pool_park_inner_on]].
+/// scope so widening waiters recheck and may now help with any job ([[pool_wait_local]]). Pairs
+/// with the recheck after the deep mark in [[pool_park_inner_on]].
 @overflow(trap)
 priv fn pool_full_wake_deep_on(page: u64) {
     std.sync.fence(std.sync.Ordering.SeqCst)
@@ -4542,12 +4623,17 @@ priv fn pool_spawn_unlock_and_recheck_wake_only(page: u64, arm_retry: bool) {
     if !woke { pool_rescue_wake(page) }
 }
 
+/// Maximum `spins` step honored by [[pool_spin_pause]] (16 hints: ~0.6 to 1.1 us at 36 to 66 ns
+/// x86-64 `pause`, ~130 ns at 8 ns arm64 `isb`), bounding blind spin time between memory re-polls.
+priv const POOL_SPIN_PAUSE_MAX: u64 = 7
+
 /// Brief user-space backoff before parking on `park_u32` (zero `sched_yield` syscalls).
 @inline
 @overflow(wrap)
 priv fn pool_spin_pause(spins: u64) {
-    let reps: u64 = (spins + 1u64) << 1u64;
-    for _: u64 in 0u64..reps { spin_loop_hint() }
+    let step = std.num.min(spins, POOL_SPIN_PAUSE_MAX)
+    let reps = (step + 1) << 1
+    for _ in 0..reps { spin_loop_hint() }
 }
 
 /// Currently initialized slot count `1..=width` (falling back to `POOL_WIDTH_OFF` on synthetic
@@ -5737,12 +5823,13 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64) {
     pool_preempt_bind(page, slot, true);
     loop (spins: u64 = 0) {
         if (pool_ld(self_dq + DQ_BLK_GEN) & 1u64) != 0u64 { blk_gen_invalidate(self_dq) }
-        if std.os.target_os() != 3u8 && std.perf.steps() == 0u64 && rt_tls_has_ext512() {
-            let pp0: u64 = tls_get(TLS_PREEMPT_PTR);
-            if pp0 != 0u64 { pool_preempt_clear_slot(pp0) }
-            let fl0: u64 = tls_get(TLS_FLAGS);
-            if (fl0 & TLS_FLAG_PREEMPT_ACTIVE) != 0u64 {
-                tls_set(TLS_FLAGS, fl0 & (TLS_FLAG_PREEMPT_ACTIVE ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+        if std.os.target_os() != 3 {
+            if std.perf.steps() == 0 {
+                let pp0 = tls_get(TLS_PREEMPT_PTR)
+                if pp0 != 0 { pool_preempt_clear_slot(pp0) }
+                tls_clear_reent_flags(TLS_FLAG_PREEMPT_ACTIVE | PROF_TLS_ACTIVE)
+            } else {
+                tls_clear_reent_flags(PROF_TLS_ACTIVE)
             }
         }
         let holds = pool_p_take(page, slot);
@@ -5771,7 +5858,7 @@ priv fn pool_worker_loop_body(slot: u64, ctx_a: u64) {
             let io_yield: bool = pool_ioslot_should_yield_on(page, slot);
             let searching: bool = if io_yield { false } else { pool_search_try_enter_on(page, slot) };
             let ran: bool = if searching {
-                pool_help_on(page, slot, true, 0, 0)
+                pool_help_on(page, slot, true, 0, 0, .WidenWhenFull)
             } else if io_yield {
                 false
             } else {
@@ -6655,12 +6742,12 @@ priv fn pool_slot_may_retire_on(page: u64, slot: u64) -> bool {
 @overflow(trap)
 priv fn pool_park_idle_on(page: u64, slot: u64) -> bool {
     if !pool_slot_may_retire_on(page, slot) {
-        let _ = pool_park_on(page, slot, 0, 0, 0);
+        let _ = pool_park_on(page, slot, 0, 0, 0, .WidenWhenFull)
         return false
     }
     let ka: u64 = pool_keepalive_ns_on(page);
     let start: u64 = std.rt.monotonic_ns();
-    let (woken, parked, seq_changed) = pool_park_inner_on(page, slot, 0, 0, 0, ka);
+    let (woken, parked, seq_changed) = pool_park_inner_on(page, slot, 0, 0, 0, ka, .WidenWhenFull)
     if woken || !parked || seq_changed || pool_any_work_on(page) { return false }
     sub_sat_u64(std.rt.monotonic_ns(), start) >= ka
 }
@@ -8349,7 +8436,7 @@ priv fn pool_deques_top_hold_on(page: u64, want_live: u64, want_cell: u64, want_
 fn pool_runnable_on(page: u64, me: u64, d: u64, live: u64, cell: u64, local_only: bool) -> bool {
     if pool_recoverable_wait(live) || local_only {
         if pool_owns_run(d, live, cell) { return true }
-        // The awaited subtree's own jobs stay runnable at any help depth ([[pool_help_on]]) and
+        // Matching jobs of the awaited scope stay runnable at any help depth ([[pool_help_on]]) and
         // whatever this slot's `IoSlot` holds: the waiter is about to park on them, so it cannot
         // go back to its `IoSlot` turn until they finish. Only unrelated work defers to the turn.
         let want_tag: u32 = if me == 0 { current_root_tag(page) } else { 0 };
@@ -8362,14 +8449,26 @@ fn pool_runnable_on(page: u64, me: u64, d: u64, live: u64, cell: u64, local_only
     pool_any_work_on(page)
 }
 
+/// Whether a waiter on `(live, cell)` stays on its own `live` scope's jobs or widens to unrelated
+/// queued jobs once [[pool_carriers_full]] holds.
+@derive(Copy)
+priv enum WaitHelp {
+    /// Run only jobs matching `(live, cell)`, even when no further carrier can start.
+    OwnOnly,
+    /// Run matching jobs first, then widen to unrelated jobs once [[pool_carriers_full]] holds
+    /// (unless `cell != 0`, past [[HELP_DEPTH_MAX]], or inside a recoverable export).
+    WidenWhenFull,
+}
+
 /// Runs one job this thread can find on `page`: its own newest, else (while it is not too deep in
-/// stolen jobs) another thread's oldest. `top` is a worker between jobs, whose sanitized runs tear its
-/// arena down after every job. A waiter on `(live, cell)` helps only its own subtree; when
-/// `cell != 0` (joining one boxed task), it strictly matches exact `(live, cell)` across its local
-/// bottom, the injector, and active deque tops and never widens to arbitrary siblings even when
+/// stolen jobs) another thread's oldest. `top` is a worker between jobs, whose sanitized runs tear
+/// its arena down after every job. A waiter on `(live, cell)` checks matching jobs across its local
+/// bottom, the injector, and active deque tops/interiors first (skipping peer deque tops/interiors
+/// when [[pool_recoverable_wait]] holds with `cell == 0`); when `help` is `.OwnOnly` or
+/// `cell != 0` (joining one boxed task), it never widens to unrelated jobs even when
 /// [[pool_carriers_full]] holds. Whether it ran one.
 @overflow(trap)
-priv fn pool_help_on(page: u64, me: u64, top: bool, live: u64, cell: u64) -> bool {
+priv fn pool_help_on(page: u64, me: u64, top: bool, live: u64, cell: u64, help: WaitHelp) -> bool {
     let d: u64 = page_deque_at(page, me);
     // The awaited task/scope's own jobs first, wherever they wait; anything else only once widened.
     let mine = live == 0 || pool_owns_run(d, live, cell)
@@ -8378,7 +8477,9 @@ priv fn pool_help_on(page: u64, me: u64, top: bool, live: u64, cell: u64) -> boo
     let search_peers: bool = live != 0 && (cell != 0 || !pool_recoverable_wait(live));
     if search_peers && pool_help_steal_own_on(page, me, d, live, cell, top) { return true }
     if search_peers && pool_help_interior_on(page, me, d, live, cell, top) { return true }
-    if pool_recoverable_wait(live) || (!top && pool_wait_local(page, d, live, cell)) { return false }
+    if pool_recoverable_wait(live) || (!top && pool_wait_local(page, d, live, cell, help)) {
+        return false
+    }
     let depth: u64 = rt_load_u64(d, DQ_HELP);
     let want_tag: u32 = if me == 0 { current_root_tag(page) } else { 0 };
     if !mine && pool_pop_run_on(page, me, d, top) { return true }
@@ -8422,11 +8523,13 @@ priv fn pool_help_inj_own_on(page: u64, me: u64, d: u64, live: u64, cell: u64, t
 }
 
 /// Whether a waiter on `(live, cell)` runs only matching work instead of widening to arbitrary
-/// siblings/strangers: always true when joining a specific boxed task (`cell != 0`), past
-/// `HELP_DEPTH_MAX`, inside a recoverable export, or while another carrier slot can still start.
+/// siblings/strangers: always true when `help` is `.OwnOnly`, when joining a specific boxed task
+/// (`cell != 0`), past `HELP_DEPTH_MAX`, inside a recoverable export, or while another carrier slot
+/// can still start.
 @overflow(trap)
-priv fn pool_wait_local(page: u64, d: u64, live: u64, cell: u64) -> bool {
-    live != 0 && (cell != 0 || rt_load_u64(d, DQ_HELP) >= HELP_DEPTH_MAX || pool_recoverable_wait(live) || !pool_carriers_full(page))
+priv fn pool_wait_local(page: u64, d: u64, live: u64, cell: u64, help: WaitHelp) -> bool {
+    live != 0 && (help is .OwnOnly || cell != 0 || rt_load_u64(d, DQ_HELP) >= HELP_DEPTH_MAX
+        || pool_recoverable_wait(live) || !pool_carriers_full(page))
 }
 
 /// Runs a locally popped job carrying [[JOB_PAY_MIGRATED_BIT]] while recording `job.live` in
@@ -9009,10 +9112,13 @@ priv fn pool_ext_help_deques_on(page: u64, live: u64, cell: u64) -> bool {
 }
 
 
-/// Runs jobs until the wait [[pool_waited]] names is over: its own subtree only (and when
-/// `cell != 0`, only that joined boxed task — never a same-scope sibling), stealing only once no
-/// further carrier can start ([[pool_wait_local]]). A recoverable export runs only this scope's own
-/// jobs. Out of work, it pauses briefly in user space, gives its runnable token to a carrier
+/// Runs jobs until the wait [[pool_waited]] names is over: only direct jobs matching `live` (and
+/// when `cell != 0`, only that joined boxed task, never a same-scope sibling) across local,
+/// injector, and peer deques (skipping peer deque tops/interiors when [[pool_recoverable_wait]]
+/// holds with `cell == 0`). It never widens to unrelated queued jobs, even once
+/// [[pool_carriers_full]] holds, so a wait cannot run an unrelated job inline that contends for a
+/// `Mutex`, `Semaphore` permit, or other resource held by the caller. Out of work, it pauses
+/// briefly in user space, gives its runnable token to a carrier
 /// ([[pool_p_handoff]]), then parks on its own futex wake word, tagged on the live word so the child
 /// whose end it waits for wakes it, and takes its token back when it wakes. A thread with no slot
 /// runs matching injected jobs ([[pool_inj_run_on]]) or steals/claims matching peer-deque jobs
@@ -9021,6 +9127,11 @@ priv fn pool_ext_help_deques_on(page: u64, live: u64, cell: u64) -> bool {
 /// [[pool_wait_check_trap]] may re-trap into an enclosing `@export`.
 @overflow(trap)
 pub fn pool_wait(live: u64, cell: u64, cap: u64) {
+    pool_wait_with(live, cell, cap, .OwnOnly)
+}
+
+@overflow(trap)
+priv fn pool_wait_with(live: u64, cell: u64, cap: u64, help: WaitHelp) {
     if pool_waited(live, cell, cap) {
         pool_slot0_release();
         pool_wait_check_trap(live, cell);
@@ -9059,7 +9170,7 @@ pub fn pool_wait(live: u64, cell: u64, cap: u64) {
             // rescans avoids cache-line churn while the owning carrier runs the job; waking from
             // a park restarts at `spins == 0`.
             if (cell == 0u64 || spins == 0u64 || spins >= SPIN_SCANS)
-                && pool_help_on(page, me, false, live, cell)
+                && pool_help_on(page, me, false, live, cell, help)
             {
                 continue(0, woken_ext)
             }
@@ -9076,11 +9187,11 @@ pub fn pool_wait(live: u64, cell: u64, cap: u64) {
         }
         let gave = me < POOL_MAX_SLOTS && pool_p_release_on(page, me);
         let ext: bool = if me < POOL_MAX_SLOTS {
-            pool_park_on(page, me, live, cell, cap)
+            pool_park_on(page, me, live, cell, cap, help)
         } else {
-            let _ = pool_park_ext_on(page, POOL_MAX_SLOTS, live, cell, cap);
+            let _ = pool_park_ext_on(page, POOL_MAX_SLOTS, live, cell, cap, help)
             false
-        };
+        }
         if gave && !defer_s0 { pool_p_retake(page, me) }
         continue(0, woken_ext || ext)
     }
@@ -9090,9 +9201,16 @@ pub fn pool_wait(live: u64, cell: u64, cap: u64) {
     pool_wait_check_trap(live, cell)
 }
 
-/// Scans before a fork waiting for a place parks: up to about 10 microseconds, so short children do
-/// not each cost it a park and a wake.
-priv const PLACE_SPIN_SCANS: u64 = 400;
+/// Hard scan ceiling before a fork waiting for a place parks (one `spin_loop_hint` per
+/// `pool_waited` poll), paired with [[PLACE_SPIN_NS]] so the spin stays bounded even when the
+/// monotonic clock is coarse or returns zero.
+priv const PLACE_SPIN_SCANS: u64 = 1280
+
+/// Monotonic spin budget before a fork waiting for a place parks (sampled every 32 hints after the
+/// first 32 so sub-microsecond hits skip the clock read), keeping the window near 10 us across
+/// varying x86-64 `pause` and arm64 `isb` latencies without holding a token for a millisecond.
+priv const PLACE_SPIN_NS: u64 = 10_000
+
 /// The first and the longest park of a fork waiting for a place. Each doubles the one before.
 priv const PLACE_FIRST_SLICE_NS: u64 = 1_000_000;
 priv const PLACE_SLICE_NS: u64 = 50_000_000;
@@ -9102,9 +9220,11 @@ priv const PLACE_SLICE_NS: u64 = 50_000_000;
 /// meanwhile, since the places other children free would stay empty until that job ends, and the job
 /// may wait for a child the owner has yet to fork. It lends its token to a carrier ([[park_point]]).
 ///
-/// Once no further carrier can start ([[pool_carriers_full]]) it runs jobs after all, as every other
-/// wait does then, since the queued ones may have nobody else to run them. For a single place it
-/// always does: there every child must end before the next fork.
+/// Once no further carrier can start ([[pool_carriers_full]]) it falls back to the helping wait
+/// ([[pool_wait_with]] with `.WidenWhenFull`) and may run other queued jobs (including nested
+/// descendant scopes), since queued jobs may have nobody else to run them. When `cap == 1`, it
+/// always enters that helping wait (every child must end before the next fork) and widens to
+/// unrelated queued jobs only once [[pool_carriers_full]] holds.
 @overflow(trap)
 pub fn pool_wait_place(live: u64, cap: u64) {
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
@@ -9115,7 +9235,7 @@ pub fn pool_wait_place(live: u64, cap: u64) {
         pool_slot0_release();
         pool_wait_check_trap(live, 0)
     } else {
-        pool_wait(live, 0, cap)
+        pool_wait_with(live, 0, cap, .WidenWhenFull)
     }
 }
 
@@ -9132,9 +9252,20 @@ priv fn pool_block_for_place_on(page: u64, live: u64, cap: u64) -> bool {
     let looks: bool = pool_ld(page + POOL_SPIN_SUPPRESS_OFF) == 0 && !pool_carriers_full(page)
         && (pool_p_free(page) > 0 || !pool_any_work_on(page));
     if looks {
-        for spins: u64 in 0..PLACE_SPIN_SCANS {
+        let start_ns: u64 = 0
+        for spins in 0..PLACE_SPIN_SCANS {
             if pool_waited(live, 0, cap) { return true }
-            pool_spin_pause(if spins < SPIN_SCANS { spins } else { SPIN_SCANS })
+            if spins != 0 && (spins & 31) == 0 {
+                if pool_ld(page + POOL_SPIN_SUPPRESS_OFF) != 0 { break }
+                if (spins & 127) == 0 && pool_carriers_full(page) { break }
+                let now = std.rt.monotonic_ns()
+                if start_ns == 0 {
+                    start_ns = now
+                } else if now.saturating_sub(start_ns) >= PLACE_SPIN_NS {
+                    break
+                }
+            }
+            spin_loop_hint()
         }
     }
     loop (slice: u64 = PLACE_FIRST_SLICE_NS) {
@@ -9242,22 +9373,34 @@ priv fn block_token_out_addr(o: BlockTokenOut) -> u64 = @intrinsic("atomic_addr"
 @overflow(trap)
 pub fn enter_blocking(kind: BlockKind) -> BlockToken {
     if std.os.target_os() == 3u8 || std.perf.steps() != 0u64 { return block_token_none() }
-    let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
-    if page == 0u64 { return block_token_none() }
-    let fp: u64 = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, std.sync.Ordering.Acquire);
-    if fp == 0u64 { return block_token_none() }
+    let out = BlockTokenOut {}
+    let out_a = block_token_out_addr(out)
+    let tok = enter_blocking_into(kind, out_a)
+    let _ = std.u64.black_box(out_a)
+    tok
+}
+
+/// Native-only shared body of [[enter_blocking]] writing `(page_id, slot, gen)` directly into the
+/// caller-pinned 24-byte [[BlockTokenOut]]-shaped buffer at `out_a` so unwind-tracked callers
+/// (such as [[thread_join]]) can settle an issued token if a trap fires after `PoolHookCall.call`
+/// records `gen`. Callers must exclude Wasm and the BIR VM (`std.perf.steps() != 0`) first;
+/// [[enter_blocking]] runs that guard ahead of `block_token_out_addr` so the VM skips `atomic_addr`
+/// and does not expose a heap cell per call.
+@overflow(trap)
+priv fn enter_blocking_into(kind: BlockKind, out_a: u64) -> BlockToken {
+    let page = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0)
+    if page == 0 { return block_token_none() }
+    let fp = std.rt.atomic_load_at<u64>(page + POOL_HOOK_OFF, .Acquire)
+    if fp == 0 { return block_token_none() }
     let kind_u: u64 = match kind {
-        .Readiness => 0u64,
-        .ContendedMutex => 1u64,
-        .Syscall => 2u64,
-    };
-    let out = BlockTokenOut {};
-    let out_a: u64 = block_token_out_addr(out);
-    let _ = provide { PoolHookCall } { PoolHookCall.call(fp, POOL_HOOK_ENTER, page, kind_u, out_a, 0u64) };
-    let page_id: u64 = rt_load_u64(out_a, 0u64);
-    let slot: u64 = rt_load_u64(out_a, 8u64);
-    let gen: u64 = rt_load_u64(out_a, 16u64);
-    let _ = std.u64.black_box(out_a);
+        .Readiness => 0,
+        .ContendedMutex => 1,
+        .Syscall => 2,
+    }
+    let _ = provide { PoolHookCall } { PoolHookCall.call(fp, POOL_HOOK_ENTER, page, kind_u, out_a, 0) }
+    let page_id = rt_load_u64(out_a, 0)
+    let slot = rt_load_u64(out_a, 8)
+    let gen = rt_load_u64(out_a, 16)
     BlockToken { page_id, slot, gen }
 }
 
@@ -9313,8 +9456,9 @@ priv fn enter_blocking_impl(page: u64, kind: BlockKind) -> BlockToken {
 }
 
 /// Indirect dispatch target installed at `POOL_HOOK_OFF` by [[pool_page]]. Decouples
-/// [[enter_blocking]] and [[exit_blocking]] from `PoolTasks` reachability in binaries that
-/// never map a pool page; emitted bare (no `setjmp` or export frame) by `compiler/llvm/unit/export.blood`.
+/// [[enter_blocking]], [[exit_blocking]], and dedicated-thread exit from `PoolTasks` reachability
+/// in binaries that never map a pool page; emitted bare (no `setjmp` or export frame) by
+/// `compiler/llvm/unit/export.blood`.
 @c_fn("blood_rt_pool_hook") @overflow(wrap)
 pub fn pool_hook_entry(op: u64, page: u64, a: u64, b: u64, c: u64) -> u64 {
     if page == 0u64 { return 0u64 }
@@ -9331,6 +9475,9 @@ pub fn pool_hook_entry(op: u64, page: u64, a: u64, b: u64, c: u64) -> u64 {
         rt_store_u64(b, 16u64, tok.gen);
     } else if op == POOL_HOOK_EXIT {
         exit_blocking_impl(page, BlockToken { page_id: a, slot: b, gen: c });
+    } else if op == POOL_HOOK_THREAD_EXIT {
+        pool_slot0_release();
+        pool_worker_scrub_tid(page, pool_tid());
     }
     0u64
 }
@@ -9406,27 +9553,33 @@ priv fn park_point_next_step(budget: WaitBudget, now: u64, last_step: u64, slice
     (next, step)
 }
 
-/// Inner `min_last_now` floor passed by [[park_point]] to `park_u32_timeout`: when the clock
-/// returned `0` at entry (no baseline), pin to `std.u64.MAX` so the inner wait stays in
-/// sleep-only accounting instead of letting a transient `0 -> T` recovery exhaust a slice.
-@inline
-@overflow(trap)
-priv fn park_point_inner_floor(start: u64, last_now: u64) -> u64 {
-    if start == 0u64 { std.u64.MAX } else { last_now }
-}
-
 /// The park every blocking `std` wait goes through: [[enter_blocking]] `.Readiness`, then parks
 /// while `*addr == expect` (at most `timeout_ns` when given). A zero timeout (`.Some(0)`) returns
-/// immediately without handing off the runnable token or reading the clock. Each wait step is clamped to
-/// [[pool_host_wait_slice_ns]] (re-queried every step: bounded whenever no rescue thread is
-/// confirmed running) and re-runs [[pool_block_hint]] on timeout so the pool cannot strand.
-/// Under the VM's fibers it is a plain fiber park.
+/// immediately without handing off the runnable token or reading the clock. When `timeout_ns` is a
+/// positive `.Some(ns)`, `min_last_now` floors the initial `WaitBudget` watermark (matching
+/// [[park_u32_timeout]]) so a backward clock step or catch-up jump after a prior stall cannot end
+/// the inner wait before an outer caller's watermark; `std.u64.MAX` pins pure sleep-only
+/// accounting, and `min_last_now` is ignored when `timeout_ns` is `.None` or `.Some(0)`. Each wait
+/// step is clamped to [[pool_host_wait_slice_ns]] (re-queried every step: bounded whenever no
+/// rescue thread is confirmed running) and re-runs [[pool_block_hint]] on timeout so the pool
+/// cannot strand. Under the VM's fibers it is a plain fiber park.
 @overflow(trap)
-pub fn park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) {
-    if timeout_ns is .Some(0u64) { return () }
+pub fn park_point(
+    addr: u64,
+    expect: u32,
+    timeout_ns: std.Option<u64>,
+    min_last_now: u64 = 0,
+) {
+    if timeout_ns is .Some(0) { return }
     // A finite wait's monotonic deadline starts before the handoff, so a slow handoff counts
-    // against it. An untimed wait reads no clock.
-    let start: u64 = if timeout_ns is .Some { std.rt.monotonic_ns() } else { 0 }
+    // against it. An untimed or sleep-only (`std.u64.MAX`) wait skips `park_point`'s own clock
+    // reads (nested `park_u32_timeout` may still sample `monotonic_ns()`, including on pool-sliced
+    // `.None` waits, though `std.u64.MAX` disables clock-based charging).
+    let start = if timeout_ns is .Some && min_last_now != std.u64.MAX {
+        std.rt.monotonic_ns()
+    } else {
+        0
+    }
     let tok = enter_blocking(.Readiness)
     match timeout_ns {
         .None => loop {
@@ -9440,33 +9593,31 @@ pub fn park_point(addr: u64, expect: u32, timeout_ns: std.Option<u64>) {
             pool_block_hint()
         },
         .Some(ns) => {
-            // Track remaining time with `WaitBudget` (matching `park_u32_timeout_raw`), so
-            // handoff, delays between slices, and slices cut short by spurious wakes neither
-            // extend nor shorten the wait while the clock advances. When the clock fails,
-            // stalls (including after ticking past `start`), or steps backward, each completed
-            // slice is charged once and `last_now` stays monotonic so `rem` never jumps back
-            // up and the wait terminates. When `start != 0`, `next_budget.last_now` is passed
-            // as `min_last_now` (via [[park_point_inner_floor]]) so clock catch-up over a
-            // previously stalled or backward span cannot also satisfy the inner
-            // `park_u32_timeout` budget and get double-charged; when `start == 0`,
-            // `std.u64.MAX` keeps the inner wait in sleep-only accounting.
+            // Seed `WaitBudget` with `wait_budget_start` (matching `park_u32_timeout_since`), so
+            // handoff, delays between slices, and slices cut short by spurious wakes neither extend
+            // nor shorten the wait while the clock advances, and `min_last_now` prevents a backward
+            // step or catch-up jump from ending the wait before an outer caller's watermark. When
+            // the clock fails, stalls, or steps backward, each completed slice is charged once and
+            // `last_now` stays monotonic (pinned to `std.u64.MAX` for sleep-only accounting when
+            // `min_last_now == std.u64.MAX` or both `start` and `min_last_now` are `0`). Passing
+            // `next_budget.last_now` to `park_u32_timeout` keeps the inner wait on the same floor.
             loop (
-                budget: WaitBudget = WaitBudget { rem: ns, last_now: start, stalled_retries: 0u32 },
-                last_step: u64 = 0u64,
+                budget = wait_budget_start(ns, start, min_last_now),
+                last_step: u64 = 0,
             ) {
                 // Query the slice, then measure, then park: what is left is never stale by the
                 // handoff or the slice query, and an expired deadline never parks again.
                 let s = pool_host_wait_slice_ns()
-                let now: u64 = if start != 0u64 { std.rt.monotonic_ns() } else { 0u64 }
+                let now = if budget.last_now == std.u64.MAX { 0 } else { std.rt.monotonic_ns() }
                 let (next_budget, step) = park_point_next_step(budget, now, last_step, s)
-                if step == 0u64 { break }
-                park_u32_timeout(addr, expect, step, park_point_inner_floor(start, next_budget.last_now))
-                if std.rt.atomic_load_at<u32>(addr, std.sync.Ordering.Acquire) != expect { break }
-                if s != 0u64 { pool_block_hint() }
-                if start == 0u64 && step == next_budget.rem { break }
+                if step == 0 { break }
+                park_u32_timeout(addr, expect, step, next_budget.last_now)
+                if std.rt.atomic_load_at<u32>(addr, .Acquire) != expect { break }
+                if s != 0 { pool_block_hint() }
+                if next_budget.last_now == std.u64.MAX && step == next_budget.rem { break }
                 continue(next_budget, step)
             }
-        },
+        }
     }
     exit_blocking(tok)
 }
@@ -9500,7 +9651,7 @@ pub fn task_native_join(task_id: u64, cell: u64) {
         return ()
     }
     if tag == TASK_ID_SCHED_POOL {
-        pool_wait(live, cell, 1u64);
+        pool_wait(live, cell, 1)
     } else if tag == TASK_ID_SCHED_BLOCKING {
         blocking_wait(live, cell, 1u64);
     } else {
@@ -9598,15 +9749,17 @@ priv fn pool_slot_peek(page: u64) -> u64 {
 /// before the park is never lost. Returns `true` when a non-deep parked slot's `POOL_PARKED_OFF` bit
 /// was cleared externally.
 @overflow(trap)
-priv fn pool_park_on(page: u64, me: u64, live: u64, cell: u64, cap: u64) -> bool {
-    pool_park_inner_on(page, me, live, cell, cap, 0).0
+priv fn pool_park_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, help: WaitHelp) -> bool {
+    pool_park_inner_on(page, me, live, cell, cap, 0, help).0
 }
 
 /// [[pool_park_on]] for at most `idle_ns` (`0`: until woken). Returns
 /// `(woken_ext, did_park, seq_changed)` so [[pool_park_idle_on]] only treats an un-woken, timed-out
 /// sleep whose wake sequence stayed unchanged as an idle timeout.
 @overflow(trap)
-priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, idle_ns: u64) -> (bool, bool, bool) {
+priv fn pool_park_inner_on(
+    page: u64, me: u64, live: u64, cell: u64, cap: u64, idle_ns: u64, help: WaitHelp,
+) -> (bool, bool, bool) {
     let d: u64 = page_deque_at(page, me);
     let wake: u64 = d + DQ_WAKE;
     let seq: u32 = std.rt.atomic_load_at<u32>(wake, std.sync.Ordering.SeqCst);
@@ -9622,9 +9775,9 @@ priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, i
             if won { break 1 }
         };
         if state == 0 { return (false, false, false) }
-        if state == 2 { return (pool_park_ext_on(page, me, live, cell, cap), true, false) }
+        if state == 2 { return (pool_park_ext_on(page, me, live, cell, cap, help), true, false) }
     }
-    let deep: bool = pool_wait_local(page, d, live, cell);
+    let deep = pool_wait_local(page, d, live, cell, help)
     let park_word: u64 = if deep {
         page_mask_word_at(page, POOL_DEEP_PARKED_OFF, CH_DEEP_PARKED_OFF, me >> 6u64)
     } else {
@@ -9637,8 +9790,8 @@ priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, i
     if me > 0u64 && pool_slot_holds_p_seqcst(page, me) { let _ = pool_p_release_on(page, me) }
     let over: bool = live != 0 && pool_waited(live, cell, cap);
     let work: bool = pool_runnable_on(page, me, d, live, cell, deep) && (live != 0 || pool_p_free(page) != 0);
-    // The last carrier slot filled after this waiter chose a deep park: it may help anyone now.
-    let widened: bool = deep && !pool_wait_local(page, d, live, cell);
+    // The last carrier slot filled after a widening waiter chose a deep park: it may widen now.
+    let widened = deep && !pool_wait_local(page, d, live, cell, help)
     let did_park: bool = !over && !work && !widened;
     if did_park {
         let rns: u64 = if live != 0 { pool_wait_slice_ns_on(page) } else { 0 };
@@ -9811,8 +9964,8 @@ priv fn unwind_self_holds(lock_a: u64, owner_a: u64, my_tid: u64) -> bool {
 @overflow(wrap)
 priv fn unwind_recover_self_locks(page: u64, my_tid: u64) {
     let is_self: bool = my_tid != 0u64 && my_tid == pool_tid();
-    if is_self && std.os.target_os() != 3u8 && (tls_get(TLS_FLAGS) & TLS_FLAG_PREEMPT_ACTIVE) != 0u64 {
-        tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_PREEMPT_ACTIVE ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+    if is_self && std.os.target_os() != 3 {
+        tls_clear_reent_flags(TLS_FLAG_PREEMPT_ACTIVE | PROF_TLS_ACTIVE)
     }
     let keep: u64 = if is_self
         && !(std.os.target() is .Wasm)
@@ -10584,6 +10737,11 @@ pub fn scope_unwind(stop: u64) {
     // The chain head is read with the raw TLS load, so a trap with no wait registered (the common
     // case, and one whose step budget is spent) runs nothing but intrinsics, as before.
     if rt_load_u64(rt_tls_addr<RtTls>(), TLS_CANCEL_WAIT) != 0u64 { cancel_wait_unwind() }
+    if std.os.target_os() != 3 {
+        if (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & PROF_TLS_ACTIVE) != 0 {
+            tls_clear_reent_flags(PROF_TLS_ACTIVE)
+        }
+    }
     let head: u64 = rt_state_get(STATE_ACTIVE_SCOPE);
     if head == SCOPE_NODE_UNLINKED { scope_chain_abort() }
     let page: u64 = if std.os.target() is .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
@@ -11213,10 +11371,12 @@ priv fn pool_inj_holds_tag_on(page: u64, want_tag: u32) -> bool {
 /// so deque work is never stranded on 2-slot or full-width pools. Returns `true` when a non-deep
 /// in-pool waiter's `POOL_PARKED_OFF` bit was cleared externally.
 @overflow(trap)
-priv fn pool_park_ext_on(page: u64, me: u64, live: u64, cell: u64, cap: u64) -> bool {
+priv fn pool_park_ext_on(
+    page: u64, me: u64, live: u64, cell: u64, cap: u64, help: WaitHelp,
+) -> bool {
     let in_pool: bool = me < POOL_MAX_SLOTS && pool_slot_chunk_ready(page, me);
     let d: u64 = if in_pool { page_deque_at(page, me) } else { 0u64 };
-    let deep: bool = in_pool && pool_wait_local(page, d, live, cell);
+    let deep = in_pool && pool_wait_local(page, d, live, cell, help)
     let park_word: u64 = if !in_pool {
         0u64
     } else if deep {
@@ -11242,7 +11402,7 @@ priv fn pool_park_ext_on(page: u64, me: u64, live: u64, cell: u64, cap: u64) -> 
                 && (pool_deques_top_hold_on(page, live, cell, 0)
                     || pool_deques_interior_hold_on(page, live, cell, 0)))
     } else { pool_runnable_on(page, me, d, live, cell, deep) };
-    let widened = deep && !pool_wait_local(page, d, live, cell)
+    let widened = deep && !pool_wait_local(page, d, live, cell, help)
     let sliced_ext: bool = false;
     if !over && !work && !widened {
         let rns: u64 = pool_wait_slice_ns_on(page);

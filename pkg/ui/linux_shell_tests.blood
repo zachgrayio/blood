@@ -457,7 +457,7 @@ test "W1-A: shell_linux.c eliminates raw pointer casts, gates off UI_CAP_A11Y, c
         assert wl.contains("fstat(fd, &st)")
         assert c.contains("snap_pt_for_buffer_scale(")
         assert ax.contains("dbus_connection_set_exit_on_disconnect(conn, FALSE);")
-        assert h.contains("%0x6fff4c04")
+        assert h.contains("section(\".blood.deplibs\")") && !h.contains("__asm__")
         for opt in [
             "optional=wayland-client", "optional=xkbcommon", "optional=xcb", "optional=xcb-randr",
             "optional=wgpu_native", "optional=harfbuzz", "optional=fontconfig", "optional=freetype", "optional=dbus-1",
@@ -1610,6 +1610,294 @@ test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selec
     }
 }
 
+test "Wayland clipboard transfer keeps polling past 50 ms slices and bounds stalls" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let wl = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
+        assert wl.contains("if (!wl_clip_flush_receive(s, fds[0])) return 0uLL;")
+        assert wl.contains("uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len);")
+        if std.os.target_os() != 0u8 { return }
+        let clo = wl.find("#define WL_CLIP_MAX") ?? 0
+        let chi = wl.find("#define WL_CLIP_PEND_TTL_NS") ?? 0
+        let lo = wl.find("static inline uint64_t wl_clip_add_ns(") ?? 0
+        let hi = wl.find("static void wl_clip_ds_target(") ?? 0
+        assert clo > 0
+        assert chi > clo
+        assert lo > chi
+        assert hi > lo
+        let src = r##"#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+"##
+        src.push(wl[clo..chi])
+        src.push(r##"
+enum : uint64_t { T0 = 1000000000uLL, MS = 1000000uLL };
+struct wl_display { int fd; };
+typedef struct { struct wl_display *wl_dpy; } LinuxShell;
+typedef struct {
+    int fd; bool writer, close_wake; const uint8_t *wbuf; uint8_t *rbuf;
+    size_t len, pos, step; uint64_t next, gap;
+} Peer;
+typedef struct { int ea, err, skip; short rev; bool ok; int die, calls; uint64_t ms; } FCase;
+typedef struct {
+    uint64_t now, io_ns; size_t io_cap; int eintr, dpy_fd, skip_left, calls, died;
+    short ev; LinuxShell *sh; FCase fc; Peer p;
+} State;
+static struct wl_display g_dpy = { -2 };
+static State g = { .now = T0, .dpy_fd = -1, .p.fd = -1 };
+static size_t g_last_pos; static short g_last_rev; static int g_epipe;
+static uint64_t mono_ns(void) { return g.now; }
+static uint64_t now_ms(void) { return (g.now - T0) / MS; }
+static size_t maxz(size_t a, size_t b) { return a > b ? a : b; }
+static void close_peer(void) { if (g.p.fd >= 0) { close(g.p.fd); g.p.fd = -1; } }
+static void reset(void) { close_peer(); g = (State){ .now = T0, .dpy_fd = -1, .p.fd = -1 }; }
+static void set_nb(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0); if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+static int wl_display_get_fd(struct wl_display *d) { return d == &g_dpy ? d->fd : -3; }
+static void shell_die(LinuxShell *s) { g.died += s == g.sh ? 1 : 100; }
+static int wl_display_flush(struct wl_display *d) {
+    g.calls++; if (d != &g_dpy) { errno = EINVAL; return -1; }
+    if (g.fc.ea > 0) { g.fc.ea--; g.skip_left = g.fc.skip; errno = EAGAIN; return -1; }
+    return g.fc.err ? (errno = g.fc.err, -1) : 1;
+}
+static void step_peer(void) {
+    if (g.p.fd < 0 || g.p.close_wake) { close_peer(); return; }
+    uint8_t tmp[16384]; size_t done = 0, lim = g.p.step ? g.p.step : SIZE_MAX;
+    if ((g.p.writer || g.p.rbuf) && g.p.len - g.p.pos < lim) lim = g.p.len - g.p.pos;
+    while (done < lim) {
+        size_t w = lim - done;
+        if (!g.p.writer && !g.p.rbuf && w > sizeof(tmp)) w = sizeof(tmp);
+        ssize_t r = g.p.writer ? write(g.p.fd, g.p.wbuf + g.p.pos, w)
+            : read(g.p.fd, g.p.rbuf ? g.p.rbuf + g.p.pos : tmp, w);
+        if (r > 0) { g.p.pos += (size_t)r; done += (size_t)r; continue; }
+        if (r == 0) { close_peer(); return; }
+        if (errno != EINTR) break;
+    }
+    if (g.p.writer && g.p.pos == g.p.len) close_peer();
+    else g.p.next = g.now + g.p.gap;
+}
+static size_t io_n(size_t n) { return g.io_cap && n > g.io_cap ? g.io_cap : n; }
+static ssize_t io_r(ssize_t r) {
+    if (r > 0) g.now += g.io_ns; else g_epipe += r < 0 && errno == EPIPE; return r;
+}
+static ssize_t test_read(int fd, void *b, size_t n) { return io_r(read(fd, b, io_n(n))); }
+static ssize_t test_write(int fd, const void *b, size_t n) { return io_r(write(fd, b, io_n(n))); }
+static int test_poll(struct pollfd *f, nfds_t n, int ms) {
+    if (g.eintr > 0) { g.eintr--; errno = EINTR; return -1; }
+    if (g.dpy_fd != -1 && n == 1 && f[0].fd == g.dpy_fd) {
+        g.ev = f[0].events;
+        if (!g.skip_left && g.fc.rev) { f[0].revents = g.fc.rev; return 1; }
+        if (ms > 0) { if (g.skip_left) g.skip_left--; g.now += (uint64_t)ms * MS; }
+        return 0;
+    }
+    int r = poll(f, n, 0);
+    if (!r && g.p.fd >= 0 && g.now >= g.p.next) { step_peer(); r = poll(f, n, 0); }
+    if (!r && ms > 0) {
+        g.now += (uint64_t)ms * MS;
+        if (g.p.fd >= 0 && g.now >= g.p.next) step_peer();
+    }
+    if (r > 0 && n == 1) g_last_rev = f[0].revents;
+    return r;
+}
+#define poll test_poll
+#define read test_read
+#define write test_write
+"##)
+        src.push(wl[lo..hi])
+        src.push(r##"
+#undef poll
+#undef read
+#undef write
+static size_t pipe_cap(void) {
+    int p[2]; uint8_t z[4096] = { 0 }; size_t cap = 0; ssize_t w;
+    if (pipe(p) != 0) return 0;
+    set_nb(p[1]);
+    while (cap < 16u << 20 && ((w = write(p[1], z, sizeof(z))) > 0 || errno == EINTR))
+        if (w > 0) cap += (size_t)w;
+    close(p[0]); close(p[1]); return cap;
+}
+static bool run_w(const uint8_t *s, size_t n, uint64_t d, uint64_t gap, size_t step,
+                  bool full, bool cw, uint64_t lo, uint64_t hi) {
+    int p[2]; uint8_t *dst = full ? malloc(n + 1) : NULL; g_last_rev = 0; g_epipe = 0;
+    if ((full && !dst) || pipe(p) != 0) { free(dst); return false; }
+    set_nb(p[0]); g.p = (Peer){ p[0], false, cw, NULL, dst, n + 1, 0, step, T0 + d * MS, gap * MS };
+    wl_clip_write_fd(p[1], s, n);
+    uint64_t ms = now_ms(); close(p[1]); g.p.step = 0; step_peer(); g_last_pos = g.p.pos; reset();
+    bool eq = !dst || (g_last_pos == n && memcmp(s, dst, n) == 0);
+    free(dst); return ms >= lo && ms <= hi && (full ? eq : g_last_pos < n);
+}
+static bool run_r(const void *s, size_t n, uint64_t gap, size_t chunk,
+                  bool want, uint64_t lo, uint64_t hi) {
+    int p[2]; if (pipe(p) != 0) return false;
+    set_nb(p[0]); set_nb(p[1]); g_last_rev = 0;
+    g.p = (Peer){ p[1], true, false, s, NULL, n, 0, chunk, T0 + gap * MS, gap * MS };
+    if (gap == 0) step_peer();
+    size_t rlen = 0; uint8_t *out = wl_clip_read_fd(p[0], &rlen);
+    uint64_t ms = now_ms(); close(p[0]); g_last_pos = g.p.pos; reset();
+    bool ok = want ? out && rlen == n && (!n || memcmp(out, s, n) == 0) : !out && !rlen;
+    free(out); return ms >= lo && ms <= hi && ok;
+}
+static bool run_f(FCase c) {
+    int p[2]; if (pipe(p) != 0) return false;
+    close(p[1]); g.dpy_fd = g_dpy.fd; g.fc = c; LinuxShell sh = { &g_dpy }; g.sh = &sh;
+    bool ok = wl_clip_flush_receive(&sh, p[0]); uint64_t ms = now_ms();
+    errno = 0; bool is_open = fcntl(p[0], F_GETFD) != -1; int fe = errno;
+    if (is_open) close(p[0]);
+    int died = g.died, calls = g.calls; short ev = g.ev; reset();
+    return ok == c.ok && died == c.die && calls == c.calls && ms == c.ms
+        && ev == (c.ea ? POLLOUT : 0) && (c.ok ? is_open : !is_open && fe == EBADF);
+}
+int main(void) {
+    long ps = sysconf(_SC_PAGESIZE); size_t pg = ps > 0 ? (size_t)ps : 4096, pc = pipe_cap();
+    if (pc < pg || pc >= 16u << 20) return 1;
+    size_t n = maxz(pc * 2, 1000000), bn = maxz(WL_CLIP_MAX + 1, n);
+    bn = maxz(bn, maxz(pc * 6, pc + pg * 32));
+    uint8_t *buf = malloc(bn); if (!buf) return 2;
+    for (size_t i = 0; i < bn; i++) buf[i] = (uint8_t)(i * 31 + 7);
+    if (!run_w(buf, n, 100, 0, 0, true, false, 100, 100)) return 3;
+    if (!run_w(buf, n, 300, 0, 0, true, false, 300, 300)) return 4;
+    if (!run_w(buf, pc * 6, 150, 150, pc, true, false, 500, 1999)) return 5;
+    if (!run_w(buf, n, 5000, 0, 0, false, false, 500, 1999)) return 6;
+    if (!run_w(buf, pc + pg * 32, 150, 150, pg, false, false, 2000, 2499)) return 7;
+    g.io_cap = 1024; g.io_ns = 1000 * MS;
+    if (!run_w(buf, pc, 0, 0, 0, false, false, 2000, 2000) || g_last_pos != 2048) return 8;
+    int ep[2]; sigset_t sp, cur; sigemptyset(&sp); sigaddset(&sp, SIGPIPE);
+    if (signal(SIGPIPE, SIG_DFL) == SIG_ERR || pthread_sigmask(SIG_UNBLOCK, &sp, NULL)) return 9;
+    if (pipe(ep) != 0) return 10;
+    close(ep[0]); g_epipe = 0; wl_clip_write_fd(ep[1], buf, 4096); close(ep[1]); reset();
+    if (g_epipe != 1 || !run_w(buf, pc * 2, 50, 0, 0, false, true, 50, 50)) return 11;
+    if (!(g_last_rev & POLLERR) || g_last_pos || g_epipe) return 12;
+    if (signal(SIGPIPE, SIG_IGN) != SIG_DFL || pthread_sigmask(SIG_SETMASK, NULL, &cur)) return 13;
+    if (sigismember(&cur, SIGPIPE)) return 31;
+    g.eintr = 1;
+    if (!run_r("busy-ok", 7, 50, 7, true, 50, 99)) return 14;
+    if (!run_r("hup-data", 8, 0, 0, true, 0, 0) || !(g_last_rev & POLLHUP)) return 15;
+    if (!run_r("abcdef", 6, 50, 2, true, 100, 499)) return 16;
+    if (!run_r(buf, 20, 50, 1, false, 500, 599)) return 17;
+    g.io_cap = 2; g.io_ns = 200 * MS;
+    if (!run_r("abcdefgh", 8, 0, 0, false, 500, 700)) return 18;
+    if (!run_r(NULL, 0, 5000, 0, false, 100, 499)) return 19;
+    if (!run_r(buf, WL_CLIP_MAX, 0, 0, true, 0, 0)) return 20;
+    if (!run_r(buf, WL_CLIP_MAX + 1, 0, 0, false, 0, 0) || g_last_pos != WL_CLIP_MAX + 1) return 21;
+    const FCase fc[] = {
+        { 0, 0, 0, 0, true, 0, 1, 0 }, { 1, 0, 1, POLLOUT, true, 0, 2, 50 },
+        { 5, 0, 0, 0, false, 0, 1, 100 }, { 5, 0, 1, POLLOUT, false, 0, 2, 100 },
+        { 1, 0, 0, POLLHUP, false, 1, 1, 0 }, { 1, 0, 0, POLLERR, false, 1, 1, 0 },
+        { 1, 0, 0, POLLNVAL, false, 1, 1, 0 }, { 0, EPIPE, 0, 0, false, 1, 1, 0 },
+    };
+    for (size_t i = 0; i < sizeof(fc) / sizeof(*fc); i++) if (!run_f(fc[i])) return 22 + (int)i;
+    free(buf); return 0;
+}
+"##)
+        let td = std.r#test.TempDir.with_prefix("ui_wl_clip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath = td.join("wl_clip.c")?
+        let bpath = td.join(bin_name("wl_clip"))?
+        std.sys.write_text(cpath, src)?
+        let built = run([
+            cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            cpath, "-o", bpath.clone(),
+        ])?
+        assert_built(built)
+        let ran = run([bpath])?
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux text_linux shapes wrapped paragraphs past 4096 glyphs without truncation" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cf = run(["pkg-config", "--cflags", "freetype2", "harfbuzz", "fontconfig"])?
+        let lf = run(["pkg-config", "--libs", "freetype2", "harfbuzz", "fontconfig"])?
+        if !(cf.status is .Code { code: 0 }) || !(lf.status is .Code { code: 0 }) {
+            return
+        }
+        let c_src = r##"#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pkg/ui/linux/ui_linux.h"
+
+static uint32_t fill_words(char *buf, uint32_t words, uint32_t split_at) {
+    uint32_t pos = 0u;
+    for (uint32_t i = 1u; i <= words; i++) {
+        const char *w = (split_at > 0u && i == split_at) ? "plum\n" : "plum ";
+        memcpy(buf + pos, w, 5u);
+        pos += 5u;
+    }
+    memcpy(buf + pos, "END", 3u);
+    return pos + 3u;
+}
+
+static uint32_t shape_wrapped(UiText *t, const char *s, uint32_t len, float w, float h, GlyphInst *out, uint32_t cap) {
+    TextRun tr = { 0 };
+    tr.rect = (blood_f32x4){ 0.0f, 0.0f, w, h };
+    tr.byte_len = len;
+    tr.size_milli = 10u * 16u;
+    tr.rgba[0] = 255u;
+    tr.rgba[1] = 255u;
+    tr.rgba[2] = 255u;
+    tr.rgba[3] = 255u;
+    ClipRect clips[4];
+    uint32_t cn = 0u;
+    return ui_text_shape(t, &tr, 1u, (const uint8_t *)s, len, false, out, 0u, cap, clips, &cn, 4u, 0u);
+}
+
+int main(void) {
+    UiText *t = ui_text_create(2.0f);
+    if (!t) return 1;
+    enum { CAP = 32768 };
+    GlyphInst *out = calloc(CAP, sizeof(GlyphInst));
+    char *buf = malloc(20000u);
+    if (!out || !buf) { free(out); free(buf); ui_text_destroy(t); return 2; }
+
+    // 900 * "plum " + "END" = 4503 shaped glyphs, 3603 non-space glyphs.
+    uint32_t len_one = fill_words(buf, 900u, 0u);
+    uint32_t got_one = shape_wrapped(t, buf, len_one, 800.0f, 1000.0f, out, CAP);
+    uint32_t len_two = fill_words(buf, 900u, 450u);
+    uint32_t got_two = shape_wrapped(t, buf, len_two, 800.0f, 1000.0f, out, CAP);
+    if (got_one != 3603u || got_two != 3603u) { free(out); free(buf); ui_text_destroy(t); return 3; }
+
+    // 3400 * "plum " + "END" = 17003 shaped glyphs, 13603 non-space glyphs (past 16384).
+    uint32_t len_big = fill_words(buf, 3400u, 0u);
+    uint32_t got_big = shape_wrapped(t, buf, len_big, 4000.0f, 2000.0f, out, CAP);
+    if (got_big != 13603u) { free(out); free(buf); ui_text_destroy(t); return 4; }
+
+    // Short cached run still shapes cleanly after scratch buffer growth.
+    uint32_t got_short = shape_wrapped(t, "END", 3u, 800.0f, 100.0f, out, CAP);
+    if (got_short != 3u) { free(out); free(buf); ui_text_destroy(t); return 5; }
+
+    free(out);
+    free(buf);
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let td = std.r#test.TempDir.with_prefix("ui_linux_long_para")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath = td.join("long_para.c")?
+        let bpath = td.join("long_para.bin")?
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac"]
+        for f in std.text.split_whitespace(cf.stdout) { argv.push(f.clone()) }
+        argv.push("pkg/ui/linux/text_linux.c")
+        argv.push(cpath)
+        for f in std.text.split_whitespace(lf.stdout) { argv.push(f.clone()) }
+        argv.push("-lm")
+        argv.push("-o")
+        argv.push(bpath.clone())
+        let built = run(argv)?
+        assert built.status is .Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is .Code { code: 0 }
+    }
+}
+
 test "Linux host wake pipe drains before clearing, drops write-only IME fields, and matches exact text_linux quarter-pixel sizing" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
@@ -1692,6 +1980,101 @@ test "Linux host wake pipe drains before clearing, drops write-only IME fields, 
             let wran = run([wbin])?
             assert wran.status is std.sys.Exit.Code { code: 0 }
         }
+    }
+}
+
+test "Linux text_linux rasterizes glyphs larger than 256 px up to the atlas bound" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cf = run(["pkg-config", "--cflags", "freetype2", "harfbuzz", "fontconfig"])?
+        let lf = run(["pkg-config", "--libs", "freetype2", "harfbuzz", "fontconfig"])?
+        if !(cf.status is .Code { code: 0 }) || !(lf.status is .Code { code: 0 }) {
+            return
+        }
+        let c_src = r##"#include <stdint.h>
+#include "pkg/ui/linux/ui_linux.h"
+
+static uint32_t shape_at(UiText *t, const char *s, uint32_t len, float x, float pt, GlyphInst *out, uint32_t cap) {
+    TextRun tr = { 0 };
+    tr.rect = (blood_f32x4){ x, 0.0f, 8000.0f, pt * 2.0f };
+    tr.byte_len = len;
+    tr.size_milli = (uint16_t)(pt * 16.0f);
+    tr.rgba[0] = 255u;
+    tr.rgba[1] = 255u;
+    tr.rgba[2] = 255u;
+    tr.rgba[3] = 255u;
+    ClipRect clips[4];
+    uint32_t cn = 0u;
+    return ui_text_shape(t, &tr, 1u, (const uint8_t *)s, len, false, out, 0u, cap, clips, &cn, 4u, 0u);
+}
+
+int main(void) {
+    UiText *t = ui_text_create(2.0f);
+    if (!t) return 1;
+    GlyphInst out[16];
+
+    // 140 pt and 200 pt "12:34" at 2x both emit all 5 glyphs; 200 pt digits exceed 256 px.
+    if (shape_at(t, "12:34", 5u, 0.0f, 140.0f, out, 16u) != 5u) { ui_text_destroy(t); return 2; }
+    uint32_t n200 = shape_at(t, "12:34", 5u, 0.0f, 200.0f, out, 16u);
+    if (n200 != 5u) { ui_text_destroy(t); return 3; }
+    uint32_t tall = 0u;
+    for (uint32_t i = 0u; i < n200; i++) {
+        float w = (float)out[i].size[0], h = (float)out[i].size[1];
+        float u1 = (float)out[i].uv_pos[0] + (float)out[i].uv_size[0];
+        float v1 = (float)out[i].uv_pos[1] + (float)out[i].uv_size[1];
+        if (!(w > 0.0f && h > 0.0f && u1 <= 1.0f && v1 <= 1.0f)) { ui_text_destroy(t); return 4; }
+        if (h > 256.0f) tall++;
+    }
+    if (tall < 4u) { ui_text_destroy(t); return 5; }
+    if (ui_text_begin_frame(t)) { ui_text_destroy(t); return 6; }
+
+    // Above 128 px, fractional x positions reuse a single subpixel bin in the atlas.
+    GlyphInst a[4], b[4];
+    if (shape_at(t, "1", 1u, 0.0f, 200.0f, a, 4u) != 1u) { ui_text_destroy(t); return 7; }
+    if (shape_at(t, "1", 1u, 0.25f, 200.0f, b, 4u) != 1u) { ui_text_destroy(t); return 8; }
+    if ((float)a[0].uv_pos[0] != (float)b[0].uv_pos[0] || (float)a[0].uv_pos[1] != (float)b[0].uv_pos[1]) {
+        ui_text_destroy(t);
+        return 9;
+    }
+
+    // A glyph larger than the 2048x2048 atlas is skipped without triggering an atlas reset loop.
+    if (shape_at(t, "M", 1u, 0.0f, 3000.0f, a, 4u) != 0u) { ui_text_destroy(t); return 10; }
+    if (ui_text_begin_frame(t)) { ui_text_destroy(t); return 11; }
+    ui_text_destroy(t);
+
+    // A glyph taller than 1024 px that still fits the 2048x2048 atlas renders in bounds.
+    UiText *t2 = ui_text_create(2.0f);
+    if (!t2) return 12;
+    if (shape_at(t2, "M", 1u, 0.0f, 1000.0f, a, 4u) != 1u) { ui_text_destroy(t2); return 13; }
+    float mh = (float)a[0].size[1];
+    float mu1 = (float)a[0].uv_pos[0] + (float)a[0].uv_size[0];
+    float mv1 = (float)a[0].uv_pos[1] + (float)a[0].uv_size[1];
+    if (!(mh > 1024.0f && mh <= (float)(UI_ATLAS_DIM - 3u) && mu1 <= 1.0f && mv1 <= 1.0f)) {
+        ui_text_destroy(t2);
+        return 14;
+    }
+    if (ui_text_begin_frame(t2)) { ui_text_destroy(t2); return 15; }
+    ui_text_destroy(t2);
+    return 0;
+}
+"##
+        let td = std.r#test.TempDir.with_prefix("ui_linux_large_glyph")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath = td.join("large_glyph.c")?
+        let bpath = td.join("large_glyph.bin")?
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac"]
+        for f in std.text.split_whitespace(cf.stdout) { argv.push(f.clone()) }
+        argv.push("pkg/ui/linux/text_linux.c")
+        argv.push(cpath)
+        for f in std.text.split_whitespace(lf.stdout) { argv.push(f.clone()) }
+        argv.push("-lm")
+        argv.push("-o")
+        argv.push(bpath.clone())
+        let built = run(argv)?
+        assert built.status is .Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is .Code { code: 0 }
     }
 }
 
@@ -2198,6 +2581,7 @@ int main(void) {
     expect(&s, EV_MOVE, UI_MOD_SHIFT | UI_MOD_CMD);
     expect(&s, EV_MOVE, UI_MOD_OPT);
     expect(&s, EV_UP, UI_MOD_CTRL);
+    expect(&s, EV_MOVE, UI_MOD_CMD);
     expect(&s, EV_SCROLL, UI_MOD_CMD);
     expect(&s, EV_DOWN, 0);
     expect(&s, EV_UP, 0);
@@ -2259,6 +2643,224 @@ int main(void) {
         assert built.status is std.sys.Exit.Code { code: 0 }
         let ran = run([bin])?
         assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "Wayland pointer enter and X11 wheel report logical position before scrolling" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+static xcb_generic_event_t *pending;
+xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
+    xcb_generic_event_t *ev = pending;
+    pending = NULL;
+    return ev;
+}
+
+static HostEvent pop_ev(LinuxShell *s) {
+    HostEvent ev = { 0 };
+    assert(drain_inbox(s, &ev, 1uLL) == 1uLL);
+    return ev;
+}
+
+static void send_x11(
+    LinuxShell *s, uint8_t type, uint8_t detail, uint16_t state, int16_t x, int16_t y
+) {
+    pending = calloc(1, sizeof(*pending));
+    assert(pending);
+    if (type == XCB_MOTION_NOTIFY) {
+        *(xcb_motion_notify_event_t *)pending = (xcb_motion_notify_event_t){
+            .response_type = type, .state = state, .event_x = x, .event_y = y,
+        };
+    } else {
+        *(xcb_button_press_event_t *)pending = (xcb_button_press_event_t){
+            .response_type = type, .detail = detail, .state = state, .event_x = x, .event_y = y,
+        };
+    }
+    pump_x11(s);
+}
+
+static void check_x11(void) {
+    static LinuxShell s = {
+        .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 }, .scale = 2.0f, .ui_scale = 1.25f,
+    };
+    // Wheel up without any prior motion emits EV_MOVE at logical coords then EV_SCROLL, same ts.
+    send_x11(&s, XCB_BUTTON_PRESS, 4, XCB_MOD_MASK_CONTROL, 125, 250);
+    HostEvent mv = pop_ev(&s);
+    HostEvent sc = pop_ev(&s);
+    assert(s.head == s.tail);
+    assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_CMD && mv.a == 50 * 16 && mv.b == 100 * 16);
+    assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_CMD && sc.a == 0 && sc.b == 24 * 16);
+    assert(mv.t_ns == sc.t_ns);
+
+    // Wheel down (button 5) after leaving (-1, -1) routes to the new pane with no motion between.
+    push_point(&s, EV_MOVE, 0u, -1.0, -1.0);
+    HostEvent left = pop_ev(&s);
+    assert(left.kind == EV_MOVE && left.a == -16 && left.b == -16);
+    send_x11(&s, XCB_BUTTON_PRESS, 5, XCB_MOD_MASK_SHIFT, 500, 75);
+    mv = pop_ev(&s);
+    sc = pop_ev(&s);
+    assert(s.head == s.tail);
+    assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_SHIFT && mv.a == 200 * 16 && mv.b == 30 * 16);
+    assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_SHIFT && sc.a == 0 && sc.b == -24 * 16);
+    assert(mv.t_ns == sc.t_ns);
+
+    // Same coordinates after a leave still emit EV_MOVE before EV_SCROLL.
+    push_point(&s, EV_MOVE, 0u, -1.0, -1.0);
+    (void)pop_ev(&s);
+    send_x11(&s, XCB_BUTTON_PRESS, 4, 0, 500, 75);
+    mv = pop_ev(&s);
+    sc = pop_ev(&s);
+    assert(s.head == s.tail);
+    assert(mv.kind == EV_MOVE && mv.a == 200 * 16 && mv.b == 30 * 16);
+    assert(sc.kind == EV_SCROLL && sc.b == 24 * 16);
+    assert(mv.t_ns == sc.t_ns);
+
+    // Preceding motion with matching mods coalesces with the wheel's EV_MOVE.
+    send_x11(&s, XCB_MOTION_NOTIFY, 0, XCB_MOD_MASK_1, 25, 50);
+    send_x11(&s, XCB_BUTTON_PRESS, 4, XCB_MOD_MASK_1, 250, 125);
+    mv = pop_ev(&s);
+    sc = pop_ev(&s);
+    assert(s.head == s.tail);
+    assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_OPT && mv.a == 100 * 16 && mv.b == 50 * 16);
+    assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_OPT && sc.b == 24 * 16);
+    assert(mv.t_ns == sc.t_ns);
+
+    // Wheel release, unhandled horizontal buttons, and ignores_mouse emit nothing.
+    send_x11(&s, XCB_BUTTON_RELEASE, 4, 0, 100, 100);
+    send_x11(&s, XCB_BUTTON_RELEASE, 5, 0, 100, 100);
+    send_x11(&s, XCB_BUTTON_PRESS, 6, 0, 100, 100);
+    send_x11(&s, XCB_BUTTON_PRESS, 7, 0, 100, 100);
+    assert(s.head == s.tail);
+    s.ignores_mouse = true;
+    send_x11(&s, XCB_BUTTON_PRESS, 4, 0, 100, 100);
+    assert(s.head == s.tail);
+    s.ignores_mouse = false;
+
+    // One free slot (non-coalescing tail) queues EV_MOVE and drops EV_SCROLL, never orphaned.
+    for (uint32_t i = 0; i < INBOX_CAP - 2u; i++) {
+        ui_linux_push(&s, (HostEvent){ .kind = EV_FOCUS, .t_ns = (uint64_t)i + 1uLL });
+    }
+    send_x11(&s, XCB_BUTTON_PRESS, 4, 0, 75, 100);
+    for (uint32_t i = 0; i < INBOX_CAP - 2u; i++) assert(pop_ev(&s).kind == EV_FOCUS);
+    mv = pop_ev(&s);
+    assert(mv.kind == EV_MOVE && mv.a == 30 * 16 && mv.b == 40 * 16);
+    assert(s.head == s.tail);
+
+    // One free slot with a matching EV_MOVE tail coalesces EV_MOVE and keeps EV_SCROLL.
+    for (uint32_t i = 0; i < INBOX_CAP - 3u; i++) {
+        ui_linux_push(&s, (HostEvent){ .kind = EV_FOCUS, .t_ns = (uint64_t)i + 1uLL });
+    }
+    push_point(&s, EV_MOVE, UI_MOD_SHIFT, 1.0, 2.0);
+    send_x11(&s, XCB_BUTTON_PRESS, 4, XCB_MOD_MASK_SHIFT, -25, -50);
+    for (uint32_t i = 0; i < INBOX_CAP - 3u; i++) assert(pop_ev(&s).kind == EV_FOCUS);
+    mv = pop_ev(&s);
+    sc = pop_ev(&s);
+    assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_SHIFT && mv.a == -10 * 16 && mv.b == -20 * 16);
+    assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_SHIFT && sc.b == 24 * 16);
+    assert(mv.t_ns == sc.t_ns);
+    assert(s.head == s.tail);
+
+    // Zero free slots (non-coalescing tail) drop both.
+    for (uint32_t i = 0; i < INBOX_CAP - 1u; i++) {
+        ui_linux_push(&s, (HostEvent){ .kind = EV_FOCUS, .t_ns = (uint64_t)i + 1uLL });
+    }
+    send_x11(&s, XCB_BUTTON_PRESS, 4, 0, 75, 100);
+    for (uint32_t i = 0; i < INBOX_CAP - 1u; i++) assert(pop_ev(&s).kind == EV_FOCUS);
+    assert(s.head == s.tail);
+
+    pthread_mutex_destroy(&s.mu);
+}
+
+static void check_wayland(void) {
+    static LinuxShell s = {
+        .kind = UI_SURFACE_WAYLAND, .wake_fds = { -1, -1 }, .scale = 2.0f, .ui_scale = 1.25f,
+    };
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    pthread_mutex_init(&s.mu, NULL);
+    ui_shell_core_init(&s.core, true);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    s.wl_reg = wl_display_get_registry(s.wl_dpy);
+    WaylandRegistry reg = { .shell = &s };
+    reg_l.global(&reg, s.wl_reg, 1, wl_compositor_interface.name, 4);
+    reg_l.global(&reg, s.wl_reg, 2, wl_seat_interface.name, 5);
+    seat_l.capabilities(&s, s.wl_seat, WL_SEAT_CAPABILITY_POINTER);
+
+    // NULL surface before wl_surf exists emits nothing.
+    ptr_l.enter(&s, s.wl_ptr, 1, NULL, wl_fixed_from_int(10), wl_fixed_from_int(20));
+    assert(!s.ptr_inside && s.head == s.tail);
+
+    s.wl_surf = wl_compositor_create_surface(s.wl_comp);
+
+    // Pointer-only seat (xkb_st == NULL) still emits EV_MOVE with zero modifiers.
+    ptr_l.enter(&s, s.wl_ptr, 1, s.wl_surf, wl_fixed_from_int(25), wl_fixed_from_int(50));
+    HostEvent init_mv = pop_ev(&s);
+    assert(init_mv.kind == EV_MOVE && init_mv.mods == 0u && s.head == s.tail);
+    assert(init_mv.a == 20 * 16 && init_mv.b == 40 * 16);
+    ptr_l.leave(&s, s.wl_ptr, 1, s.wl_surf);
+    (void)pop_ev(&s);
+
+    s.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(s.xkb_ctx);
+    struct xkb_rule_names names = { .layout = "us" };
+    s.xkb_map = xkb_keymap_new_from_names(s.xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    assert(s.xkb_map);
+    s.xkb_st = xkb_state_new(s.xkb_map);
+    assert(s.xkb_st);
+    xkb_mod_index_t shift_ix = xkb_keymap_mod_get_index(s.xkb_map, XKB_MOD_NAME_SHIFT);
+    assert(shift_ix != XKB_MOD_INVALID);
+    xkb_state_update_mask(s.xkb_st, 1u << shift_ix, 0, 0, 0, 0, 0);
+
+    // Foreign surface and hidden window ignore enter without pushing EV_MOVE.
+    struct wl_surface *other = wl_compositor_create_surface(s.wl_comp);
+    ptr_l.enter(&s, s.wl_ptr, 2, other, wl_fixed_from_int(10), wl_fixed_from_int(20));
+    assert(!s.ptr_inside && s.head == s.tail);
+    wl_surface_destroy(other);
+    ui_shell_core_set_visible(&s.core, false);
+    ptr_l.enter(&s, s.wl_ptr, 3, s.wl_surf, wl_fixed_from_int(10), wl_fixed_from_int(20));
+    assert(!s.ptr_inside && s.head == s.tail);
+    ui_shell_core_set_visible(&s.core, true);
+
+    // Enter without motion emits EV_MOVE divided by ui_scale only (not buffer scale), then axis.
+    ptr_l.enter(&s, s.wl_ptr, 4, s.wl_surf, wl_fixed_from_int(100), wl_fixed_from_int(50));
+    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(10));
+    HostEvent mv = pop_ev(&s);
+    HostEvent sc = pop_ev(&s);
+    assert(s.ptr_inside && s.head == s.tail);
+    assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_SHIFT && mv.a == 80 * 16 && mv.b == 40 * 16);
+    assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_SHIFT && sc.a == 0 && sc.b == -24 * 16);
+
+    // Leave moves outside; re-enter at a second pane updates position before the next scroll.
+    ptr_l.leave(&s, s.wl_ptr, 5, s.wl_surf);
+    HostEvent left = pop_ev(&s);
+    assert(left.kind == EV_MOVE && left.a == -16 && left.b == -16 && !s.ptr_inside);
+    ptr_l.enter(&s, s.wl_ptr, 6, s.wl_surf, wl_fixed_from_int(250), wl_fixed_from_int(150));
+    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(-10));
+    mv = pop_ev(&s);
+    sc = pop_ev(&s);
+    assert(s.ptr_inside && s.head == s.tail);
+    assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_SHIFT && mv.a == 200 * 16 && mv.b == 120 * 16);
+    assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_SHIFT && sc.a == 0 && sc.b == 24 * 16);
+
+    teardown_wayland(&s);
+    xkb_context_unref(s.xkb_ctx);
+    pthread_mutex_destroy(&s.mu);
+    close(sv[1]);
+}
+
+int main(void) {
+    check_x11();
+    check_wayland();
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
     }
 }
 
@@ -2558,8 +3160,11 @@ test "Linux blood_ui_adopt rejects closing, dead, or live-poll shells without pr
         let ua = post_reject.find("pthread_mutex_unlock(&g_linux_a11y_mu);") ?? 0
         let ad = post_reject.find("ui_linux_a11y_destroy(old_a11y);") ?? 0
         let im = post_reject.find("wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });") ?? 0
+        let xc = post_reject.find("x11_set_cursor(s, UI_CURSOR_DEFAULT)") ?? 0
         assert pn > 0 && an > 0 && nr > 0 && un > 0 && ua > 0 && ad > 0 && im > 0
+        assert xc > 0
         assert un > nr && ua > un && ad > ua && im > ua
+        assert xc > ua
         assert post_reject.contains("linux_set_resize_synthetic(host, s, false);")
     }
     if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
@@ -2602,14 +3207,18 @@ test "Linux blood_ui_adopt rejects closing, dead, or live-poll shells without pr
 #define EV_QUIT 10u
 #define EV_BLUR 12u
 #define EV_FOCUS 13u
+#define UI_CURSOR_DEFAULT 0u
 
 typedef enum { UI_SURFACE_HEADLESS = 0, UI_SURFACE_WAYLAND = 1, UI_SURFACE_XCB = 2 } UiSurfaceKind;
 typedef struct UiGpu { int id; } UiGpu;
 typedef struct UiLinuxA11y { int tag; } UiLinuxA11y;
+typedef struct xcb_connection_t { int err; } xcb_connection_t;
 
 typedef struct LinuxShell {
     UiSurfaceKind kind;
     UiGpu *gpu;
+    xcb_connection_t *xcb;
+    uint32_t xwin;
     uint32_t w_pt, h_pt;
     bool focused;
     atomic_bool dead;
@@ -2644,6 +3253,8 @@ static pthread_mutex_t g_linux_a11y_mu = PTHREAD_MUTEX_INITIALIZER;
 static LinuxShell g_s;
 static UiGpu g_gpu_obj = { 1 };
 static UiLinuxA11y g_a11y_obj = { 7 };
+static xcb_connection_t g_xcb_obj = { 0 };
+static int g_xcb_err_calls = 0;
 static uint64_t g_adopt_host = 1u;
 static int g_live_calls = 0;
 static int g_live_second = 0;
@@ -2654,6 +3265,11 @@ static int g_post_next_calls = 0;
 static int g_a11y_destroy_calls = 0;
 static UiLinuxA11y *g_a11y_destroyed = NULL;
 static int g_ime_sync_calls = 0;
+static int g_x11_cursor_calls = 0;
+static uint32_t g_x11_cursor_kind = 99u;
+static uint64_t g_x11_cursor_ret = 1uLL;
+static int g_x11_cursor_die = 0;
+static int g_reset_fd_calls = 0;
 static int g_wake_calls = 0;
 static int g_bad_order = 0;
 static int g_push_calls = 0;
@@ -2695,6 +3311,7 @@ static bool linux_live_is_active(uint64_t host, const LinuxShell *s) {
 static uint64_t mono_ns(void) { return 100u; }
 static void reset_fd_watches(uint64_t host) {
     if (host != g_adopt_host || g_shell_locked || g_a11y_locked) g_bad_order = 1;
+    g_reset_fd_calls++;
 }
 static bool ui_gpu_post_next(UiGpu *g, void *fn, void *ctx) {
     (void)g; (void)ctx;
@@ -2713,6 +3330,19 @@ static uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
     if (g_shell_locked != 0 || g_a11y_locked != 0) g_bad_order = 1;
     g_ime_sync_calls++;
     return 1u;
+}
+static int xcb_connection_has_error(xcb_connection_t *c) {
+    if (c != &g_xcb_obj || g_shell_locked != 0 || g_a11y_locked != 0) g_bad_order = 1;
+    g_xcb_err_calls++;
+    return c ? c->err : 1;
+}
+static uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind) {
+    if (s != &g_s || g_shell_locked != 0 || g_a11y_locked != 0) g_bad_order = 1;
+    if (g_reset_fd_calls != 0 || g_wake_calls != 0) g_bad_order = 1;
+    g_x11_cursor_calls++;
+    g_x11_cursor_kind = kind;
+    if (g_x11_cursor_die != 0) shell_die(s);
+    return g_x11_cursor_ret;
 }
 static void signal_wake(LinuxShell *s) {
     (void)s;
@@ -2780,6 +3410,13 @@ static void reset_stats(void) {
     g_a11y_destroy_calls = 0;
     g_a11y_destroyed = NULL;
     g_ime_sync_calls = 0;
+    g_xcb_obj.err = 0;
+    g_xcb_err_calls = 0;
+    g_x11_cursor_calls = 0;
+    g_x11_cursor_kind = 99u;
+    g_x11_cursor_ret = 1uLL;
+    g_x11_cursor_die = 0;
+    g_reset_fd_calls = 0;
     g_wake_calls = 0;
     g_bad_order = 0;
     g_push_calls = 0;
@@ -2832,7 +3469,8 @@ static bool sentinels_untouched(void) {
 }
 static bool no_commit_mutation(void) {
     return g_post_next_calls == 0 && g_a11y_destroy_calls == 0 && g_s.a11y == &g_a11y_obj &&
-           g_ime_sync_calls == 0 && g_wake_calls == 0 && g_flush_calls == 0 &&
+           g_ime_sync_calls == 0 && g_x11_cursor_calls == 0 && g_reset_fd_calls == 0 &&
+           g_wake_calls == 0 && g_flush_calls == 0 &&
            g_set_resize_calls == 0 && g_bad_order == 0 &&
            g_shell_locked == 0 && g_a11y_locked == 0;
 }
@@ -2877,6 +3515,32 @@ int main(void) {
     if (g_s.head != g_s.tail || g_s.quit_pending) return 25;
     free_shell();
 
+    // 3b. X11 adopt with missing xcb or xwin rejects pre-commit without calling shell_die.
+    if (!reset_shell()) return 26;
+    seed_mutation_sentinels();
+    g_s.kind = UI_SURFACE_XCB;
+    if (blood_ui_adopt(g_adopt_host) != 0uLL) return 27;
+    if (g_xcb_err_calls != 0 || !no_commit_mutation() || !sentinels_untouched()) return 28;
+    if (atomic_load_explicit(&g_s.dead, memory_order_acquire) || g_push_calls != 0) return 28;
+    g_s.xcb = &g_xcb_obj;
+    if (blood_ui_adopt(g_adopt_host) != 0uLL) return 29;
+    if (g_xcb_err_calls != 0 || !no_commit_mutation() || !sentinels_untouched()) return 29;
+    if (atomic_load_explicit(&g_s.dead, memory_order_acquire) || g_push_calls != 0) return 29;
+    free_shell();
+
+    // 3c. X11 adopt with an already-errored connection calls shell_die without commit mutation.
+    if (!reset_shell()) return 100;
+    seed_mutation_sentinels();
+    g_s.kind = UI_SURFACE_XCB;
+    g_s.xcb = &g_xcb_obj;
+    g_s.xwin = 42u;
+    g_xcb_obj.err = 1;
+    if (blood_ui_adopt(g_adopt_host) != 0uLL) return 101;
+    if (g_xcb_err_calls != 1 || !no_commit_mutation() || !sentinels_untouched()) return 102;
+    if (!atomic_load_explicit(&g_s.dead, memory_order_acquire)) return 103;
+    if (g_push_calls != 1 || g_s.tail != 1u || g_s.inbox[0].kind != EV_QUIT) return 104;
+    free_shell();
+
     // 4a. Headless adopt commits under both locks, preserves EV_QUIT, and forces focus.
     if (!reset_shell()) return 30;
     seed_mutation_sentinels();
@@ -2892,7 +3556,8 @@ int main(void) {
     if (r != g_adopt_host) return 31;
     if (g_bad_order != 0 || g_shell_locked != 0 || g_a11y_locked != 0) return 32;
     if (g_post_next_calls != 1 || g_a11y_destroy_calls != 1 || g_a11y_destroyed != &g_a11y_obj || g_s.a11y != NULL) return 33;
-    if (g_ime_sync_calls != 0 || g_wake_calls != 1) return 34;
+    if (g_ime_sync_calls != 0 || g_x11_cursor_calls != 0) return 34;
+    if (g_reset_fd_calls != 1 || g_wake_calls != 1) return 34;
     if (!g_s.custom_headless || g_s.rep_active || g_s.ime_preedit_len != 0u || g_s.ime_preedit[0] != '\0' ||
         g_s.ime_commits.count != 0u || g_s.ti_pending_preedit || g_s.ti_pending_commit ||
         g_s.ti_preedit_pend_len != 0u || g_s.ti_commit_pend_len != 0u ||
@@ -2915,7 +3580,8 @@ int main(void) {
     if (r != g_adopt_host) return 51;
     if (g_bad_order != 0 || g_shell_locked != 0 || g_a11y_locked != 0) return 52;
     if (g_post_next_calls != 1 || g_a11y_destroy_calls != 1 || g_a11y_destroyed != &g_a11y_obj || g_s.a11y != NULL) return 53;
-    if (g_ime_sync_calls != 1 || g_wake_calls != 1) return 54;
+    if (g_ime_sync_calls != 1 || g_x11_cursor_calls != 0) return 54;
+    if (g_reset_fd_calls != 1 || g_wake_calls != 1) return 54;
     if (g_s.custom_headless || g_s.rep_active) return 55;
     if (g_set_resize_calls != 2 || g_set_resize_vals[0] != 0 || g_set_resize_vals[1] != 1) return 56;
     if (g_s.tail != 2u || g_s.head != 0u || g_s.quit_pending) return 57;
@@ -2930,6 +3596,50 @@ int main(void) {
     if (r != g_adopt_host) return 61;
     if (g_bad_order != 0 || g_a11y_destroy_calls != 0 || g_post_next_calls != 1 || g_wake_calls != 1) return 62;
     if (g_s.tail != 2u || g_s.inbox[0].kind != EV_RESIZE || g_s.inbox[1].kind != EV_FOCUS) return 63;
+    free_shell();
+
+    // 4d. X11 adopt resets cursor to default only after both locks are released.
+    if (!reset_shell()) return 70;
+    seed_mutation_sentinels();
+    g_s.kind = UI_SURFACE_XCB;
+    g_s.xcb = &g_xcb_obj;
+    g_s.xwin = 42u;
+    g_s.focused = true;
+    r = blood_ui_adopt(g_adopt_host);
+    if (r != g_adopt_host) return 71;
+    if (g_bad_order != 0 || g_shell_locked != 0 || g_a11y_locked != 0) return 72;
+    if (g_xcb_err_calls != 1 || g_x11_cursor_calls != 1) return 73;
+    if (g_x11_cursor_kind != UI_CURSOR_DEFAULT) return 73;
+    if (g_ime_sync_calls != 0 || g_reset_fd_calls != 1 || g_wake_calls != 1) return 74;
+    free_shell();
+
+    // 4e. X11 adopt retires the shell with shell_die and returns 0 when cursor reset fails.
+    if (!reset_shell()) return 80;
+    g_s.kind = UI_SURFACE_XCB;
+    g_s.xcb = &g_xcb_obj;
+    g_s.xwin = 42u;
+    g_x11_cursor_ret = 0uLL;
+    r = blood_ui_adopt(g_adopt_host);
+    if (r != 0uLL) return 81;
+    if (g_bad_order != 0 || g_x11_cursor_calls != 1) return 82;
+    if (!atomic_load_explicit(&g_s.dead, memory_order_acquire)) return 83;
+    if (g_s.tail != 3u || g_s.inbox[2].kind != EV_QUIT) return 83;
+    if (g_reset_fd_calls != 1 || g_wake_calls != 1) return 84;
+    free_shell();
+
+    // 4f. X11 adopt handles shell_die during cursor reset without deadlocking or duplicating quit.
+    if (!reset_shell()) return 90;
+    g_s.kind = UI_SURFACE_XCB;
+    g_s.xcb = &g_xcb_obj;
+    g_s.xwin = 42u;
+    g_x11_cursor_ret = 0uLL;
+    g_x11_cursor_die = 1;
+    r = blood_ui_adopt(g_adopt_host);
+    if (r != 0uLL) return 91;
+    if (g_bad_order != 0 || g_shell_locked != 0 || g_a11y_locked != 0) return 92;
+    if (!atomic_load_explicit(&g_s.dead, memory_order_acquire)) return 93;
+    if (g_s.tail != 3u || g_s.inbox[2].kind != EV_QUIT) return 94;
+    if (g_reset_fd_calls != 1 || g_wake_calls != 1) return 95;
     free_shell();
 
     printf("linux_adopt_validate=1\n");
@@ -3063,6 +3773,451 @@ int main(void) {
     assert(!blood_ui_set_cursor(host, UI_CURSOR_DEFAULT) && s.dead && s.cur_kind == UI_CURSOR_RESIZE_EW);
     teardown_wayland(&s);
     assert(!s.cur_mgr && !s.cur_dev && !s.ptr_inside && !s.ptr_serial && s.cur_kind == UI_CURSOR_DEFAULT);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "X11 cursor shapes cache the core font, handle errors, reset on adopt, and clean up" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+// Interpose only the XCB entry points exercised by x11_set_cursor and teardown_x11.
+static _Alignas(16) uint8_t fake_xcb_mem;
+static xcb_connection_t *const fake_xcb = (xcb_connection_t *)&fake_xcb_mem;
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return false; }
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+enum { OP_NONE = 0, OP_FONT = 1, OP_GLYPH = 2, OP_ATTR = 3 };
+enum { FAIL_OK = 0, FAIL_ERR = 1, FAIL_CONN = 2, FAIL_ERR_AND_CONN = 3 };
+
+static int conn_err;
+static int conn_has_err_calls;
+static uint32_t next_xid = 100u;
+static uint32_t xid_queue[4];
+static int xid_conn_queue[4];
+static int xid_q_head;
+static int xid_q_tail;
+static int gen_id_calls;
+static unsigned int next_seq = 1u;
+static unsigned int last_seq;
+static int last_op;
+static int fail_font;
+static int fail_glyph;
+static int fail_attr;
+static int open_font_calls;
+static xcb_font_t last_font_id;
+static int create_glyph_calls;
+static xcb_cursor_t last_glyph_cid;
+static uint16_t last_glyph_src;
+static uint16_t last_glyph_mask;
+static xcb_font_t last_glyph_font;
+static int change_attr_calls;
+static xcb_window_t last_attr_win;
+static xcb_cursor_t last_attr_cursor;
+static xcb_cursor_t freed_cursors[8];
+static int freed_count;
+static xcb_font_t closed_font;
+static int close_font_calls;
+static xcb_window_t destroyed_win;
+static int destroy_win_calls;
+static int disconnect_calls;
+static int order_bad;
+
+static void reset_xcb(void) {
+    conn_err = 0;
+    conn_has_err_calls = 0;
+    next_xid = 100u;
+    xid_q_head = 0;
+    xid_q_tail = 0;
+    gen_id_calls = 0;
+    next_seq = 1u;
+    last_seq = 0u;
+    last_op = OP_NONE;
+    fail_font = FAIL_OK;
+    fail_glyph = FAIL_OK;
+    fail_attr = FAIL_OK;
+    open_font_calls = 0;
+    last_font_id = 0u;
+    create_glyph_calls = 0;
+    last_glyph_cid = 0u;
+    last_glyph_src = 0u;
+    last_glyph_mask = 0u;
+    last_glyph_font = 0u;
+    change_attr_calls = 0;
+    last_attr_win = 0u;
+    last_attr_cursor = 0u;
+    memset(freed_cursors, 0, sizeof(freed_cursors));
+    freed_count = 0;
+    closed_font = 0u;
+    close_font_calls = 0;
+    destroyed_win = 0u;
+    destroy_win_calls = 0;
+    disconnect_calls = 0;
+    order_bad = 0;
+}
+
+static void queue_xid(uint32_t xid, int set_conn_err) {
+    assert(xid_q_tail < 4);
+    xid_queue[xid_q_tail] = xid;
+    xid_conn_queue[xid_q_tail] = set_conn_err;
+    xid_q_tail++;
+}
+
+int xcb_connection_has_error(xcb_connection_t *c) {
+    assert(c == fake_xcb);
+    conn_has_err_calls++;
+    return conn_err;
+}
+
+uint32_t xcb_generate_id(xcb_connection_t *c) {
+    assert(c == fake_xcb);
+    gen_id_calls++;
+    if (xid_q_head < xid_q_tail) {
+        if (xid_conn_queue[xid_q_head] != 0) conn_err = 1;
+        return xid_queue[xid_q_head++];
+    }
+    return next_xid++;
+}
+
+xcb_void_cookie_t xcb_open_font_checked(
+    xcb_connection_t *c, xcb_font_t fid, uint16_t name_len, const char *name
+) {
+    assert(c == fake_xcb);
+    assert(name_len == 6u && name && memcmp(name, "cursor", 6u) == 0);
+    open_font_calls++;
+    last_font_id = fid;
+    last_op = OP_FONT;
+    last_seq = next_seq++;
+    return (xcb_void_cookie_t){ .sequence = last_seq };
+}
+
+xcb_void_cookie_t xcb_create_glyph_cursor_checked(
+    xcb_connection_t *c, xcb_cursor_t cid, xcb_font_t source_font, xcb_font_t mask_font,
+    uint16_t source_char, uint16_t mask_char,
+    uint16_t fore_r, uint16_t fore_g, uint16_t fore_b,
+    uint16_t back_r, uint16_t back_g, uint16_t back_b
+) {
+    assert(c == fake_xcb && source_font == mask_font);
+    assert(fore_r == 0u && fore_g == 0u && fore_b == 0u);
+    assert(back_r == 0xFFFFu && back_g == 0xFFFFu && back_b == 0xFFFFu);
+    create_glyph_calls++;
+    last_glyph_cid = cid;
+    last_glyph_font = source_font;
+    last_glyph_src = source_char;
+    last_glyph_mask = mask_char;
+    last_op = OP_GLYPH;
+    last_seq = next_seq++;
+    return (xcb_void_cookie_t){ .sequence = last_seq };
+}
+
+xcb_void_cookie_t xcb_change_window_attributes_checked(
+    xcb_connection_t *c, xcb_window_t window, uint32_t value_mask, const void *value_list
+) {
+    assert(c == fake_xcb && value_mask == XCB_CW_CURSOR && value_list != NULL);
+    change_attr_calls++;
+    last_attr_win = window;
+    last_attr_cursor = *(const uint32_t *)value_list;
+    last_op = OP_ATTR;
+    last_seq = next_seq++;
+    return (xcb_void_cookie_t){ .sequence = last_seq };
+}
+
+xcb_generic_error_t *xcb_request_check(xcb_connection_t *c, xcb_void_cookie_t cookie) {
+    assert(c == fake_xcb && cookie.sequence == last_seq && last_op != OP_NONE);
+    int mode = FAIL_OK;
+    if (last_op == OP_FONT) mode = fail_font;
+    else if (last_op == OP_GLYPH) mode = fail_glyph;
+    else if (last_op == OP_ATTR) mode = fail_attr;
+    last_op = OP_NONE;
+    if (mode == FAIL_CONN || mode == FAIL_ERR_AND_CONN) conn_err = 1;
+    if (mode == FAIL_ERR || mode == FAIL_ERR_AND_CONN) {
+        xcb_generic_error_t *err = calloc(1u, sizeof(*err));
+        assert(err != NULL);
+        return err;
+    }
+    return NULL;
+}
+
+xcb_void_cookie_t xcb_free_cursor(xcb_connection_t *c, xcb_cursor_t cursor) {
+    assert(c == fake_xcb && cursor != XCB_CURSOR_NONE);
+    if (disconnect_calls != 0 || close_font_calls != 0) order_bad = 1;
+    assert(freed_count < 8);
+    freed_cursors[freed_count++] = cursor;
+    return (xcb_void_cookie_t){ .sequence = next_seq++ };
+}
+
+xcb_void_cookie_t xcb_close_font(xcb_connection_t *c, xcb_font_t font) {
+    assert(c == fake_xcb && font != (xcb_font_t)XCB_NONE);
+    if (disconnect_calls != 0) order_bad = 1;
+    closed_font = font;
+    close_font_calls++;
+    return (xcb_void_cookie_t){ .sequence = next_seq++ };
+}
+
+xcb_void_cookie_t xcb_destroy_window(xcb_connection_t *c, xcb_window_t window) {
+    assert(c == fake_xcb && window != 0u);
+    if (disconnect_calls != 0) order_bad = 1;
+    destroyed_win = window;
+    destroy_win_calls++;
+    return (xcb_void_cookie_t){ .sequence = next_seq++ };
+}
+
+void xcb_disconnect(xcb_connection_t *c) {
+    assert(c == fake_xcb);
+    disconnect_calls++;
+}
+
+static LinuxShell s;
+static uint64_t host;
+
+static void reset_shell(void) {
+    if (s.mu_init) pthread_mutex_destroy(&s.mu);
+    memset(&s, 0, sizeof(s));
+    assert(pthread_mutex_init(&s.mu, NULL) == 0);
+    s.mu_init = true;
+    ui_shell_core_init(&s.core, true);
+    atomic_init(&s.dead, false);
+    s.kind = UI_SURFACE_XCB;
+    s.xcb = fake_xcb;
+    s.xwin = 42u;
+    s.w_pt = 640u;
+    s.h_pt = 480u;
+    s.wake_fds[0] = -1;
+    s.wake_fds[1] = -1;
+    reset_xcb();
+}
+
+static bool has_quit(const LinuxShell *sh) {
+    for (uint32_t i = sh->head; i != sh->tail; i = (i + 1u) % INBOX_CAP) {
+        if (sh->inbox[i].kind == EV_QUIT) return true;
+    }
+    return sh->quit_pending;
+}
+
+int main(void) {
+    reset_shell();
+    host = ui_host_table_alloc(&g_shells, &s);
+    assert(host != 0uLL);
+
+    // Default starts unchanged and never opens the cursor font lazily.
+    assert(blood_ui_set_cursor(host, UI_CURSOR_DEFAULT) == 1uLL);
+    assert(open_font_calls == 0 && create_glyph_calls == 0 && change_attr_calls == 0);
+    assert(conn_has_err_calls == 1 && s.x11_cursor_font == (xcb_font_t)XCB_NONE);
+
+    // All four non-default shapes share one lazily opened font and exact XC_* glyphs.
+    const uint16_t glyphs[UI_CURSOR_RESIZE_NS + 1u] = { 0u, 60u, 152u, 108u, 116u };
+    for (uint32_t kind = UI_CURSOR_POINTER; kind <= UI_CURSOR_RESIZE_NS; kind++) {
+        assert(blood_ui_set_cursor(host, kind) == 1uLL);
+        assert(s.cur_kind == kind && open_font_calls == 1);
+        assert(create_glyph_calls == (int)kind && last_glyph_font == s.x11_cursor_font);
+        assert(last_glyph_src == glyphs[kind] && last_glyph_mask == glyphs[kind] + 1u);
+        assert(last_glyph_cid == s.x11_cursors[kind] && s.x11_cursors[kind] != XCB_CURSOR_NONE);
+        assert(last_attr_win == 42u && last_attr_cursor == s.x11_cursors[kind]);
+    }
+    xcb_font_t font = s.x11_cursor_font;
+    assert(font == last_font_id && change_attr_calls == 4);
+
+    // Unchanged-kind short-circuit sends no attribute request on a healthy connection.
+    assert(blood_ui_set_cursor(host, UI_CURSOR_RESIZE_NS) == 1uLL);
+    assert(change_attr_calls == 4 && open_font_calls == 1 && create_glyph_calls == 4);
+
+    // Switching back to default applies XCB_CURSOR_NONE; cached shapes skip creation.
+    assert(blood_ui_set_cursor(host, UI_CURSOR_DEFAULT) == 1uLL);
+    assert(s.cur_kind == UI_CURSOR_DEFAULT && last_attr_cursor == XCB_CURSOR_NONE);
+    assert(blood_ui_set_cursor(host, UI_CURSOR_TEXT) == 1uLL);
+    assert(open_font_calls == 1 && create_glyph_calls == 4 && change_attr_calls == 6);
+    assert(last_attr_cursor == s.x11_cursors[UI_CURSOR_TEXT]);
+
+    // Invalid kind, null shell, missing xcb, and missing window fail without touching XCB.
+    assert(blood_ui_set_cursor(host, UI_CURSOR_RESIZE_NS + 1u) == 0uLL);
+    assert(x11_set_cursor(NULL, UI_CURSOR_POINTER) == 0uLL);
+    assert(x11_set_cursor(&s, UINT32_MAX) == 0uLL);
+    s.xcb = NULL;
+    assert(x11_set_cursor(&s, UI_CURSOR_POINTER) == 0uLL);
+    s.xcb = fake_xcb;
+    s.xwin = 0u;
+    assert(x11_set_cursor(&s, UI_CURSOR_POINTER) == 0uLL);
+    s.xwin = 42u;
+    assert(s.cur_kind == UI_CURSOR_TEXT && change_attr_calls == 6 && !s.dead);
+
+    // Adoption resets a non-default X11 cursor to XCB_CURSOR_NONE and preserves the cache.
+    assert(blood_ui_adopt(host) == host);
+    assert(s.cur_kind == UI_CURSOR_DEFAULT && last_attr_cursor == XCB_CURSOR_NONE);
+    assert(change_attr_calls == 7 && s.x11_cursor_font == font);
+    assert(blood_ui_adopt(host) == host && change_attr_calls == 7);
+    assert(blood_ui_set_cursor(host, UI_CURSOR_TEXT) == 1uLL);
+    assert(open_font_calls == 1 && create_glyph_calls == 4 && change_attr_calls == 8);
+
+    // Failed adoption reset (protocol error) retires the shell, keeps cur_kind, and returns 0.
+    fail_attr = FAIL_ERR;
+    assert(blood_ui_adopt(host) == 0uLL);
+    assert(s.cur_kind == UI_CURSOR_TEXT && s.dead && has_quit(&s) && change_attr_calls == 9);
+    fail_attr = FAIL_OK;
+    assert(blood_ui_adopt(host) == 0uLL && change_attr_calls == 9);
+
+    // Failed adoption reset (connection error) queues one EV_QUIT and returns 0.
+    reset_shell();
+    assert(blood_ui_set_cursor(host, UI_CURSOR_POINTER) == 1uLL);
+    fail_attr = FAIL_CONN;
+    assert(blood_ui_adopt(host) == 0uLL);
+    assert(s.dead && s.cur_kind == UI_CURSOR_POINTER && !s.quit_pending);
+    assert(s.head == 0u && s.tail == 3u && s.inbox[2].kind == EV_QUIT);
+    assert(s.inbox[0].kind != EV_QUIT && s.inbox[1].kind != EV_QUIT);
+
+    // Adoption rejects missing xcb/xwin or already-errored connection before commit mutation.
+    reset_shell();
+    s.rep_active = true;
+    s.xcb = NULL;
+    assert(blood_ui_adopt(host) == 0uLL && s.rep_active && !s.dead && change_attr_calls == 0);
+    s.xcb = fake_xcb;
+    s.xwin = 0u;
+    assert(blood_ui_adopt(host) == 0uLL && s.rep_active && !s.dead && change_attr_calls == 0);
+    s.xwin = 42u;
+    conn_err = 1;
+    assert(blood_ui_adopt(host) == 0uLL && s.rep_active && s.dead && has_quit(&s));
+    assert(change_attr_calls == 0);
+
+    // Invalid font XIDs (0 and UINT32_MAX) fail without latching x11_cursor_font_failed.
+    reset_shell();
+    queue_xid((uint32_t)XCB_NONE, 0);
+    queue_xid(UINT32_MAX, 0);
+    assert(x11_set_cursor(&s, UI_CURSOR_POINTER) == 0uLL);
+    assert(x11_set_cursor(&s, UI_CURSOR_POINTER) == 0uLL);
+    assert(open_font_calls == 0 && !s.x11_cursor_font_failed && !s.dead);
+    assert(s.cur_kind == UI_CURSOR_DEFAULT);
+    queue_xid(UINT32_MAX, 1);
+    assert(x11_set_cursor(&s, UI_CURSOR_POINTER) == 0uLL);
+    assert(s.dead && has_quit(&s) && !s.x11_cursor_font_failed);
+
+    // Invalid cursor XIDs fail while keeping the opened font tracked for teardown.
+    reset_shell();
+    queue_xid(200u, 0);
+    queue_xid((uint32_t)XCB_NONE, 0);
+    queue_xid(UINT32_MAX, 0);
+    assert(x11_set_cursor(&s, UI_CURSOR_TEXT) == 0uLL);
+    assert(x11_set_cursor(&s, UI_CURSOR_TEXT) == 0uLL);
+    assert(s.x11_cursor_font == 200u && s.x11_cursors[UI_CURSOR_TEXT] == XCB_CURSOR_NONE);
+    assert(create_glyph_calls == 0 && s.cur_kind == UI_CURSOR_DEFAULT && !s.dead);
+    queue_xid(UINT32_MAX, 1);
+    assert(x11_set_cursor(&s, UI_CURSOR_TEXT) == 0uLL && s.dead && has_quit(&s));
+
+    // Font open protocol error latches x11_cursor_font_failed; default still succeeds.
+    reset_shell();
+    fail_font = FAIL_ERR;
+    assert(x11_set_cursor(&s, UI_CURSOR_POINTER) == 0uLL);
+    assert(s.x11_cursor_font == (xcb_font_t)XCB_NONE && s.x11_cursor_font_failed && !s.dead);
+    assert(s.cur_kind == UI_CURSOR_DEFAULT);
+    int ids_before = gen_id_calls;
+    assert(x11_set_cursor(&s, UI_CURSOR_TEXT) == 0uLL);
+    assert(gen_id_calls == ids_before && open_font_calls == 1);
+    s.cur_kind = UI_CURSOR_POINTER;
+    assert(x11_set_cursor(&s, UI_CURSOR_DEFAULT) == 1uLL && s.cur_kind == UI_CURSOR_DEFAULT);
+
+    // Font open connection error calls shell_die without latching x11_cursor_font_failed.
+    const int conn_modes[2] = { FAIL_CONN, FAIL_ERR_AND_CONN };
+    for (int i = 0; i < 2; i++) {
+        reset_shell();
+        fail_font = conn_modes[i];
+        assert(x11_set_cursor(&s, UI_CURSOR_POINTER) == 0uLL);
+        assert(s.dead && has_quit(&s) && !s.x11_cursor_font_failed);
+        assert(s.x11_cursor_font == (xcb_font_t)XCB_NONE);
+    }
+
+    // Create-glyph failure keeps cur_kind intact and keeps the opened font for teardown.
+    reset_shell();
+    fail_glyph = FAIL_ERR;
+    assert(x11_set_cursor(&s, UI_CURSOR_RESIZE_EW) == 0uLL);
+    assert(s.x11_cursor_font != (xcb_font_t)XCB_NONE && !s.x11_cursor_font_failed && !s.dead);
+    assert(s.x11_cursors[UI_CURSOR_RESIZE_EW] == XCB_CURSOR_NONE);
+    assert(s.cur_kind == UI_CURSOR_DEFAULT);
+    xcb_font_t tracked_font = s.x11_cursor_font;
+    teardown_x11(&s);
+    assert(freed_count == 0 && close_font_calls == 1 && closed_font == tracked_font);
+    assert(destroy_win_calls == 1 && disconnect_calls == 1 && order_bad == 0);
+
+    // Create-glyph failure from a non-default cursor also leaves cur_kind intact.
+    reset_shell();
+    assert(x11_set_cursor(&s, UI_CURSOR_POINTER) == 1uLL);
+    fail_glyph = FAIL_ERR;
+    assert(x11_set_cursor(&s, UI_CURSOR_RESIZE_EW) == 0uLL);
+    assert(s.cur_kind == UI_CURSOR_POINTER && !s.dead);
+    assert(s.x11_cursors[UI_CURSOR_RESIZE_EW] == XCB_CURSOR_NONE);
+
+    // Create-glyph connection error calls shell_die and preserves font tracking.
+    reset_shell();
+    fail_glyph = FAIL_CONN;
+    assert(x11_set_cursor(&s, UI_CURSOR_RESIZE_NS) == 0uLL);
+    assert(s.dead && has_quit(&s) && s.x11_cursor_font != (xcb_font_t)XCB_NONE);
+
+    // Change-attr failure keeps cur_kind intact and caches the created cursor for reuse/teardown.
+    reset_shell();
+    assert(x11_set_cursor(&s, UI_CURSOR_POINTER) == 1uLL);
+    fail_attr = FAIL_ERR;
+    assert(x11_set_cursor(&s, UI_CURSOR_TEXT) == 0uLL);
+    assert(s.cur_kind == UI_CURSOR_POINTER && !s.dead);
+    xcb_cursor_t cached_text = s.x11_cursors[UI_CURSOR_TEXT];
+    assert(cached_text != XCB_CURSOR_NONE);
+    fail_attr = FAIL_OK;
+    int glyphs_before = create_glyph_calls;
+    assert(x11_set_cursor(&s, UI_CURSOR_TEXT) == 1uLL);
+    assert(create_glyph_calls == glyphs_before && last_attr_cursor == cached_text);
+    assert(s.cur_kind == UI_CURSOR_TEXT);
+
+    // Change-attr failure without retry still leaves the newly created cursor tracked for teardown.
+    fail_attr = FAIL_ERR;
+    assert(x11_set_cursor(&s, UI_CURSOR_RESIZE_EW) == 0uLL && s.cur_kind == UI_CURSOR_TEXT);
+    xcb_cursor_t unapplied_ew = s.x11_cursors[UI_CURSOR_RESIZE_EW];
+    assert(unapplied_ew != XCB_CURSOR_NONE && !s.dead);
+    fail_attr = FAIL_OK;
+
+    // Entry connection error calls shell_die even on unchanged kind; dead shells skip XCB.
+    conn_err = 1;
+    assert(x11_set_cursor(&s, UI_CURSOR_TEXT) == 0uLL && s.dead && has_quit(&s));
+    int checks_before = conn_has_err_calls;
+    assert(x11_set_cursor(&s, UI_CURSOR_DEFAULT) == 0uLL);
+    assert(conn_has_err_calls == checks_before);
+
+    // Teardown frees only created cursors, closes the font, destroys the window, and resets state.
+    xcb_font_t tear_font = s.x11_cursor_font;
+    xcb_cursor_t tear_ptr = s.x11_cursors[UI_CURSOR_POINTER];
+    s.x11_cursor_font_failed = true;
+    teardown_x11(&s);
+    assert(order_bad == 0 && disconnect_calls == 1 && destroy_win_calls == 1);
+    assert(destroyed_win == 42u && close_font_calls == 1 && closed_font == tear_font);
+    assert(freed_count == 3 && freed_cursors[0] == tear_ptr);
+    assert(freed_cursors[1] == cached_text && freed_cursors[2] == unapplied_ew);
+    assert(s.xcb == NULL && s.xwin == 0u && s.x11_cursor_font == (xcb_font_t)XCB_NONE);
+    assert(!s.x11_cursor_font_failed && s.cur_kind == UI_CURSOR_DEFAULT);
+    for (uint32_t i = 0u; i <= UI_CURSOR_RESIZE_NS; i++) assert(s.x11_cursors[i] == 0u);
+
+    // Teardown on an XCB shell without xcb resets state with no XCB calls; non-XCB keeps cur_kind.
+    reset_xcb();
+    s.cur_kind = UI_CURSOR_POINTER;
+    s.x11_cursor_font_failed = true;
+    teardown_x11(&s);
+    assert(s.cur_kind == UI_CURSOR_DEFAULT && !s.x11_cursor_font_failed);
+    assert(disconnect_calls == 0 && freed_count == 0 && close_font_calls == 0);
+
+    LinuxShell non_xcb = {
+        .kind = UI_SURFACE_WAYLAND,
+        .cur_kind = UI_CURSOR_TEXT,
+        .x11_cursor_font_failed = true,
+        .wake_fds = { -1, -1 },
+    };
+    teardown_x11(&non_xcb);
+    assert(non_xcb.cur_kind == UI_CURSOR_TEXT && !non_xcb.x11_cursor_font_failed);
+    assert(disconnect_calls == 0 && freed_count == 0 && close_font_calls == 0);
+
+    non_xcb.kind = UI_SURFACE_HEADLESS;
+    teardown_x11(&non_xcb);
+    assert(non_xcb.cur_kind == UI_CURSOR_TEXT);
+
     pthread_mutex_destroy(&s.mu);
     return 0;
 }
@@ -4017,6 +5172,143 @@ int main(void) {
     }
 }
 
+test "Wayland display metrics swap scaled axes for quarter-turn transforms and reset on removal" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .wake_fds = { -1, -1 } };
+static WaylandRegistry registry = { .shell = &s };
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+static void send_geom(struct wl_output *o, int32_t x, int32_t y, int32_t tr) {
+    out_l.geometry(&s, o, x, y, 600, 340, 0, "m", "d", tr);
+}
+
+static void expect_display(
+    uint64_t host, float x, float y, float w, float h, float scale, uint32_t flags
+) {
+    UiDisplayMetrics dm = { 0 };
+    assert(fill_wayland_display(&s, &dm) == 1u);
+    assert(dm.frame[0] == x && dm.frame[1] == y && dm.frame[2] == w && dm.frame[3] == h);
+    assert(dm.visible[0] == x && dm.visible[1] == y && dm.visible[2] == w && dm.visible[3] == h);
+    assert(dm.safe_insets[0] == 0.0f && dm.safe_insets[1] == 0.0f);
+    assert(dm.safe_insets[2] == 0.0f && dm.safe_insets[3] == 0.0f);
+    assert(dm.scale == scale && dm.flags == flags);
+
+    UiDisplayMetrics win_dm = { 0 };
+    UiDisplayMetrics ptr_dm = { 0 };
+    assert(blood_ui_window_display(host, &win_dm, 1u) == 1u);
+    assert(blood_ui_display_at_pointer(host, &ptr_dm, 1u) == 1u);
+    assert(memcmp(&win_dm, &dm, sizeof(dm)) == 0 && memcmp(&ptr_dm, &dm, sizeof(dm)) == 0);
+}
+
+int main(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    int peer = sv[1];
+    assert(pthread_mutex_init(&s.mu, NULL) == 0);
+    s.mu_init = true;
+    ui_shell_core_init(&s.core, true);
+    uint64_t host = ui_host_table_alloc(&g_shells, &s);
+    assert(host != 0uLL);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy != NULL);
+    s.wl_reg = wl_display_get_registry(s.wl_dpy);
+    assert(s.wl_reg != NULL);
+
+    const uint32_t primary = UI_DISPLAY_TOP_LEFT_ORIGIN | UI_DISPLAY_IS_PRIMARY;
+    UiDisplayMetrics dm;
+    assert(fill_wayland_display(&s, &dm) == 0u);
+
+    // geometry arriving before mode stays stored until mode sets dimensions.
+    reg_l.global(&registry, s.wl_reg, 1u, wl_output_interface.name, 3u);
+    struct wl_output *o1 = s.wl_out[0];
+    assert(o1 != NULL && s.out_transform[0] == (int32_t)WL_OUTPUT_TRANSFORM_NORMAL);
+    send_geom(o1, 100, 200, (int32_t)WL_OUTPUT_TRANSFORM_90);
+    assert(fill_wayland_display(&s, &dm) == 0u);
+    out_l.mode(&s, o1, WL_OUTPUT_MODE_CURRENT, 3840, 2160, 60000);
+    out_l.scale(&s, o1, 2);
+    out_l.done(&s, o1);
+    expect_display(host, 100.0f, 200.0f, 1080.0f, 1920.0f, 2.0f, primary);
+    assert(s.out_w_px[0] == 3840 && s.out_h_px[0] == 2160);
+
+    // Repeated geometry updates without mode across all transforms plus unknown values.
+    const struct { int32_t tr; bool swap; } cases[] = {
+        { (int32_t)WL_OUTPUT_TRANSFORM_NORMAL, false },
+        { (int32_t)WL_OUTPUT_TRANSFORM_90, true },
+        { (int32_t)WL_OUTPUT_TRANSFORM_90, true },
+        { (int32_t)WL_OUTPUT_TRANSFORM_180, false },
+        { (int32_t)WL_OUTPUT_TRANSFORM_270, true },
+        { (int32_t)WL_OUTPUT_TRANSFORM_FLIPPED, false },
+        { (int32_t)WL_OUTPUT_TRANSFORM_FLIPPED_90, true },
+        { (int32_t)WL_OUTPUT_TRANSFORM_FLIPPED_180, false },
+        { (int32_t)WL_OUTPUT_TRANSFORM_FLIPPED_270, true },
+        { 8, false },
+        { -1, false },
+        { 99, false },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        send_geom(o1, 100, 200, cases[i].tr);
+        float w = cases[i].swap ? 1080.0f : 1920.0f;
+        float h = cases[i].swap ? 1920.0f : 1080.0f;
+        expect_display(host, 100.0f, 200.0f, w, h, 2.0f, primary);
+    }
+    assert(s.out_w_px[0] == 3840 && s.out_h_px[0] == 2160);
+
+    // geometry arriving after mode updates an active output without another mode event.
+    reg_l.global(&registry, s.wl_reg, 2u, wl_output_interface.name, 3u);
+    struct wl_output *o2 = s.wl_out[1];
+    assert(o2 != NULL);
+    out_l.mode(&s, o2, WL_OUTPUT_MODE_CURRENT, 1500, 900, 60000);
+    out_l.scale(&s, o2, 3);
+    out_l.done(&s, o2);
+    s.has_active_out = true;
+    s.active_out = 1u;
+    s.out_shows[1] = true;
+    expect_display(host, 0.0f, 0.0f, 500.0f, 300.0f, 3.0f, UI_DISPLAY_TOP_LEFT_ORIGIN);
+    send_geom(o2, 40, -10, (int32_t)WL_OUTPUT_TRANSFORM_270);
+    expect_display(host, 40.0f, -10.0f, 300.0f, 500.0f, 3.0f, UI_DISPLAY_TOP_LEFT_ORIGIN);
+
+    // global_remove clears slot 0's transform so slot reuse without geometry stays unrotated.
+    send_geom(o1, 10, 20, (int32_t)WL_OUTPUT_TRANSFORM_FLIPPED_90);
+    s.active_out = 0u;
+    s.out_shows[0] = true;
+    reg_l.global_remove(&registry, s.wl_reg, 1u);
+    assert(s.wl_out[0] == NULL && s.out_transform[0] == (int32_t)WL_OUTPUT_TRANSFORM_NORMAL);
+    assert(s.out_w_px[0] == 0 && s.out_h_px[0] == 0 && s.out_scale[0] == 0);
+    assert(s.out_x[0] == 0 && s.out_y[0] == 0 && s.active_out == 1u);
+
+    reg_l.global(&registry, s.wl_reg, 3u, wl_output_interface.name, 3u);
+    struct wl_output *o3 = s.wl_out[0];
+    assert(o3 != NULL && s.out_n == 2u && s.out_name[0] == 3u);
+    assert(s.out_transform[0] == (int32_t)WL_OUTPUT_TRANSFORM_NORMAL);
+    out_l.mode(&s, o3, WL_OUTPUT_MODE_CURRENT, 1600, 900, 60000);
+    out_l.scale(&s, o3, 2);
+    out_l.done(&s, o3);
+    s.active_out = 0u;
+    expect_display(host, 0.0f, 0.0f, 800.0f, 450.0f, 2.0f, primary);
+
+    // teardown_wayland resets transforms and dimensions for every occupied slot.
+    send_geom(o3, 0, 0, (int32_t)WL_OUTPUT_TRANSFORM_90);
+    teardown_wayland(&s);
+    assert(s.out_n == 0u && !s.has_active_out && fill_wayland_display(&s, &dm) == 0u);
+    assert(s.out_transform[0] == (int32_t)WL_OUTPUT_TRANSFORM_NORMAL);
+    assert(s.out_transform[1] == (int32_t)WL_OUTPUT_TRANSFORM_NORMAL);
+    assert(s.out_w_px[0] == 0 && s.out_h_px[0] == 0 && s.out_w_px[1] == 0 && s.out_h_px[1] == 0);
+
+    assert(s.wl_reg == NULL && s.wl_dpy == NULL);
+    close(peer);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "the Wayland pointer leaving a window, or its mouse being unplugged, moves it off everything" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
@@ -4095,7 +5387,21 @@ int main(void) {
     HostEvent down;
     assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
     ptr_l.leave(&s, s.wl_ptr, 6, s.wl_surf);
-    assert(!s.ptr_inside && !s.ptr_down && s.head == s.tail);
+    assert(!s.ptr_inside && s.ptr_buttons == 0u && s.head == s.tail);
+
+    // Releasing one of two held buttons keeps the drag, until the last one goes.
+    hover(&s);
+    expect_move(&s, MOD_SHIFT, 7, 8);
+    ptr_l.button(&s, s.wl_ptr, 7, 0, 0x110u, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
+    ptr_l.button(&s, s.wl_ptr, 8, 0, 0x111u, WL_POINTER_BUTTON_STATE_PRESSED);
+    assert(drain_inbox(&s, &down, 1uLL) == 1uLL && down.kind == EV_DOWN);
+    ptr_l.button(&s, s.wl_ptr, 9, 0, 0x111u, WL_POINTER_BUTTON_STATE_RELEASED);
+    HostEvent up;
+    assert(drain_inbox(&s, &up, 1uLL) == 1uLL && up.kind == EV_UP);
+    assert(s.ptr_buttons == (1u << UI_BUTTON_LEFT));
+    pointer_left(&s);
+    assert(!s.ptr_inside && s.ptr_buttons == 0u && s.head == s.tail);
 
     // Hiding the window need not wait for the compositor's leave.
     hover(&s);
@@ -4194,6 +5500,93 @@ int main(void) {
 "##
         let .Some(ran) = run_gpu_probe(probe)? else { return }
         assert ran.status is .Code(0)
+    }
+}
+
+test "opening a Linux window with no Vulkan adapter returns NULL before creating a surface" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdint.h>
+#include <webgpu/webgpu.h>
+#include <webgpu/wgpu.h>
+
+static int created, released, enumerated, surface_calls;
+static size_t fake_adapter_count;
+
+static WGPUInstance count_create(const WGPUInstanceDescriptor *desc) {
+    created++;
+    return wgpuCreateInstance(desc);
+}
+static void count_release(WGPUInstance instance) {
+    released++;
+    wgpuInstanceRelease(instance);
+}
+static size_t fake_enumerate_adapters(
+    WGPUInstance instance,
+    const WGPUInstanceEnumerateAdapterOptions *options,
+    WGPUAdapter *adapters
+) {
+    assert(instance != NULL);
+    assert(options != NULL);
+    assert(options->nextInChain == NULL);
+    assert(options->backends == WGPUInstanceBackend_Vulkan);
+    assert(adapters == NULL);
+    enumerated++;
+    return fake_adapter_count;
+}
+static WGPUSurface fake_create_surface(WGPUInstance instance, const WGPUSurfaceDescriptor *desc) {
+    (void)instance;
+    (void)desc;
+    surface_calls++;
+    return NULL;
+}
+
+#define wgpuCreateInstance count_create
+#define wgpuInstanceRelease count_release
+#define wgpuInstanceEnumerateAdapters fake_enumerate_adapters
+#define wgpuInstanceCreateSurface fake_create_surface
+#include "pkg/ui/linux/wgpu_linux.c"
+
+int main(void) {
+    UiSurface xcb = {
+        .kind = UI_SURFACE_XCB,
+        .display = (void *)(uintptr_t)1u,
+        .xcb_window = 1u,
+    };
+    UiSurface wl = {
+        .kind = UI_SURFACE_WAYLAND,
+        .display = (void *)(uintptr_t)1u,
+        .wl_surface = (void *)(uintptr_t)1u,
+    };
+
+    fake_adapter_count = 0u;
+    assert(ui_gpu_create(&xcb, 32, 16, 1.0f) == NULL);
+    assert(enumerated == 1);
+    assert(surface_calls == 0);
+    assert(created == 1);
+    assert(released == 1);
+
+    assert(ui_gpu_create(&wl, 32, 16, 1.0f) == NULL);
+    assert(enumerated == 2);
+    assert(surface_calls == 0);
+    assert(created == 2);
+    assert(released == 2);
+
+    // When a Vulkan adapter exists, surface creation still runs and NULL still releases cleanly.
+    fake_adapter_count = 1u;
+    assert(ui_gpu_create(&xcb, 32, 16, 1.0f) == NULL);
+    assert(enumerated == 3);
+    assert(surface_calls == 1);
+    assert(created == 3);
+    assert(released == 3);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+        assert ran.stderr.contains("no Vulkan graphics adapter")
     }
 }
 
@@ -5627,6 +7020,384 @@ int main(void) {
         assert ran.status is std.sys.Exit.Code { code: 0 }
     }
 }
+
+test "X11 reads Xft.dpi display scale from RESOURCE_MANAGER and sizes initial windows in pixels" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let x11 = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
+        let ox = x11.find("UI_LINUX_INTERNAL bool open_x11(") ?? 0
+        let rd = x11.find("x11_read_display_scale(s->xcb,") ?? 0
+        let cw = x11.find("x11_create_window(s, scr,") ?? 0
+        assert ox > 0
+        assert rd > ox
+        assert cw > rd
+        if std.os.target_os() != 0 { return }
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+static const char *g_rm_data = NULL;
+static size_t g_rm_len = 0u;
+static xcb_atom_t g_rm_type = XCB_ATOM_STRING;
+static uint8_t g_rm_fmt = 8u;
+static uint32_t g_rm_after = 0u;
+static uint32_t g_rm_words = 0u;
+static bool g_rm_null = false;
+static uint16_t g_created_w = 0u;
+static uint16_t g_created_h = 0u;
+static xcb_window_t g_rm_win = XCB_WINDOW_NONE;
+
+xcb_get_property_cookie_t xcb_get_property(
+    xcb_connection_t *, uint8_t, xcb_window_t w, xcb_atom_t prop,
+    xcb_atom_t type, uint32_t off, uint32_t len
+) {
+    assert(prop == XCB_ATOM_RESOURCE_MANAGER);
+    assert(type == XCB_ATOM_STRING);
+    assert(off == 0u && len == X11_RESOURCE_MANAGER_MAX / 4u);
+    g_rm_win = w;
+    return (xcb_get_property_cookie_t){ .sequence = 1u };
+}
+
+xcb_get_property_reply_t *xcb_get_property_reply(
+    xcb_connection_t *, xcb_get_property_cookie_t, xcb_generic_error_t **
+) {
+    if (g_rm_null) return NULL;
+    xcb_get_property_reply_t *r = calloc(1u, sizeof(*r) + g_rm_len);
+    assert(r);
+    r->type = g_rm_type;
+    r->format = g_rm_fmt;
+    r->bytes_after = g_rm_after;
+    r->value_len = (uint32_t)g_rm_len;
+    r->length = g_rm_words;
+    if (g_rm_data && g_rm_len > 0u) memcpy(r + 1, g_rm_data, g_rm_len);
+    return r;
+}
+
+void *xcb_get_property_value(const xcb_get_property_reply_t *r) {
+    return (void *)(uintptr_t)(r + 1);
+}
+
+int xcb_get_property_value_length(const xcb_get_property_reply_t *r) {
+    return (int)r->value_len;
+}
+
+uint32_t xcb_generate_id(xcb_connection_t *) { return 42u; }
+
+xcb_void_cookie_t xcb_create_window_aux_checked(
+    xcb_connection_t *, uint8_t, xcb_window_t, xcb_window_t,
+    int16_t, int16_t, uint16_t w, uint16_t h, uint16_t, uint16_t,
+    xcb_visualid_t, uint32_t, const xcb_create_window_value_list_t *
+) {
+    g_created_w = w;
+    g_created_h = h;
+    return (xcb_void_cookie_t){ .sequence = 2u };
+}
+
+xcb_generic_error_t *xcb_request_check(xcb_connection_t *, xcb_void_cookie_t) { return NULL; }
+int xcb_connection_has_error(xcb_connection_t *) { return 0; }
+
+static bool near_f(float a, float b) { return fabsf(a - b) < 1e-4f; }
+
+static void set_mock(const char *s, xcb_atom_t t, uint8_t f, uint32_t after, uint32_t words) {
+    g_rm_null = false;
+    g_rm_data = s;
+    g_rm_len = s ? strlen(s) : 0u;
+    g_rm_type = t;
+    g_rm_fmt = f;
+    g_rm_after = after;
+    g_rm_words = words;
+}
+
+int main(void) {
+    assert(near_f(x11_parse_xft_dpi_scale(NULL, 0u), 1.0f));
+    assert(near_f(x11_parse_xft_dpi_scale("", 0u), 1.0f));
+    assert(near_f(x11_parse_xft_dpi_scale("Xft.dpi: 192\n", 13u), 2.0f));
+    assert(near_f(x11_parse_xft_dpi_scale("Xft.dpi:\t144\n", 13u), 1.5f));
+    const char *mid = "xterm*faceSize: 12\nXft.dpi: 120\n*color0: #000\n";
+    assert(near_f(x11_parse_xft_dpi_scale(mid, strlen(mid)), 1.25f));
+    assert(near_f(x11_parse_xft_dpi_scale("Xft.dpi: 120", 12u), 1.25f));
+    assert(near_f(x11_parse_xft_dpi_scale("  Xft.dpi : 192.0 \r\n", 20u), 2.0f));
+    assert(near_f(x11_parse_xft_dpi_scale("Xft.dpi: 72\n", 12u), 1.0f));
+    assert(near_f(x11_parse_xft_dpi_scale("Xft.dpi: 96\n", 12u), 1.0f));
+    assert(near_f(x11_parse_xft_dpi_scale("Xft.dpi: 384\n", 13u), 4.0f));
+    assert(near_f(x11_parse_xft_dpi_scale("Xft.dpi: 5000\n", 14u), 4.0f));
+    const char *huge = "Xft.dpi: 999999999999999999999999\n";
+    assert(near_f(x11_parse_xft_dpi_scale(huge, strlen(huge)), 4.0f));
+    const char *bad[] = {
+        "Xft.dpi: junk\n", "Xft.dpi: 192px\n", "Xft.dpi: -192\n", "Xft.dpi: 0\n",
+        "Xft.dpi: .\n", "Xft.dpi: \n", "! Xft.dpi: 192\n",
+        "MyXft.dpi: 192\nXft.dpi2: 192\nxterm*Xft.dpi: 192\n",
+        "foo: bar\\\nXft.dpi: 192\n", "Xft.dpi: 192\nXft.dpi: junk\n",
+    };
+    for (size_t i = 0u; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        assert(near_f(x11_parse_xft_dpi_scale(bad[i], strlen(bad[i])), 1.0f));
+    }
+    const char *esc = "foo: bar\\\\\nXft.dpi: 192\n";
+    assert(near_f(x11_parse_xft_dpi_scale(esc, strlen(esc)), 2.0f));
+    const char *cmt_bs = "! comment \\\nXft.dpi: 192\n";
+    assert(near_f(x11_parse_xft_dpi_scale(cmt_bs, strlen(cmt_bs)), 2.0f));
+    const char *dup = "Xft.dpi: 192\nXft.dpi: 144\n";
+    assert(near_f(x11_parse_xft_dpi_scale(dup, strlen(dup)), 1.5f));
+    const char *dbl_cr = "Xft.dpi: 192\r\r\n";
+    assert(near_f(x11_parse_xft_dpi_scale(dbl_cr, strlen(dbl_cr)), 1.0f));
+    const char trail_nul[] = "Xft.dpi: 192";
+    assert(near_f(x11_parse_xft_dpi_scale(trail_nul, sizeof(trail_nul)), 2.0f));
+    const char inner_nul[] = "Xft.dpi: 192\0junk";
+    assert(near_f(x11_parse_xft_dpi_scale(inner_nul, sizeof(inner_nul) - 1u), 1.0f));
+    const char nul_line[] = "Xft.dpi: 192\n\0Xft.dpi: 144\n";
+    assert(near_f(x11_parse_xft_dpi_scale(nul_line, sizeof(nul_line) - 1u), 1.0f));
+
+    assert(x11_window_dim_px(800u, 1.0f, 1u) == 800u);
+    assert(x11_window_dim_px(800u, 2.0f, 1u) == 1600u);
+    assert(x11_window_dim_px(600u, 2.0f, 1u) == 1200u);
+    assert(x11_window_dim_px(800u, 1.5f, 1u) == 1200u);
+    assert(x11_window_dim_px(800u, 1.25f, 1u) == 1000u);
+    assert(x11_window_dim_px(800u, 4.0f, 1u) == 3200u);
+    assert(x11_window_dim_px(16384u, 4.0f, 1u) == 65535u);
+    assert(x11_window_dim_px(0u, 2.0f, 1u) == 1u);
+    assert(x11_window_dim_px(1u, 1.0f, 1u) == 1u);
+    assert(x11_window_dim_px(800u, NAN, 1u) == 800u);
+    assert(x11_window_dim_px(800u, -2.0f, 1u) == 800u);
+    assert(x11_window_dim_px(800u, INFINITY, 1u) == 800u);
+
+    int dummy = 0;
+    xcb_connection_t *conn = (xcb_connection_t *)&dummy;
+    assert(near_f(x11_read_display_scale(NULL, 7u), 1.0f));
+    assert(near_f(x11_read_display_scale(conn, XCB_WINDOW_NONE), 1.0f));
+    g_rm_null = true;
+    assert(near_f(x11_read_display_scale(conn, 7u), 1.0f));
+    set_mock("Xft.dpi: 192\n", XCB_ATOM_STRING, 8u, 0u, 4u);
+    assert(near_f(x11_read_display_scale(conn, 7u), 2.0f) && g_rm_win == 7u);
+    set_mock("Xft.dpi: 192", XCB_ATOM_STRING, 8u, 0u, 3u);
+    assert(near_f(x11_read_display_scale(conn, 7u), 2.0f));
+    set_mock("Xft.dpi: 192\n", XCB_ATOM_CARDINAL, 8u, 0u, 4u);
+    assert(near_f(x11_read_display_scale(conn, 7u), 1.0f));
+    set_mock("Xft.dpi: 192\n", XCB_ATOM_STRING, 32u, 0u, 4u);
+    assert(near_f(x11_read_display_scale(conn, 7u), 1.0f));
+    set_mock("Xft.dpi: 192\n", XCB_ATOM_STRING, 8u, 1u, 4u);
+    assert(near_f(x11_read_display_scale(conn, 7u), 1.0f));
+    set_mock("Xft.dpi: 192\n", XCB_ATOM_STRING, 8u, 0u, 2u);
+    assert(near_f(x11_read_display_scale(conn, 7u), 1.0f));
+
+    xcb_screen_t scr = { .root = 7u, .root_visual = 33u };
+    LinuxShell sh = { .xcb = conn, .w_pt = 800u, .h_pt = 600u, .scale = 2.0f, .ui_scale = 1.0f };
+    assert(x11_create_window(&sh, &scr, 0u, false, XCB_NONE));
+    assert(g_created_w == 1600u && g_created_h == 1200u && sh.xwin == 42u);
+    sh.scale = 1.5f;
+    assert(x11_create_window(&sh, &scr, 0u, false, XCB_NONE));
+    assert(g_created_w == 1200u && g_created_h == 900u);
+    sh.w_pt = 16384u; sh.h_pt = 16384u; sh.scale = 4.0f;
+    assert(x11_create_window(&sh, &scr, 0u, false, XCB_NONE));
+    assert(g_created_w == 65535u && g_created_h == 65535u);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "X11 delivers FOCUS and BLUR for WHILE_GRABBED transitions while ignoring transient grabs" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+static xcb_generic_event_t *g_ev;
+xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
+    xcb_generic_event_t *e = g_ev;
+    g_ev = NULL;
+    return e;
+}
+
+static void send_focus(LinuxShell *s, uint8_t type, uint8_t mode, uint8_t detail) {
+    xcb_focus_in_event_t *fe = calloc(1u, sizeof(xcb_generic_event_t));
+    assert(fe);
+    fe->response_type = type;
+    fe->mode = mode;
+    fe->detail = detail;
+    g_ev = (xcb_generic_event_t *)fe;
+    pump_x11(s);
+}
+
+static void expect_ev(LinuxShell *s, uint32_t kind) {
+    assert(s->head != s->tail);
+    HostEvent ev = s->inbox[s->head++ % INBOX_CAP];
+    assert(ev.kind == kind && s->head == s->tail);
+}
+
+int main(void) {
+    LinuxShell a = { .mu = PTHREAD_MUTEX_INITIALIZER };
+    LinuxShell b = { .mu = PTHREAD_MUTEX_INITIALIZER };
+    send_focus(&b, XCB_FOCUS_IN, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR);
+    expect_ev(&b, EV_FOCUS);
+    assert(b.focused);
+
+    // Transient grab/ungrab leaves focus unchanged while clearing repeat tracking.
+    b.x11_has_rel = true;
+    send_focus(&b, XCB_FOCUS_OUT, XCB_NOTIFY_MODE_GRAB, XCB_NOTIFY_DETAIL_ANCESTOR);
+    assert(!b.x11_has_rel && b.focused && b.head == b.tail);
+    send_focus(&b, XCB_FOCUS_IN, XCB_NOTIFY_MODE_UNGRAB, XCB_NOTIFY_DETAIL_ANCESTOR);
+    assert(b.focused && b.head == b.tail);
+
+    // WM keybinding switches focus from B to A while holding a keyboard grab.
+    send_focus(&b, XCB_FOCUS_OUT, XCB_NOTIFY_MODE_GRAB, XCB_NOTIFY_DETAIL_ANCESTOR);
+    assert(b.focused && b.head == b.tail);
+    b.x11_has_rel = true;
+    send_focus(&b, XCB_FOCUS_OUT, XCB_NOTIFY_MODE_WHILE_GRABBED, XCB_NOTIFY_DETAIL_NONLINEAR);
+    expect_ev(&b, EV_BLUR);
+    assert(!b.focused && !b.x11_has_rel);
+    send_focus(&a, XCB_FOCUS_IN, XCB_NOTIFY_MODE_WHILE_GRABBED, XCB_NOTIFY_DETAIL_NONLINEAR);
+    expect_ev(&a, EV_FOCUS);
+    assert(a.focused);
+    send_focus(&a, XCB_FOCUS_IN, XCB_NOTIFY_MODE_UNGRAB, XCB_NOTIFY_DETAIL_ANCESTOR);
+    send_focus(&a, XCB_FOCUS_IN, XCB_NOTIFY_MODE_WHILE_GRABBED, XCB_NOTIFY_DETAIL_NONLINEAR);
+    assert(a.head == a.tail);
+
+    // Pointer-only focus, unknown modes, and no_key shells remain ignored.
+    send_focus(&a, XCB_FOCUS_OUT, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_POINTER);
+    send_focus(&a, XCB_FOCUS_OUT, XCB_NOTIFY_MODE_WHILE_GRABBED, XCB_NOTIFY_DETAIL_POINTER);
+    send_focus(&a, XCB_FOCUS_OUT, 4u, XCB_NOTIFY_DETAIL_NONLINEAR);
+    assert(a.focused && a.head == a.tail);
+    a.no_key = true;
+    a.x11_has_rel = true;
+    send_focus(&a, XCB_FOCUS_OUT, XCB_NOTIFY_MODE_WHILE_GRABBED, XCB_NOTIFY_DETAIL_NONLINEAR);
+    send_focus(&a, XCB_FOCUS_OUT, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR);
+    assert(a.focused && !a.x11_has_rel && a.head == a.tail);
+
+    pthread_mutex_destroy(&a.mu);
+    pthread_mutex_destroy(&b.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "X11 clears hover on LeaveNotify except while dragging button 1 or during a grab" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let x11 = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
+        let ox = x11.find("UI_LINUX_INTERNAL bool open_x11(") ?? 0
+        assert ox > 0
+        let im_rel = x11[ox..x11.len()].find("if (!s->ignores_mouse) {") ?? 0
+        assert im_rel > 0
+        let im = ox + im_rel
+        let end_rel = x11[im..x11.len()].find("}") ?? 0
+        assert end_rel > 0
+        let mask_body = x11[im..(im + end_rel)].clone()
+        assert mask_body.contains("XCB_EVENT_MASK_LEAVE_WINDOW")
+        if std.os.target_os() != 0 { return }
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+static xcb_generic_event_t *g_ev;
+xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
+    xcb_generic_event_t *e = g_ev;
+    g_ev = NULL;
+    return e;
+}
+
+static void send_leave(
+    LinuxShell *s, xcb_window_t win, uint8_t mode, uint8_t detail, uint16_t state
+) {
+    xcb_leave_notify_event_t *ln = calloc(1u, sizeof(xcb_generic_event_t));
+    assert(ln);
+    ln->response_type = XCB_LEAVE_NOTIFY;
+    ln->event = win;
+    ln->mode = mode;
+    ln->detail = detail;
+    ln->state = state;
+    g_ev = (xcb_generic_event_t *)ln;
+    pump_x11(s);
+}
+
+static void send_motion(LinuxShell *s, int16_t x, int16_t y, uint16_t state) {
+    xcb_motion_notify_event_t *mn = calloc(1u, sizeof(xcb_generic_event_t));
+    assert(mn);
+    mn->response_type = XCB_MOTION_NOTIFY;
+    mn->event_x = x;
+    mn->event_y = y;
+    mn->state = state;
+    g_ev = (xcb_generic_event_t *)mn;
+    pump_x11(s);
+}
+
+static void expect_move(LinuxShell *s, uint32_t mods, int32_t x, int32_t y) {
+    assert(s->head != s->tail);
+    HostEvent ev = s->inbox[s->head++ % INBOX_CAP];
+    assert(ev.kind == EV_MOVE && ev.mods == mods && ev.a == x * 16 && ev.b == y * 16);
+    assert(s->head == s->tail);
+}
+
+int main(void) {
+    LinuxShell s = {
+        .mu = PTHREAD_MUTEX_INITIALIZER, .xwin = 99u,
+        .focused = true, .scale = 1.0f, .ui_scale = 1.0f,
+    };
+    send_motion(&s, 40, 20, XCB_MOD_MASK_SHIFT);
+    expect_move(&s, MOD_SHIFT, 40, 20);
+
+    // Normal leave preserves held modifiers and focus.
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR, XCB_MOD_MASK_SHIFT);
+    expect_move(&s, MOD_SHIFT, -1, -1);
+    assert(s.focused);
+
+    // Leaving with matching modifiers coalesces onto a pending EV_MOVE.
+    send_motion(&s, 10, 12, XCB_MOD_MASK_CONTROL);
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_ANCESTOR, XCB_MOD_MASK_CONTROL);
+    expect_move(&s, MOD_PRIMARY, -1, -1);
+
+    // Dragging button 1 ignores NORMAL leave; UNGRAB clears hover even if button 1 stays set.
+    uint16_t drag = (uint16_t)(XCB_BUTTON_MASK_1 | XCB_MOD_MASK_SHIFT);
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR, drag);
+    assert(s.head == s.tail);
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_UNGRAB, XCB_NOTIFY_DETAIL_NONLINEAR, drag);
+    expect_move(&s, MOD_SHIFT, -1, -1);
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_UNGRAB, XCB_NOTIFY_DETAIL_NONLINEAR, XCB_MOD_MASK_SHIFT);
+    expect_move(&s, MOD_SHIFT, -1, -1);
+
+    // Secondary buttons do not start a drag, so leave still clears hover.
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR, XCB_BUTTON_MASK_3);
+    expect_move(&s, 0u, -1, -1);
+
+    // Grabs, inferior child crossings, unknown modes, foreign windows, and ignores_mouse drop.
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_GRAB, XCB_NOTIFY_DETAIL_ANCESTOR, 0u);
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_INFERIOR, 0u);
+    send_leave(&s, 99u, 4u, XCB_NOTIFY_DETAIL_NONLINEAR, 0u);
+    send_leave(&s, 100u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR, 0u);
+    assert(s.head == s.tail);
+    s.ignores_mouse = true;
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR, 0u);
+    assert(s.head == s.tail);
+
+    // Remapped NumLock on Mod4 is filtered out of leave modifiers.
+    s.ignores_mouse = false;
+    s.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(s.xkb_ctx);
+    struct xkb_rule_names rn = { .layout = "us" };
+    s.xkb_map = xkb_keymap_new_from_names(s.xkb_ctx, &rn, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    assert(s.xkb_map);
+    s.x11_mods_valid = true;
+    s.x11_mod_num_lock = XCB_MOD_MASK_4;
+    s.x11_xkb_mod_num = XCB_MOD_MASK_2;
+    s.x11_lock_mode = X11_LOCK_CAPS;
+    uint16_t locks = (uint16_t)(XCB_MOD_MASK_4 | XCB_MOD_MASK_LOCK);
+    send_leave(&s, 99u, XCB_NOTIFY_MODE_NORMAL, XCB_NOTIFY_DETAIL_NONLINEAR, locks);
+    expect_move(&s, 0u, -1, -1);
+
+    xkb_keymap_unref(s.xkb_map);
+    xkb_context_unref(s.xkb_ctx);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux shell lowers IconRun entries to centered TextRuns with safe clip/text budgets and glyph-first priority" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let sh_c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
@@ -6350,5 +8121,310 @@ int main(void) {
 "##
         let .Some(ran) = run_gpu_probe(probe)? else { return }
         assert ran.status is .Code(0)
+    }
+}
+
+test "Linux shell initializes theme_light from UI_WINDOW_LIGHT and forwards theme changes to UiGpu" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define UI_LINUX_HAS_WGPU 1
+#include "pkg/ui/linux/shell_linux.c"
+
+static int dummy_gpu;
+static int theme_calls;
+static UiGpu *last_gpu;
+static bool last_light;
+
+UiGpu *ui_gpu_create(const UiSurface *, uint32_t, uint32_t, float) { return (UiGpu *)&dummy_gpu; }
+void ui_gpu_destroy(UiGpu *) {}
+void ui_gpu_enable_transparency(UiGpu *) {}
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_save_png(UiGpu *, const char *) { return true; }
+void ui_gpu_set_theme(UiGpu *g, bool light) {
+    theme_calls++;
+    last_gpu = g;
+    last_light = light;
+}
+
+int main(void) {
+    uint64_t dark = blood_ui_open(64u, 64u, (const uint8_t *)"dark", 4u,
+                                  UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    if (!dark || theme_calls != 1 || last_gpu != (UiGpu *)&dummy_gpu || last_light) return 1;
+    if (g_linux_shell_at[linux_host_slot(dark)]->theme_light) return 2;
+
+    uint64_t light = blood_ui_open(64u, 64u, (const uint8_t *)"light", 5u,
+                                   UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X | UI_WINDOW_LIGHT);
+    if (!light || theme_calls != 2 || last_gpu != (UiGpu *)&dummy_gpu || !last_light) return 3;
+    if (!g_linux_shell_at[linux_host_slot(light)]->theme_light) return 4;
+
+    if (blood_ui_set_theme(light, 0uLL) != 1uLL || theme_calls != 3 || last_light) return 5;
+    if (blood_ui_set_theme(light, 1uLL) != 1uLL || theme_calls != 4 || !last_light) return 6;
+    if (blood_ui_set_theme(light, 2uLL) != 0uLL || theme_calls != 4 || !last_light) return 7;
+
+    (void)blood_ui_close(dark);
+    (void)blood_ui_close(light);
+
+    // Windowed shells still report 0 for native chrome support while updating the GPU clear theme.
+    static LinuxShell ws = { .kind = UI_SURFACE_XCB, .w_pt = 64u, .h_pt = 64u, .wake_fds = { -1, -1 } };
+    pthread_mutex_init(&ws.mu, NULL);
+    ui_shell_core_init(&ws.core, true);
+    ws.gpu = (UiGpu *)&ws;
+    uint64_t wh = ui_host_table_alloc(&g_shells, &ws);
+    if (!wh) return 8;
+    if (blood_ui_set_theme(wh, 1uLL) != 0uLL) return 9;
+    if (!ws.theme_light || theme_calls != 5 || last_gpu != (UiGpu *)&ws || !last_light) return 10;
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "Linux wgpu renderer clears opaque frames to the active dark or light theme background" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdlib.h>
+#include "pkg/ui/linux/wgpu_linux.c"
+
+static bool near_u8(uint8_t got, uint8_t want) {
+    return abs((int)got - (int)want) <= 1;
+}
+
+static void noop_post(void *ctx, void *dev, void *enc, void *tgt, uint32_t w, uint32_t h) {
+    (void)ctx; (void)dev; (void)enc; (void)tgt; (void)w; (void)h;
+}
+
+static void render_empty(UiGpu *g, uint8_t *px, size_t n) {
+    assert(ui_gpu_render_scene(g, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0.0f) > 0);
+    assert(ui_gpu_read_pixels(g, px, (uint64_t)n) == (uint64_t)n);
+}
+
+int main(void) {
+    UiGpu *g = ui_gpu_create(NULL, 16, 16, 1.0f);
+    assert(g);
+    static uint8_t px[16 * 16 * 4];
+
+    // Headless view_fmt is BGRA8UnormSrgb: default dark backing is sRGB (22, 22, 24).
+    render_empty(g, px, sizeof(px));
+    assert(near_u8(px[0], 24) && near_u8(px[1], 22) && near_u8(px[2], 22) && px[3] == 255);
+
+    // Light backing matches macOS content_bg sRGB (236, 236, 236).
+    ui_gpu_set_theme(g, true);
+    render_empty(g, px, sizeof(px));
+    assert(near_u8(px[0], 236) && near_u8(px[1], 236) && near_u8(px[2], 236) && px[3] == 255);
+
+    // A hooked post-pass frame still clears to transparent black.
+    assert(ui_gpu_post_next(g, noop_post, NULL));
+    render_empty(g, px, sizeof(px));
+    assert(px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 0);
+
+    // Switching back to dark restores (22, 22, 24).
+    ui_gpu_set_theme(g, false);
+    render_empty(g, px, sizeof(px));
+    assert(near_u8(px[0], 24) && near_u8(px[1], 22) && near_u8(px[2], 22) && px[3] == 255);
+
+    ui_gpu_destroy(g);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux pointer button codes map Wayland/X11 buttons onto UI_BUTTON_* bits and push_point carries them with modifiers" {
+    assert ui.engine.BUTTON_SHIFT == 16u32 && ui.engine.BUTTON_MASK == 0x00030000u32
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let abi: str = std.sys.Fs.read_text("pkg/ui/ui_host_abi.h")?
+        let sh_h: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.h")?
+        let c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
+        let wl: str = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
+        let x11: str = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
+        for row in [
+            "#define UI_BUTTON_LEFT    0u",
+            "#define UI_BUTTON_RIGHT   1u",
+            "#define UI_BUTTON_MIDDLE  2u",
+            "#define UI_BUTTON_SHIFT   16u",
+            "#define UI_BUTTON_MASK    0x00030000u",
+        ] { assert abi.contains(row) }
+        assert sh_h.contains("UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt);")
+        for row in [
+            "UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {",
+            "_Static_assert((UI_BUTTON_MASK & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER | MOD_REPEAT)) == 0u",
+        ] { assert c.contains(row) }
+        for row in [
+            "static inline bool wayland_button_code(uint32_t button, uint32_t *out)",
+            "push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);",
+        ] { assert wl.contains(row) }
+        for row in [
+            "static inline bool x11_button_code(uint8_t detail, uint32_t *out)",
+            "x11_button_code(bp->detail, &btn)",
+            "push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),",
+            "type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)",
+        ] { assert x11.contains(row) }
+
+        let w_ix = wl.find("static inline bool wayland_button_code(") ?? 0
+        let w_end = wl.find("static void ptr_button(") ?? 0
+        assert w_ix > 0 && w_end > w_ix
+        let wl_helper: str = wl[w_ix..w_end].clone()
+        let x_ix = x11.find("static inline bool x11_button_code(") ?? 0
+        let x_end = x11.find("UI_LINUX_INTERNAL void pump_x11(") ?? 0
+        assert x_ix > 0 && x_end > x_ix
+        let x11_helper: str = x11[x_ix..x_end].clone()
+
+        let td = std.r#test.TempDir.with_prefix("ui_linux_buttons")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("button_codes.c")?
+        let bpath: str = td.join(bin_name("button_codes"))?
+
+        let c_src: str = r##"#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "pkg/ui/ui_host_abi.h"
+
+_Static_assert(UI_BUTTON_LEFT == 0u, "UI_BUTTON_LEFT");
+_Static_assert(UI_BUTTON_RIGHT == 1u, "UI_BUTTON_RIGHT");
+_Static_assert(UI_BUTTON_MIDDLE == 2u, "UI_BUTTON_MIDDLE");
+_Static_assert(UI_BUTTON_SHIFT == 16u, "UI_BUTTON_SHIFT");
+_Static_assert(UI_BUTTON_MASK == 0x00030000u, "UI_BUTTON_MASK");
+_Static_assert((UI_BUTTON_LEFT << UI_BUTTON_SHIFT) == 0u, "left bits");
+_Static_assert((UI_BUTTON_RIGHT << UI_BUTTON_SHIFT) == 0x00010000u, "right bits");
+_Static_assert((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) == 0x00020000u, "middle bits");
+_Static_assert(((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) & ~UI_BUTTON_MASK) == 0u, "range");
+
+"##
+        c_src.push(wl_helper)
+        c_src.push("\n")
+        c_src.push(x11_helper)
+        c_src.push(r##"
+int main(void) {
+    uint32_t out = 99u;
+    if (!wayland_button_code(0x110u, &out) || out != UI_BUTTON_LEFT) return 1;
+    if (!wayland_button_code(0x111u, &out) || out != UI_BUTTON_RIGHT) return 2;
+    if (!wayland_button_code(0x112u, &out) || out != UI_BUTTON_MIDDLE) return 3;
+    if (wayland_button_code(0x113u, &out)) return 4;
+    if (wayland_button_code(0x100u, &out)) return 5;
+    for (uint8_t d = 0u; d <= 5u; d++) {
+        bool ok = x11_button_code(d, &out);
+        if (d == 1u) { if (!ok || out != UI_BUTTON_LEFT) return 10 + (int)d; }
+        else if (d == 2u) { if (!ok || out != UI_BUTTON_MIDDLE) return 10 + (int)d; }
+        else if (d == 3u) { if (!ok || out != UI_BUTTON_RIGHT) return 10 + (int)d; }
+        else if (ok) return 10 + (int)d;
+    }
+    return 0;
+}
+"##)
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", cpath, "-o", bpath.clone()]
+        let built = run(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+test "Linux wgpu renderer grows image instance buffer past 1024 and handles cap and OOM" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <webgpu/webgpu.h>
+#include "pkg/ui/mac/ui_types.h"
+
+static int fail_calloc, fail_stor, fail_bg, fail_stage, stor_creates, counting;
+static void *hook_calloc(size_t n, size_t sz) {
+    if (fail_calloc && sz == sizeof(ImageInst) && n > 4096u) { fail_calloc = 0; return NULL; }
+    return calloc(n, sz);
+}
+static WGPUBuffer hook_create_buf(WGPUDevice d, const WGPUBufferDescriptor *desc) {
+    if (counting && desc && (desc->usage & WGPUBufferUsage_Storage)) {
+        if (fail_stor) { fail_stor = 0; return NULL; }
+        stor_creates++;
+    }
+    if (counting && desc && (desc->usage & WGPUBufferUsage_MapWrite) && fail_stage) {
+        fail_stage = 0;
+        return NULL;
+    }
+    return wgpuDeviceCreateBuffer(d, desc);
+}
+#define calloc hook_calloc
+static WGPUBindGroup hook_create_bg(WGPUDevice d, const WGPUBindGroupDescriptor *desc) {
+    if (counting && fail_bg) { fail_bg = 0; return NULL; }
+    return wgpuDeviceCreateBindGroup(d, desc);
+}
+#define wgpuDeviceCreateBuffer hook_create_buf
+#define wgpuDeviceCreateBindGroup hook_create_bg
+#include "pkg/ui/linux/wgpu_linux.c"
+#undef calloc
+#undef wgpuDeviceCreateBuffer
+#undef wgpuDeviceCreateBindGroup
+
+enum { W = 64u, H = 80u, MAX_N = 5000u };
+static ImageInst insts[MAX_N];
+static uint8_t px[W * H * 4u];
+
+static uint32_t draw_and_count(UiGpu *g, const ImageInst *arr, uint32_t n) {
+    uint64_t us = ui_gpu_render_scene(
+        g, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, arr, n, NULL, 0, 0.0f
+    );
+    assert(us > 0uLL);
+    assert(ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px));
+    uint32_t drawn = 0u;
+    for (uint32_t i = 0u; i < W * H; i++) {
+        uint8_t *p = &px[i * 4u];
+        if (p[2] > 200u && p[1] < 30u && p[0] < 30u) drawn++;
+    }
+    return drawn;
+}
+
+int main(void) {
+    UiGpu *g = ui_gpu_create(NULL, W, H, 1.0f);
+    assert(g && g->image_cap == 1024u);
+    uint8_t red[4] = { 255u, 0u, 0u, 255u };
+    uint32_t id = ui_gpu_upload_image(g, 0u, red, 4u, 1u, 1u);
+    assert(id != 0u);
+    for (uint32_t i = 0u; i < MAX_N; i++) {
+        insts[i].rect = (blood_f32x4){ (float)(i % W), (float)(i / W), 1.0f, 1.0f };
+        insts[i].uv = (blood_f32x4){ 0.0f, 0.0f, 1.0f, 1.0f };
+        insts[i].tint = (blood_f16x4){ (_Float16)1, (_Float16)1, (_Float16)1, (_Float16)1 };
+        insts[i].image = id;
+        insts[i].flags = (i >= 1500u && i < 2500u) ? UI_FLAG_OVERLAY : 0u;
+    }
+    counting = 1;
+    assert(draw_and_count(g, insts, 1025u) == 1025u && g->image_cap == 2048u);
+    assert(draw_and_count(g, insts, 2500u) == 2500u && g->image_cap == 4096u);
+    assert(stor_creates == 2);
+    assert(draw_and_count(g, insts, 2500u) == 2500u && stor_creates == 2);
+    assert(draw_and_count(g, insts, 500u) == 500u && stor_creates == 2);
+    assert(draw_and_count(g, NULL, UINT32_MAX) == 0u && g->image_cap == 4096u);
+    fail_calloc = 1;
+    assert(draw_and_count(g, insts, MAX_N) == 4096u && g->image_cap == 4096u);
+    assert(g->short_reported && !is_device_lost(g));
+    fail_stor = 1;
+    assert(draw_and_count(g, insts, MAX_N) == 4096u && g->image_cap == 4096u);
+    assert(!is_device_lost(g));
+    fail_bg = 1;
+    assert(draw_and_count(g, insts, MAX_N) == 4096u && g->image_cap == 4096u);
+    assert(!is_device_lost(g));
+    fail_stage = 1;
+    assert(draw_and_count(g, insts, 2500u) == 0u && g->upload_reported && !is_device_lost(g));
+    uint64_t saved_max = g->max_storage;
+    g->max_storage = 4500uLL * sizeof(ImageInst);
+    assert(draw_and_count(g, insts, MAX_N) == 4500u && g->image_cap == 4500u);
+    g->max_storage = saved_max;
+    assert(draw_and_count(g, insts, MAX_N) == MAX_N && g->image_cap == 9000u);
+    counting = 0;
+    ui_gpu_destroy(g);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+        assert ran.stderr.contains("ui wgpu: a frame is too large")
+        assert ran.stderr.contains("ui wgpu: no memory to upload a frame's images")
     }
 }

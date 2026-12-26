@@ -1,16 +1,16 @@
 /// Unit tests for internal `image.jpeg` helpers.
 namespace image.jpeg
 
-test "rgb ycc matches image-rs truncation" {
-    let cases = [
-        (0u8, 255u8, 0u8, 149u8, 43u8, 21u8),
-        (17u8, 246u8, 4u8, 149u8, 45u8, 33u8),
-        (3u8, 0u8, 11u8, 2u8, 132u8, 128u8),
-        (20u8, 241u8, 15u8, 149u8, 52u8, 35u8),
-        (255u8, 0u8, 0u8, 76u8, 84u8, 255u8),
-        (0u8, 0u8, 255u8, 29u8, 255u8, 107u8),
-        (0u8, 72u8, 24u8, 45u8, 116u8, 95u8),
-        (0u8, 154u8, 154u8, 107u8, 153u8, 50u8),
+test "rgb ycc matches rounded ITU-T T.871 conversion" {
+    let cases: [(u8, u8, u8, u8, u8, u8); 8] = [
+        (0, 255, 0, 150, 44, 21),
+        (17, 246, 4, 150, 46, 33),
+        (3, 0, 11, 2, 133, 129),
+        (20, 241, 15, 149, 52, 36),
+        (255, 0, 0, 76, 85, 255),
+        (0, 0, 255, 29, 255, 107),
+        (0, 72, 24, 45, 116, 96),
+        (0, 154, 154, 108, 154, 51),
     ]
     for case in cases {
         let (y, cb, cr) = rgb_ycc_direct(case.0, case.1, case.2)
@@ -506,10 +506,14 @@ test "wide 16-pixel 4:2:0, 4:2:2, 4:4:4, and grayscale SIMD paths match scalar r
                 let gray_comp = Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move y_plane }
                 let gray_plan = SamplePlan { stride: w.to_u64(), down_w: w, down_h: h, hr: 1, vr: 1, fancy: true }
                 let gray_meta = Metadata { w, h, max_h: 1, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 0, progressive: false }
-                let gray_img = render_gray(gray_comp, gray_plan, gray_meta)
+                let gray_pixels: Vec<u8> = []
+                render_gray_into(gray_comp, gray_plan, gray_meta, .Fresh, mut gray_pixels)
                 for i in 0..(w * h).to_u64() {
                     let g = gray_comp.plane[i]
-                    assert gray_img.pixels[i * 4] == g && gray_img.pixels[i * 4 + 1] == g && gray_img.pixels[i * 4 + 2] == g && gray_img.pixels[i * 4 + 3] == 255
+                    assert gray_pixels[i * 4] == g
+                    assert gray_pixels[i * 4 + 1] == g
+                    assert gray_pixels[i * 4 + 2] == g
+                    assert gray_pixels[i * 4 + 3] == 255
                 }
             }
         }
@@ -532,4 +536,53 @@ test "component_scale and direct_sample handle zero and invalid dimensions" {
     assert direct_sample(comp_ok, 0, 0, 2, 0, 2) == 0
     assert direct_sample(comp_ok, 1, 1, 2, 2, std.u64.MAX) == 0
     assert direct_sample(comp_ok, 1, 1, 2, 2, 2) == 44
+}
+
+test "4:4:4 roundtrip stays unbiased across repeated saves" {
+    let swatches: [(u8, u8, u8); 10] = [
+        (200, 100, 50), (64, 140, 210), (180, 175, 170), (255, 0, 0), (0, 255, 0),
+        (0, 0, 255), (0, 0, 0), (128, 128, 128), (201, 201, 201), (255, 255, 255),
+    ]
+    let caps = image.Caps.default()
+    for q in [95u32, 100] {
+        for dim in [3u32, 8] {
+            for (r0, g0, b0) in swatches {
+                let px: Vec<u8> = []
+                for _ in 0..(dim * dim) { px.push_bytes([r0, g0, b0, 255]) }
+                let cur = image.Image { w: dim, h: dim, pixels: move px }
+                let first = [0u8, 0, 0]
+                for step in 0..10 {
+                    let jpg = image.jpeg_encode(cur, q)?
+                    cur = image.decode(jpg.view_of(), caps)?
+                    if step == 0 { first = [cur.pixels[0], cur.pixels[1], cur.pixels[2]] }
+                }
+                let orig = [r0, g0, b0]
+                let limit = if r0 == g0 && g0 == b0 { 0 } else { 2 }
+                for c in 0..3 {
+                    let drift = cur.pixels[c].to_i32() - first[c].to_i32()
+                    assert drift >= -1
+                    assert drift <= 1
+                    if q == 100 {
+                        let err = cur.pixels[c].to_i32() - orig[c].to_i32()
+                        assert err >= -limit
+                        assert err <= limit
+                    }
+                }
+            }
+        }
+    }
+    for v in 0..256 {
+        let g = v.to_u8()
+        assert rgb_ycc_direct(g, g, g) == (g, 128, 128)
+    }
+    let tile_px: Vec<u8> = []
+    for i in 0..64 {
+        tile_px.push_bytes([((i * 37) & 255).to_u8(), ((i * 73 + 19) & 255).to_u8(),
+            ((i * 113 + 7) & 255).to_u8(), ((i * 29) & 255).to_u8()])
+    }
+    let (yi, ui, vi) = ([0i32; 64], [0i32; 64], [0i32; 64])
+    let (ye, ue, ve) = ([0i32; 64], [0i32; 64], [0i32; 64])
+    tile_444_interior(tile_px.view_of(), 32, 0, mut yi, mut ui, mut vi)
+    tile_at(image.Image { w: 8, h: 8, pixels: move tile_px }, 0, 0, mut ye, mut ue, mut ve)
+    for i in 0..64 { assert (yi[i], ui[i], vi[i]) == (ye[i], ue[i], ve[i]) }
 }

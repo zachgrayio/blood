@@ -304,15 +304,21 @@ fn close_options(target: CloseTarget) -> blood.link.UnitDirectOptions {
     }
 }
 
-/// The packed, verified direct `UnitInput` of one projected unit.
-fn unit_dev_input<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood.link.UnitId, dec: blood.link.DecodedClosed, steps: compiler.StepCount, target: CloseTarget, counted: bool, move env: blood.link.DirectEmitEnv) -> Vec<u8> fails { std.Malformed, compiler.BodyGap } {
+/// Builds and verifies one projected unit's direct `UnitInput` without packing it.
+priv fn unit_verified_dev_input<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood.link.UnitId, dec: blood.link.DecodedClosed, steps: compiler.StepCount, target: CloseTarget, counted: bool, move env: blood.link.DirectEmitEnv) -> compiler.UnitInput fails { std.Malformed, compiler.BodyGap } {
     let input = FrontReads.direct_unit(mut ctx, id, dec, steps, close_options(target), move env)?
     // A counted unit's own hoisted declaration claims nothing. Its callees are cleared only
     // when the resolved global step cone names them (dev_clear_step_cone_input), so a MakeFn
     // target outside the cone keeps its proved CalleeAbi effect.
     if counted { input.decl_attrs = "" }
     compiler.verify_unit_input(input)?
-    blood_core.packed(input)
+    compiler.check_unit_input_nopad_layouts(input)?
+    input
+}
+
+/// The packed, verified direct `UnitInput` of one projected unit.
+priv fn unit_dev_input<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood.link.UnitId, dec: blood.link.DecodedClosed, steps: compiler.StepCount, target: CloseTarget, counted: bool, move env: blood.link.DirectEmitEnv) -> Vec<u8> fails { std.Malformed, compiler.BodyGap } {
+    blood_core.packed(unit_verified_dev_input(mut ctx, id, dec, steps, target, counted, move env)?)
 }
 
 /// One env table in its insertion order, which the unit's own reads fix.
@@ -416,11 +422,15 @@ struct UnitScope {
     /// off `env` ([[release_unit_stamp_only]]), so `env` keeps only its own interface and its
     /// runtime names, and the digests below stand in for the rest.
     stamp_only: bool = false
+    priv has_nopad: bool = false
     abi_stamps: Vec<blood.Hash> = []
     fail_stamps: Vec<blood.Hash> = []
     const_stamps: Vec<blood.Hash> = []
     nominal_stamp: blood.Hash = blood.zero_hash()
 }
+
+@derive(Copy)
+priv enum UnitStampMode { AllowStampOnly, Full }
 
 /// `is_self`: the unit's own interface, which its `DevRow` signature reads off `scope.env` even
 /// when `stamp_only`.
@@ -510,6 +520,18 @@ fn unit_layouts<R: blood_core.Reads + FrontReads>(mut ctx: R, mut scope: UnitSco
     unit_layouts_gather(mut ctx, mut view_rows, scope.layouts, constants, mut baked)?
     let sigs = SigsView.finish(move view_rows)
     close_normalize(mut sigs)
+    if scope.stamp_only {
+        // Concrete `@repr(C, nopad)` declarations are already validated by `Check` (with
+        // `link_bir_named` and LLVM emission as backstops), so only generic `@repr(C, nopad)`
+        // structs exit `stamp_only` to verify their monomorphized `UnitInput`.
+        for i in 0..sigs.sig_count() {
+            let sig = sigs.sig_view(i)
+            if sig.generics.len() > 0 && blood.sig_is_nopad_struct(sig) {
+                scope.has_nopad = true
+                return
+            }
+        }
+    }
     let rows = blood.link.hash_rows(sigs.defs)
     let layouts: Vec<blood.link.LayoutId> = []
     scope.data.reserve(baked.len())
@@ -550,6 +572,10 @@ fn unit_layouts<R: blood_core.Reads + FrontReads>(mut ctx: R, mut scope: UnitSco
     scope.env.nominal_by_id.reserve(noms.len())
     for nom in move noms {
         match nom {
+            .Struct { repr: .C { nopad: true }, types, .. } => {
+                scope.has_nopad = true
+                scope.needs_bits = scope.needs_bits | blood.link.direct_type_bits(types)
+            }
             .Struct { types, .. } | .Enum { types, .. } => scope.needs_bits = scope.needs_bits | blood.link.direct_type_bits(types)
         }
         let nid = blood.link.nominal_layout_id(nom)
@@ -580,12 +606,16 @@ fn unit_runtime<R: blood_core.Reads + FrontReads>(mut ctx: R, mut scope: UnitSco
 }
 
 fn unit_project<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product, key: DevKey, target: CloseTarget, move body: UnitBody) -> Vec<blood_core.Output> fails { blood_core.ReadFault, blood.Unsupported, std.Malformed, compiler.BodyGap } {
+    unit_project_with(mut ctx, product, key, target, move body, .AllowStampOnly)?
+}
+
+priv fn unit_project_with<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product, key: DevKey, target: CloseTarget, move body: UnitBody, mode: UnitStampMode) -> Vec<blood_core.Output> fails { blood_core.ReadFault, blood.Unsupported, std.Malformed, compiler.BodyGap } {
     let inst = key.instance()
     let calls = instance_calls(mut ctx, inst)?
     let call_cap = calls.len() + 1u64
-    // Only a direct image, a unit that uses the process or one that verifies its input reads
-    // `scope.env` past its own interface. A stale `checked_digest` fails before it would.
-    let stamp_only = !target.dev_image && !body.release_verify && body.process is .Absent
+    // Only a direct image, a unit that uses the process, a unit touching a generic `@repr(C, nopad)`
+    // struct, or one that verifies its input reads `scope.env` past its own interface.
+    let stamp_only = mode is .AllowStampOnly && !target.dev_image && !body.release_verify && body.process is .Absent
     let scope = UnitScope {
         env: blood.link.DirectEmitEnv {
             callee_by_id: Map.with_capacity(if stamp_only { 1u64 } else { call_cap })
@@ -613,14 +643,24 @@ fn unit_project<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_cor
         for nom in body.layouts { if inst_lineage(nom.def) is .Some(lin) { ls.push(lin) } }
         ls
     } else { [] }
-    if scope.layouts.len() == 0 { scope.layouts = move body.layouts }
-    else { scope.layouts.append_move(move body.layouts) }
+    let own_layouts = std.mem.take(mut body.layouts)
+    let own_layouts_start = scope.layouts.len()
+    if own_layouts_start == 0 { scope.layouts = move own_layouts }
+    else { scope.layouts.append_move(move own_layouts) }
     if waiting is .None {
         try { unit_layouts(mut ctx, mut scope, body.constants)? } catch {
             blood_core.ReadFault.Need(p) => record_need(mut ctx, mut waiting, .Need(p))?
             blood_core.ReadFault.Inconsistent => fail blood_core.ReadFault.Inconsistent
             blood_core.ReadFault.Unavailable => record_need(mut ctx, mut waiting, .Unavailable)?
             other => fail other
+        }
+        if waiting is .None && stamp_only && scope.has_nopad {
+            body.layouts = if own_layouts_start == 0 {
+                move scope.layouts
+            } else {
+                [scope.layouts[i].clone() for i in own_layouts_start..scope.layouts.len()]
+            }
+            return unit_project_with(mut ctx, product, key, target, move body, .Full)?
         }
     } else if scope.layouts.len() != 0 || body.constants.len() != 0 {
         let probe_rows = SigsView { dispatch_names: false }
@@ -679,7 +719,9 @@ fn unit_project<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_cor
             blood.digest(DEV_UNIT_DOMAIN, bytes.view_of())
         } else {
             let lite = release_unit_stamp(id, checked_digest, dec.refs, dec.process, target, counted, scope.env)
-            if release_verifies(dec.function) { let _ = unit_dev_input(mut ctx, id, dec, compiler.StepCount.Off, target, counted, move scope.env)? }
+            if release_verifies(dec.function) || scope.has_nopad {
+                let _ = unit_verified_dev_input(mut ctx, id, dec, compiler.StepCount.Off, target, counted, move scope.env)?
+            }
             lite
         }
     }

@@ -30,17 +30,13 @@ pub fn ref_is_plan(env: Env, mut s: State, p: std.meta.Pat, place: PatPlace, at:
     match env.d.pats[p.id] {
         std.meta.PatNode.Bind => fail reject(at, blood.Code.InvalidOperator, [pat_type_arg(s.b.g.types, place.t), blood.DiagArg.Word { text: REF_IS_BIND_HINT }])
         std.meta.PatNode.Or { alts } => {
-            if alts.len() < 2 { fail missing(at, blood.Construct.Malformed) }
+            if alts.len() < 2 { fail missing(at, .Malformed) }
+            if alts.len() > PAT_MAX_ROWS { fail gap(at, .Budget) }
             let rows: Vec<PatRow> = Vec.with_capacity(alts.len())
             let shapes: Vec<Pat> = Vec.with_capacity(alts.len())
             for alt in alts {
                 let plan = ref_is_plan(env, mut s, alt, place, at, next)?
-                let plan_rows = plan.rows
-                for row in plan_rows {
-                    if row.slots.len() != 0 { fail reject(at, blood.Code.UnsupportedPattern, []) }
-                }
-                rows.append_move(move plan_rows)
-                shapes.push(plan.normalized)
+                pat_or_append(env, mut s, mut rows, mut shapes, move plan, at)?
             }
             PatPlan { normalized: Pat.Or { alts: shapes }, rows }
         }
@@ -91,9 +87,10 @@ pub fn ref_is(env: Env, mut s: State, r: Request, base: std.meta.Expr, p: std.me
     let scoped = pat_scope(mut s, tested, blood.Binder.Move)
     if mode is RefBind.TestOnly && scoped.bindings.len() != 0 { fail reject(at, blood.Code.UnsupportedPattern, []) }
     if borrow { pat_downgrade_linear_views(env, mut s, mut scoped.bindings, at)? }
-    let (added_narrow, narrow_binds): (Vec<Narrow>, Vec<PatBindAt>) = if mode is RefBind.Bind && tested.rows.len() == 1 {
-        ref_narrow_binds(env, mut s, r.scope, base, p, t, at)?
-    } else { ([], []) }
+    let NarrowPlan { narrows: added_narrow, binds: narrow_binds, lends: narrow_lends } =
+        if mode is RefBind.Bind && tested.rows.len() == 1 {
+            ref_narrow_binds(env, mut s, r.scope, base, p, t, at)?
+        } else { NarrowPlan {} }
     let scope = pat_bind_scope(r.scope, scoped.bindings)
     let narrow = r.narrow.clone()
     if added_narrow.len() != 0 { narrow.append_move(move added_narrow) }
@@ -101,7 +98,8 @@ pub fn ref_is(env: Env, mut s: State, r: Request, base: std.meta.Expr, p: std.me
     // whose unmatched enum variants carry no linear obligation) takes the value apart.
     let take_apart = apart || (consume && opens)
     // A narrowed field is a payload binding even when the pattern itself names only the tag.
-    let (subject, root_ty) = if !consume && is_enum && narrow_binds.len() == 0 {
+    let has_narrow = narrow_binds.len() != 0 || narrow_lends.len() != 0
+    let (subject, root_ty) = if !consume && is_enum && !has_narrow {
         pat_tag_view(env, mut s, value, t, [p])?
     } else { (value, t) }
     let root = pat_root(mut s, root_ty, if take_apart { blood.PatternExit.Apart } else { blood.PatternExit.Whole })
@@ -125,9 +123,14 @@ pub fn ref_is(env: Env, mut s: State, r: Request, base: std.meta.Expr, p: std.me
     pat_tree(env, mut s, DecisionEnv { root, origin: r.expr, borrow }, rows, [], mut fuel)?
     s.b.at = Option.None
     s.b.enter(yes)?
+    if narrow_lends.len() != 0 {
+        ref_emit_narrow_lends(env, mut s, root, narrow_lends, r.expr)?
+    }
     let locals = pat_locals(root, scoped.bindings)
-    if narrow_binds.len() != 0 { locals.reserve(narrow_binds.len()) }
+    let extra = narrow_binds.len() + narrow_lends.len()
+    if extra != 0 { locals.reserve(extra) }
     for b in narrow_binds { locals.push(blood.Ordinal.of(b.local.to_u64())) }
+    for b in narrow_lends { locals.push(blood.Ordinal.of(b.local.to_u64())) }
     Condition { scope, narrow, locals, tests: if binds.len() == 0 { [] } else { [IsBinds { entry: yes, binds }] } }
 }
 
@@ -201,56 +204,145 @@ priv fn ref_base_changes(env: Env, base: std.meta.Expr) -> bool {
     } else { false }
 }
 
-priv fn ref_narrow_binds(env: Env, mut s: State, scope: Vec<Binding>, base: std.meta.Expr, p: std.meta.Pat, t: blood.TyId, at: blood.Site) -> (Vec<Narrow>, Vec<PatBindAt>) fails { blood.Rejected, blood.Unsupported } {
-    let d = env.d
-    let .Some(root) = ref_place_root_of(d, scope, base) else { return ([], []) }
-    if p.id >= d.pats.len() { return ([], []) }
-    match d.pats[p.id] {
-        std.meta.PatNode.Variant { variant, fields, .. } => ref_narrow_for(env, mut s, base, root, t, variant, fields, at)?
-        std.meta.PatNode.Bare { name } => ref_narrow_for(env, mut s, base, root, t, name, [], at)?
-        _ => ([], [])
+priv struct NarrowPlan {
+    priv narrows: Vec<Narrow> = []
+    priv binds: Vec<PatBindAt> = []
+    priv lends: Vec<PatBindAt> = []
+}
+
+/// How a narrowed field of type `ft` binds under `base_kind`, or `.None` when a `view` base's
+/// field cannot be lent and dereferenced as a thin `view ft` and is not `str`.
+priv fn ref_narrow_kind(
+    env: Env, types: blood.Types, base_kind: NarrowKind, ft: blood.TyId,
+) -> Option<NarrowKind> {
+    if base_kind is .Direct { return .Some(.Direct) }
+    match pat_view_ty_kind(env, types, ft) {
+        .Thin => .Some(.Lent)
+        .PairOrParam => {
+            let i = blood.Ordinal.index(ft)
+            if i < types.nodes.len() && types.nodes[i] is .Str { .Some(.Direct) } else { .None }
+        }
+        .ViewOrMut | .Bad => .None
     }
 }
 
-priv fn ref_narrow_for(env: Env, mut s: State, base: std.meta.Expr, root: PlaceRoot, t: blood.TyId, variant: str, written: Vec<std.meta.PatField>, at: blood.Site) -> (Vec<Narrow>, Vec<PatBindAt>) fails { blood.Rejected, blood.Unsupported } {
-    if ref_base_changes(env, base) { return ([], []) }
-    let blood.TyNode.Named { slot, .. } = pat_node(s.b.g.types, t, at)? else { return ([], []) }
-    let sub = nominal_subst(env, s, t, at)?
-    let sig = nominal_sig_view(env, slot, at)?
-    ref_narrow_sig(env, mut s, sig, slot, sub, base, root, variant, written, at)?
+/// Bind each lent narrowed field as a `view ft` reborrow of `root`'s matched variant payload.
+priv fn ref_emit_narrow_lends(
+    env: Env, mut s: State, root: u32, lends: Vec<PatBindAt>, origin: std.meta.Expr,
+) fails { blood.Unsupported } {
+    let root_place = v_local_place(mut s, root)?
+    for b in lends {
+        let .Some(place) = v_path(env, mut s, root_place, b.path)? else { return }
+        let view_ty = s.b.g.locals.rows[b.local.to_u64()].ty
+        v_at(mut s, origin.id.to_u32())
+        let lent = v_lend_site(mut s, place, view_ty)?
+        let dst = v_local_place(mut s, b.local)?
+        v_at(mut s, origin.id.to_u32())
+        let _ = s.b.emit(.Fill { dst, src: lent })?
+    }
 }
 
-priv fn ref_narrow_sig(env: Env, mut s: State, sig: blood.Sig, slot: blood.SlotPath, sub: Subst, base: std.meta.Expr, root: PlaceRoot, variant: str, written: Vec<std.meta.PatField>, at: blood.Site) -> (Vec<Narrow>, Vec<PatBindAt>) fails { blood.Rejected, blood.Unsupported } {
-    let blood.SigNode.Enum { variants, .. } = sig.node else { return ([], []) }
-    let index: u64 = for k: u64 in 0..variants.len() { if variants[k].name == variant { break k } } else { return ([], []) }
+priv fn ref_narrow_binds(
+    env: Env, mut s: State, scope: Vec<Binding>, base: std.meta.Expr,
+    p: std.meta.Pat, t: blood.TyId, at: blood.Site,
+) -> NarrowPlan fails { blood.Unsupported } {
+    let d = env.d
+    let .Some(root) = ref_place_root_of(d, scope, base) else { return NarrowPlan {} }
+    if p.id >= d.pats.len() { return NarrowPlan {} }
+    match d.pats[p.id] {
+        .Variant { variant, fields, .. } => {
+            ref_narrow_for(env, mut s, base, root, t, variant, fields, at)?
+        }
+        .Bare { name } => ref_narrow_for(env, mut s, base, root, t, name, [], at)?
+        _ => NarrowPlan {}
+    }
+}
+
+priv fn ref_narrow_for(
+    env: Env, mut s: State, base: std.meta.Expr, root: PlaceRoot,
+    t: blood.TyId, variant: str, written: Vec<std.meta.PatField>, at: blood.Site,
+) -> NarrowPlan fails { blood.Unsupported } {
+    if ref_base_changes(env, base) { return NarrowPlan {} }
+    // v_step_one emits a single Step.Deref, so peel at most one view layer.
+    let (enum_ty, base_kind): (blood.TyId, NarrowKind) = match v_view_elem(s, t) {
+        .Some(elem) => (elem, .Lent)
+        .None => (t, .Direct)
+    }
+    let .Named { slot, .. } = pat_node(s.b.g.types, enum_ty, at)? else { return NarrowPlan {} }
+    let sub = nominal_subst(env, s, enum_ty, at)?
+    let sig = nominal_sig_view(env, slot, at)?
+    ref_narrow_sig(env, mut s, sig, slot, sub, base, root, base_kind, variant, written, at)?
+}
+
+priv fn ref_narrow_sig(
+    env: Env, mut s: State, sig: blood.Sig, slot: blood.SlotPath, sub: Subst,
+    base: std.meta.Expr, root: PlaceRoot, base_kind: NarrowKind,
+    variant: str, written: Vec<std.meta.PatField>, at: blood.Site,
+) -> NarrowPlan fails { blood.Unsupported } {
+    let .Enum { variants, repr, .. } = sig.node else { return NarrowPlan {} }
+    // Explicit-tag enums lower to BirRepr.Tag and compact transparent u64 handles on 32-bit
+    // targets (compact_c_words), so walk_place refuses LendPlace on those variant fields.
+    if base_kind is .Lent && !(repr is .Default) { return NarrowPlan {} }
+    let index = for k in 0..variants.len() {
+        if variants[k].name == variant { break k }
+    } else { return NarrowPlan {} }
     let decl = variants[index].fields
-    let narrows: Vec<Narrow> = []
-    let binds: Vec<PatBindAt> = []
+    let plan = NarrowPlan {}
     for e in env.d.exprs {
-        let std.meta.ExprNode.Field { base: of, field } = e else { continue }
+        let .Field { base: of, field } = e else { continue }
         if !ref_same_base(env.d, base, of) { continue }
         let bound = for f in written { if f.name == field { break true } } else { false }
-        let seen = for n: Narrow in narrows { if n.key.root == root && n.key.field == field { break true } } else { false }
-        let i: u64 = for k: u64 in 0..decl.len() { if decl[k].name == field { break k } } else { decl.len() }
+        let seen = for n in plan.narrows {
+            if n.key.root == root && n.key.field == field { break true }
+        } else { false }
+        let i = for k in 0..decl.len() {
+            if decl[k].name == field { break k }
+        } else { decl.len() }
         if !bound && !seen && i < decl.len() {
             let ft = import_inst(env, mut s, sig.types, slot, decl[i].ty, sub, at)?
-            let local = new_view_local(mut s, ft)
-            narrows.push(Narrow { key: PlaceKey { root, field: field.clone() }, local })
-            binds.push(PatBindAt { path: [VStep.VariantField { variant: index.to_u32(), index: i.to_u32(), ty: ft }], local })
+            let .Some(kind) = ref_narrow_kind(env, s.b.g.types, base_kind, ft) else { continue }
+            let local_ty = match kind {
+                .Direct => ft
+                .Lent => ty(mut s, .View { elem: ft }, at)?
+            }
+            let local = new_view_local(mut s, local_ty)
+            let step = VStep.VariantField { variant: index.to_u32(), index: i.to_u32(), ty: ft }
+            let entry = PatBindAt { path: [step], local }
+            plan.narrows.push(Narrow { key: PlaceKey { root, field: field.clone() }, local, kind })
+            match kind {
+                .Direct => plan.binds.push(move entry)
+                .Lent => plan.lends.push(move entry)
+            }
         }
     }
-    (narrows, binds)
+    plan
 }
 
-pub fn ref_narrowed(env: Env, r: Request, base: std.meta.Expr, field: str) -> Option<u32> {
+/// Read a narrowed variant field of `base`. A field lent from a `view` base is stored as
+/// `view ft` and returned as a lazy place typed `ft`, so `v_place_of` dereferences it via
+/// `v_deref_to` and reads, borrows, slices, and call arguments keep the base loan.
+priv fn ref_narrow_read(
+    env: Env, mut s: State, r: Request, base: std.meta.Expr, field: str,
+) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
     let n = r.narrow.len()
     if n == 0 { return .None }
     let .Some(root) = ref_place_root_of(env.d, r.scope, base) else { return .None }
-    for k: u64 in 0..n {
-        if r.narrow[n - 1 - k].key.root == root && r.narrow[n - 1 - k].key.field == field {
-            break Option.Some { value: r.narrow[n - 1 - k].local }
+    let hit: Option<(u32, NarrowKind)> = for k in 0..n {
+        let idx = n - 1 - k
+        if r.narrow[idx].key.root == root && r.narrow[idx].key.field == field {
+            break .Some((r.narrow[idx].local, r.narrow[idx].kind))
         }
-    } else { Option.None }
+    } else { .None }
+    let .Some((local, kind)) = hit else { return .None }
+    visit_expr(mut s, base)?
+    match kind {
+        .Direct => .Some(scalar_read(mut s, local, r.expr)?)
+        .Lent => {
+            let lt = scalar_local_ty(mut s, local, r.expr)?
+            let .Some(ft) = v_view_elem(s, lt) else { fail missing(site(r.expr), .Malformed) }
+            .Some(v_local_read(mut s, local, [], ft, r.expr))
+        }
+    }
 }
 
 /// A condition written up to its success side, which the builder is left in; every failing test
@@ -267,8 +359,7 @@ pub fn condition(env: Env, mut s: State, r: Request, no: blood.cfg.BlockId) -> C
             ref_and(env, mut s, r, lhs, rhs, no)?
         }
         _ => {
-            let boolean = ty(mut s, blood.TyNode.Bool, site(r.expr))?
-            let node = flow_operand(env, mut s, r, r.expr, boolean)?
+            let node = flow_bool_operand(env, mut s, r, r.expr)?
             if v_branch(env, mut s, node, r.expr)? is .Some((yes, other)) {
                 s.b.enter(other)?
                 s.b.end(blood.cfg.Term.Goto { to: no })?
@@ -310,8 +401,7 @@ pub fn condition_false(env: Env, mut s: State, r: Request, yes: blood.cfg.BlockI
         visit_expr(mut s, r.expr)?
         return ref_or(env, mut s, r, lhs, rhs, yes)?
     }
-    let boolean = ty(mut s, blood.TyNode.Bool, site(r.expr))?
-    let node = flow_operand(env, mut s, r, r.expr, boolean)?
+    let node = flow_bool_operand(env, mut s, r, r.expr)?
     if v_branch(env, mut s, node, r.expr)? is .Some((other, no)) {
         s.b.enter(other)?
         s.b.end(blood.cfg.Term.Goto { to: yes })?

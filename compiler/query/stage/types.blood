@@ -1,4 +1,4 @@
-namespace blood.query;
+namespace blood.query
 
 // Typed cores and lookup reads.
 //
@@ -43,6 +43,7 @@ priv fn front_expand_own<R: blood_core.Reads>(mut ctx: R, id: blood_core.DefId, 
         }
         let bytes = required(mut ctx, .Output(output_key(member_product(id, .Expand), .Generated)))?
         if decode_generated_primary(member.name.clone(), bytes.view_of())? is .Some(gen) {
+            gen.batch = member.batch
             return (move gen, true)
         }
         return (member, false)
@@ -177,6 +178,7 @@ priv struct QtHome {
     priv visibility: Visibility
     priv meta: Option<blood.PkgMeta>
     priv trust: blood.PackageTrust
+    priv batch: FormBatch = .Ordinary
     priv expanded: bool
     priv row: u32
     priv body_kind: Option<FrontBodyKind>
@@ -206,9 +208,11 @@ priv fn qt_closed_forwarder(d: blood.Def) -> bool {
 
 /// A type with a field default or a function with a parameter default checks each default
 /// (`stage_default`) through the body path; a `@repr(C, union)` checks member plainness
-/// (`agg_union_fields_plain`) through the same path.
+/// (`agg_union_fields_plain`) and a `@repr(C, nopad)` struct validates padding through the same path.
 priv fn qt_checks_fields(sig: blood.Sig) -> bool {
-    blood.check.sig_has_field_defaults(sig) || sig.node is blood.SigNode.Struct { repr: blood.StructRepr.Union, .. }
+    blood.check.sig_has_field_defaults(sig) ||
+        sig.node is .Struct { repr: .Union, .. } ||
+        blood.sig_is_nopad_struct(sig)
 }
 
 /// A declaration checks its header and bounds alone: a type, trait or bundle with no fields to
@@ -302,6 +306,7 @@ priv fn qt_types_start<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Sigs
     let name = move input.name
     let visibility = input.visibility
     let trust = input.trust
+    let batch = input.batch
     let waiting: Option<blood_core.ReadFault> = .None
     let sig = v.env.sig_view(own_row.to_u64())
     if sig.node is .Service { foreign: true, .. } {
@@ -357,7 +362,7 @@ priv fn qt_types_start<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Sigs
         v.env.slot.push(row)
     }
     if waiting is .Some(fault) { fail fault }
-    let home = QtHome { id, name, visibility, meta: own_meta, trust, expanded, row: own_row, body_kind }
+    let home = QtHome { id, name, visibility, meta: own_meta, trust, batch, expanded, row: own_row, body_kind }
     QtStart.Open { home, draft, law: LawBody { form: input.form, targets: input.targets }, header_only }
 }
 
@@ -435,10 +440,9 @@ priv fn qt_types_closure<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: Si
     w
 }
 
-priv fn qt_has_unscoped_trait_impl(diags: Vec<blood.Diag>) -> bool {
-    for d in diags {
-        if d.code is .TraitImpl && blood.trait_impl_owner_arg(d) is .None { return true }
-    }
+/// Whether a header lacks an impl. Its check has no names yet, so no such diagnostic says which one.
+priv fn qt_has_trait_impl(diags: Vec<blood.Diag>) -> bool {
+    for d in diags { if d.code is .TraitImpl { return true } }
     false
 }
 
@@ -462,7 +466,7 @@ priv fn qt_types_header<R: blood_core.Reads + FrontReads>(
     }
     if move rejected is .Some(pair) {
         let (diags, sigs) = move pair
-        if qt_has_unscoped_trait_impl(diags) {
+        if qt_has_trait_impl(diags) {
             let names = qt_types_bind_env(mut ctx, member, mut sigs)?
             let own_pkg_id = qt_pkg_id(member.meta, member.name.pkg)
             blood.check.attach_trait_impl_owners(
@@ -783,6 +787,7 @@ priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(
             }
         }
         if member.row.to_u64() >= closed.sig_count() { fail blood_core.ReadFault.Inconsistent }
+        check_nopad_declaration(mut ctx, closed, member.row, member.name)?
         // Every check above has passed: a header publishes no graph, so its full core is never built.
         if header {
             qt_header_core(closed.sig_view(member.row.to_u64()).hash)

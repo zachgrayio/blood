@@ -46,6 +46,21 @@ priv fn pf_oracle_inner(inner: InnerSkip, d: [u8], from: u64) -> u64 requires fr
             }
             d.len
         },
+        InnerSkip.Lit { bytes, len, fmask, min_before, min_after, .. } => {
+            let llen: u64 = len.to_u64()
+            let avail: u64 = d.len() - from
+            if llen == 0u64 || min_before >= avail || avail - min_before < llen || avail - min_before - llen < min_after {
+                return d.len()
+            }
+            let end_p: u64 = d.len() - min_after - llen + 1u64
+            let lit: [u8] = bytes[0..llen]
+            let p: u64 = from + min_before
+            while p < end_p {
+                if eq_fold_lit(d, p, lit, fmask.to_u64()) { return p }
+                p += 1u64
+            }
+            d.len()
+        },
     }
 }
 
@@ -85,9 +100,9 @@ priv fn pf_check_matcher_all(m: Matcher, d: [u8], want_count: Option<u64>) {
     assert pf_opt_span_eq(find_bytes(m, d), first_slow)
 }
 
-test "inner_pair simd: unicode (?i)sherlock matches long-s, kelvin, offsets, and near-misses" {
+test "inner_lit simd: unicode (?i)sherlock matches long-s, kelvin, offsets, and near-misses" {
     let m: Matcher = Matcher.compile("(?i)sherlock", CompileOptions {})?
-    assert m.inner is InnerSkip.Pair { .. }
+    assert m.inner is InnerSkip.Lit
 
     // Empty and short haystacks.
     let shorts: [str; 8] = ["", "s", "sh", "sherloc", "ſherloc", "herlock", "ſherlo", "K"]
@@ -132,10 +147,7 @@ test "inner_pair simd: unicode (?i)sherlock matches long-s, kelvin, offsets, and
     }
 }
 
-test "inner_pair simd: boundary sweep across 31/32/63/64/127/128/129 B and end-of-input" {
-    let m: Matcher = Matcher.compile("(?i)sherlock", CompileOptions {})?
-    assert m.inner is InnerSkip.Pair { .. }
-    let variants: [str; 4] = ["Sherlock", "ſherlock", "sherlocK", "ſherlocK"]
+priv fn pf_sweep_boundaries(m: Matcher, variants: [str; 4], exact8: str) {
     let lens: [u64; 18] = [
         0, 7, 8, 9, 10, 11, 15, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129,
     ]
@@ -204,11 +216,20 @@ test "inner_pair simd: boundary sweep across 31/32/63/64/127/128/129 B and end-o
         let n: u64 = starts_vals[si] + 7u64
         let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
         for _ in 0..(n - 8u64) { b.push_byte('.') }
-        b.push_str("SHERLOCK")
+        b.push_str(exact8)
         let d: [u8] = b.view_of()
         assert pf_opt_span_eq(find_bytes(m, d), .Some(Span { lo: n - 8u64, hi: n }))
         assert inner_find_hit(m.inner, d, 0u64) == n - 7u64
     }
+}
+
+test "inner_pair and inner_lit simd: boundary sweep across 31/32/63/64/127/128/129 B and end-of-input" {
+    let m_pair: Matcher = Matcher.compile("(?i)sh[0-9]{4}ck", CompileOptions {})?
+    assert m_pair.inner is InnerSkip.Pair { .. }
+    pf_sweep_boundaries(m_pair, ["Sh1234ck", "ſH1234ck", "sh1234cK", "ſH1234cK"], "SH1234CK")
+    let m_lit: Matcher = Matcher.compile("(?i)sherlock", CompileOptions {})?
+    assert m_lit.inner is InnerSkip.Lit
+    pf_sweep_boundaries(m_lit, ["Sherlock", "ſherlock", "sherlocK", "ſherlocK"], "SHERLOCK")
 }
 
 test "inner_pair simd: direct oracle across fold, pick2, gap, multi-hit chunks, and overflow guards" {
@@ -308,10 +329,11 @@ test "inner_pair simd: direct oracle across fold, pick2, gap, multi-hit chunks, 
     assert inner_find_hit(huge_gap, dg1, 0u64) == dg1.len
     assert inner_find_hit(zero_gap, dg1, 0u64) == dg1.len
 
-    // Other real InnerSkip.Pair patterns (exact & folded, pick2 true/false).
+    // Other real InnerSkip.Lit and InnerSkip.Pair patterns (exact & folded).
     let m_svc: Matcher = Matcher.compile("(?i)service", CompileOptions {})?
     let m_kel: Matcher = Matcher.compile("(?i)kelvin", CompileOptions {})?
     let m_dt: Matcher = Matcher.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}", CompileOptions {})?
+    assert m_dt.inner is InnerSkip.Pair { .. }
     let pad: str = ""
     for _ in 0..10 { pad.push("zzzz 0123456789 _=- ") }
     let mixed: str = pad.clone()
@@ -321,4 +343,188 @@ test "inner_pair simd: direct oracle across fold, pick2, gap, multi-hit chunks, 
     pf_check_matcher_all(m_svc, mixed, .Some(1u64))
     pf_check_matcher_all(m_kel, mixed, .Some(1u64))
     pf_check_matcher_all(m_dt, mixed, .Some(1u64))
+}
+
+test "inner_lit and rev_inner: boundaries, unbounded multiline, decoys, utf8, and soundness guards" {
+    let m_ex: Matcher = Matcher.compile("[0-9]{2}XYZQ[0-9]{3}", CompileOptions {})?
+    assert m_ex.prog.inner is .Lit
+    let lens: [u64; 6] = [31, 32, 64, 127, 128, 129]
+    for li: u64 in 0..6 {
+        let n: u64 = lens[li]
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+        for _ in 0..n { b.push_byte('a') }
+        b.push_str("12XYZQ345")
+        let d: [u8] = b.view_of()
+        assert inner_find_hit(m_ex.prog.inner, d, 0u64) == pf_oracle_inner(m_ex.prog.inner, d, 0u64)
+        assert inner_find_hit(m_ex.prog.inner, d, n + 1u64) == d.len()
+        assert inner_find_hit(m_ex.prog.inner, d[0..d.len() - 1u64], 0u64) == d.len() - 1u64
+        pf_check_matcher_all(m_ex, d, .Some(1u64))
+    }
+
+    // Unbounded prefix spanning newlines builds rev_inner; covers 0 hits, 4 KB EOF, decoys, UTF-8, ill-formed bytes.
+    let usc_pat: str = "(?-u:\\b)((?:(?:subsection|paragraph)\\s+\\([a-z0-9]+\\)\\s+of\\s+)*)(?:[Ss]ections?|SECS?\\.)\\s+([0-9][0-9A-Za-z\\-]*)\\s+of\\s+title\\s+([0-9]+),\\s+United States Code"
+    let m_usc: Matcher = Matcher.compile(usc_pat, CompileOptions {})?
+    assert (m_usc.prog.inner is .Lit) && (m_usc.prog.rev_inner is .Some)
+    let h: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4400)
+    for _ in 0..200 { h.push_str("plain prose line here\n") }
+    pf_check_matcher_all(m_usc, h.view_of(), .Some(0u64))
+    h.push_str("decoy United States Code and caf\u{00e9} Section\n 5\u{00a0}of title 18,\nUnited States Code ")
+    h.push_bytes(b"Section\xff 7 of title 42, United States Code \xff")
+    h.push_str("subsection (a)\nof\nSEC. 12-B of title 42, United States Code")
+    pf_check_matcher_all(m_usc, h.view_of(), .Some(2u64))
+    assert pike_captures_all_bytes(m_usc, h.view_of()).len() == 2u64
+
+    // Valid prefix with failing suffix B must continue to a later match.
+    let m_suf: Matcher = Matcher.compile("[0-9]+\\s+United States Code[0-9]", CompileOptions {})?
+    assert m_suf.prog.rev_inner is .Some
+    pf_check_matcher_all(m_suf, "................................ 12 United States Code? .... 34\nUnited States Code9", .Some(1u64))
+
+    // Bordered and factor-containing prefixes must skip rev_inner and still match from offset 0.
+    let m_bord: Matcher = Matcher.compile("(?s)(a[x\\n]*b|c)abca", CompileOptions {})?
+    assert m_bord.prog.rev_inner is .None
+    let m_b2: Matcher = Matcher.compile("(?s)(a.*b|c)aba", CompileOptions {})?
+    let hb: str = "a\n................................caba....baba"
+    pf_check_matcher_all(m_b2, hb, .Some(1u64))
+    assert pf_opt_span_eq(find(m_b2, hb), .Some(Span { lo: 0, hi: hb.len() }))
+    let m_fac: Matcher = Matcher.compile("(?s)(a.*b|c)XYZW", CompileOptions {})?
+    assert m_fac.prog.rev_inner is .None
+    let hf: str = "a\n................................cXYZW....bXYZW"
+    pf_check_matcher_all(m_fac, hf, .Some(1u64))
+    assert pf_opt_span_eq(find(m_fac, hf), .Some(Span { lo: 0, hi: hf.len() }))
+
+    // Folded literal with Unicode s/k twins, plus fixed-offset and URL patterns with decoys.
+    let m_fold: Matcher = Matcher.compile("(?i)[0-9]+\\s+sherlock", CompileOptions {})?
+    assert m_fold.prog.rev_inner is .Some
+    pf_check_matcher_all(m_fold, "................................ 42\n  ſHERLOCK ", .Some(1u64))
+    let m_at: Matcher = Matcher.compile("(?i:[a-z0-9]{12}\\.(?-i:indexv1)\\.[a-z0-9_-]{55,65})", CompileOptions {})?
+    assert (m_at.prog.inner is .Lit) && m_at.accepts.len() > 64u64
+    let ha: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200)
+    ha.push_str(".a .a bad.indexv1.short 0123456789ab.indexv1.")
+    for _ in 0..58 { ha.push_byte('Z') }
+    pf_check_matcher_all(m_at, ha.view_of(), .Some(1u64))
+    let m_url: Matcher = Matcher.compile("\\b[a-z][a-z0-9+.-]{1,12}://[^\\s/@:]{0,32}:([^\\s/@]{2,64})@", CompileOptions {})?
+    assert m_url.prog.inner is .Byte { b: '@', .. }
+    pf_check_matcher_all(m_url, "// a//b http://plain.example https://u:item123@host", .Some(1u64))
+    let m_url_plain: Matcher = Matcher.compile("\\b[a-z][a-z0-9+.-]{1,12}://[^\\s/]{2,64}", CompileOptions {})?
+    assert m_url_plain.prog.inner is .Lit
+    pf_check_matcher_all(m_url_plain, "// a//b http://plain.example https://other.example", .Some(2u64))
+
+    // Sparse-prefix unbounded InnerSkip.Byte across newlines (both Unicode and byte mode),
+    // including short-prefix decoy anchors (hit - floor < min_before) and Unicode whitespace.
+    let sp_pat: str = "(?m)(?:^|[?&;])\\s*(?:alpha|beta|gamma)\\s*=\\s*([^\\s&]{4,})"
+    let m_sp_u: Matcher = Matcher.compile(sp_pat, CompileOptions {})?
+    let m_sp_a: Matcher = Matcher.compile(sp_pat, CompileOptions { unicode: false })?
+    assert m_sp_u.prog.inner is .Byte { use_before: true, line_bound: false, .. }
+    assert m_sp_a.prog.inner is .Byte { use_before: true, line_bound: false, .. }
+    let hs: str = "zzzz=123456 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 a=1234 ;\n  alpha = val1&beta=val2\n\u{00a0}gamma=val3 z=9999"
+    let m_sp_u0: Matcher = Matcher.compile(sp_pat, CompileOptions {})?
+    m_sp_u0.prog.inner = .None
+    let m_sp_a0: Matcher = Matcher.compile(sp_pat, CompileOptions { unicode: false })?
+    m_sp_a0.prog.inner = .None
+    let cu = m_sp_u.captures_all(hs)
+    let cu0 = m_sp_u0.captures_all(hs)
+    assert cu.len() == 3u64 && cu0.len() == 3u64
+    for i in 0..3u64 {
+        assert pf_opt_span_eq(cu[i].get(0), cu0[i].get(0))
+        assert pf_opt_span_eq(cu[i].get(1), cu0[i].get(1))
+    }
+    let ca = m_sp_a.captures_all(hs)
+    let ca0 = m_sp_a0.captures_all(hs)
+    assert ca.len() == 2u64 && ca0.len() == 2u64
+    for i in 0..2u64 {
+        assert pf_opt_span_eq(ca[i].get(0), ca0[i].get(0))
+        assert pf_opt_span_eq(ca[i].get(1), ca0[i].get(1))
+    }
+    assert find_all(m_sp_u, hs).len() == 3u64 && find_all(m_sp_a, hs).len() == 2u64
+    let hs_miss: str = "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 a=1234 b=5678 z=9999"
+    assert !m_sp_u.is_match_bytes_at(hs_miss, 0) && !m_sp_a.is_match_bytes_at(hs_miss, 0)
+    // Unbounded cross-newline Lit whose prefix allows its first byte keeps use_before = false
+    // (promoted only when rev_inner builds; dropped to .None otherwise so m.skip stays active).
+    let m_self: Matcher = Matcher.compile("[cd][a\\n]{10,}aaaz", CompileOptions {})?
+    assert (m_self.prog.inner is .Lit { use_before: false, line_bound: false, .. }) && (m_self.prog.rev_inner is .Some)
+    let m_self_no_rev: Matcher = Matcher.compile("[cd][a\\n]{10,}aaa", CompileOptions {})?
+    assert m_self_no_rev.prog.inner is .None
+    // Also exercise find_all_slow_into miss and hit on a >64-state forward-only matcher.
+    assert m_at.un.trans.len() == 0u64
+    assert find_all(m_at, hs_miss).len() == 0u64
+    assert find_all(m_at, ha.to_str()?).len() == 1u64
+}
+
+test "inner_lit selection, linear backward-scan guard, and mid-scalar rev_scan_floor" {
+    // Selectivity and post-rev_inner fallback: never displace a rare anchor or skipping literal
+    // with a common or non-skipping unbounded literal.
+    let m_at_that: Matcher = Matcher.compile("(?s)[0-9]{2}@.*that", CompileOptions {})?
+    let m_at_tion: Matcher = Matcher.compile("(?s)[0-9]{2}@.*tion", CompileOptions {})?
+    let m_at_kaye: Matcher = Matcher.compile("(?s)[0-9]{2}@.*kaye", CompileOptions {})?
+    let m_at_the: Matcher = Matcher.compile("[0-9]{2}@[a-z]{0,50}the", CompileOptions {})?
+    let m_at_tion_nl: Matcher = Matcher.compile("[0-9]{2}@[^n]+tion", CompileOptions {})?
+    assert (m_at_that.prog.inner is .Byte { b: '@', .. }) && (m_at_that.prog.rev_inner is .None)
+    assert (m_at_tion.prog.inner is .Byte { b: '@', .. }) && (m_at_tion.prog.rev_inner is .None)
+    assert (m_at_kaye.prog.inner is .Byte { b: '@', .. }) && (m_at_kaye.prog.rev_inner is .None)
+    assert m_at_the.prog.inner is .Byte { b: '@', .. }
+    assert (m_at_tion_nl.prog.inner is .Byte { b: '@', .. }) && (m_at_tion_nl.prog.rev_inner is .None)
+    pf_check_matcher_all(m_at_that, "................................ 12@\nhello that", .Some(1u64))
+    pf_check_matcher_all(m_at_that, "................................ hello that", .Some(0u64))
+    pf_check_matcher_all(m_at_the, "................................ 12@abcthe", .Some(1u64))
+
+    let m_the_that: Matcher = Matcher.compile("(?s)[0-9]{2}the.*that", CompileOptions {})?
+    let m_the_tion: Matcher = Matcher.compile("(?s)[0-9]{2}the.*tion", CompileOptions {})?
+    let m_no_skip: Matcher = Matcher.compile("(?s)[0-9]{2}.*that", CompileOptions {})?
+    assert (m_the_that.prog.inner is .Lit { len: 3u8, max_before: 2u64, .. }) && (m_the_that.prog.rev_inner is .None)
+    assert (m_the_tion.prog.inner is .Lit { len: 3u8, max_before: 2u64, .. }) && (m_the_tion.prog.rev_inner is .None)
+    assert (m_no_skip.prog.inner is .None) && (m_no_skip.prog.rev_inner is .None)
+    pf_check_matcher_all(m_the_that, "................................ 12the\nxyz that", .Some(1u64))
+
+    // Upgrade to a rarer unbounded literal when rev_inner actually builds.
+    let m_up_at: Matcher = Matcher.compile("[0-9]{2}@[^e]+kaye", CompileOptions {})?
+    let m_up_the: Matcher = Matcher.compile("[0-9]{2}the[0-9A-Za-z\\n]+United States Code", CompileOptions {})?
+    assert (m_up_at.prog.inner is .Lit { len: 4u8, .. }) && (m_up_at.prog.rev_inner is .Some)
+    assert (m_up_the.prog.inner is .Lit { len: 18u8, .. }) && (m_up_the.prog.rev_inner is .Some)
+    pf_check_matcher_all(m_up_at, "................................ 12@xx\nyykaye", .Some(1u64))
+    pf_check_matcher_all(m_up_the, "................................ 12theAb\n99United States Code", .Some(1u64))
+
+    // Linear backward-scan guard: disable use_before/line_bound when min_before > PREFILTER_MAX_GAP
+    // and the prefix allows the anchor byte (including its uppercase fold).
+    let rt: CompileOptions = CompileOptions { budget: .Runtime }
+    let m_big_lit: Matcher = Matcher.compile("[0-9][ab]{200,}aaa[x\\n]", rt)?
+    let m_big_dot: Matcher = Matcher.compile("[0-9].{200,}aaa[x\\n]", rt)?
+    let m_big_pair: Matcher = Matcher.compile("[0-9][ab]{200,}a[ab]a[x\\n]", rt)?
+    let m_big_byte: Matcher = Matcher.compile("[0-9][ab]{200,}a[x\\n]", rt)?
+    let m_big_fold: Matcher = Matcher.compile("[0-9][AB]{200,}(?i:aaa)[x\\n]", rt)?
+    assert m_big_lit.prog.inner is .None
+    assert m_big_dot.prog.inner is .None
+    assert m_big_pair.prog.inner is .None
+    assert m_big_byte.prog.inner is .None
+    assert m_big_fold.prog.inner is .None
+
+    let m_bnd_lit: Matcher = Matcher.compile("[0-9][ab\\n]{1000,1001}aaa", CompileOptions {})?
+    let m_bnd_pair: Matcher = Matcher.compile("[0-9][ab\\n]{1000,1001}a[ab]a", CompileOptions {})?
+    let m_bnd_fold: Matcher = Matcher.compile("[0-9][A\\n]{1000,1001}(?i:aaa)", CompileOptions {})?
+    assert m_bnd_lit.prog.inner is .Lit { use_before: false, line_bound: false, .. }
+    assert m_bnd_pair.prog.inner is .Pair { use_before: false, line_bound: false, .. }
+    assert m_bnd_fold.prog.inner is .Lit { use_before: false, line_bound: false, .. }
+    let ha: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2000)
+    for _ in 0..1500 { ha.push_byte('a') }
+    assert !is_match_bytes(m_bnd_lit, ha.view_of())
+    ha.set(100, '7')
+    assert pf_opt_span_eq(find_bytes(m_bnd_lit, ha.view_of()), .Some(Span { lo: 100, hi: 1105 }))
+
+    // Anchor excluded from prefix (or anchor == '\n') stays O(n) with backward scan enabled.
+    let m_excl: Matcher = Matcher.compile("[0-9][ab]{200,}c[x\\n]", rt)?
+    let m_nl: Matcher = Matcher.compile("[0-9].{200,}\\n", rt)?
+    assert m_excl.prog.inner is .Byte { b: 'c', use_before: true, line_bound: true, .. }
+    assert m_nl.prog.inner is .Byte { b: 10u8, use_before: false, line_bound: true, .. }
+
+    // Mid-scalar `from` in rev_scan_floor (shared pike_prev_step stops when np < cur).
+    let m_u: Matcher = Matcher.compile("[0-9\\u{00e9}]+\\s+XYZW", CompileOptions {})?
+    assert m_u.prog.rev_inner is .Some
+    let hu: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    hu.push_str("\u{00e9} XYZW")
+    for _ in 0..40 { hu.push_byte('.') }
+    let du: [u8] = hu.view_of()
+    let (fl, ht) = inner_next_window(m_u.prog.inner, m_u.prog, m_u.alphabet, du, 1u64)
+    assert fl == du.len() && ht == du.len()
+    assert pf_opt_span_eq(m_u.find_bytes_at(du, 0u64), .Some(Span { lo: 0, hi: 7 }))
+    assert pf_opt_span_eq(m_u.find_bytes_at(du, 1u64), bytes_search_slow(m_u, du, 1u64))
+    assert m_u.find_bytes_at(du, 1u64) is .None
 }
