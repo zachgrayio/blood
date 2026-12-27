@@ -9,6 +9,7 @@ pub struct Project {
     priv request: Option<blood.query.QueryRequest> = .None
     priv entries: Map<str, blood_core.DefId> = Map.new()
     priv names: Map<blood.Hash, str> = Map.new()
+    priv owners: Map<blood.Hash, (blood.PackageId, blood.PackageTrust)> = Map.new()
 }
 
 /// Consume a checkout prepared for this compiler image. Import requests
@@ -18,12 +19,27 @@ pub fn Project.open(move pin: blood.query.PinnedCheckout, move request: blood.qu
     let ambiguous = Set.new<str>()
     let dup_names: Vec<str> = []
     let named: Vec<(blood.Hash, str)> = []
+    // The checker requires package provenance for private backing projections
+    // such as Vec indexing. Keep the checkout's pinned evidence, including for
+    // transitive rows that cannot be imported by name. Never infer it from a
+    // namespace, type origin or the cell's spelling of a binding.
+    let packages = Map.new<str, (blood.PackageId, blood.PackageTrust)>()
     for e in pin.entries()? {
+        let owner = packages.get_cloned(e.name.pkg) ?? {
+            let pair = if request.parameters.get_view(blood.query.pkg_meta_key(e.name.pkg)) is .Some(raw)
+                && (try blood_core.unpacked<blood.PkgMeta>(raw.view_of())).ok() is .Some(meta) {
+                (meta.id, meta.trust)
+            } else { (blood.PackageId.of_root(e.name.pkg), blood.PackageTrust.User) }
+            packages.insert(e.name.pkg.clone(), pair)
+            pair
+        }
+        let def = blood.DefSubject.id(.Definition { hi: e.id.hi, lo: e.id.lo })
+        project.owners.insert(def, owner)
         let name = blood.declared_join(e.name.ns, e.name.label)
         if blood.ingest.vis_is_private(name) || blood.ingest.vis_is_private(e.name.label) { continue }
         if project.entries.contains(name) && ambiguous.insert(name.clone()) { dup_names.push(name.clone()) }
         project.entries.insert(name.clone(), e.id)
-        named.push((blood.DefSubject.id(.Definition { hi: e.id.hi, lo: e.id.lo }), name))
+        named.push((def, name))
     }
     for name in dup_names { let _ = project.entries.remove(name) }
     for (h, name) in move named {
@@ -81,7 +97,11 @@ priv fn merge_rows(mut scope: Scope, p: Project, sigs: blood.Sigs, contracts: bo
             .Some(row) => row
             .None => {
                 let row = scope.sigs.push_row(id, subject, sigs.sig_view(i), [])
-                scope.sigs.names.push(p.names.get_cloned(blood.DefSubject.id(subject)) ?? "")
+                let origin = blood.DefSubject.id(subject)
+                scope.sigs.names.push(p.names.get_cloned(origin) ?? "")
+                let (pkg, trust) = p.owners.get_cloned(origin) ?? (blood.PackageId.of_root(""), blood.PackageTrust.User)
+                scope.row_pkgs.push(pkg)
+                scope.row_trusts.push(trust)
                 scope.rows.insert(id, row)
                 scope.facts.push(.None)
                 row
