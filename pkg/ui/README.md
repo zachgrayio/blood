@@ -75,6 +75,8 @@ On Linux, a build without the development packages still supports headless tests
 
 ### Linux: install wgpu-native outside the system search paths
 
+A build system can stage `include/webgpu/` as `pkg/ui/linux/webgpu/` and the matching static `libwgpu_native.a` in `pkg/ui/linux/lib/` before building. No compiler wrapper or runtime search path is needed in that case. The UI package owns the search path so standalone tests and downstream applications see the same library. Do not commit the SDK or mix headers and binaries from different versions.
+
 Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Save this as `wgpu-cc` and set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`:
 
 ```sh
