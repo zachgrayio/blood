@@ -413,6 +413,26 @@ pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions) -> 
     std.sys.spawn_io_with(cmd, options, false)?
 }
 
+/// A Windows job to attach to a suspended child, before its private cleanup job.
+/// An exclusive job must not already exist. Job handles are not inherited.
+pub struct std.sys.WindowsJob {
+    pub name: str
+    pub exclusive: bool = false
+}
+
+/// Like [[std.sys.spawn_io]], but assigns the child to named Windows jobs,
+/// outermost first. A failed assignment never resumes the child. Windows keeps
+/// each named job alive until both its last handle and its last member are gone.
+/// Fails on other platforms rather than launching without the requested guard.
+pub fn std.sys.spawn_io_in_jobs(cmd: std.sys.Command, options: std.sys.SpawnOptions, jobs: Vec<std.sys.WindowsJob>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { fail std.sys.io_of(std.os.ENOSYS, cmd.program) }
+    if jobs.is_empty() || !options.own_group || options.detached { fail std.sys.io(.Invalid, cmd.program) }
+    for job in jobs {
+        if job.name.is_empty() || job.name.contains("\0") { fail std.sys.io(.Invalid, cmd.program) }
+    }
+    std.sys.spawn_io_with(cmd, options, false, jobs)?
+}
+
 /// Like [[std.sys.spawn_io]], but the separately captured stderr is a Unix
 /// stream socket. The parent can send private control bytes on this socket
 /// independently of stdin and stdout. The child owns the other end on fd 2.
@@ -435,7 +455,7 @@ pub fn std.sys.IoChild.send_control(c: std.sys.IoChild, bytes: [u8]) -> u64 fail
     }
 }
 
-priv fn std.sys.spawn_io_with(cmd: std.sys.Command, options: std.sys.SpawnOptions, control: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn std.sys.spawn_io_with(cmd: std.sys.Command, options: std.sys.SpawnOptions, control: bool, jobs: Vec<std.sys.WindowsJob> = []) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     if !std.sys.allows_native_spawn() {
         fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
     }
@@ -456,7 +476,7 @@ priv fn std.sys.spawn_io_with(cmd: std.sys.Command, options: std.sys.SpawnOption
         raw_win_args: cmd.raw_win_args.clone(),
     }
     if std.os.target() is .Windows {
-        let win: WinPipeChild = win_spawn_io(launched, options)?
+        let win: WinPipeChild = win_spawn_io(launched, options, jobs)?
         return std.sys.IoChild {
             guard: PipeChildGuard.open(),
             child: empty_child(cmd.timeout_ns, 0u64),
