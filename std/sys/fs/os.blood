@@ -1089,9 +1089,16 @@ pub fn std.os.mmap_ro_bytes(path: [u8]) -> std.ReadMap needs { std.os.Libc } fai
     mmap_ro_fd_range(fd.borrow(), Option<u64>.None)?
 }
 
-/// Maps the regular file already open as `fd` read-only as a `std.SharedReadMap`: checks
-/// `fstat` for a non-negative size and a regular file (failing `EINVAL`/`Invalid` otherwise,
-/// matching [[mmap_ro_fd_range]]), then maps the whole file through
+// Darwin's shm_open descriptors have permission bits but no S_IFMT type.
+// Only accept this for sized shared mappings; never change ordinary file
+// classification or allow an untyped descriptor to bypass mmap as an empty file.
+priv fn shared_mappable(mode: u16, size: i64, darwin: bool) -> bool {
+    if size < 0 { return false }
+    mode_kind(mode) is std.sys.FileKind.File || darwin && size > 0 && (mode & 0o170000u16) == 0
+}
+
+/// Maps an open regular file or Darwin POSIX shared memory object read-only
+/// as a [[std.SharedReadMap]], checking its type and size before mapping through
 /// [[std.rt.read_map_shared_raw]] (`PROT_READ | MAP_SHARED` on POSIX, the shared read-only
 /// Windows file view, `ENOSYS` on WASM).
 priv fn fs_mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap needs { std.os.Libc } fails { std.sys.IoError } {
@@ -1101,7 +1108,7 @@ priv fn fs_mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap needs { std.os.Lib
         std.os.Errno { code } => fail std.sys.io_of(code, ""),
     };
     let raw_size: i64 = std.sys.stat_size(st);
-    if raw_size < 0 || !(mode_kind(std.sys.stat_mode(st)) is std.sys.FileKind.File) {
+    if !shared_mappable(std.sys.stat_mode(st), raw_size, std.os.target() is .MacOs) {
         fail std.sys.io(std.sys.IoKind.Invalid, "")
     };
     let bytes: u64 = raw_size.to_u64();
@@ -1114,13 +1121,13 @@ priv fn fs_mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap needs { std.os.Lib
     shared_map_from_raw(addr, bytes)
 }
 
-/// Maps the regular file open as `fd` read-write and shared (`PROT_READ | PROT_WRITE`,
+/// Maps the regular file or Darwin POSIX shared memory object open as `fd` read-write and shared (`PROT_READ | PROT_WRITE`,
 /// `MAP_SHARED`) over its current length as a [[std.SharedReadWriteMap]], through the active
 /// `std.sys.Fs` layer: only a descriptor that layer vouches for with `Fs.native_fd` maps, so
 /// [[std.sys.NativeFileFd]] stays an opaque witness and code without `Fs` maps nothing.
 /// Fails `IoKind.Other { code: ENOSYS }` on Windows, WASM and virtual layers (`MemFs`, `SimFs`),
 /// which keep descriptor `read_at`/`write_at`; `Denied` for a descriptor opened read-only (an
-/// empty file included); `Invalid` for a non-regular file; the `ENOMEM` kind when the
+/// empty file included); `Invalid` for other descriptor types; the `ENOMEM` kind when the
 /// process-wide view table is full (the pages are unmapped first); or the host error. An empty
 /// writable file maps as the empty map.
 pub fn std.sys.mmap_shm_rw_fd(fd: std.os.Fd) -> std.SharedReadWriteMap needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -1136,7 +1143,7 @@ pub fn std.sys.mmap_shm_rw_fd(fd: std.os.Fd) -> std.SharedReadWriteMap needs { s
         std.os.Errno { code } => fail std.sys.io_of(code, ""),
     };
     let raw_size: i64 = std.sys.stat_size(st);
-    if raw_size < 0 || !(mode_kind(std.sys.stat_mode(st)) is std.sys.FileKind.File) {
+    if !shared_mappable(std.sys.stat_mode(st), raw_size, std.os.target() is .MacOs) {
         fail std.sys.io(std.sys.IoKind.Invalid, "")
     };
     let bytes: u64 = raw_size.to_u64();
