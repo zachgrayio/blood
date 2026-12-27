@@ -1,0 +1,93 @@
+/// A direct-mapped cache of opaque, independently painted rich lines. Never
+/// retain pool indices, hyperlinks, decorations or a reference into Decl.
+namespace tui.engine
+
+priv struct RasterLine {
+    priv text: str = "",
+    priv spans: Vec<RichSpan> = [],
+    priv attrs: Vec<u16> = [],
+    priv style: TuiStyle = TuiStyle {},
+    priv base: u32 = 0,
+    priv bg: u32 = 0,
+    priv method: ui.tokens.WidthMethod = .Unicode,
+    priv a: buf<u64> = std.buf.new<u64>(),
+    priv b: buf<u64> = std.buf.new<u64>(),
+}
+
+priv struct LineCache {
+    priv cols: u64 = 0,
+    priv rows: Vec<RasterLine> = [],
+    priv hits: u64 = 0,
+}
+
+/// Number of opt-in rich lines replayed by this scratch since construction.
+pub fn PaintScratch.line_hits(s: PaintScratch) -> u64 { s.lines.hits }
+
+priv fn same_spans(line: RasterLine, d: Decl, first: u64, count: u64, base: u64) -> bool {
+    if line.spans.len() != count { return false }
+    for j in 0..count {
+        let span = d.spans[first+j]
+        span.off -= base.to_u32()
+        if span != line.spans[j] || line.attrs[j] != d.span_attr[first+j] { return false }
+    }
+    true
+}
+
+priv fn cached_line(d: Decl, theme: tui.Theme, mut g: terminal.Grid, mut cache: LineCache, spec: LeafSpec) -> bool {
+    let r = spec.rect
+    let clip = spec.cur_clip
+    if r.h != 1 || r.w == 0 || g.cols == 0 || g.cols > 32768 || r.x < clip.x.to_i64() || r.y < clip.y.to_i64()
+        || r.y >= clip.bottom().to_i64() || r.x + r.w.to_i64() > clip.right().to_i64() { return false }
+    let idx = spec.ixu
+    let first = d.span_off[idx].to_u64()
+    let n = d.span_len[idx].to_u64()
+    if n == 0 || n > r.w || first+n > d.spans.len() || first+n > d.span_attr.len() { return false }
+    let (contig, lo, end) = tui_rich_text_span(d,idx)
+    if !contig || lo >= end || end-lo > 4*r.w { return false }
+    if cache.cols != g.cols {
+        cache.rows.clear()
+        cache.cols = g.cols
+    }
+    let slots = std.num.min(512u64,32768u64/g.cols)
+    let pos = (d.slot[idx].to_u64()-1)%slots
+    while cache.rows.len() <= pos { cache.rows.push(RasterLine {}) }
+    let x = r.x.to_u64()
+    let y = r.y.to_u64()
+    let base = theme.text.foreground.raw()
+    let line = cache.rows[pos]
+    if line.a.len() == r.w && line.bg == spec.eff_bg && line.style == spec.st_leaf && line.base == base
+        && line.method == g.width_method && line.text == d.text[lo..end] && same_spans(line,d,first,n,lo) {
+        let _ = terminal.put_lanes(mut g,y,x,std.buf.slice(line.a,0,r.w),std.buf.slice(line.b,0,r.w))
+        cache.hits += 1
+        return true
+    }
+    paint_rich(d,theme,mut g,idx,spec.st_leaf,spec.eff_bg,r.x,r.y,r.w,r.h)
+    let start = y*g.cols+x
+    for i in start..start+r.w {
+        let a = g.next_a.get(i)
+        if terminal.is_pooled_glyph(terminal.unpack_glyph(a)) || terminal.cell_link(a) != 0 { return true }
+    }
+    let next = std.mem.replace(mut cache.rows[pos],RasterLine {})
+    next.style = spec.st_leaf
+    next.bg = spec.eff_bg
+    next.base = base
+    next.method = g.width_method
+    next.text.clear()
+    next.text.push(d.text[lo..end])
+    next.attrs.clear()
+    next.spans.clear()
+    for i in first..first+n {
+        let span = d.spans[i]
+        span.off -= lo.to_u32()
+        next.spans.push(span)
+        next.attrs.push(d.span_attr[i])
+    }
+    if next.a.len() != r.w {
+        next.a = std.buf.filled<u64>(r.w,0)
+        next.b = std.buf.filled<u64>(r.w,0)
+    }
+    std.buf.copy_from_slice(mut next.a,0,std.buf.slice(g.next_a,start,start+r.w),0,r.w)
+    std.buf.copy_from_slice(mut next.b,0,std.buf.slice(g.next_b,start,start+r.w),0,r.w)
+    cache.rows[pos] = move next
+    true
+}
