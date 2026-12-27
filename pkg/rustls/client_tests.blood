@@ -1,0 +1,125 @@
+namespace rustls
+
+test "new client emits a ClientHello, never early application data" {
+    provide { Native } {
+        let cfg = Config.open(["h2", "http/1.1"])?
+        defer cfg.close()
+        let c = Client.open(cfg, "localhost")?
+        defer c.close()
+        assert c.handshaking() && c.wants_write() && c.alpn()? is .None
+        assert (try c.write(b"secret")) is .Err(_)
+        let tx = std.bytes.Bytes.new()
+        while c.wants_write() { let _ = c.drain(mut tx)? }
+        assert tx.len() > 5 && tx.view_of()[0] == 22
+        assert (try c.receive(b"HTTP/1.1 200 OK\r\n")) is .Err(_)
+    }
+}
+
+test "client refuses invalid roots, host names and ALPN" {
+    provide { Native } {
+        if move (try Config.open([], .Some(b"bad PEM"))) is .Ok(cfg) { cfg.close(); assert false }
+        if move (try Config.open([""])) is .Ok(cfg) { cfg.close(); assert false }
+        let cfg = Config.open([])?
+        defer cfg.close()
+        if move (try Client.open(cfg, "example.com\x00.local")) is .Ok(c) { c.close(); assert false }
+    }
+}
+
+/// Independent in-memory TLS 1.3 peer. No system roots, external network,
+/// local services, or stored private keys are required for this exchange.
+priv fn test_peer() -> (tls.TlsServer, Vec<u8>) fails { tls.CertWriteError, tls.ServerConfigError } {
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_600_000_000_000_000_000 },
+        not_after: std.time.Timestamp { ns: 4_102_444_800_000_000_000 },
+    }
+    let ca = [1u8; 32]
+    let key = [2u8; 32]
+    let root = tls.cert_ca_p256(tls.CertAuthority { common_name: "rustls test", key: ca, serial: [1u8; 16], validity })?
+    let leaf = tls.cert_leaf_p256("example.test", validity, root.view_of(), ca, key, [2u8; 16])?
+    let id = tls.ServerIdentity { chain: [leaf], key: tls.ServerKey.p256(key)?, names: ["example.test"] }
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [id], fallback: .Some(0), alpn: ["h2"] })?
+    (server, tls.cert_pem(root.view_of()))
+}
+
+priv fn fragments(mut c: Client, wire: [u8]) needs { Native } fails { Error } {
+    let off = 0u64
+    while off < wire.len() {
+        let end = std.num.min(wire.len(), off + 113)
+        off += c.receive(wire[off..end])?
+    }
+}
+
+priv fn negotiate(mut c: Client, server: tls.TlsServer) -> tls.Session needs { Native } fails { Error, tls.Error } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    loop (hs: tls.ServerHandshake = server.handshake([4u8; 32])) {
+        let _ = {
+            errdefer { let _ = hs.abort() }
+            if !c.wants_write() { fail Error.NoProgress }
+            while c.wants_write() { let _ = c.drain(mut rx)? }
+        }
+        match hs.step(mut rx, mut tx)? {
+            .Established { session, .. } => { break move session }
+            .NeedMore { hs: next } => {
+                let _ = {
+                    errdefer { let _ = next.abort() }
+                    fragments(mut c, tx.view_of())?
+                }
+                tx.clear()
+                continue(next)
+            }
+        }
+    }
+}
+
+test "verified fragmented handshake, ALPN, application records and close_notify" {
+    provide { Native } {
+        let (server, pem) = test_peer()?
+        defer server.close()
+        let config = Config.open(["http/1.1", "h2"], .Some(pem.view_of()))?
+        defer config.close()
+        let c = Client.open(config, "example.test")?
+        defer c.close()
+        let s = negotiate(mut c, server)?
+        defer s.abort()
+        assert !c.handshaking() && c.alpn()? == .Some("h2")
+        let buf = [0u8; 512]
+        assert c.read(mut buf)? is .None
+        let incoming = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let wire = std.bytes.Bytes.with_capacity(512)
+        let payload = [42u8; 16384]
+        assert c.write(payload)? == payload.len()
+        while c.wants_write() { let _ = c.drain(mut incoming)? }
+        let _ = s.open(mut incoming, mut plain, mut wire)?
+        assert plain.view_of() == payload[0..payload.len()]
+        assert s.seal(b"reply", mut wire) is .Ok(_)
+        s.close_notify_in_place(mut wire)
+        fragments(mut c, wire.view_of())?
+        assert c.read(mut buf)? == .Some(5) && buf[0..5] == b"reply"
+        assert c.read(mut buf)? == .Some(0)
+    }
+}
+
+test "untrusted CA and wrong hostname are fatal before any application data" {
+    provide { Native } {
+        let (server, pem) = test_peer()?
+        defer server.close()
+        for trusted in [false, true] {
+            let config = Config.open(["h2"], if trusted { .Some(pem.view_of()) } else { .None })?
+            defer config.close()
+            let c = Client.open(config, if trusted { "wrong.test" } else { "example.test" })?
+            defer c.close()
+            let reason = try {
+                let peer = negotiate(mut c, server)?
+                peer.abort()
+                0u32
+            } catch {
+                Error.NativeError { code } => code
+                _ => ?
+            }
+            if trusted { assert reason == 7128 } else { assert reason != 0 }
+            assert (try c.write(b"secret")) is .Err(.Closed)
+        }
+    }
+}
