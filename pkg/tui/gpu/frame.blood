@@ -6,6 +6,8 @@ pub struct Options {
     pub width: f32 = 8.0
     pub height: f32 = 18.0
     pub size: f32 = 13.0
+    /// Connect light box rules to cell edges independently of font metrics.
+    pub box_drawing: bool = true
     pub foreground: u32 = 0xe0e4eb
     pub background: u32 = 0x0f1116
     pub face: u8 = ui.FACE_MONO
@@ -50,7 +52,34 @@ priv fn run_end(grid: terminal.Grid, col: u64, row: u64, first: terminal.Cell) -
     end
 }
 
-priv fn paint_run<Msg>(mut v: ui.View<Msg>, rect: ui.Rect, o: Options, style: terminal.Style, text: str) {
+/// Left/right/up/down. Paint rules in the same coordinate space as the grid,
+/// not the fallback font (whose line height need not fill the cell).
+priv fn box_arms(g: u32) -> u8 {
+    match g {
+        0x2500 | 0x2501 => 3, 0x2502 => 12,
+        0x250c | 0x256d => 10, 0x2510 | 0x256e => 9,
+        0x2514 | 0x2570 => 6, 0x2518 | 0x256f => 5,
+        0x251c => 14, 0x2524 => 13, 0x252c => 11, 0x2534 => 7, 0x253c => 15,
+        _ => 0,
+    }
+}
+
+priv fn rule<Msg>(mut v: ui.View<Msg>, at: ui.Rect, ink: ui.Color, arms: u8, thick: f32) {
+    let cx = at.x + (at.w-thick)*0.5
+    let cy = at.y + (at.h-thick)*0.5
+    if arms & 3 != 0 {
+        let x = if arms & 1 == 0 { cx } else { at.x }
+        let end = if arms & 2 == 0 { cx+thick } else { at.x+at.w }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x,cy,end-x,thick), fill: ink })
+    }
+    if arms & 12 != 0 {
+        let y = if arms & 4 == 0 { cy } else { at.y }
+        let end = if arms & 8 == 0 { cy+thick } else { at.y+at.h }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(cx,y,thick,end-y), fill: ink })
+    }
+}
+
+priv fn paint_run<Msg>(mut v: ui.View<Msg>, rect: ui.Rect, o: Options, style: terminal.Style, text: str, arms: u8, thick: f32) {
     let fg = color(style.fg, o.foreground)
     let bg = color(style.bg, o.background)
     let reverse = terminal.attr_has(style.attr, terminal.ATTR_REVERSE)
@@ -60,7 +89,8 @@ priv fn paint_run<Msg>(mut v: ui.View<Msg>, rect: ui.Rect, o: Options, style: te
     if terminal.attr_has(style.attr, terminal.ATTR_HIDDEN) { return }
     let ink = if reverse { bg } else { fg }
     if terminal.attr_has(style.attr, terminal.ATTR_DIM) { ink.a = 0.5 }
-    if !text.trim_view().is_empty() {
+    if arms != 0 { rule(mut v,rect,ink,arms,thick) }
+    else if !text.trim_view().is_empty() {
         let _ = v.paint_text(text, ui.PaintText { at: rect, color: ink, font: o.font(style.attr) })
     }
     if terminal.attr_has(style.attr, terminal.ATTR_UNDERLINE) {
@@ -85,12 +115,19 @@ pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, grid: terminal.Grid, options: Op
             let col: u64 = 0
             while col < grid.cols {
                 let c = terminal.cell(grid, col, row)
+                let glyph = terminal.unpack_glyph(c.a)
+                let arms = if options.box_drawing && terminal.unpack_width(c.a) == 1 { box_arms(glyph) } else { 0u8 }
                 let end = run_end(grid, col, row, c)
                 scratch.clear()
-                for i in col..end { terminal.write_cell_utf8(grid, terminal.cell(grid, i, row).a, mut scratch) }
+                if arms == 3 {
+                    // One mark per horizontal rule, even across hundreds of columns.
+                    while end < grid.cols && terminal.cell(grid, end, row) == c { end += 1 }
+                } else if arms == 0 {
+                    for i in col..end { terminal.write_cell_utf8(grid, terminal.cell(grid, i, row).a, mut scratch) }
+                }
                 let rect = ui.Rect.new(col.to_f32() * options.width, row.to_f32() * options.height,
                     (end - col).to_f32() * options.width, options.height)
-                paint_run(mut v, rect, options, terminal.unpack_style(c.a, c.b), scratch.to_str() ?? "�")
+                paint_run(mut v, rect, options, terminal.unpack_style(c.a, c.b), scratch.to_str() ?? "�",arms,if glyph == 0x2501 { 2.0 } else { 1.0 })
                 col = end
             }
         }
