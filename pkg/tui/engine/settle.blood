@@ -809,7 +809,29 @@ pub fn run_decorated<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone +
     decorate: |mut S, mut terminal.Grid| -> bool,
 ) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let h = open_host(config)
-    run_loop(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event, decorate)
+    run_loop(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event, decorate, |mut _, mut _, _, _, mut _, _| false)
+}
+
+/// Like [[run_decorated]], with a trusted terminal graphics pass. The layer
+/// sees the settled grid and negotiated capabilities. Its bytes are written
+/// *after* the text delta, even when that delta is empty. Preserve the cursor
+/// and pen; never include untrusted control strings. Call terminal.invalidate
+/// on the grid to repaint a removed raster. Return true to schedule a redraw.
+/// The last call (closing = true) can free uploads before leaving the screen.
+pub fn run_layered<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    config: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: |mut S, mut View<Msg>| -> (),
+    on: |mut S, move Msg| -> Action,
+    on_event: |mut S, terminal.Event, [u8]| -> Action,
+    decorate: |mut S, mut terminal.Grid| -> bool,
+    layer: |mut S, mut terminal.Grid, terminal.Caps, terminal.InputForm, mut std.bytes.Bytes, bool| -> bool,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let h = open_host(config)
+    run_loop(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event, decorate, layer)
 }
 
 priv fn run_with_host<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
@@ -823,7 +845,7 @@ priv fn run_with_host<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone 
     on: |mut S, move Msg| -> Action,
     on_event: |mut S, terminal.Event, [u8]| -> Action,
 ) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
-    run_loop(mut rt, mut state, move h, cfg, wch, rx_ch, draw, on, on_event, |mut _, mut _| false)
+    run_loop(mut rt, mut state, move h, cfg, wch, rx_ch, draw, on, on_event, |mut _, mut _| false, |mut _, mut _, _, _, mut _, _| false)
 }
 
 priv fn run_loop<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
@@ -837,6 +859,7 @@ priv fn run_loop<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std
     on: |mut S, move Msg| -> Action,
     on_event: |mut S, terminal.Event, [u8]| -> Action,
     decorate: |mut S, mut terminal.Grid| -> bool,
+    layer: |mut S, mut terminal.Grid, terminal.Caps, terminal.InputForm, mut std.bytes.Bytes, bool| -> bool,
 ) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     if !h.is_tty() {
         clear_flush_state(mut rt)
@@ -849,6 +872,7 @@ priv fn run_loop<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std
     }
     let scratch: [u8; 4096] = [0; 4096]
     let events = Vec.with_capacity<terminal.Event>(64u64)
+    let graphics = std.bytes.Bytes.new()
     let quit = false
     let status = 0i32
     let next_tick = if cfg.tick_ms > 0 { add_ns(h.now(), cfg.tick_ms) } else { 0u64 }
@@ -869,8 +893,10 @@ priv fn run_loop<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std
             let settled = settle_view(mut rt, mut state, now, draw)
             paint_frame(mut rt, settled)
             if decorate(mut state, mut rt.grid) { rt.mark_dirty() }
+            graphics.clear()
+            if layer(mut state, mut rt.grid, rt.caps, rt.keys.cursor.form, mut graphics, false) { rt.mark_dirty() }
             let _ = encode_frame(mut rt)
-            if !rt.flush(mut h) {
+            if !rt.flush(mut h) || graphics.len() > 0 && !h.write(graphics.view_of()) {
                 status = 1
                 break
             }
@@ -921,6 +947,9 @@ priv fn run_loop<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std
             }
         }
     }
+    graphics.clear()
+    let _ = layer(mut state, mut rt.grid, rt.caps, rt.keys.cursor.form, mut graphics, true)
+    if graphics.len() > 0 && !h.write(graphics.view_of()) { status = 1 }
     clear_host_progress(mut rt, mut h)
     clear_flush_state(mut rt)
     let hc = terminal.Host.close(move h)
