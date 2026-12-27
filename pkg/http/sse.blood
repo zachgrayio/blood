@@ -23,6 +23,8 @@ priv fn sse_room(len: u64, add: u64, cap: u64) -> bool {
 /// Incremental WHATWG Server-Sent Events parser with zero 64 KiB cap, bounded line and data
 /// buffers, and mid-stream cancel.
 pub struct http.SseParser {
+    /// Limits apply per line and per dispatched data field group, not to the entire stream.
+    pub max_line: u64 = http.SSE_LINE_MAX, pub max_data: u64 = http.SSE_DATA_MAX,
     pub line: std.bytes.Bytes = std.bytes.Bytes.new(), pub data: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub event_type: str = "", pub last_id: str = "", pub retry_ms: Option<u64> = Option.None, pub event_retry: Option<u64> = Option.None,
     pub has_data: bool = false, pub first_line: bool = true, pub pending_lf: bool = false, pub discard_line: bool = false, pub cancelled: bool = false,
@@ -61,22 +63,22 @@ pub fn http.SseParser.step(mut p: http.SseParser, src: [u8], mut at: u64) -> Opt
         if eol == src.len {
             // A line past the cap with no EOL yet enters discard mode so subsequent tail chunks up
             // to the next CR/LF can never be parsed as fresh SSE fields (tail injection).
-            if !sse_room(p.line.len(), src.len - i, http.SSE_LINE_MAX) {
+            if !sse_room(p.line.len(), src.len - i, p.max_line) {
                 sse_reset(mut p)
                 p.discard_line = true
                 p.first_line = false
                 at = src.len
-                fail http.BadReply { at: http.SSE_LINE_MAX }
+                fail http.BadReply { at: p.max_line }
             }
             p.line.push_bytes(src[i..src.len]); at = src.len; break Option.None
         }
         if p.line.len() == 0u64 {
-            if eol - i > http.SSE_LINE_MAX {
+            if eol - i > p.max_line {
                 sse_reset(mut p)
                 p.first_line = false
                 if src[eol] == 13u8 { p.pending_lf = true }
                 at = eol + 1u64
-                fail http.BadReply { at: http.SSE_LINE_MAX }
+                fail http.BadReply { at: p.max_line }
             }
             if src[eol] == 13u8 { p.pending_lf = true }
             let dispatched: Option<http.SseEvent> = try { sse_line_slice(mut p, src[i..eol])? } catch {
@@ -85,12 +87,12 @@ pub fn http.SseParser.step(mut p: http.SseParser, src: [u8], mut at: u64) -> Opt
             if dispatched is .Some(ev) { at = eol + 1u64; break Option.Some(ev) }
             continue(eol + 1u64)
         }
-        if !sse_room(p.line.len(), eol - i, http.SSE_LINE_MAX) {
+        if !sse_room(p.line.len(), eol - i, p.max_line) {
             sse_reset(mut p)
             p.first_line = false
             if src[eol] == 13 { p.pending_lf = true }
             at = eol + 1
-            fail http.BadReply { at: http.SSE_LINE_MAX }
+            fail http.BadReply { at: p.max_line }
         }
         if eol > i { p.line.push_bytes(src[i..eol]) }
         if src[eol] == 13 { p.pending_lf = true }
@@ -132,7 +134,7 @@ priv fn sse_line_slice(mut p: http.SseParser, line: [u8]) -> Option<http.SseEven
     let start: u64 = if p.first_line && llen >= 3u64 && line[0u64] == 0xefu8 && line[1u64] == 0xbbu8 && line[2u64] == 0xbfu8 { 3u64 } else { 0u64 }
     p.first_line = false
     if start < llen {
-        sse_field_slice(line[start..llen], mut p.data, mut p.has_data, mut p.event_type, mut p.last_id, mut p.retry_ms, mut p.event_retry)?
+        sse_field_slice(line[start..llen], mut p.data, mut p.has_data, mut p.event_type, mut p.last_id, mut p.retry_ms, mut p.event_retry, p.max_data)?
         Option.None
     } else if p.has_data {
         let dlen: u64 = p.data.len()
@@ -162,7 +164,7 @@ priv fn sse_line(mut p: http.SseParser) -> Option<http.SseEvent> fails { http.Ba
 @inline(always)
 priv fn sse_field_slice(
     raw: [u8], mut data: std.bytes.Bytes, mut has_data: bool,
-    mut event_type: str, mut last_id: str, mut retry_ms: Option<u64>, mut event_retry: Option<u64>,
+    mut event_type: str, mut last_id: str, mut retry_ms: Option<u64>, mut event_retry: Option<u64>, max_data: u64,
 ) fails { http.BadReply } {
     {
         if raw[0] != 58 {
@@ -171,7 +173,7 @@ priv fn sse_field_slice(
             let name: [u8] = raw[0..colon]; let val: [u8] = raw[vs..raw.len]
             if name.len == 4u64 && std.bytes.load_u32_le(name, 0u64) == 0x6174_6164u32 {
                 let add: u64 = val.len + (if has_data { 1u64 } else { 0u64 })
-                if !sse_room(data.len(), add, http.SSE_DATA_MAX) { fail http.BadReply { at: http.SSE_DATA_MAX } }
+                if !sse_room(data.len(), add, max_data) { fail http.BadReply { at: max_data } }
                 if has_data { data.push_byte(10) }
                 data.push_bytes(val); has_data = true
             }
