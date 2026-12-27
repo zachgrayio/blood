@@ -366,6 +366,7 @@ priv const IO_CANCEL_SLICE_NS: u64 = 20_000_000u64
 /// leaving zero leaked parent descriptors or lingering `SIGPIPE` overrides (and zero zombies
 /// except when intentionally disowned via `detach` while the parent stays alive).
 pub struct std.sys.IoChild {
+    priv job_handles: Vec<u64> = [],
     priv guard: PipeChildGuard,
     priv child: std.sys.Child,
     priv stdin: std.sys.PipeEnds,
@@ -421,8 +422,8 @@ pub struct std.sys.WindowsJob {
 }
 
 /// Like [[std.sys.spawn_io]], but assigns the child to named Windows jobs,
-/// outermost first. A failed assignment never resumes the child. Windows keeps
-/// each named job alive until both its last handle and its last member are gone.
+/// outermost first. A failed assignment never resumes the child. The returned
+/// IoChild retains a handle for each name until close, wait, abort or detach.
 /// Fails on other platforms rather than launching without the requested guard.
 pub fn std.sys.spawn_io_in_jobs(cmd: std.sys.Command, options: std.sys.SpawnOptions, jobs: Vec<std.sys.WindowsJob>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     if !(std.os.target() is .Windows) { fail std.sys.io_of(std.os.ENOSYS, cmd.program) }
@@ -476,8 +477,14 @@ priv fn std.sys.spawn_io_with(cmd: std.sys.Command, options: std.sys.SpawnOption
         raw_win_args: cmd.raw_win_args.clone(),
     }
     if std.os.target() is .Windows {
-        let win: WinPipeChild = win_spawn_io(launched, options, jobs)?
+        let job_handles: Vec<u64> = []
+        let win = {
+            errdefer winp_release_jobs(job_handles)
+            for job in jobs { job_handles.push(winp_open_job(job)?) }
+            win_spawn_io(launched, options, job_handles)?
+        }
         return std.sys.IoChild {
+            job_handles,
             guard: PipeChildGuard.open(),
             child: empty_child(cmd.timeout_ns, 0u64),
             stdin: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
@@ -678,7 +685,8 @@ pub fn std.sys.IoChild.wait_within(mut c: std.sys.IoChild, timeout_ns: u64) -> s
 /// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, reaps `c`, restores the
 /// scoped `SIGPIPE` guard, and returns [[std.sys.Output]].
 pub fn std.sys.IoChild.close(move c: std.sys.IoChild) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
+    let std.sys.IoChild { job_handles, guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
+    defer winp_release_jobs(job_handles)
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
@@ -705,7 +713,8 @@ pub fn std.sys.IoChild.close(move c: std.sys.IoChild) -> std.sys.Output needs { 
 /// Closes `c`'s `stdin` pipe, drains remaining captured `stdout`/`stderr`, reaps `c`, restores the
 /// scoped `SIGPIPE` guard, and returns its raw [[std.sys.Exit]] without UTF-8 decoding.
 pub fn std.sys.IoChild.close_exit(move c: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
+    let std.sys.IoChild { job_handles, guard, child, stdin, poller, events: _, scratch: _, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
+    defer winp_release_jobs(job_handles)
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
@@ -725,7 +734,8 @@ pub fn std.sys.IoChild.close_exit(move c: std.sys.IoChild) -> std.sys.Exit needs
 /// guard, and returns its [[std.sys.Exit]]. If `cmd.timeout_ns` expires or the calling task scope
 /// is cancelled, kills and reaps `c` before failing (`IoKind.TimedOut` or `EINTR`).
 pub fn std.sys.IoChild.wait(move c: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
+    let std.sys.IoChild { job_handles, guard, child, stdin, poller, events: _, scratch, program, out_bytes, err_bytes, win, sigpipe, exit_waiter } = move c
+    defer winp_release_jobs(job_handles)
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
@@ -789,7 +799,8 @@ pub fn std.sys.IoChild.wait(move c: std.sys.IoChild) -> std.sys.Exit needs { std
 /// with `SpawnOptions.detached = true` has no Job Object created for this handle, so `abort`
 /// terminates only the direct child process (not grandchildren, unlike POSIX `kill(-pid)`).
 pub fn std.sys.IoChild.abort(move c: std.sys.IoChild) needs { std.sys.Process } {
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe, exit_waiter } = move c
+    let std.sys.IoChild { job_handles, guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe, exit_waiter } = move c
+    defer winp_release_jobs(job_handles)
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
@@ -834,7 +845,8 @@ pub fn std.sys.IoChild.detach(move c: std.sys.IoChild) -> std.Result<u32, std.sy
             return std.Result.Err { error: std.sys.IoDetachError { child: move owned, error } }
         }
     }
-    let std.sys.IoChild { guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe, exit_waiter } = move owned
+    let std.sys.IoChild { job_handles, guard, child, stdin, poller, events: _, scratch: _, program: _, out_bytes: _, err_bytes: _, win, sigpipe, exit_waiter } = move owned
+    defer winp_release_jobs(job_handles)
     PipeChildGuard.close(move guard)
     defer io_restore_sigpipe(move sigpipe)
     if std.os.target() is .Wasm {
