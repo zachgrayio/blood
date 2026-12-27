@@ -231,11 +231,10 @@ priv fn end_pass_needs_redraw<Msg>(mut rt: Runtime<Msg>) -> bool {
     sync_layout_focus(mut rt)
 }
 
-priv fn paint_and_encode<Msg>(mut rt: Runtime<Msg>, settled: bool) -> u64 {
+priv fn paint_frame<Msg>(mut rt: Runtime<Msg>, settled: bool) {
     tui.engine.paint_base(rt.view.decl, rt.laid, rt.theme, mut rt.grid)
     finish_render_overlays(mut rt)
     rt.dirty = !settled; rt.layout_dirty = !settled
-    encode_frame(mut rt)
 }
 
 /// Builds, lays out, paints and encodes one incremental frame delta into `rt.out` (clearing the
@@ -250,7 +249,8 @@ pub fn Runtime.render<Msg>(mut rt: Runtime<Msg>, now_ns: u64, draw: |mut View<Ms
     } else {
         false
     }
-    paint_and_encode(mut rt, settled)
+    paint_frame(mut rt, settled)
+    encode_frame(mut rt)
 }
 
 priv fn has_overlay_canvas(d: tui.engine.Decl) -> bool {
@@ -794,6 +794,24 @@ pub fn run<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Stora
     run_with_host(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event)
 }
 
+/// Like [[run]], with one additional pass over the final grid per rendered frame,
+/// after overlays and before encoding. Return true to request another draw
+/// (for example, to show a notice after copying a selection).
+pub fn run_decorated<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    config: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: |mut S, mut View<Msg>| -> (),
+    on: |mut S, move Msg| -> Action,
+    on_event: |mut S, terminal.Event, [u8]| -> Action,
+    decorate: |mut S, mut terminal.Grid| -> bool,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let h = open_host(config)
+    run_loop(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event, decorate)
+}
+
 priv fn run_with_host<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
     mut rt: Runtime<Msg>,
     mut state: S,
@@ -804,6 +822,21 @@ priv fn run_with_host<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone 
     draw: |mut S, mut View<Msg>| -> (),
     on: |mut S, move Msg| -> Action,
     on_event: |mut S, terminal.Event, [u8]| -> Action,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    run_loop(mut rt, mut state, move h, cfg, wch, rx_ch, draw, on, on_event, |mut _, mut _| false)
+}
+
+priv fn run_loop<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    move h: terminal.Host,
+    cfg: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: |mut S, mut View<Msg>| -> (),
+    on: |mut S, move Msg| -> Action,
+    on_event: |mut S, terminal.Event, [u8]| -> Action,
+    decorate: |mut S, mut terminal.Grid| -> bool,
 ) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     if !h.is_tty() {
         clear_flush_state(mut rt)
@@ -834,7 +867,9 @@ priv fn run_with_host<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone 
         if rt.is_dirty() {
             let now = h.now()
             let settled = settle_view(mut rt, mut state, now, draw)
-            let _ = paint_and_encode(mut rt, settled)
+            paint_frame(mut rt, settled)
+            if decorate(mut state, mut rt.grid) { rt.mark_dirty() }
+            let _ = encode_frame(mut rt)
             if !rt.flush(mut h) {
                 status = 1
                 break
