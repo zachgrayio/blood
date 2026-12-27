@@ -102,3 +102,44 @@ pub fn Store.write_commit(store: Store, tree: git.Oid, parents: Vec<git.Oid>, au
     raw.push_str(message)
     store.publish(.Commit, raw.view_of())?
 }
+
+/// Import reachable objects between same-format stores, without changing any
+/// refs. Copy the original payload (including headers such as gpgsig), not a
+/// re-encoded commit. A new parent is visible only after its dependencies.
+/// Existing objects are trusted as complete graph boundaries; gitlinks refer
+/// to a different repository and are never followed.
+pub fn Store.import_graph(mut dest: Store, mut source: Store, roots: Vec<git.Oid>) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if source.format != dest.format { fail git.Error.InvalidOid }
+    let pending: Vec<(git.Oid, bool)> = []
+    let visited = std.Set.new<git.Oid>()
+    for id in roots {
+        check_id(dest.format, id)?
+        pending.push((id, false))
+    }
+    loop {
+        let (id, ready) = pending.pop() ?? break
+        if !ready && (!visited.insert(id) || dest.exists(id)) { continue }
+        let obj = source.read(id)?
+        if git.Oid.hash_object(source.format, obj.kind, obj.data.view_of()) != id { fail git.Error.ChecksumMismatch }
+        if !ready && obj.kind != .Blob {
+            pending.push((id, true))
+            match obj.kind {
+                .Commit => {
+                    let commit = parse_commit(source.format, obj.data.view_of())?
+                    pending.push((commit.tree, false))
+                    for parent in commit.parents { pending.push((parent, false)) }
+                }
+                .Tree => {
+                    let tree = parse_tree(source.format, obj.data.view_of())?
+                    for entry in tree.entries {
+                        if !entry.is_gitlink() { pending.push((entry.oid, false)) }
+                    }
+                }
+                .Tag => pending.push((parse_tag(source.format, obj.data.view_of())?.target, false))
+                .Blob => ()
+            }
+            continue
+        }
+        if dest.publish(obj.kind, obj.data.view_of())? != id { fail git.Error.ChecksumMismatch }
+    }
+}

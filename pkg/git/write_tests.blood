@@ -71,3 +71,31 @@ test "tree and commit validation rejects ambiguous names, modes and identities" 
         assert try { let _ = store.write_commit(id, [], who, who, "bad")?; false } catch { Error.BadObject { .. } => true, _ => ? }
     }
 }
+
+test "import copies shared history before exposing its tips and skips gitlinks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/from")?
+        std.sys.Fs.make_dir_all("/to")?
+        let from = git.object.Store.open_dir("/from", .Sha256)?
+        let to = git.object.Store.open_dir("/to", .Sha256)?
+        let data = from.write_blob(b"hello\x00")?
+        let other = Oid.hash_object(.Sha256, .Commit, b"submodule")
+        let tree = from.write_tree([entry("a", data, 0x81ED), entry("b", other, 0xE000)])?
+        let who = writer()
+        let base = from.write_commit(tree, [], who, who, "base\n")?
+        let tip = from.write_commit(tree, [base], who, who, "tip\n")?
+        to.import_graph(mut from, [tip, base, tip])?
+        assert to.read_commit(tip)?.parents == [base]
+        assert to.read_commit(base)?.tree == tree
+        assert to.read_tree(tree)?.entries.len() == 2
+        assert std.bytes.eq(to.read_blob(data)?.view_of(), b"hello\x00")
+        assert !to.exists(other)
+        let absent = from.write_tree([entry("file", other, 0x81A4)])?
+        let broken = from.write_commit(absent, [tip], who, who, "broken\n")?
+        let incomplete: Option<()> = try to.import_graph(mut from, [broken])
+        assert incomplete is .None
+        assert !to.exists(broken)
+        assert !to.exists(absent)
+        assert try { to.import_graph(mut from, [Oid.hash_object(.Sha1, .Blob, b"blob")])?; false } catch { Error.InvalidOid => true, _ => ? }
+    }
+}
