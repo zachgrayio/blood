@@ -1,0 +1,91 @@
+/// Map logical window input to the same events as a terminal attached to a
+/// grid. The caller handles resize, clipboard shortcuts and IME commits (as a
+/// paste, never a stream of keys). A wheel uses the last pointer location.
+namespace tui.gpu
+
+pub struct Pointer {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    priv drag: Option<u8> = .None
+    priv wheel: f32 = 0.0
+}
+
+pub fn Pointer.new() -> Pointer { Pointer {} }
+
+priv fn key_code(k: ui.KeyIn) -> Option<u32> {
+    .Some(match k {
+        .Char { ch } => ch
+        .Space => 32u32
+        .Tab => terminal.KEY_TAB
+        .Enter => terminal.KEY_ENTER
+        .Escape => terminal.KEY_ESCAPE
+        .Backspace => terminal.KEY_BACKSPACE
+        .Insert => terminal.KEY_INSERT
+        .Delete => terminal.KEY_DELETE
+        .Home => terminal.KEY_HOME
+        .End => terminal.KEY_END
+        .PageUp => terminal.KEY_PAGE_UP
+        .PageDown => terminal.KEY_PAGE_DOWN
+        .Left => terminal.KEY_LEFT
+        .Right => terminal.KEY_RIGHT
+        .Up => terminal.KEY_UP
+        .Down => terminal.KEY_DOWN
+        .F { n } if n > 0 && n <= 12 => terminal.KEY_F1 + n.to_u32() - 1
+        _ => return .None
+    })
+}
+
+priv fn modifiers(m: ui.Mods) -> u8 {
+    let bits = 0u8
+    if m.shift { bits |= terminal.MOD_SHIFT }
+    if m.opt { bits |= terminal.MOD_ALT }
+    // The primary modifier is Ctrl on Windows/Linux and Command on macOS.
+    if m.cmd { bits |= terminal.MOD_CTRL }
+    if m.ctrl { bits |= if std.os.target_os() == 1 { terminal.MOD_CTRL } else { terminal.MOD_SUPER } }
+    bits
+}
+
+pub fn Pointer.translate(mut p: Pointer, input: ui.Input, metrics: Options, flags: u32 = 0u32) -> Option<terminal.Event> {
+    if input is .Key { key, mods } {
+        let code = key_code(key) ?? return .None
+        let kind = if (flags & ui.engine.MOD_REPEAT) != 0 { terminal.KEY_REPEAT } else { terminal.KEY_PRESS }
+        return .Some(.Key { code, key: code, us_key: .None, mods: modifiers(mods), kind })
+    }
+    if metrics.width <= 0.0 || metrics.height <= 0.0 { return .None }
+    let button = p.drag ?? 3u8
+    let kind = match input {
+        .Down { x, y } => {
+            p.x = x; p.y = y
+            button = match ui.engine.button_from_mods(flags) { .Right => 2u8, .Middle => 1u8, _ => 0u8 }
+            p.drag = .Some(button)
+            terminal.MOUSE_PRESS
+        }
+        .Up { x, y } => {
+            p.x = x; p.y = y
+            button = p.drag.take() ?? return .None
+            terminal.MOUSE_RELEASE
+        }
+        .Move { x, y } => {
+            p.x = x; p.y = y
+            if p.drag is .Some(_) { terminal.MOUSE_DRAG } else { terminal.MOUSE_MOVE }
+        }
+        .Cancel => {
+            p.wheel = 0.0
+            button = p.drag.take() ?? return .None
+            terminal.MOUSE_RELEASE
+        }
+        .Wheel { dy, precise, .. } => {
+            if dy == 0.0 { return .None }
+            if precise {
+                p.wheel += dy
+                if p.wheel > -metrics.height && p.wheel < metrics.height { return .None }
+                p.wheel = 0.0
+            }
+            if dy < 0.0 { terminal.MOUSE_SCROLL_UP } else { terminal.MOUSE_SCROLL_DOWN }
+        }
+        _ => return .None
+    }
+    let col = if p.x <= 0.0 { 0u32 } else { (p.x / metrics.width).to_u32() }
+    let row = if p.y <= 0.0 { 0u32 } else { (p.y / metrics.height).to_u32() }
+    .Some(.Mouse { kind, button, col, row, mods: modifiers(ui.engine.mac_mods(flags)) })
+}
