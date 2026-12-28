@@ -824,6 +824,27 @@ pub fn lower_control_registers(mut env: WriteEnv, g: Cfg, mut layout: TempLayout
                 lower_read_registers(mut env, g, oi, dst, site, bits_kind, mut layout, mut memo, mut effs)?
             Op.Call { dst, callee, args, conventions } =>
                 lower_call_registers(mut env, RegLowerCtx { g, oi, dst, args, bits_kind }, callee, conventions, mut layout, mut memo, mut borrow_types, mut effs)?
+            // A VM-owned function snapshots into fresh registers. Plan each
+            // load and the final MakeFn together so counted captures get
+            // normal ownership frames, liveness and last-use information.
+            Op.Closure { dst, captures, .. } if captures.len() > 0 => {
+                let target = lower_type(env, g.temp_ty(dst))?.to_u64()
+                if !(env.module.types[target] is .Fn) { continue }
+                let steps: Vec<TempOperands> = []
+                let held: Vec<TempId> = []
+                for site in captures {
+                    let place = g.use_site(site).place
+                    let ty = g.place_view(place).ty
+                    let storage = lower_storage(env, ty, mut memo)?
+                    let reg = lower_fresh_temp(g, mut layout, ty, TempKind { own: lower_temp_own(storage), storage })
+                    steps.push(TempOperands { reads: temp_place_reads(g, place), def: .Some(reg) })
+                    effs.push(.None)
+                    held.push(reg)
+                }
+                steps.push(TempOperands { reads: held, def: .Some(dst) })
+                effs.push(.OpTouches)
+                .Some(steps)
+            }
             Op.Fill | Op.Bind | Op.Make | Op.Pure | Op.Closure | Op.Leave | Op.ScopeEnd | Op.SpliceMut => Option.None
         }
         if effs.len() > 0 {
