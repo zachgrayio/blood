@@ -3009,6 +3009,25 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     return 1;
 }
 
+uint64_t blood_ui_set_icon_rgba(uint64_t host, const uint8_t *rgba, uint64_t len, uint32_t width, uint32_t height) {
+    if (!rgba || !width || !height || width > 1024u || height > 1024u || len != width * height * 4u) return 0;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || ![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:width pixelsHigh:height bitsPerSample:8
+            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+            bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:4 * width bitsPerPixel:32];
+        if (!bitmap.bitmapData) return 0;
+        memcpy(bitmap.bitmapData, rgba, (size_t)len);
+        NSImage *icon = [[NSImage alloc] initWithSize:NSMakeSize(width, height)];
+        if (!icon) return 0;
+        [icon addRepresentation:bitmap];
+        [NSApp setApplicationIconImage:icon];
+        return 1;
+    }
+}
+
 uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_len) {
     BORROW_SHELL(s, host);
     if (!s || (title_len > 0uLL && !title)) return 0;
