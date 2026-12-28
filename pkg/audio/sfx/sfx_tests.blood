@@ -481,6 +481,47 @@ test "sfx.track: mix_buffer adds at matching and mismatched sample rates" {
     assert all_finite(up) && up_pre == 0.0 && (up_mid - 0.5).abs() < 0.05
 }
 
+/// Exercises `Track.mix_buffer` under a zero-heap-allocation budget.
+@budget(max_heap_allocs: 0)
+priv fn mix_buffer_no_alloc(mut tr: Track, src: audio.Buffer) {
+    tr.mix_buffer(src, 0, 0.0)
+}
+
+test "sfx.track: mix_buffer bandlimits downsampling and keeps upsampling exact" {
+    let stop_src = synth_sine_stereo(96000, 0.05, 30000.0, 0.5)
+    let pass_src = synth_sine_stereo(96000, 0.05, 1000.0, 0.5)
+    let dst_rates: [u32; 2] = [48000, 44100]
+    for dst_sr in dst_rates {
+        let stop_tr = Track.new(audio.ms_to_ns(50.0), dst_sr)
+        mix_buffer_no_alloc(mut stop_tr, stop_src)
+        assert all_finite(stop_tr)
+        let hi = stop_tr.frames() - 64
+        let (stop_pk, _) = peak_range(stop_tr, 64, hi)
+        assert stop_pk < 0.001
+
+        let pass_tr = Track.new(audio.ms_to_ns(50.0), dst_sr)
+        mix_buffer_no_alloc(mut pass_tr, pass_src)
+        assert all_finite(pass_tr)
+        let (pass_pk, _) = peak_range(pass_tr, 64, hi)
+        assert (pass_pk - 0.5).abs() < 0.01
+        let pass_rms = measure_rms_f64(pass_tr.samples.view_of(), 64, hi)
+        assert (pass_rms - 0.35355).abs() < 0.01
+    }
+
+    // Upsampling (step < 1.0) remains bit-identical to audio.sinc8_stereo.
+    let half = synth_sine_stereo(24000, 0.01, 440.0, 0.5)
+    let up = Track.new(audio.ms_to_ns(10.0), 48000)
+    up.mix_buffer(half, 0, 0.0)
+    let half_data = half.samples.view_of()
+    let half_frames = half.frames()
+    let gain = sfx_db_gain(0.0)
+    for i in 0..up.frames() {
+        let (l, r) = audio.sinc8_stereo(half_data, half_frames, i.to_f64() * 0.5)
+        assert up.samples[i * 2] == (l.to_f64() * gain).to_f32()
+        assert up.samples[i * 2 + 1] == (r.to_f64() * gain).to_f32()
+    }
+}
+
 test "sfx.velvet: short and late-hit cues stay audible and fade out cleanly" {
     let mid = Track.new(audio.ms_to_ns(50.0), 48000u32)
     mid.add_velvet_swell(0, VelvetCue { dur_s: 0.05, hit_s: 0.02, bass_level: 1.0, sub_level: 1.0, gong_level: 0.0 })
@@ -942,28 +983,50 @@ test "sfx.cinema_sfx: riser matches direct reference at short leads and low samp
     }
 }
 
-priv fn chime_f64_reference(
+priv fn assert_ref_match(got: Track, ref_tr: Track, frames: u64) needs { std.test.Asserts } {
+    assert got.frames() == frames && ref_tr.frames() == frames
+    assert all_finite(got) && all_finite(ref_tr)
+    assert velvet_max_delta(got, ref_tr) < 1.0e-6
+}
+
+priv fn ref_pos_finite(x: f64) -> bool {
+    std.f64.is_finite(x) && x > 0.0
+}
+
+priv fn ref_freq_pair(f_start: f64, f_end: f64, sr: f64) -> Option<(f64, f64)> {
+    if !ref_pos_finite(f_start) || !ref_pos_finite(f_end) { return .None }
+    let f_max = std.num.max(1.0, sr * 0.45)
+    .Some((audio.clamp_f64(f_start, 1.0, f_max), audio.clamp_f64(f_end, 1.0, f_max)))
+}
+
+priv fn ref_cue(tr: Track, at_ns: u64, dur_ms: f64, gain_in: f64) -> Option<(u64, u64, f64, f64)> {
+    let gain = sfx_clamp_gain(gain_in)
+    if gain == 0.0 { return .None }
+    let cue = sfx_cue(tr, at_ns, dur_ms)
+    if cue.len == 0 { return .None }
+    .Some((cue.start, cue.len, 1.0 / cue.want.to_f64(), gain))
+}
+
+priv fn check_chime_reference(
     sr_hz: u32,
     dur_s: f64,
+    frames: u64,
     at_ms: f64,
     freq_hz: f64,
     dur_ms: f64,
     harm2: f64,
     pan: f32,
-    gain: f64,
-) -> Track {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    let gain = sfx_clamp_gain(gain)
-    if gain == 0.0 { return tr }
-    if !std.f64.is_finite(freq_hz) || !(freq_hz > 0.0) { return tr }
-    let cue = sfx_cue(tr, audio.ms_to_ns(at_ms), dur_ms)
-    if cue.len == 0 { return tr }
-    let start = cue.start
-    let want = cue.want
-    let len = cue.len
+    gain_in: f64,
+) needs { std.test.Asserts } {
+    let (got, tr) = (Track.new(sec_ns(dur_s), sr_hz), Track.new(sec_ns(dur_s), sr_hz))
+    let at_ns = audio.ms_to_ns(at_ms)
+    got.chime(at_ns, freq_hz, dur_ms, harm2, pan, gain_in)
+    if !ref_pos_finite(freq_hz) { return assert_ref_match(got, tr, frames) }
+    let .Some((start, len, inv_len, gain)) = ref_cue(tr, at_ns, dur_ms, gain_in) else {
+        return assert_ref_match(got, tr, frames)
+    }
     let sr = sr_hz.to_f64()
     let (gl, gr) = sfx_pan(pan)
-    let inv_len = 1.0 / want.to_f64()
     let att_s: f64 = 0.0055
     let f_hz = std.num.min(freq_hz, sr * 0.45)
     let h2 = sfx_clamp_gain(harm2)
@@ -979,12 +1042,13 @@ priv fn chime_f64_reference(
             + std.f64.sin(std.f64.TAU * (f_hz * 2.0) * t_s) * env2 * h2
         sfx_mix(mut tr, start + i, sl * gain * gl, sr_v * gain * gr)
     }
-    tr
+    assert_ref_match(got, tr, frames)
 }
 
-priv fn sweep_f64_reference(
+priv fn check_sweep_reference(
     sr_hz: u32,
     dur_s: f64,
+    frames: u64,
     at_ms: f64,
     dur_ms: f64,
     f_start: f64,
@@ -992,27 +1056,21 @@ priv fn sweep_f64_reference(
     q: f64,
     pan_start: f32,
     pan_end: f32,
-    gain: f64,
-) -> Track {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    let gain = sfx_clamp_gain(gain)
-    if gain == 0.0 { return tr }
-    if !std.f64.is_finite(f_start) || !(f_start > 0.0) || !std.f64.is_finite(f_end) || !(f_end > 0.0) {
-        return tr
-    }
-    let cue = sfx_cue(tr, audio.ms_to_ns(at_ms), dur_ms)
-    if cue.len == 0 { return tr }
-    let start = cue.start
-    let want = cue.want
-    let len = cue.len
+    gain_in: f64,
+) needs { std.test.Asserts } {
+    let (got, tr) = (Track.new(sec_ns(dur_s), sr_hz), Track.new(sec_ns(dur_s), sr_hz))
+    let at_ns = audio.ms_to_ns(at_ms)
+    got.sweep(at_ns, dur_ms, f_start, f_end, q, pan_start, pan_end, gain_in)
     let sr = sr_hz.to_f64()
-    let inv_len = 1.0 / want.to_f64()
+    let .Some((fs, fe)) = ref_freq_pair(f_start, f_end, sr) else {
+        return assert_ref_match(got, tr, frames)
+    }
+    let .Some((start, len, inv_len, gain)) = ref_cue(tr, at_ns, dur_ms, gain_in) else {
+        return assert_ref_match(got, tr, frames)
+    }
     let lp: f64 = 0.0
     let bp: f64 = 0.0
     let damp = sfx_svf_damp(q)
-    let f_max = std.num.max(1.0, sr * 0.45)
-    let fs = audio.clamp_f64(f_start, 1.0, f_max)
-    let fe = audio.clamp_f64(f_end, 1.0, f_max)
     let ratio = fe / fs
     for i in 0..len {
         let u = i.to_f64() * inv_len
@@ -1029,37 +1087,32 @@ priv fn sweep_f64_reference(
         let s = bp * env * gain
         sfx_mix(mut tr, start + i, s * gl, s * gr)
     }
-    tr
+    assert_ref_match(got, tr, frames)
 }
 
-priv fn glide_f64_reference(
+priv fn check_glide_reference(
     sr_hz: u32,
     dur_s: f64,
+    frames: u64,
     at_ms: f64,
     dur_ms: f64,
     f_start: f64,
     f_end: f64,
     pan_start: f32,
     pan_end: f32,
-    gain: f64,
-) -> Track {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    let gain = sfx_clamp_gain(gain)
-    if gain == 0.0 { return tr }
-    if !std.f64.is_finite(f_start) || !(f_start > 0.0) || !std.f64.is_finite(f_end) || !(f_end > 0.0) {
-        return tr
-    }
-    let cue = sfx_cue(tr, audio.ms_to_ns(at_ms), dur_ms)
-    if cue.len == 0 { return tr }
-    let start = cue.start
-    let want = cue.want
-    let len = cue.len
+    gain_in: f64,
+) needs { std.test.Asserts } {
+    let (got, tr) = (Track.new(sec_ns(dur_s), sr_hz), Track.new(sec_ns(dur_s), sr_hz))
+    let at_ns = audio.ms_to_ns(at_ms)
+    got.glide_tone(at_ns, dur_ms, f_start, f_end, pan_start, pan_end, gain_in)
     let sr = sr_hz.to_f64()
-    let inv_len = 1.0 / want.to_f64()
+    let .Some((fs, fe)) = ref_freq_pair(f_start, f_end, sr) else {
+        return assert_ref_match(got, tr, frames)
+    }
+    let .Some((start, len, inv_len, gain)) = ref_cue(tr, at_ns, dur_ms, gain_in) else {
+        return assert_ref_match(got, tr, frames)
+    }
     let phase: f64 = 0.0
-    let f_max = std.num.max(1.0, sr * 0.45)
-    let fs = audio.clamp_f64(f_start, 1.0, f_max)
-    let fe = audio.clamp_f64(f_end, 1.0, f_max)
     let ratio = fe / fs
     for i in 0..len {
         let u = i.to_f64() * inv_len
@@ -1072,33 +1125,33 @@ priv fn glide_f64_reference(
         let s = (std.f64.sin(phase) + 0.18 * std.f64.sin(phase * 2.0)) * env * env * gain
         sfx_mix(mut tr, start + i, s * gl, s * gr)
     }
-    tr
+    assert_ref_match(got, tr, frames)
 }
 
-priv fn tap_f64_reference(
+priv fn check_tap_reference(
     sr_hz: u32,
     dur_s: f64,
+    frames: u64,
     at_ms: f64,
     freq_hz: f64,
     drop_ratio: f64,
     dur_ms: f64,
     click_mix: f64,
     pan: f32,
-    gain: f64,
-) -> Track {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    let gain = sfx_clamp_gain(gain)
-    if gain == 0.0 { return tr }
-    if !std.f64.is_finite(freq_hz) || !(freq_hz > 0.0) || !std.f64.is_finite(drop_ratio) { return tr }
-    let cue = sfx_cue(tr, audio.ms_to_ns(at_ms), dur_ms)
-    if cue.len == 0 { return tr }
-    let start = cue.start
-    let want = cue.want
-    let len = cue.len
+    gain_in: f64,
+) needs { std.test.Asserts } {
+    let (got, tr) = (Track.new(sec_ns(dur_s), sr_hz), Track.new(sec_ns(dur_s), sr_hz))
+    let at_ns = audio.ms_to_ns(at_ms)
+    got.tap(at_ns, freq_hz, drop_ratio, dur_ms, click_mix, pan, gain_in)
+    if !ref_pos_finite(freq_hz) || !std.f64.is_finite(drop_ratio) {
+        return assert_ref_match(got, tr, frames)
+    }
+    let .Some((start, len, inv_len, gain)) = ref_cue(tr, at_ns, dur_ms, gain_in) else {
+        return assert_ref_match(got, tr, frames)
+    }
     let sr = sr_hz.to_f64()
     let (gl, gr) = sfx_pan(pan)
     let phase: f64 = 0.0
-    let inv_len = 1.0 / want.to_f64()
     let click_len = sr * 0.0018
     let f_hz = std.num.min(freq_hz, sr * 0.45)
     let dr = audio.clamp_f64(drop_ratio, 0.0, 16.0)
@@ -1121,126 +1174,7 @@ priv fn tap_f64_reference(
         let s = (body + click) * gain
         sfx_mix(mut tr, start + i, s * gl, s * gr)
     }
-    tr
-}
-
-priv fn sub_lock_f64_reference(
-    sr_hz: u32,
-    dur_s: f64,
-    at_ms: f64,
-    f_start: f64,
-    f_end: f64,
-    dur_ms: f64,
-    gain: f64,
-) -> Track {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    let gain = sfx_clamp_gain(gain)
-    if gain == 0.0 { return tr }
-    if !std.f64.is_finite(f_start) || !(f_start > 0.0) || !std.f64.is_finite(f_end) || !(f_end > 0.0) {
-        return tr
-    }
-    let cue = sfx_cue(tr, audio.ms_to_ns(at_ms), dur_ms)
-    if cue.len == 0 { return tr }
-    let start = cue.start
-    let want = cue.want
-    let len = cue.len
-    let sr = sr_hz.to_f64()
-    let inv_len = 1.0 / want.to_f64()
-    let phase: f64 = 0.0
-    let f_max = std.num.max(1.0, sr * 0.45)
-    let fs = audio.clamp_f64(f_start, 1.0, f_max)
-    let fe = audio.clamp_f64(f_end, 1.0, f_max)
-    for i in 0..len {
-        let u = i.to_f64() * inv_len
-        let t_s = i.to_f64() / sr
-        let f = fe + (fs - fe) * std.f64.exp(-u * 8.0)
-        phase = phase + std.f64.TAU * f / sr
-        let att = if t_s < 0.0025 { t_s / 0.0025 } else { 1.0 }
-        let env = att * std.f64.exp(-u * 5.8) * (1.0 - u)
-        let s = std.f64.sin(phase) * env * gain * 0.70710678
-        sfx_mix(mut tr, start + i, s, s)
-    }
-    tr
-}
-
-priv fn check_chime_reference(
-    sr_hz: u32,
-    dur_s: f64,
-    frames: u64,
-    at_ms: f64,
-    freq_hz: f64,
-    dur_ms: f64,
-    harm2: f64,
-    pan: f32,
-    gain: f64,
-) {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    tr.chime(audio.ms_to_ns(at_ms), freq_hz, dur_ms, harm2, pan, gain)
-    let ref_tr = chime_f64_reference(sr_hz, dur_s, at_ms, freq_hz, dur_ms, harm2, pan, gain)
-    assert tr.frames() == frames && ref_tr.frames() == frames
-    assert all_finite(tr) && all_finite(ref_tr)
-    assert velvet_max_delta(tr, ref_tr) < 1.0e-6
-}
-
-priv fn check_sweep_reference(
-    sr_hz: u32,
-    dur_s: f64,
-    frames: u64,
-    at_ms: f64,
-    dur_ms: f64,
-    f_start: f64,
-    f_end: f64,
-    q: f64,
-    pan_start: f32,
-    pan_end: f32,
-    gain: f64,
-) {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    tr.sweep(audio.ms_to_ns(at_ms), dur_ms, f_start, f_end, q, pan_start, pan_end, gain)
-    let ref_tr = sweep_f64_reference(sr_hz, dur_s, at_ms, dur_ms, f_start, f_end, q, pan_start, pan_end, gain)
-    assert tr.frames() == frames && ref_tr.frames() == frames
-    assert all_finite(tr) && all_finite(ref_tr)
-    assert velvet_max_delta(tr, ref_tr) < 1.0e-6
-}
-
-priv fn check_glide_reference(
-    sr_hz: u32,
-    dur_s: f64,
-    frames: u64,
-    at_ms: f64,
-    dur_ms: f64,
-    f_start: f64,
-    f_end: f64,
-    pan_start: f32,
-    pan_end: f32,
-    gain: f64,
-) {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    tr.glide_tone(audio.ms_to_ns(at_ms), dur_ms, f_start, f_end, pan_start, pan_end, gain)
-    let ref_tr = glide_f64_reference(sr_hz, dur_s, at_ms, dur_ms, f_start, f_end, pan_start, pan_end, gain)
-    assert tr.frames() == frames && ref_tr.frames() == frames
-    assert all_finite(tr) && all_finite(ref_tr)
-    assert velvet_max_delta(tr, ref_tr) < 1.0e-6
-}
-
-priv fn check_tap_reference(
-    sr_hz: u32,
-    dur_s: f64,
-    frames: u64,
-    at_ms: f64,
-    freq_hz: f64,
-    drop_ratio: f64,
-    dur_ms: f64,
-    click_mix: f64,
-    pan: f32,
-    gain: f64,
-) {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    tr.tap(audio.ms_to_ns(at_ms), freq_hz, drop_ratio, dur_ms, click_mix, pan, gain)
-    let ref_tr = tap_f64_reference(sr_hz, dur_s, at_ms, freq_hz, drop_ratio, dur_ms, click_mix, pan, gain)
-    assert tr.frames() == frames && ref_tr.frames() == frames
-    assert all_finite(tr) && all_finite(ref_tr)
-    assert velvet_max_delta(tr, ref_tr) < 1.0e-6
+    assert_ref_match(got, tr, frames)
 }
 
 priv fn check_sub_lock_reference(
@@ -1251,14 +1185,30 @@ priv fn check_sub_lock_reference(
     f_start: f64,
     f_end: f64,
     dur_ms: f64,
-    gain: f64,
-) {
-    let tr = Track.new(sec_ns(dur_s), sr_hz)
-    tr.sub_lock(audio.ms_to_ns(at_ms), f_start, f_end, dur_ms, gain)
-    let ref_tr = sub_lock_f64_reference(sr_hz, dur_s, at_ms, f_start, f_end, dur_ms, gain)
-    assert tr.frames() == frames && ref_tr.frames() == frames
-    assert all_finite(tr) && all_finite(ref_tr)
-    assert velvet_max_delta(tr, ref_tr) < 1.0e-6
+    gain_in: f64,
+) needs { std.test.Asserts } {
+    let (got, tr) = (Track.new(sec_ns(dur_s), sr_hz), Track.new(sec_ns(dur_s), sr_hz))
+    let at_ns = audio.ms_to_ns(at_ms)
+    got.sub_lock(at_ns, f_start, f_end, dur_ms, gain_in)
+    let sr = sr_hz.to_f64()
+    let .Some((fs, fe)) = ref_freq_pair(f_start, f_end, sr) else {
+        return assert_ref_match(got, tr, frames)
+    }
+    let .Some((start, len, inv_len, gain)) = ref_cue(tr, at_ns, dur_ms, gain_in) else {
+        return assert_ref_match(got, tr, frames)
+    }
+    let phase: f64 = 0.0
+    for i in 0..len {
+        let u = i.to_f64() * inv_len
+        let t_s = i.to_f64() / sr
+        let f = fe + (fs - fe) * std.f64.exp(-u * 8.0)
+        phase = phase + std.f64.TAU * f / sr
+        let att = if t_s < 0.0025 { t_s / 0.0025 } else { 1.0 }
+        let env = att * std.f64.exp(-u * 5.8) * (1.0 - u)
+        let s = std.f64.sin(phase) * env * gain * 0.70710678
+        sfx_mix(mut tr, start + i, s, s)
+    }
+    assert_ref_match(got, tr, frames)
 }
 
 priv fn assert_silent_noop(tr: Track, frames: u64) {

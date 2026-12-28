@@ -1,8 +1,7 @@
 # audio.sfx
 
 Deterministic procedural sound effects, calibrated foley, modal strikes, granular scanning, and
-production cues in pure Blood (zero FFI, zero filesystem access). It declares `caps: [.Fs]` only
-because `pkg/audio` does.
+production cues in pure Blood (`caps: []`, zero FFI, zero filesystem access).
 
 ## Audio Stack Position
 
@@ -24,7 +23,8 @@ Cues that accept external audio (`Track.mix_buffer`, `Track.grains`,
 
 - `track.blood` — `Track` interleaved stereo accumulator, zero-copy `to_buffer`,
   `master_clean` / `master_loop` (via `audio.master_buffer_lufs` / `audio.master_loop`),
-  `mix_buffer` (via `audio.sinc8_stereo`), `white_noise`, and 64-bit arbitrary-rate `Biquad`.
+  `mix_buffer` (via `audio.sinc_stereo_bandlimited` when downsampling, `audio.sinc8_stereo` when
+  upsampling), `white_noise`, and 64-bit arbitrary-rate `Biquad`.
 - `synth.blood` — `tap`, `chime`, `sweep`, `brush`, `glide_tone`, `sub_lock`, tactile UI/document
   foley presets (`key_tick`, `mouse_click`, `stamp_thunk`, `wipe_zip`, `modal_pop`, `tab_switch`,
   `ticker_tick`, `cha_ching`, `page_flip`, `highlighter_swipe`), `add_room_tone` (Paul Kellet

@@ -19,19 +19,20 @@ priv fn send_confirm(fd: std.os.Fd, p: Protocol, kind: str, ch: str, n: i64)
 }
 
 priv fn open_pubsub_with(config: Config) -> (Client, std.os.Fd)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError }
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError }
 {
     let (cfd, sfd) = sim_pair()?
     errdefer std.sys.Net.close_quiet(move sfd)
     if config.protocol is .Resp3 { srv_send(sfd, "%1\r\n$2\r\nid\r\n:7\r\n") }
     let c = Client.connect_with_fd(config, move cfd)?
     errdefer c.close()
-    let _ = srv_read_all(sfd)?
+    let want = if config.protocol is .Resp3 { "*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n" } else { "" }
+    assert srv_expect_wire(sfd, want)?
     (c, sfd)
 }
 
 priv fn open_pubsub(p: Protocol) -> (Client, std.os.Fd)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError }
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError }
 {
     open_pubsub_with(Config { protocol: p, read_timeout_ms: 50 })?
 }
@@ -264,6 +265,36 @@ test "named SUNSUBSCRIBE uses PING barrier and parks unsolicited evictions" {
 test "unsubscribe barrier bounds retained confirmation count and bytes" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         // Count cap: max_aggregate_len = 3 admits 3-element frames and 3 items, rejects the 4th.
+        let (oc, osfd) = open_pubsub_with(Config {
+            protocol: .Resp3, read_timeout_ms: 50, limits: Limits { max_aggregate_len: 3 },
+        })?
+        defer std.sys.Net.close_quiet(move osfd)
+        defer oc.close()
+        for ch in ["a", "b", "c"] { send_confirm(osfd, .Resp3, "unsubscribe", ch, 0)? }
+        srv_send(osfd, "+PONG\r\n")
+        let want_unsub: Vec<Value> = [
+            confirm_val(.Resp3, "unsubscribe", "a", 0),
+            confirm_val(.Resp3, "unsubscribe", "b", 0),
+            confirm_val(.Resp3, "unsubscribe", "c", 0),
+        ]
+        assert oc.cmd_strs(["UNSUBSCRIBE"])? == .Array(move want_unsub)
+        assert !oc.is_closed()
+        // Named SUNSUBSCRIBE retains all 3 staged matches, returning the latest and parking 2.
+        for n in [2i64, 1, 0] { send_confirm(osfd, .Resp3, "sunsubscribe", "a", n)? }
+        srv_send(osfd, "+PONG\r\n")
+        assert oc.cmd_strs(["SUNSUBSCRIBE", "a"])? == confirm_val(.Resp3, "sunsubscribe", "a", 0)
+        assert oc.pop_push() == .Some(confirm_items("sunsubscribe", "a", 2))
+        assert oc.pop_push() == .Some(confirm_items("sunsubscribe", "a", 1))
+        assert oc.queued_pushes() == 0
+        assert !oc.is_closed()
+        for ch in ["a", "b", "c"] { send_confirm(osfd, .Resp3, "subscribe", ch, 1)? }
+        let want_sub: Vec<Value> = [
+            confirm_val(.Resp3, "subscribe", "a", 1),
+            confirm_val(.Resp3, "subscribe", "b", 1),
+            confirm_val(.Resp3, "subscribe", "c", 1),
+        ]
+        assert oc.cmd_strs(["SUBSCRIBE", "a", "b", "c"])? == .Array(move want_sub)
+        assert !oc.is_closed()
         let (cc, csfd) = open_pubsub_with(Config {
             protocol: .Resp3,
             read_timeout_ms: 50,

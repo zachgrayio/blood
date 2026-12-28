@@ -1,21 +1,23 @@
-/// Library trap handlers that unwind through `_longjmp` into a C caller clear the per-thread
-/// quiet depth first, so the caller's next fallible call traces its failures.
+/// Trap handler IR checks: library unwinds into a C caller, program exits, and freestanding
+/// failure reporting without dead fail-trace TLS.
 namespace compiler;
 
-test "library trap handlers zero the quiet depth before they unwind into a C caller" {
+test "library trap handlers unwind directly into a C caller without fail-trace TLS" {
     let ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
-    let clear = "store i32 0, ptr %qq, align 4\ncall void @__blood_export_unwind(ptr %jp)\ncall void @_longjmp(ptr %jp, i32 1)"
-    let gep = "%qq = getelementptr inbounds %FailTrace, ptr %qtr, i64 0, i32 7"
-    let bodies: u64 = 3
-    assert std.text.count(ir, clear) == bodies
-    assert std.text.count(ir, gep) == bodies
+    let unwind = "call void @__blood_export_unwind(ptr %jp)\ncall void @_longjmp(ptr %jp, i32 1)"
+    assert std.text.count(ir, unwind) == 3u64
+    assert !ir.contains("%FailTrace") && !ir.contains("@__blood_fail =") && !ir.contains("ptr @__blood_fail)")
     assert std.text.count(ir, "call void @__blood_trap_common_lib(") == trap_names().len()
 }
 
-test "program trap handlers print and exit without touching the quiet depth" {
+test "program trap handlers and freestanding fail report omit fail-trace TLS" {
     let ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?
-    assert !ir.contains("%qtr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_fail)")
+    assert !ir.contains("%FailTrace") && !ir.contains("ptr @__blood_fail)")
     assert !ir.contains("call void @_longjmp")
+    let wasm_ir: str = ""
+    push_freestanding_traps_and_fail(mut wasm_ir, "hidden ", RtTrapOptions { unchecked: false, library: false, ignore_site: false })
+    let want_rep = "define hidden void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n"
+    assert wasm_ir.contains(want_rep) && !wasm_ir.contains("%FailTrace")
 }
 
 test "Windows trap, blame, weak-hook, longjmp, and environ IR avoids dprintf/weak/_longjmp and compiles under clang" {
@@ -26,7 +28,6 @@ test "Windows trap, blame, weak-hook, longjmp, and environ IR avoids dprintf/wea
         mod_ir.push("declare void @_exit(i32) noreturn nounwind\n")
         mod_ir.push("declare void @__blood_export_unwind(ptr) cold noinline nounwind\n")
         mod_ir.push("declare void @__blood_unwind_write(i32, i64, i64, i64, i64, i64) cold noinline nounwind\n")
-        mod_ir.push("%FailTrace = type $FAIL_TRACE_TYPE\n@__blood_fail = hidden thread_local global %FailTrace zeroinitializer, align 8\n")
         mod_ir.push("@__blood_export_err = hidden thread_local global [1024 x i8] zeroinitializer, align 16\n@__blood_export_jmp = hidden thread_local global ptr null, align 8\n@__blood_trap_code = hidden thread_local global i32 0, align 4\n")
         mod_ir.push("@__blood_environ = hidden global ptr null, align 8\n")
         push_cstr_global(mut mod_ir, "@.exp_trap_fmt", "trap: %s in %.*s (expr %d)")
@@ -264,7 +265,7 @@ test "trap prelude handlers emit exact prologue, catch/unwind, stderr, exit IR a
     push_site_decode_ir(mut decode_t, "t", "%site")
     let common_lib: str = ""
     push_trap_handler_for(mut common_lib, "hidden ", "integer_overflow", 1u64, true, LlvmTarget.X86_64Linux)
-    let want_common_lib = "@__blood_in_trap = internal thread_local global i8 0, align 1\ndefine private void @__blood_trap_common_lib(ptr %site, ptr %msg, i32 %code, i1 %fatal, i64 %fpi) cold noreturn noinline #0 {\nentry:\n${IN_TRAP_ENTRY_IR}${decode_t}  br i1 %fatal, label %die, label %check_jmp\ncheck_jmp:\n  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n%jp = load ptr, ptr %jpa, align 8\n%caught = icmp ne ptr %jp, null\nbr i1 %caught, label %jump, label %die\njump:\n${IN_TRAP_ENTER_IR}%err = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n%tcpl = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\nstore i32 %code, ptr %tcpl, align 4\nbr i1 %is_loc_t, label %jloc, label %jexp\njloc:\n%ml = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_loc_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, ptr %loc_ptr_t)\nbr label %jfin\njexp:\n%me = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, i32 %expr_id_t)\nbr label %jfin\njfin:\n${FAIL_QUIET_ZERO_IR}call void @__blood_export_unwind(ptr %jp)\ncall void @_longjmp(ptr %jp, i32 1)\nunreachable\ndie:\n  store i8 1, ptr %itp, align 1\nbr i1 %is_loc_t, label %ploc, label %pexp\nploc:\n%wl = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_loc_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, ptr %loc_ptr_t)\nbr label %pfin\npexp:\n%we = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, i32 %expr_id_t)\nbr label %pfin\npfin:\n%is_utf8 = icmp eq ptr %msg, @.trap_str_${trap_code_1based(BirTrapKind.Utf8Boundary)}\nbr i1 %is_utf8, label %putf8, label %pdone\nputf8:\n%wu8 = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_utf8_hint)\nbr label %pdone\npdone:\n${RESTORE_ABNORMAL_IR}call void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @_exit(i32 101)\nunreachable\n}\n\ndefine hidden void @__blood_trap_integer_overflow(ptr %site) cold noreturn noinline #0 {\nentry:\n  call void @__blood_trap_integer_overflow_impl(ptr %site, i1 false)\n  unreachable\n}\n\ndefine private void @__blood_trap_integer_overflow_impl(ptr %site, i1 %fatal) cold noreturn noinline #0 {\nentry:\n  %fp = call ptr @llvm.frameaddress.p0(i32 0)\n  %fpi = ptrtoint ptr %fp to i64\n  call void @__blood_trap_common_lib(ptr %site, ptr nonnull @.trap_str_1, i32 1, i1 %fatal, i64 %fpi)\n  unreachable\n}\n\n"
+    let want_common_lib = "@__blood_in_trap = internal thread_local global i8 0, align 1\ndefine private void @__blood_trap_common_lib(ptr %site, ptr %msg, i32 %code, i1 %fatal, i64 %fpi) cold noreturn noinline #0 {\nentry:\n${IN_TRAP_ENTRY_IR}${decode_t}  br i1 %fatal, label %die, label %check_jmp\ncheck_jmp:\n  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n%jp = load ptr, ptr %jpa, align 8\n%caught = icmp ne ptr %jp, null\nbr i1 %caught, label %jump, label %die\njump:\n${IN_TRAP_ENTER_IR}%err = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n%tcpl = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\nstore i32 %code, ptr %tcpl, align 4\nbr i1 %is_loc_t, label %jloc, label %jexp\njloc:\n%ml = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_loc_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, ptr %loc_ptr_t)\nbr label %jfin\njexp:\n%me = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, i32 %expr_id_t)\nbr label %jfin\njfin:\ncall void @__blood_export_unwind(ptr %jp)\ncall void @_longjmp(ptr %jp, i32 1)\nunreachable\ndie:\n  store i8 1, ptr %itp, align 1\nbr i1 %is_loc_t, label %ploc, label %pexp\nploc:\n%wl = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_loc_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, ptr %loc_ptr_t)\nbr label %pfin\npexp:\n%we = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_fmt, ptr %msg, i32 %fn_len_t, ptr %fn_name_t, i32 %expr_id_t)\nbr label %pfin\npfin:\n%is_utf8 = icmp eq ptr %msg, @.trap_str_${trap_code_1based(BirTrapKind.Utf8Boundary)}\nbr i1 %is_utf8, label %putf8, label %pdone\nputf8:\n%wu8 = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr nonnull @.trap_utf8_hint)\nbr label %pdone\npdone:\n${RESTORE_ABNORMAL_IR}call void @__blood_unwind_write(i32 0, i64 0, i64 0, i64 %fpi, i64 0, i64 0)\ncall void @_exit(i32 101)\nunreachable\n}\n\ndefine hidden void @__blood_trap_integer_overflow(ptr %site) cold noreturn noinline #0 {\nentry:\n  call void @__blood_trap_integer_overflow_impl(ptr %site, i1 false)\n  unreachable\n}\n\ndefine private void @__blood_trap_integer_overflow_impl(ptr %site, i1 %fatal) cold noreturn noinline #0 {\nentry:\n  %fp = call ptr @llvm.frameaddress.p0(i32 0)\n  %fpi = ptrtoint ptr %fp to i64\n  call void @__blood_trap_common_lib(ptr %site, ptr nonnull @.trap_str_1, i32 1, i1 %fatal, i64 %fpi)\n  unreachable\n}\n\n"
     assert common_lib == want_common_lib
 
     let decode_b: str = ""
@@ -278,7 +279,7 @@ test "trap prelude handlers emit exact prologue, catch/unwind, stderr, exit IR a
     push_bounds_trap_handler_for(mut bounds_win, "hidden ", true, LlvmTarget.X86_64Windows)
     let want_bounds_win: str = ""
     push_err_write_helper(mut want_bounds_win, "hidden ", LlvmTarget.X86_64Windows)
-    want_bounds_win.push("${RT_DECL_SNPRINTF}\ndeclare void @longjmp(ptr, i32) noreturn nounwind\n@__blood_in_trap = internal thread_local global i8 0, align 1\ndefine hidden void @__blood_trap_bounds(ptr %site, i64 %index, i64 %len) cold noreturn noinline #0 {\nentry:\n  %ebuf = alloca [512 x i8], align 16\n${IN_TRAP_ENTRY_IR}${decode_b}  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n%jp = load ptr, ptr %jpa, align 8\n%caught = icmp ne ptr %jp, null\nbr i1 %caught, label %jump, label %die\njump:\n${IN_TRAP_ENTER_IR}%err = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n%tcpb = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\nstore i32 4, ptr %tcpb, align 4\nbr i1 %is_loc_b, label %jloc, label %jexp\njloc:\n%ml = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_bounds_loc_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, ptr %loc_ptr_b, i64 %index, i64 %len)\nbr label %jfin\njexp:\n%me = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_bounds_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, i32 %expr_id_b, i64 %index, i64 %len)\nbr label %jfin\njfin:\n${FAIL_QUIET_ZERO_IR}call void @__blood_export_unwind(ptr %jp)\ncall void @longjmp(ptr %jp, i32 1)\nunreachable\ndie:\n  store i8 1, ptr %itp, align 1\nbr i1 %is_loc_b, label %ploc, label %pexp\nploc:\n")
+    want_bounds_win.push("${RT_DECL_SNPRINTF}\ndeclare void @longjmp(ptr, i32) noreturn nounwind\n@__blood_in_trap = internal thread_local global i8 0, align 1\ndefine hidden void @__blood_trap_bounds(ptr %site, i64 %index, i64 %len) cold noreturn noinline #0 {\nentry:\n  %ebuf = alloca [512 x i8], align 16\n${IN_TRAP_ENTRY_IR}${decode_b}  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n%jp = load ptr, ptr %jpa, align 8\n%caught = icmp ne ptr %jp, null\nbr i1 %caught, label %jump, label %die\njump:\n${IN_TRAP_ENTER_IR}%err = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n%tcpb = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\nstore i32 4, ptr %tcpb, align 4\nbr i1 %is_loc_b, label %jloc, label %jexp\njloc:\n%ml = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_bounds_loc_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, ptr %loc_ptr_b, i64 %index, i64 %len)\nbr label %jfin\njexp:\n%me = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %err, i64 ${EXPORT_ERR_BYTES}, ptr nonnull @.exp_trap_bounds_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, i32 %expr_id_b, i64 %index, i64 %len)\nbr label %jfin\njfin:\ncall void @__blood_export_unwind(ptr %jp)\ncall void @longjmp(ptr %jp, i32 1)\nunreachable\ndie:\n  store i8 1, ptr %itp, align 1\nbr i1 %is_loc_b, label %ploc, label %pexp\nploc:\n")
     push_win_err_fmt_ir(mut want_bounds_win, "bl", "ptr nonnull @.trap_bounds_loc_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, ptr %loc_ptr_b, i64 %index, i64 %len")
     want_bounds_win.push("br label %pfin\npexp:\n")
     push_win_err_fmt_ir(mut want_bounds_win, "be", "ptr nonnull @.trap_bounds_fmt, ptr nonnull @.trap_str_4, i32 %fn_len_b, ptr %fn_name_b, i32 %expr_id_b, i64 %index, i64 %len")
@@ -328,8 +329,8 @@ test "Windows COFF !llvm.linker.options emits once per runtime unit across RtMod
     }
 }
 
+@target(os: "linux", os: "macos")
 test "utf8_boundary trap prints the boundary hint on stderr while other traps omit it" {
-    if !std.os.linux() && !std.os.macos() { return }
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
         assert cc != ""
@@ -368,7 +369,9 @@ test "x86_64 Mach-O trap sites emit trailing owner pointers and decode without s
     let l_sym = intern_located_site(mut t, "@.fn_deadbeef", loc_text, LlvmTarget.X86_64MacOs)
     let loc_sym = loc_symbol(derive_hex64(SITE_LOC_DOMAIN, loc_text))
     assert t.sites.len() == 3u64
-    assert t.sites[1].text.ends_with(", section \"__TEXT,__blood_loc,cstring_literals\", align 1\n")
+    assert t.sites[1].local
+    assert t.sites[1].text.starts_with("$loc_sym = private unnamed_addr constant ")
+    assert !t.sites[1].text.contains("section ")
     assert t.sites[2].local
     assert t.sites[2].text == "$l_sym = private unnamed_addr constant { i32, i32, i32, i32, ptr } { i32 0, i32 -2, i32 trunc (i64 sub (i64 ptrtoint (ptr $loc_sym to i64), i64 ptrtoint (ptr $l_sym to i64)) to i32), i32 0, ptr @.fn_deadbeef }, align 8\n"
 
@@ -383,10 +386,14 @@ test "x86_64 Mach-O trap sites emit trailing owner pointers and decode without s
     let arm = trap_table()
     let _ = intern_site(mut arm, "@.fn_deadbeef", Option.Some(7u32), LlvmTarget.Aarch64MacOs)
     let _ = intern_located_site(mut arm, "@.fn_deadbeef", loc_text, LlvmTarget.Aarch64MacOs)
-    assert arm.sites[0].text.contains("constant { i32, i32 } ")
+    assert !arm.sites[0].local
+    assert arm.sites[0].text.starts_with("@.site_.fn_deadbeef_7 = linkonce hidden constant { i32, i32 } ")
     assert arm.sites[0].text.ends_with(", section \"__TEXT,__blood_blame\", align 4\n")
+    assert !arm.sites[1].local
+    assert arm.sites[1].text.starts_with("$loc_sym = linkonce_odr hidden unnamed_addr constant ")
     assert arm.sites[1].text.ends_with(", section \"__TEXT,__blood_loc,cstring_literals\", align 1\n")
-    assert arm.sites[2].text.contains("constant { i32, i32, i32 } ")
+    assert !arm.sites[2].local
+    assert arm.sites[2].text.contains(" = linkonce hidden constant { i32, i32, i32 } ")
     assert arm.sites[2].text.ends_with(", section \"__TEXT,__blood_blame\", align 4\n")
 
     if !std.os.linux() && !std.os.macos() { return }
@@ -534,7 +541,7 @@ test "cold trap sections cover target profiles, match check_loc_sym, and merge a
             fail std.sys.Nonzero { output: b }
         }
         let eq = std.sys.command("$dir/run")
-        if std.os.linux() { std.sys.arg(mut eq, "eq_site") }
+        if std.os.linux() || !x64 { std.sys.arg(mut eq, "eq_site") }
         let eq_r = provide { std.sys.SystemProcess } { std.sys.Process.run_status(eq)? }
         assert eq_r.status is std.sys.Exit.Code { code: 0 }
         // Confirm `--gc-sections` / `-dead_strip` keeps the live site and drops the dead one.
@@ -564,5 +571,135 @@ test "cold trap sections cover target profiles, match check_loc_sym, and merge a
             assert r.status is std.sys.Exit.Code { code: 101 }
             assert r.stderr.contains(want)
         }
+    }
+}
+
+test "cold trap sections stay eligible for ThinLTO cross-module import" {
+    // LLVM ThinLTO refuses to import any function that directly references a local-linkage global
+    // in an explicit section. Enforce non-local linkage on every sectioned trap/location row across
+    // all target profiles.
+    for p in TARGET_PROFILES {
+        let tt = trap_table()
+        let _ = intern_site(mut tt, "@.fn_p", Option.Some(5u32), p.target)
+        let _ = intern_located_site(mut tt, "@.fn_p", "src/p.blood:7", p.target)
+        let _ = intern_anon_site(mut tt, p.target)
+        let _ = intern_anon_fn(mut tt, p.target)
+        let fe = plain_frame()
+        fe.target = p.target
+        fe.source = Option.Some(UnitSource { file: "src/p.blood", name: "pkg.p", line: 9u32 })
+        let _ = check_loc_sym(mut fe)
+        for row in tt.sites {
+            if row.text.contains(", section \"") {
+                assert !row.local && !row.text.contains("= private ") && !row.text.contains("= internal ")
+            }
+        }
+        for row in fe.traps.sites {
+            if row.text.contains(", section \"") {
+                assert !row.local && !row.text.contains("= private ") && !row.text.contains("= internal ")
+            }
+        }
+        if p.obj_format is .Elf && !(p.blame_section is .Omitted) {
+            assert tt.sites[1].text.contains(" = linkonce_odr hidden unnamed_addr constant ")
+        }
+    }
+
+    if !std.os.linux() && !std.os.macos() { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-thinlto-trap-sec")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+
+        // Check ThinLTO module summaries (via `clang -S -flto=thin`) across Mach-O and ELF,
+        // including cross-targeted Apple arm64 and x86-64 on Linux CI.
+        for (idx, tgt, triple) in [
+            ("mac_arm64", LlvmTarget.Aarch64MacOs, "arm64-apple-macosx15.0"),
+            ("mac_x64", LlvmTarget.X86_64MacOs, "x86_64-apple-macosx15.0"),
+            ("elf_x64", LlvmTarget.X86_64Linux, "x86_64-unknown-linux-gnu"),
+            ("elf_arm64", LlvmTarget.Aarch64Linux, "aarch64-unknown-linux-gnu"),
+        ] {
+            let tt = trap_table()
+            let u_sym = intern_site(mut tt, "@.fn_alpha", Option.Some(3u32), tgt)
+            let l_sym = intern_located_site(mut tt, "@.fn_alpha", "src/shared.blood:19", tgt)
+            let loc_sym = loc_symbol(derive_hex64(SITE_LOC_DOMAIN, "src/shared.blood:19"))
+            let defs: str = ""
+            push_sorted_defs(mut defs, tt.sites)
+            let ll = "target triple = \"$triple\"\n@.fn_alpha = external hidden unnamed_addr constant [1 x i8]\n${defs}define ptr @get_u() alwaysinline { ret ptr $u_sym }\ndefine ptr @get_l() alwaysinline { ret ptr $l_sym }\ndefine ptr @get_loc() alwaysinline { ret ptr $loc_sym }\n"
+            shard_test_write("$dir/$idx.ll", ll)?
+            let cmd = std.sys.command(cc)
+            for a in ["-S", "-O2", "-flto=thin", "-Wno-override-module", "--target=$triple", "$dir/$idx.ll", "-o", "-"] {
+                std.sys.arg(mut cmd, a)
+            }
+            let res = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+            if !(res.status is std.sys.Exit.Code { code: 0 }) {
+                std.os.print("thinlto summary $idx err: ${res.stderr}\n")?
+                fail std.sys.Nonzero { output: res }
+            }
+            assert res.stdout.contains("notEligibleToImport: 0")
+            assert !res.stdout.contains("notEligibleToImport: 1")
+        }
+
+        // Link and execute two host shards under ThinLTO sharing live `@.loc_*` and `@.lsite_*`
+        // (plus a live pad string), and verify every `alwaysinline` callee is imported with zero
+        // `NotEligible` failures.
+        let x64 = std.os.host_cpu() is .X86_64
+        let host_target = if std.os.linux() {
+            if x64 { LlvmTarget.X86_64Linux } else { LlvmTarget.Aarch64Linux }
+        } else if x64 { LlvmTarget.X86_64MacOs } else { LlvmTarget.Aarch64MacOs }
+        let host_triple = target_profile(host_target).triple()
+        let loc_sym = loc_symbol(derive_hex64(SITE_LOC_DOMAIN, "src/shared.blood:19"))
+
+        let t1 = trap_table()
+        let pad1 = intern_located_site(mut t1, "@.fn_alpha", "src/pad.blood:1", host_target)
+        let u1 = intern_site(mut t1, "@.fn_alpha", Option.Some(3u32), host_target)
+        let l1 = intern_located_site(mut t1, "@.fn_alpha", "src/shared.blood:19", host_target)
+        let d1: str = ""
+        push_sorted_defs(mut d1, t1.sites)
+
+        let t2 = trap_table()
+        let l1_dup = intern_located_site(mut t2, "@.fn_alpha", "src/shared.blood:19", host_target)
+        let l2 = intern_located_site(mut t2, "@.fn_beta", "src/shared.blood:19", host_target)
+        assert l1 == l1_dup
+        let d2: str = ""
+        push_sorted_defs(mut d2, t2.sites)
+
+        let blame_ll = "target triple = \"$host_triple\"\n"
+        push_blame_cstr_hidden(mut blame_ll, "@.fn_alpha", "pkg.alpha", host_target)
+        push_blame_cstr_hidden(mut blame_ll, "@.fn_beta", "pkg.beta", host_target)
+        let s1 = "target triple = \"$host_triple\"\n@.fn_alpha = external hidden unnamed_addr constant [1 x i8]\n${d1}define ptr @get_pad() noinline { ret ptr $pad1 }\ndefine ptr @get_u() alwaysinline { ret ptr $u1 }\ndefine ptr @get_l1() alwaysinline { ret ptr $l1 }\ndefine ptr @get_loc1() alwaysinline { ret ptr $loc_sym }\n"
+        let s2 = "target triple = \"$host_triple\"\n@.fn_alpha = external hidden unnamed_addr constant [1 x i8]\n@.fn_beta = external hidden unnamed_addr constant [1 x i8]\n${d2}define ptr @get_l1_dup() noinline { ret ptr $l1_dup }\ndefine ptr @get_l2() alwaysinline { ret ptr $l2 }\ndefine ptr @get_loc2() alwaysinline { ret ptr $loc_sym }\n"
+        let drv = "#include <stdint.h>\n#include <string.h>\nextern const char *get_pad(void), *get_u(void), *get_l1(void), *get_l1_dup(void), *get_l2(void), *get_loc1(void), *get_loc2(void);\nstatic const char *fn_of(const char *s, size_t abs_off) { int32_t o; memcpy(&o, s, 4); if (o == 0) { const char *p; memcpy(&p, s + abs_off, sizeof p); return p; } return s + o; }\nstatic const char *loc_of(const char *s) { int32_t o; memcpy(&o, s + 8, 4); return s + o; }\nint main(void) {\n  if (strcmp(loc_of(get_pad()), \"src/pad.blood:1\") != 0) return 2;\n  if (strcmp(fn_of(get_u(), 8), \"pkg.alpha\") != 0) return 3;\n  if (strcmp(fn_of(get_l1(), 16), \"pkg.alpha\") != 0) return 4;\n  if (strcmp(fn_of(get_l1_dup(), 16), \"pkg.alpha\") != 0) return 5;\n  if (strcmp(fn_of(get_l2(), 16), \"pkg.beta\") != 0) return 6;\n  if (strcmp(loc_of(get_l1()), \"src/shared.blood:19\") != 0) return 7;\n  if (strcmp(loc_of(get_l2()), \"src/shared.blood:19\") != 0) return 8;\n  if (strcmp(get_loc1(), \"src/shared.blood:19\") != 0) return 9;\n  if (strcmp(get_loc2(), \"src/shared.blood:19\") != 0) return 10;\n  return 0;\n}\n"
+        shard_test_write("$dir/blame.ll", blame_ll)?
+        shard_test_write("$dir/s1.ll", s1)?
+        shard_test_write("$dir/s2.ll", s2)?
+        shard_test_write("$dir/drv.c", drv)?
+
+        let link = std.sys.command(cc)
+        for a in ["-O2", "-flto=thin", "-Wno-override-module"] { std.sys.arg(mut link, a) }
+        if std.os.linux() {
+            let maj = ir_judge_major(cc)
+            let has_ver = provide { std.sys.SystemFs } { std.sys.Fs.exists("/usr/bin/ld.lld-$maj")? || std.sys.Fs.exists("/bin/ld.lld-$maj")? }
+            let lld_flag = if has_ver { "-fuse-ld=lld-$maj" } else { "-fuse-ld=lld" }
+            for a in [lld_flag, "-Wl,--gc-sections", "-Wl,--thinlto-jobs=1"] { std.sys.arg(mut link, a) }
+        } else {
+            for a in ["-Wl,-dead_strip", "-Wl,-mllvm,-threads=1"] { std.sys.arg(mut link, a) }
+        }
+        for a in [
+            "-Wl,-mllvm,-print-import-failures", "-Wl,-mllvm,-print-imports",
+            "$dir/blame.ll", "$dir/s1.ll", "$dir/s2.ll", "$dir/drv.c", "-o", "$dir/run",
+        ] {
+            std.sys.arg(mut link, a)
+        }
+        let lr = provide { std.sys.SystemProcess } { std.sys.Process.run_status(link)? }
+        if !(lr.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("thinlto link err: ${lr.stderr}\n")?
+            fail std.sys.Nonzero { output: lr }
+        }
+        assert !lr.stderr.contains("NotEligible")
+        for sym in ["Import get_u", "Import get_l1", "Import get_l2", "Import get_loc1", "Import get_loc2"] {
+            assert lr.stderr.contains(sym)
+        }
+        let rr = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
+        assert rr.status is std.sys.Exit.Code { code: 0 }
     }
 }

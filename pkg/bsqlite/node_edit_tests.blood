@@ -4,6 +4,14 @@ namespace bsqlite;
 // with the spine's encode_node; every expected layout follows SQLite's
 // allocateSpace / pageFindSlot / freeSpace / defragmentPage.
 
+/// Apply a Patch.Program to a page image held outside the pool, with the same
+/// whole-plan validation as patch_page: no operation runs unless all are in [low, end).
+priv fn run_program(mut page: std.bytes.Bytes, low: u64, end: u64, ops: [Op], src: [u8]) fails { Error } {
+    if end > page.len() { fail Error.Corrupt }
+    for op in ops { check_op(op, src.len, low, end)? }
+    for op in ops { run_op(mut page, 0, op, src) }
+}
+
 /// Table-leaf cells (rowid, payload length) packed into a 2-page-sized image
 /// of page id at size S with reserved bytes R; payload byte k of row r is r + k.
 priv fn ne_table(id: u32, size: u64, reserved: u8, rows: [(i64, u64)]) -> std.bytes.Bytes fails { Error } {
@@ -39,6 +47,11 @@ priv fn ne_cell(r: i64, n: u64) -> std.bytes.Bytes fails { Error } {
     let payload = ne_payload(r, n)
     cell_body(.TableLeaf, .Some(r), payload.view_of(), .None, 512, mut out)?
     out
+}
+
+priv fn plan_edit(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, edit: LocalEdit, cell: [u8], mut tmp: LayoutScratch, mut out: Encoded) -> bool fails { Error } {
+    let node = check_node(page, id, g, spec, mut tmp)?
+    plan_node(page, id, g, spec, node, edit, cell, mut out)?
 }
 
 /// Plan, then apply through the same validated program runner patch_page uses.
@@ -257,7 +270,10 @@ test "node edit defragment repacks in directory order from the usable end with a
     for at in [500u64, 494, 446, 404, 478] { cells.push(page.view_range(at, at + if at == 500 { 12u64 } else if at == 494 { 6 } else if at == 446 { 32 } else if at == 404 { 42 } else { 14 }).to_vec()) }
     let tmp = layout_new()
     let out = encoded_new()
-    plan_defragment(page.view_of(), pg(2), g, spec, mut tmp, mut out)?
+    let _ = check_node(page.view_of(), pg(2), g, spec, mut tmp)?
+    out.bytes.push_bytes(page.view_of()[0..g.usable])
+    ne_defragment(mut out.bytes, 0, g.usable, false, 0)?
+    ne_diff(page.view_of(), 0, g.usable, mut out)
     run_program(mut page, 0, 512, out.ops.view_of(), out.bytes.view_of())?
     assert ne_ptrs_are(page, 0, [500u64, 494, 462, 420, 406])?
     assert ne_be16(page, 1)? == 0 && page.byte(7) == 0 && ne_be16(page, 5)? == 406

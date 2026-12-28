@@ -249,11 +249,11 @@ priv fn om_insert_vacant<K, V>(
     let live: u64 = m.map.keys.len()
     let room: u64 = live + 1
     if room >= OM_MAX_ENTRIES { let _ = om_cap_for(room) }
-    let nw: u64 = m.map.ctrl.len()
+    let nw: u64 = m.map.table.ctrl.len()
     if nw < 2 { map_init_first<K, V>(mut m.map, move k, move v, mixed_lo.to_u64()); return }
     let sh: u64 = (slot & 7) << 3
     let slot_is_empty: bool = ((group >> sh) & 0xffu64) == 0x80u64
-    let rebuild: bool = (m.map.growth_left & GROWTH_MASK) == 0 && slot_is_empty
+    let rebuild: bool = (m.map.table.growth_left & GROWTH_MASK) == 0 && slot_is_empty
     let cap: u64 = nw << 3
     let target: u64 = if !rebuild || live <= (cap >> 1) {
         cap
@@ -266,23 +266,20 @@ priv fn om_insert_vacant<K, V>(
         let extra: u64 = om_max_load(target) + 1 - live
         m.map.keys.reserve(extra)
         m.map.values.reserve(extra)
-        m.map.hash_lo.reserve(extra)
+        m.map.table.hash_lo.reserve(extra)
         if m.order.len() > 0 { m.seat.reserve(extra) }
     }
     m.map.keys.push(move k)
     m.map.values.push(move v)
-    m.map.hash_lo.push(mixed_lo)
+    m.map.table.hash_lo.push(mixed_lo)
     if m.order.len() > 0 { om_push_order(mut m.seat, mut m.order, mut m.rank, live.to_u32()) }
     if rebuild {
-        reindex_index(
-            mut m.map.ctrl, mut m.map.idx, mut m.map.growth_left,
-            m.map.hash_lo, target, om_max_load(target),
-        )
+        reindex_index(mut m.map.table, target, om_max_load(target))
     } else {
         let h2: u64 = swar_h2(mixed_lo.to_u64())
-        m.map.ctrl.set(slot >> 3, (group & ~(0xffu64 << sh)) | (h2 << sh))
-        m.map.idx.set(slot, live.to_u32())
-        if slot_is_empty { m.map.growth_left = m.map.growth_left - 1 }
+        m.map.table.ctrl.set(slot >> 3, (group & ~(0xffu64 << sh)) | (h2 << sh))
+        m.map.table.idx.set(slot, live.to_u32())
+        if slot_is_empty { m.map.table.growth_left = m.map.table.growth_left - 1 }
     }
 }
 
@@ -290,8 +287,8 @@ priv fn om_insert_vacant<K, V>(
 priv fn om_insert_slow<K: std.Eq + std.Hash, V>(
     mut m: std.OrderedMap<K, V>, move k: K, move v: V, mixed: u64,
 ) {
-    if m.map.ctrl.len() < 2 { map_init_first<K, V>(mut m.map, move k, move v, mixed); return }
-    match map_probe_hashed<K, V>(m.map, k, mixed) {
+    if m.map.table.ctrl.len() < 2 { map_init_first<K, V>(mut m.map, move k, move v, mixed); return }
+    match map_probe_hashed<K>(m.map.table, m.map.keys, k, mixed) {
         .Occupied { index, .. } => m.map.values.set(index.to_u64(), move v),
         .Vacant { slot, tag, group, .. } => {
             om_insert_vacant<K, V>(mut m, slot.to_u64(), group, tag, move k, move v)
@@ -304,19 +301,19 @@ priv fn om_insert_slow<K: std.Eq + std.Hash, V>(
 @overflow(wrap)
 priv fn om_after_remove<K, V>(mut m: std.OrderedMap<K, V>) {
     let live: u64 = m.map.keys.len()
-    let nw: u64 = m.map.ctrl.len()
+    let nw: u64 = m.map.table.ctrl.len()
     let cap: u64 = nw << 3
     let max_load: u64 = om_max_load(cap)
-    let gl: u64 = m.map.growth_left
+    let gl: u64 = m.map.table.growth_left
     let rem: u64 = gl & GROWTH_MASK
     let used: u64 = if max_load > rem { max_load - rem } else { 0 }
     if live == 0 {
         if (gl & TOMB_BIT) == 0 {
-            if nw >= 2 { m.map.growth_left = max_load }
+            if nw >= 2 { m.map.table.growth_left = max_load }
         } else if cap <= 4 * OM_MIN_CAP || used >= (cap >> 1) {
-            let cw: [u64] = std.buf.slice_mut<u64>(mut m.map.ctrl, 0, nw)
+            let cw: [u64] = std.buf.slice_mut<u64>(mut m.map.table.ctrl, 0, nw)
             for item in mut cw { item = SWAR_HI }
-            m.map.growth_left = max_load
+            m.map.table.growth_left = max_load
         }
         return
     }
@@ -327,10 +324,7 @@ priv fn om_after_remove<K, V>(mut m: std.OrderedMap<K, V>) {
     if used >= 2 * OM_MIN_CAP && used > live && (used - live) * 2 >= used {
         let need: u64 = om_cap_for(live)
         if cap > need {
-            reindex_index(
-                mut m.map.ctrl, mut m.map.idx, mut m.map.growth_left,
-                m.map.hash_lo, need, om_max_load(need),
-            )
+            reindex_index(mut m.map.table, need, om_max_load(need))
         }
     }
 }
@@ -350,10 +344,10 @@ pub fn std.OrderedMap.with_capacity<K, V>(n: u64) -> std.OrderedMap<K, V> {
     let m: std.OrderedMap<K, V> = std.OrderedMap.new<K, V>()
     if n > 0 {
         let cap: u64 = om_cap_for(n)
-        m.map.ctrl = std.buf.filled<u64>(cap >> 3, SWAR_HI)
-        m.map.idx = std.buf.filled<u32>(cap, 0u32)
-        m.map.growth_left = om_max_load(cap)
-        m.map.keys.reserve(n); m.map.values.reserve(n + 1); m.map.hash_lo.reserve(n)
+        m.map.table.ctrl = std.buf.filled<u64>(cap >> 3, SWAR_HI)
+        m.map.table.idx = std.buf.filled<u32>(cap, 0u32)
+        m.map.table.growth_left = om_max_load(cap)
+        m.map.keys.reserve(n); m.map.values.reserve(n + 1); m.map.table.hash_lo.reserve(n)
     }
     m
 }
@@ -373,10 +367,10 @@ pub fn std.OrderedMap.is_empty<K, V>(m: std.OrderedMap<K, V>) -> bool { m.map.is
 /// refilled across rounds allocates once.
 @overflow(wrap)
 pub fn std.OrderedMap.clear<K, V>(mut m: std.OrderedMap<K, V>) {
-    if m.map.keys.len() == 0 && (m.map.growth_left & TOMB_BIT) == 0 { return }
+    if m.map.keys.len() == 0 && (m.map.table.growth_left & TOMB_BIT) == 0 { return }
     m.map.clear()
-    let nw: u64 = m.map.ctrl.len()
-    if nw >= 2 { m.map.growth_left = om_max_load(nw << 3) }
+    let nw: u64 = m.map.table.ctrl.len()
+    if nw >= 2 { m.map.table.growth_left = om_max_load(nw << 3) }
     if m.order.len() > 0 {
         m.seat.truncate(0); m.order.truncate(0)
         if m.rank.len() > 0 { m.rank.truncate(0) }
@@ -413,24 +407,24 @@ pub fn std.OrderedMap.get_view<K: std.Eq + std.Hash, V>(m: std.OrderedMap<K, V>,
 @inline @overflow(wrap)
 pub fn std.OrderedMap.insert<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V>, move k: K, move v: V) {
     let mixed: u64 = swar_mix(std.Hash.hash(k))
-    let nw: u64 = m.map.ctrl.len()
+    let nw: u64 = m.map.table.ctrl.len()
     if nw >= 2 {
         let g2: u64 = mixed & (nw - 2)
         let h2: u64 = swar_h2(mixed)
-        let v0: simd<u8, 16> = ctrl_load16(m.map.ctrl, g2)
+        let v0: simd<u8, 16> = ctrl_load16(m.map.table.ctrl, g2)
         let ms: u32 = ctrl_match16(v0, h2.to_u8())
         if ms == 0u32 {
-            let gl: u64 = m.map.growth_left
+            let gl: u64 = m.map.table.growth_left
             if (gl & GROWTH_MASK) > 0 {
                 let empty: u32 = ctrl_empty16(v0)
                 if empty != 0u32 {
                     let s: u64 = (g2 << 3) + empty.trailing_zeros().to_u64()
                     let wi: u64 = s >> 3
                     let n: u64 = m.map.keys.len()
-                    m.map.growth_left = gl - 1
-                    m.map.ctrl.set(wi, m.map.ctrl.get(wi) ^ ((0x80u64 | h2) << ((s & 7) << 3)))
-                    m.map.idx.set(s, n.to_u32())
-                    m.map.hash_lo.push(mixed.to_u32())
+                    m.map.table.growth_left = gl - 1
+                    m.map.table.ctrl.set(wi, m.map.table.ctrl.get(wi) ^ ((0x80u64 | h2) << ((s & 7) << 3)))
+                    m.map.table.idx.set(s, n.to_u32())
+                    m.map.table.hash_lo.push(mixed.to_u32())
                     m.map.keys.push(move k)
                     m.map.values.push(move v)
                     if m.order.len() > 0 { om_push_order(mut m.seat, mut m.order, mut m.rank, n.to_u32()) }
@@ -438,7 +432,7 @@ pub fn std.OrderedMap.insert<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V
                 }
             }
         } else if (ms & (ms - 1u32)) == 0u32 {
-            let e0: u64 = m.map.idx.get((g2 << 3) + ms.trailing_zeros().to_u64()).to_u64()
+            let e0: u64 = m.map.table.idx.get((g2 << 3) + ms.trailing_zeros().to_u64()).to_u64()
             if std.Eq.eq(m.map.keys.get(e0), k) {
                 m.map.values.set(e0, move v)
                 return
@@ -453,7 +447,7 @@ pub fn std.OrderedMap.insert<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V
 @overflow(wrap)
 pub fn std.OrderedMap.replace<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V>, move k: K, move v: V) -> Option<V> {
     let mixed: u64 = swar_mix(std.Hash.hash(k))
-    match map_probe_hashed<K, V>(m.map, k, mixed) {
+    match map_probe_hashed<K>(m.map.table, m.map.keys, k, mixed) {
         .Occupied { index, .. } => {
             Option<V>.Some(swap_out_val<V>(mut m.map.values, index.to_u64(), move v))
         },
@@ -469,18 +463,18 @@ pub fn std.OrderedMap.replace<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, 
 /// the last cell moves into the hole, and the rows compact once holes reach half.
 @overflow(wrap)
 pub fn std.OrderedMap.remove<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V>, k: K) -> Option<V> {
-    let nw: u64 = m.map.ctrl.len()
+    let nw: u64 = m.map.table.ctrl.len()
     if nw < 2 { return Option<V>.None }
     let mixed: u64 = swar_mix(std.Hash.hash(k))
     let g2: u64 = mixed & (nw - 2)
-    let v0: simd<u8, 16> = ctrl_load16(m.map.ctrl, g2)
+    let v0: simd<u8, 16> = ctrl_load16(m.map.table.ctrl, g2)
     let ms: u32 = ctrl_match16(v0, swar_h2(mixed).to_u8())
     let slot: u64 = NO_ENTRY
     let entry: u64 = NO_ENTRY
     let has_empty: bool = false
     if ms != 0u32 && (ms & (ms - 1u32)) == 0u32 {
         let s0: u64 = (g2 << 3) + ms.trailing_zeros().to_u64()
-        let e0: u64 = m.map.idx.get(s0).to_u64()
+        let e0: u64 = m.map.table.idx.get(s0).to_u64()
         if std.Eq.eq(m.map.keys.get(e0), k) {
             slot = s0; entry = e0; has_empty = ctrl_empty16(v0) != 0u32
         }
@@ -488,26 +482,26 @@ pub fn std.OrderedMap.remove<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V
         return Option<V>.None
     }
     if entry == NO_ENTRY {
-        match map_probe_hashed<K, V>(m.map, k, mixed) {
+        match map_probe_hashed<K>(m.map.table, m.map.keys, k, mixed) {
             .Vacant { .. } => return Option<V>.None,
             .Occupied { slot: s, index } => {
                 slot = s.to_u64(); entry = index.to_u64()
-                has_empty = ctrl_empty16(ctrl_load16(m.map.ctrl, (slot >> 4) << 1)) != 0u32
+                has_empty = ctrl_empty16(ctrl_load16(m.map.table.ctrl, (slot >> 4) << 1)) != 0u32
             },
         }
     }
     let n: u64 = m.map.keys.len()
     let last: u64 = n - 1
     let moving: bool = entry != last
-    om_erase_slot(mut m.map.ctrl, mut m.map.growth_left, slot, has_empty)
+    om_erase_slot(mut m.map.table.ctrl, mut m.map.table.growth_left, slot, has_empty)
     if moving {
-        let last_lo: u32 = m.map.hash_lo.get(last)
-        reseat<K, V>(mut m.map, last_lo, last.to_u32(), entry.to_u32())
+        let last_lo: u32 = m.map.table.hash_lo.get(last)
+        reseat(mut m.map.table, last_lo, last.to_u32(), entry.to_u32())
         m.map.keys.swap(entry, last)
         m.map.values.swap(entry, last)
-        m.map.hash_lo.set(entry, last_lo)
+        m.map.table.hash_lo.set(entry, last_lo)
     }
-    let _ = m.map.hash_lo.pop()
+    let _ = m.map.table.hash_lo.pop()
     let _ = m.map.keys.pop()
     let out: V = m.map.values.pop()
     om_unlink_order(mut m.seat, mut m.order, mut m.rank, n, entry, last)

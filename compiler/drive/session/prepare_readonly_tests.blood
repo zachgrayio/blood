@@ -75,7 +75,7 @@ priv fn b2b_build(
 /// benchmark driver or a profiled program to build.
 fn b2b_std_workspace(root: str) needs { std.sys.Fs } {
     b2b_put(root, "workspace.blood", "Workspace { members: [\"std\", \".\"] }\n")
-    b2b_put(root, "package.blood", "Package { name: \"app\", batches: [Batch { name: \"src\", include: [\"src/*.blood\"] }] }\n")
+    b2b_put(root, "package.blood", "Package { name: \"app\" }\n")
     b2b_put(root, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
     let src: str = "namespace std;\n"
     src.push("@derive(Copy) enum std.Option<T> { None, Some { value: T } }\n")
@@ -425,6 +425,7 @@ test "K2 bench with mounted std skips std roots, attaches std proofs, and never 
             is_root: true,
             root: blood.runner.BENCH_DRIVER_ROOT.clone(),
             entry: blood.runner.BENCH_DRIVER_ENTRY.clone(),
+            deps: ["app"],
         }
         let drv_src = "namespace blood_bench_driver\n"
         drv_src.push("pub fn main() -> u64 {\n")
@@ -731,7 +732,7 @@ test "K2 bench resolves pinned and unresolved service needs via short_hash and m
         }
         defer read.cs.close()
         assert read.cs.is_clean() && read.entries.len() > 2
-        let rows = bench_k2_rows(mut read, BenchK2Ask { targets: [], filter: "", fmt: .Json }, root)?
+        let rows = bench_k2_rows(mut read, [], "")?
         let (bencher_lin, bencher_def) = match bench_k2_bencher(mut read)? {
             .Some(value) => value
             .None => { assert false; return }
@@ -795,28 +796,49 @@ test "K2 bench resolves pinned and unresolved service needs via short_hash and m
         }
         assert patched_count == 4
 
-        let res_plain = bench_k2_discover_rows(mut read.cs, rows, read.observed, BenchK2Ask { targets: [], filter: "plain", fmt: .Json }, bencher_lin, bencher_def, root)
-        assert res_plain is .Ok(picked) && picked.len() == 1 && picked[0].name == "app.bench_plain"
+        let res_plain = bench_k2_discover_rows(
+            mut read.cs, rows, [], BenchK2Ask { targets: [], filter: "plain", fmt: .Json },
+            bencher_lin, bencher_def,
+        )
+        assert res_plain is .Ok(picked) && picked.picks.len() == 1 && picked.picks[0].name == "app.bench_plain"
 
-        let none_out = match bench_k2_discover_rows(mut read.cs, rows, read.observed, BenchK2Ask { targets: [], filter: "nope", fmt: .Json }, bencher_lin, bencher_def, root) {
+        let none_ask = BenchK2Ask { targets: [], filter: "nope", fmt: .Json }
+        let none_out = match bench_k2_discover_rows(
+            mut read.cs, rows, [], none_ask, bencher_lin, bencher_def,
+        ) {
             .Err(r) => r
             .Ok(_) => { assert false; return }
         }
         assert none_out.code == 1 && (std.json.decode<blood.diag.ErrorJson>(none_out.text.trim())?).error == "no_benchmarks"
 
-        let nf_out = match bench_k2_discover_rows(mut read.cs, rows, read.observed, BenchK2Ask { targets: ["app.bench_follow"], filter: "plain", fmt: .Json }, bencher_lin, bencher_def, root) {
+        let nf_ask = BenchK2Ask { targets: ["app.bench_follow"], filter: "plain", fmt: .Json }
+        let nf_targets = bench_k2_classify_targets(read.observed, root, nf_ask.targets.view_of())
+        let nf_out = match bench_k2_discover_rows(
+            mut read.cs, rows, nf_targets.view_of(), nf_ask, bencher_lin, bencher_def,
+        ) {
             .Err(r) => r
             .Ok(_) => { assert false; return }
         }
         assert nf_out.code == 1 && (std.json.decode<blood.diag.ErrorJson>(nf_out.text.trim())?).error == "no_benchmarks"
 
-        let abort_out = match bench_k2_discover_rows(mut read.cs, rows, read.observed, BenchK2Ask { targets: ["app.bench_follow", "app.bench_priv_svc"], filter: "", fmt: .Json }, bencher_lin, bencher_def, root) {
+        let abort_ask = BenchK2Ask {
+            targets: ["app.bench_follow", "app.bench_priv_svc"], filter: "", fmt: .Json,
+        }
+        let abort_targets = bench_k2_classify_targets(
+            read.observed, root, abort_ask.targets.view_of(),
+        )
+        let abort_out = match bench_k2_discover_rows(
+            mut read.cs, rows, abort_targets.view_of(), abort_ask, bencher_lin, bencher_def,
+        ) {
             .Err(r) => r
             .Ok(_) => { assert false; return }
         }
         assert abort_out.code == 1 && (std.json.decode<blood.diag.ErrorJson>(abort_out.text.trim())?).error == "private_benchmark"
 
-        let pin_out = match bench_k2_discover_rows(mut read.cs, rows, read.observed, BenchK2Ask { targets: [], filter: "pinned_only", fmt: .Json }, bencher_lin, bencher_def, root) {
+        let pin_ask = BenchK2Ask { targets: [], filter: "pinned_only", fmt: .Json }
+        let pin_out = match bench_k2_discover_rows(
+            mut read.cs, rows, [], pin_ask, bencher_lin, bencher_def,
+        ) {
             .Err(r) => r
             .Ok(_) => { assert false; return }
         }
@@ -826,7 +848,13 @@ test "K2 bench resolves pinned and unresolved service needs via short_hash and m
         assert pin_probe.excluded[0].name == "app.bench_pinned_only" && pin_probe.excluded[0].services == [raw_short.clone()]
         assert pin_probe.message.contains("needs { $raw_short }") && !pin_probe.message.contains("note:")
 
-        let mix_out = match bench_k2_discover_rows(mut read.cs, rows, read.observed, BenchK2Ask { targets: ["app.bench_plain", "app.bench_pinned_mixed"], filter: "", fmt: .Json }, bencher_lin, bencher_def, root) {
+        let mix_ask = BenchK2Ask {
+            targets: ["app.bench_plain", "app.bench_pinned_mixed"], filter: "", fmt: .Json,
+        }
+        let mix_targets = bench_k2_classify_targets(read.observed, root, mix_ask.targets.view_of())
+        let mix_out = match bench_k2_discover_rows(
+            mut read.cs, rows, mix_targets.view_of(), mix_ask, bencher_lin, bencher_def,
+        ) {
             .Err(r) => r
             .Ok(_) => { assert false; return }
         }
@@ -837,7 +865,10 @@ test "K2 bench resolves pinned and unresolved service needs via short_hash and m
         assert mix_probe.message.contains("needs { $raw_short, std.sys.Env }")
         assert mix_probe.message.contains("note: 1 other matching benchmark was not run (`app.bench_plain`)")
 
-        let lin_out = match bench_k2_discover_rows(mut read.cs, rows, read.observed, BenchK2Ask { targets: [], filter: "pinned_lineage", fmt: .Json }, bencher_lin, bencher_def, root) {
+        let lin_ask = BenchK2Ask { targets: [], filter: "pinned_lineage", fmt: .Json }
+        let lin_out = match bench_k2_discover_rows(
+            mut read.cs, rows, [], lin_ask, bencher_lin, bencher_def,
+        ) {
             .Err(r) => r
             .Ok(_) => { assert false; return }
         }
@@ -846,7 +877,10 @@ test "K2 bench resolves pinned and unresolved service needs via short_hash and m
         assert lin_probe.excluded.len() == 1 && lin_probe.excluded[0].name == "app.bench_pinned_lineage"
         assert lin_probe.excluded[0].services == [lin_short.clone()] && lin_probe.message.contains("needs { $lin_short }")
 
-        let miss_out = match bench_k2_discover_rows(mut read.cs, rows, read.observed, BenchK2Ask { targets: [], filter: "follow_miss", fmt: .Json }, bencher_lin, bencher_def, root) {
+        let miss_ask = BenchK2Ask { targets: [], filter: "follow_miss", fmt: .Json }
+        let miss_out = match bench_k2_discover_rows(
+            mut read.cs, rows, [], miss_ask, bencher_lin, bencher_def,
+        ) {
             .Err(r) => r
             .Ok(_) => { assert false; return }
         }
@@ -1202,6 +1236,40 @@ test "K2 bench --compare switches the hardware counters on and validates its bas
         assert out.code == 1u8 && out.text.contains("baseline_missing")
         assert (try std.json.decode<std.json.Value>(out.text.trim())).ok() is Option.Some
         assert !(std.sys.Fs.exists("$dir/db") ?? true)
+    }
+}
+
+test "K2 bench and profile resolve bare --save and --compare tags against root when root != cwd" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2b-root-tags")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_std_workspace(root)
+        b2b_put(root, "src/app.blood", "namespace app;\npub fn sum_to(n: u64) -> u64 { n }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 35 }, "")?
+        let flavor = std.path.host_flavor()
+        let style = blood.drive_core.host_path_style()
+        let want_bench = blood.drive_core.join_root_rel_for(root, ".blood/bench/base.jsonl", style)
+        let want_prof = blood.drive_core.join_root_rel_for(root, ".blood/profile/base.jsonl", style)
+
+        let b_miss = b2b_bench(root, b2b_inv("$dir/db-miss", .Bench { req: BenchRequest { compare: .Some("base") } }), id)
+        assert b_miss.code == 1u8 && b_miss.text.contains(want_bench) && b_miss.text.contains("file not found")
+        assert !(std.sys.Fs.exists("$dir/db-miss") ?? true)
+
+        let unnorm_bench = cli_join_rel_in(flavor, root, "./.blood/bench/base.jsonl")
+        let b_same = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv("$dir/db-same", .Bench { req: BenchRequest { save: .Some("base"), compare: .Some(unnorm_bench), filter: "no_such_bench" } }) }, id)
+        assert b_same.code == 1u8 && b_same.text.contains("\"no_benchmarks\"")
+
+        let p_miss = b2b_profile(root, b2b_inv("$dir/db-prof", .Profile { req: ProfileRequest { entry: "app.sum_to", release_only: true, compare: .Some("base") } }), id)
+        assert p_miss.code == 1u8 && p_miss.text.contains("file not found") && p_miss.text.contains(want_prof)
+
+        if !(std.os.target() is .Windows | .Wasm) {
+            std.sys.Fs.make_dir_all("$dir/other/sub")?
+            std.os.symlink("$dir/other/sub", "$root/link")?
+            let b_link = b2b_bench(root, CliInvocation { format: .Json, ..b2b_inv("$dir/db-link", .Bench { req: BenchRequest { save: .Some("base"), compare: .Some("$root/link/../.blood/bench/base.jsonl"), filter: "no_such_bench" } }) }, id)
+            assert b_link.code == 1u8 && b_link.text.contains("baseline_missing")
+            assert !(std.sys.Fs.exists("$dir/db-link") ?? true)
+        }
     }
 }
 
@@ -1804,7 +1872,7 @@ test "K2 lint --fix accounts for post-rename publish failure and writes past 16 
     }
 }
 
-test "K2 lint --fix rollback treats post-rename publish failure holding base bytes as restored" {
+test "lint --fix rollback reports post-rename publish failure as unrestored" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, ReplaceFaultStore } {
         let dir = std.os.temp_dir(sse_tmp(), "b2b-lint-fix-rollback-post-rename")?
         defer { std.os.remove_all(dir) ?? () }
@@ -1820,9 +1888,8 @@ test "K2 lint --fix rollback treats post-rename publish failure holding base byt
         ]
         let disk = blood.drive_core.system_disk()
 
-        // 1. Rollback fails after renaming `base_a` into place: verifies the plain file holds
-        //    `base_a` (and matching inode on POSIX), omits `a.blood` from `unrestored`, and
-        //    preserves the original abort kind.
+        // 1. Rollback fails after renaming `base_a` into place: reports `a.blood` as unrestored
+        //    because durability is unconfirmed, even though reads match `base_a`.
         b2b_put(root, "a.blood", base_a)
         b2b_put(root, "b.blood", base_b)
         if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 384)? }
@@ -1830,9 +1897,10 @@ test "K2 lint --fix rollback treats post-rename publish failure holding base byt
         ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
         let r_after = commit_expect_abort(mut disk, root, pair.view_of())
         assert ReplaceFaultGate.calls() == 2
-        assert r_after.code == 1 && r_after.text.contains("\"not_a_file\"")
-        assert r_after.text.contains("b.blood is not a regular file; nothing was changed")
-        assert !r_after.text.contains("could not restore") && !r_after.text.contains("a.blood")
+        assert r_after.code == 1
+        assert r_after.text.contains("\"write_failed\"")
+        assert r_after.text.contains("b.blood is not a regular file, and could not restore a.blood")
+        assert !r_after.text.contains("nothing was changed")
         assert b2b_read(root, "a.blood") == base_a
         if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
 
@@ -1856,8 +1924,8 @@ test "K2 lint --fix rollback treats post-rename publish failure holding base byt
         assert r_ext.code == 1 && r_ext.text.contains("\"write_failed\"")
         assert r_ext.text.contains("could not restore a.blood") && b2b_read(root, "a.blood") == ext_a
 
-        // 3. End-to-end: post-rename failure on both commit and rollback of `lib.blood` still
-        //    reports a clean rollback once `lib.blood` holds `src_lib`.
+        // 3. End-to-end: post-rename failure on both commit and rollback of `lib.blood` reports
+        //    `lib.blood` as unrestored even though it reads back as `src_lib`.
         let r_e2e = "$dir/app-e2e"
         let src_lib = "namespace app;\n\npub fn pick_a(v: u64) -> u64 { v.clone() }\n"
         b2b_put(r_e2e, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
@@ -1868,8 +1936,10 @@ test "K2 lint --fix rollback treats post-rename publish failure holding base byt
             r_e2e, "$dir/db-e2e", id, "$r_e2e/lib.blood", .FailAfter, .FailAfter, .None,
         )
         assert out_e2e.code == 1 && calls_e2e == 2
-        assert out_e2e.text.contains("\"write_failed\"") && out_e2e.text.contains("cannot write lib.blood; nothing was changed")
-        assert !out_e2e.text.contains("could not restore") && b2b_read(r_e2e, "lib.blood") == src_lib
+        assert out_e2e.text.contains("\"write_failed\"")
+        assert !out_e2e.text.contains("nothing was changed")
+        assert out_e2e.text.contains("cannot write lib.blood, and could not restore lib.blood; those files may hold the fixed text")
+        assert b2b_read(r_e2e, "lib.blood") == src_lib
         if std.os.target_os() < 2 { assert k2f_perm("$r_e2e/lib.blood")? == 488 }
 
         // 4. End-to-end: an atomic same-byte inode swap between planning and commit is caught via
@@ -2193,13 +2263,15 @@ test "qv2_b2b_prepare_at reuses warm sources.stat and catalog for bench, profile
         assert p_bench.stats[read_idx].calls == 0u64
         assert p_bench.stats[full_idx].calls == 0u64
         // `bench_k2_rows` skips non-matching defs before `member_at`, keeping explicit targets.
-        let all_conv = bench_k2_rows(mut rb, BenchK2Ask { targets: [], filter: "", fmt: .Json }, root)?
+        let all_conv = bench_k2_rows(mut rb, [], "")?
         assert all_conv.len() == 2u64
-        let one_conv = bench_k2_rows(mut rb, BenchK2Ask { targets: [], filter: "two", fmt: .Json }, root)?
+        let one_conv = bench_k2_rows(mut rb, [], "two")?
         assert one_conv.len() == 1u64 && one_conv[0].name == "app.bench_two"
-        let exp_rows = bench_k2_rows(mut rb, BenchK2Ask { targets: ["app.helper"], filter: "nope", fmt: .Json }, root)?
+        let exp_targets = bench_k2_classify_targets(rb.observed, root, ["app.helper"])
+        let exp_rows = bench_k2_rows(mut rb, exp_targets.view_of(), "nope")?
         assert exp_rows.len() == 1u64 && exp_rows[0].name == "app.helper"
-        let dir_rows = bench_k2_rows(mut rb, BenchK2Ask { targets: ["src"], filter: "one", fmt: .Json }, root)?
+        let dir_targets = bench_k2_classify_targets(rb.observed, root, ["src"])
+        let dir_rows = bench_k2_rows(mut rb, dir_targets.view_of(), "one")?
         assert dir_rows.len() == 1u64 && dir_rows[0].name == "app.bench_one"
         rb.cs.close()
 

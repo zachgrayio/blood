@@ -72,7 +72,9 @@ priv fn eval_stage_limited_at(
                 return
             },
             Node.Var { .. } | Node.EnvVar { .. } => {
-                let (next_at, got) = eval_var_conts(ast, id, conts.view_of(), at, borrow_depth)?
+                let (next_at, got) = eval_var_conts(
+                    mut ast, id, conts.view_of(), at, borrow_depth,
+                )?
                 if move got is Option.Some(val) {
                     if next_at >= conts.len() { sink_push(mut sink, move val)? }
                     else { eval_pipe_owned_limited(mut ast, conts, next_at, move val, stop, mut sink)? }
@@ -465,6 +467,98 @@ priv fn drain_stage_work(mut work: Vec<StageWork>) {
     }
 }
 
+@derive(Copy)
+priv enum PipeEdge { First, Last }
+
+/// Returns the first (or last) non-`Identity` step of an unflattened `Node.Pipe` subtree, matching
+/// [[flatten_pipe]]'s associativity and `Identity` stripping in O(1) call stack (allocating only
+/// when a nested `Pipe` sits on the chosen edge with a non-`Identity` fallback sibling).
+priv fn pipe_edge_step(ast: Ast, start: NodeId, edge: PipeEdge) -> Option<NodeId> {
+    let cur = start
+    let stack: Vec<NodeId> = Vec.new()
+    loop {
+        match ast.nodes[cur.raw] {
+            .Pipe { left, right } => {
+                let (primary, fallback) = match edge {
+                    .First => (left, right),
+                    .Last => (right, left),
+                }
+                if ast.nodes[primary.raw] is .Identity {
+                    cur = fallback
+                } else if ast.nodes[primary.raw] is .Pipe {
+                    if !(ast.nodes[fallback.raw] is .Identity) { stack.push(fallback) }
+                    cur = primary
+                } else {
+                    return .Some(primary)
+                }
+            },
+            .Identity => { cur = stack.pop() ?? return .None },
+            _ => return .Some(cur),
+        }
+    }
+}
+
+/// Whether an unflattened `Node.Pipe` subtree ends with a `.Var`/`.EnvVar` followed by zero or
+/// more `.Identity`/`.Field`/`.Index` steps in O(1) call stack (zero allocations on
+/// left-associated pipes).
+priv fn pipe_ends_var_chain(ast: Ast, start: NodeId) -> bool {
+    let cur = start
+    let stack: Vec<NodeId> = Vec.new()
+    loop {
+        match ast.nodes[cur.raw] {
+            .Var | .EnvVar => return true,
+            .Identity | .Field | .Index => { cur = stack.pop() ?? return false },
+            .Pipe { left, right } => match ast.nodes[right.raw] {
+                .Var | .EnvVar => return true,
+                .Identity | .Field | .Index => cur = left,
+                .Pipe => {
+                    if !(ast.nodes[left.raw] is .Identity) { stack.push(left) }
+                    cur = right
+                },
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
+/// Returns the index of the `.Var`/`.EnvVar` when `steps[1..]` (reverse execution order,
+/// `Identity`-stripped) ends with one followed by zero or more `.Field`/`.Index` projections.
+priv fn steps_end_var_chain(ast: Ast, steps: [NodeId]) -> Option<u64> {
+    for i in 1..steps.len() {
+        match ast.nodes[steps[i].raw] {
+            .Var | .EnvVar => return .Some(i),
+            .Field | .Index => (),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Whether splitting an unflattened `left | right` pipe in [[eval_call_stage_iter]] would sever a
+/// fused `length`/`add` pair or a borrowed `.Var`/`.EnvVar` chain across the boundary (including
+/// when `right` is all-`Identity` and `conts[at]` is the next `.Step`).
+priv fn pipe_splits_fused_pair(ast: Ast, left: NodeId, right: NodeId, conts: Vec<Cont>, at: u64) -> bool {
+    if !(ast.nodes[right.raw] is .Pipe | .Identity)
+        && !is_add_call(ast, right)
+        && !is_var_chain_rhs(ast, right)
+    {
+        return false
+    }
+    let .Some(lhs) = pipe_edge_step(ast, left, .Last) else { return false }
+    let lhs_count = is_fused_count_step(ast, lhs)
+    let lhs_var = ast.nodes[lhs.raw] is .Var | .EnvVar
+        || (ast.nodes[lhs.raw] is .Field | .Index && pipe_ends_var_chain(ast, left))
+    if !lhs_count && !lhs_var { return false }
+    match pipe_edge_step(ast, right, .First) {
+        .Some(rhs) => (lhs_count && is_fused_pipe_pair(ast, lhs, rhs))
+            || (lhs_var && is_var_chain_rhs(ast, rhs)),
+        .None => (lhs_count && at < conts.len() && conts[at].kind is .Step
+                && is_fused_pipe_pair(ast, lhs, conts[at].id))
+            || (lhs_var && cont_continues_var_chain(ast, conts.view_of(), at)),
+    }
+}
+
 /// Iterative heap-stack driver for streamed user calls whose value parameters are `Flow.Single`
 /// and whose entry input is cheap or unused (container-reading recursion stays borrowed above).
 /// Keeps `Comma`, `If`, scalar-LHS `Pipe`, scalar `Bind`, and nested `CallUser` steps in O(1)
@@ -566,9 +660,100 @@ priv fn eval_call_stage_iter(
                     cur_id = if ok { then } else { els }
                 },
                 .Pipe { left, right } if !ast.effects && !multiple(ast.flow, left)
-                    && !(ast.bind_memo.len() > 0 && ast.nodes[left.raw] is .EnvVar)
-                    && !is_fused_pipe_pair(ast, left, right) =>
+                    && !(ast.bind_memo.len() > 0 && ast.nodes[left.raw] is .EnvVar) =>
                 {
+                    if pipe_splits_fused_pair(ast, left, right, conts, at) {
+                        // Flatten and run any all-single prefix iteratively so a trailing
+                        // recursive call in `right` (e.g. `[., -1] | (add | f)`) stays on the
+                        // heap trampoline instead of re-entering `eval_call_stage_iter`.
+                        let steps = flatten_pipe(ast, cur_id)
+                        if steps.len() == 1 {
+                            cur_id = steps[0]
+                            continue
+                        }
+                        let prefix_single = for i in 1..steps.len() {
+                            if multiple(ast.flow, steps[i]) { break false }
+                        } else { true }
+                        let prefix_plain = prefix_single && (for i in 1..steps.len() {
+                            if !can_eval_one_stage(ast, steps[i]) { break false }
+                        } else { true })
+                        let tail_single = prefix_single && !multiple(ast.flow, steps[0])
+                        let var_root = if tail_single && is_var_chain_rhs(ast, steps[0]) {
+                            steps_end_var_chain(ast, steps)
+                        } else { Option.None<u64> }
+                        let fuse_tail = var_root is .Some
+                            || (tail_single && is_fused_pipe_pair(ast, steps[1], steps[0]))
+                        let memo_tail = prefix_single && !fuse_tail
+                            && ast.bind_memo.len() > 0 && ast.nodes[steps[1].raw] is .EnvVar
+                            && ast.nodes[steps[0].raw] is .Call { op, arg: .None }
+                            && pure_memo_bit(op) != 0
+                        let step_in = std.mem.replace(mut cur_in, .Null)
+                        if !prefix_single || memo_tail || (fuse_tail && !prefix_plain) {
+                            have_cur = false
+                            eval_stage_limited_at(mut ast, cur_id, conts, at, 0, step_in, stop, mut sink)?
+                            continue
+                        }
+                        if fuse_tail {
+                            have_cur = false
+                            if var_root is .Some(vi) && vi < MAX_BORROW_PIPE_DEPTH
+                                && ast.nodes[steps[0].raw] is .Field | .Index
+                                && cont_continues_var_chain(ast, conts.view_of(), at)
+                            {
+                                if vi + 1 < steps.len() {
+                                    let pre: [NodeId] = steps[(vi + 1)..steps.len()]
+                                    eval_pipe_steps_owned_into(
+                                        mut ast, pre, move step_in, mut scratch,
+                                    )?
+                                    if scratch.len() == 0 { continue }
+                                    let _ = scratch.pop()
+                                } else { let _ = move step_in }
+                                let proj: [NodeId] = steps[0..vi]
+                                let (next_at, got) = eval_var_pipe_conts(
+                                    mut ast, steps[vi], proj, conts.view_of(), at,
+                                )?
+                                if move got is .Some(nv) {
+                                    if next_at >= conts.len() { sink_push(mut sink, move nv)? }
+                                    else {
+                                        eval_pipe_owned_limited(
+                                            mut ast, conts, next_at, move nv, stop, mut sink,
+                                        )?
+                                    }
+                                }
+                                continue
+                            }
+                            eval_pipe_steps_owned_into(mut ast, steps, move step_in, mut scratch)?
+                            if scratch.len() > 0 {
+                                let nv = scratch.pop()
+                                if at >= conts.len() { sink_push(mut sink, move nv)? }
+                                else { eval_pipe_owned_limited(mut ast, conts, at, move nv, stop, mut sink)? }
+                            }
+                            continue
+                        }
+                        if prefix_plain {
+                            let prefix: [NodeId] = steps[1..steps.len()]
+                            eval_pipe_steps_owned_into(mut ast, prefix, move step_in, mut scratch)?
+                        } else {
+                            // Keep `Flow.Single` user calls/binds on the stage evaluator so
+                            // `eval_owned_into` cannot bypass `eval_call_stage_iter`.
+                            let fwd: Vec<NodeId> = Vec.with_capacity(steps.len() - 1)
+                            let i = steps.len()
+                            while i > 1 {
+                                i -= 1
+                                fwd.push(steps[i])
+                            }
+                            let inner = conts_of(ast, fwd)
+                            let pre_sink = sink_buf(std.mem.replace(mut scratch, std.buf.new<Value>()))
+                            eval_stage_limited(mut ast, fwd[0], inner, 1, step_in, .None, mut pre_sink)?
+                            scratch = std.mem.replace(mut pre_sink.items, std.buf.new<Value>())
+                        }
+                        if scratch.len() == 0 {
+                            have_cur = false
+                            continue
+                        }
+                        cur_in = scratch.pop()
+                        cur_id = steps[0]
+                        continue
+                    }
                     if ast.nodes[left.raw] is .Identity {
                         cur_id = right
                         continue

@@ -30,20 +30,13 @@ priv fn git_env(ts_opt: Option<str>) -> Vec<str> needs { std.sys.Env } {
     env
 }
 
-priv fn run_git(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+priv fn run_git(
+    dir: str, words: Vec<str>, ts: Option<str> = .None,
+) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let cmd: std.sys.Command = std.sys.command(git_prog())
     std.sys.arg(mut cmd, "-C")
     std.sys.arg(mut cmd, dir)
-    cmd.env = .Some(git_env(.None))
-    for w in words { std.sys.arg(mut cmd, w) }
-    std.sys.Process.run_status(cmd)?
-}
-
-priv fn run_git_dated(dir: str, words: Vec<str>, ts: str) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let cmd: std.sys.Command = std.sys.command(git_prog())
-    std.sys.arg(mut cmd, "-C")
-    std.sys.arg(mut cmd, dir)
-    cmd.env = .Some(git_env(.Some(ts.clone())))
+    cmd.env = .Some(git_env(ts))
     for w in words { std.sys.arg(mut cmd, w) }
     std.sys.Process.run_status(cmd)?
 }
@@ -55,18 +48,17 @@ priv fn exit_code(status: std.sys.Exit) -> Option<u8> {
     }
 }
 
-priv fn git_ok(dir: str, words: Vec<str>) -> std.sys.Output needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let out: std.sys.Output = run_git(dir, words)?
-    if exit_code(out.status) != .Some(0u8) { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
-    assert exit_code(out.status) == .Some(0u8)
+priv fn git_ok(
+    dir: str, words: Vec<str>, ts: Option<str> = .None,
+) -> std.sys.Output needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let out: std.sys.Output = run_git(dir, words, ts)?
+    if exit_code(out.status) != .Some(0) { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
+    assert exit_code(out.status) == .Some(0)
     out
 }
 
 priv fn git_ok_dated(dir: str, words: Vec<str>, ts: str) -> std.sys.Output needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let out: std.sys.Output = run_git_dated(dir, words, ts)?
-    if exit_code(out.status) != .Some(0u8) { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
-    assert exit_code(out.status) == .Some(0u8)
-    out
+    git_ok(dir, words, .Some(ts.clone()))?
 }
 
 priv fn write_rel(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -692,13 +684,11 @@ test "malformed and bounded inputs fail closed across pack, delta, object, and r
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         // 1. Pack index refusals
         let short_idx: [u8; 4] = [0xFFu8, 't', 'O', 'c']
-        let e_short: bool = try { let _ = git.pack.parse_idx(ObjectFormat.Sha1, short_idx)?; false } catch { Error.BadPackIndex { .. } => true, _ => false }
-        assert e_short
+        assert (try git.pack.parse_idx(.Sha1, short_idx)) is .Err(.BadPackIndex)
     
         let bad_magic: Vec<u8> = Vec.with_capacity_u8(1080u64)
         for _ in 0u64..1080u64 { bad_magic.push(0u8) }
-        let e_v1: bool = try { let _ = git.pack.parse_idx(ObjectFormat.Sha1, bad_magic.view_of())?; false } catch { Error.UnsupportedFormat => true, _ => false }
-        assert e_v1
+        assert (try git.pack.parse_idx(.Sha1, bad_magic.view_of())) is .Err(.UnsupportedFormat)
     
         // Valid magic+v2, non-monotonic fanout
         let bad_fanout: Vec<u8> = Vec.with_capacity_u8(1080u64)
@@ -708,16 +698,14 @@ test "malformed and bounded inputs fail closed across pack, delta, object, and r
         bad_fanout.push(0u8); bad_fanout.push(0u8); bad_fanout.push(0u8); bad_fanout.push(5u8)
         bad_fanout.push(0u8); bad_fanout.push(0u8); bad_fanout.push(0u8); bad_fanout.push(2u8)
         for _ in 0u64..1064u64 { bad_fanout.push(0u8) }
-        let e_fan: bool = try { let _ = git.pack.parse_idx(ObjectFormat.Sha1, bad_fanout.view_of())?; false } catch { Error.BadPackIndex { .. } => true, _ => false }
-        assert e_fan
+        assert (try git.pack.parse_idx(.Sha1, bad_fanout.view_of())) is .Err(.BadPackIndex)
     
         // Valid empty v2 idx with bad checksum -> ChecksumMismatch
         let bad_csum: Vec<u8> = Vec.with_capacity_u8(1072u64)
         bad_csum.push(0xFFu8); bad_csum.push('t'); bad_csum.push('O'); bad_csum.push('c')
         bad_csum.push(0u8); bad_csum.push(0u8); bad_csum.push(0u8); bad_csum.push(2u8)
         for _ in 0u64..1064u64 { bad_csum.push(0u8) }
-        let e_csum: bool = try { let _ = git.pack.parse_idx(ObjectFormat.Sha1, bad_csum.view_of())?; false } catch { Error.ChecksumMismatch => true, _ => false }
-        assert e_csum
+        assert (try git.pack.parse_idx(.Sha1, bad_csum.view_of())) is .Err(.ChecksumMismatch)
     
         // 2. Delta decoder refusals
         let base: [u8; 4] = ['a', 'b', 'c', 'd']
@@ -776,10 +764,7 @@ test "malformed and bounded inputs fail closed across pack, delta, object, and r
     }
 }
 priv fn push_be32_t(mut out: Vec<u8>, v: u32) {
-    out.push(((v >> 24u32) & 0xFFu32).to_u8())
-    out.push(((v >> 16u32) & 0xFFu32).to_u8())
-    out.push(((v >> 8u32) & 0xFFu32).to_u8())
-    out.push((v & 0xFFu32).to_u8())
+    out.push_u32_be(v)
 }
 
 /// Builds a valid v2 SHA-1 `.idx` buffer for sorted `(oid, offset)` entries.
@@ -827,11 +812,8 @@ test "in-memory pack detects REF_DELTA cycle, OFS_DELTA depth limit, and oversiz
         let idx_cyc: Vec<u8> = build_test_idx([oid_a], [12u64])
         let ps: git.pack.Set = git.pack.Set.empty(ObjectFormat.Sha1)
         ps.add_memory(idx_cyc.view_of(), pack_cyc.view_of())?
-        let got_cycle: bool = try { let _ = ps.read(oid_a)?; false } catch {
-            Error.DeltaCycle => true,
-            _ => false,
-        }
-        assert got_cycle
+        assert try { let _ = ps.read(oid_a)?; false }
+            catch { Error.DeltaCycle => true, _ => false }
 
         // 2. OFS_DELTA chain depth limit (depth 2 with max_delta_depth = 1 -> DeltaDepthExceeded)
         let oid_base: Oid = Oid.from_sha1([2u8; 20])
@@ -864,28 +846,22 @@ test "in-memory pack detects REF_DELTA cycle, OFS_DELTA depth limit, and oversiz
         let ps2: git.pack.Set = git.pack.Set.empty(ObjectFormat.Sha1)
         ps2.add_memory(idx_d.view_of(), pack_d.view_of())?
         // With default depth limit (64), oid_d2 resolves to "hi"
-        let ok_obj: git.pack.RawObject = ps2.read(oid_d2)?
+        let ok_obj: git.object.Object = ps2.read(oid_d2)?
         assert ok_obj.kind is ObjectKind.Blob && std.bytes.eq(ok_obj.data.view_of(), b"hi")
 
         // With max_delta_depth = 1 on fresh Set, oid_d2 fails DeltaDepthExceeded
         let ps3: git.pack.Set = git.pack.Set.empty(ObjectFormat.Sha1)
         ps3.max_delta_depth = 1u64
         ps3.add_memory(idx_d.view_of(), pack_d.view_of())?
-        let got_depth: bool = try { let _ = ps3.read(oid_d2)?; false } catch {
-            Error.DeltaDepthExceeded => true,
-            _ => false,
-        }
-        assert got_depth
+        assert try { let _ = ps3.read(oid_d2)?; false }
+            catch { Error.DeltaDepthExceeded => true, _ => false }
 
         // With max_object_bytes = 1 on fresh Set, oid_base (size 2) fails ObjectTooLarge
         let ps4: git.pack.Set = git.pack.Set.empty(ObjectFormat.Sha1)
         ps4.max_object_bytes = 1u64
         ps4.add_memory(idx_d.view_of(), pack_d.view_of())?
-        let got_big: bool = try { let _ = ps4.read(oid_base)?; false } catch {
-            Error.ObjectTooLarge { .. } => true,
-            _ => false,
-        }
-        assert got_big
+        assert try { let _ = ps4.read(oid_base)?; false }
+            catch { Error.ObjectTooLarge => true, _ => false }
     }
 }
 
@@ -912,10 +888,8 @@ test "on-disk packs truncated after open fail BadPack without trapping" {
             }
             let ps: git.pack.Set = git.pack.Set.open_dir(ObjectFormat.Sha1, std.path.parent(pack_path)?)?
             std.sys.Fs.write(pack_path, pack.slice(0u64, 12u64))?
-            assert try { let _ = ps.read_header(oid)?; false } catch {
-                Error.BadPack { at: 12u64 } => true,
-                e => fail e,
-            }
+            assert try { let _ = ps.read_header(oid)?; false }
+                catch { Error.BadPack { at: 12 } => true, _ => ? }
         }
     }
 }
@@ -958,12 +932,10 @@ test "a short read in another large pack cannot poison a valid sliding window" {
         let short_b: std.os.Fd = std.sys.Fs.open(b_pack_path, std.sys.OpenHow.ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move short_b)
         std.sys.Fs.truncate(short_b, 256u64)?
-        assert try { let _ = ps.read_header(oid_b)?; false } catch {
-            Error.BadPack { at: 256u64 } => true,
-            e => fail e,
-        }
+        assert try { let _ = ps.read_header(oid_b)?; false }
+            catch { Error.BadPack { at: 256 } => true, _ => ? }
 
-        let got_a: git.pack.RawObject = ps.read(oid_a)?
+        let got_a: git.object.Object = ps.read(oid_a)?
         assert got_a.kind is ObjectKind.Blob
         assert std.bytes.eq(got_a.data.view_of(), payload_a)
     }
@@ -1116,10 +1088,8 @@ test "alternate admission excludes repeated aliases and the primary while retain
         std.sys.Fs.symlink("loop", std.path.join(tmp.path(), "loop"))?
         lines.push("../../loop\n")
         write_rel(primary, "info/alternates", lines)?
-        assert try { let _ = git.object.Store.open(repo)?; false } catch {
-            std.sys.IoError { kind: .Other { code }, .. } => code == std.os.ELOOP,
-            e => fail e,
-        }
+        assert try { let _ = git.object.Store.open(repo)?; false }
+            catch { std.sys.IoError { kind: .Other { code }, .. } => code == std.os.ELOOP, _ => ? }
     }
 }
 
@@ -1422,10 +1392,8 @@ test "alternate admission limits only unidentified directories" {
         lines.push("/alt255\n")
         write_rel(primary, "info/alternates", lines)?
         provide { UnidentifiedGitFs } {
-            assert try { let _ = git.object.Store.open(repo)?; false } catch {
-                std.sys.IoError { kind: .Invalid, .. } => true,
-                e => fail e,
-            }
+            assert try { let _ = git.object.Store.open(repo)?; false }
+                catch { std.sys.IoError { kind: .Invalid, .. } => true, _ => ? }
         }
         let identified = git.object.Store.open(repo)?
         assert std.bytes.eq(identified.read_blob(past_limit)?.view_of(), b"past limit")
@@ -1456,10 +1424,8 @@ test "pack admission without physical IDs uses resolved paths and bounds total i
             let fd = std.sys.Fs.open(std.path.join(dir, "z.idx"), .ReadWriteCreate)?
             defer std.sys.Fs.close_quiet(move fd)
             std.sys.Fs.truncate(fd, 268_435_456)?
-            assert try { ps.append_dir(dir)?; false } catch {
-                Error.BadPackIndex { at: 0 } => true,
-                e => fail e,
-            }
+            assert try { ps.append_dir(dir)?; false }
+                catch { Error.BadPackIndex { at: 0 } => true, _ => ? }
             assert ps.pack_count() == 2
         }
     }
@@ -1471,13 +1437,20 @@ priv fn apply_delta_res(base: [u8], delta: [u8], max_out: u64) -> Result<Vec<u8>
 
 priv fn pack_read_res(
     mut ps: git.pack.Set, oid: Oid,
-) -> Result<git.pack.RawObject, Error> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+) -> Result<git.object.Object, Error> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     try { .Ok(ps.read(oid)?) } catch {
         Error.DecompressFailed => .Err(Error.DecompressFailed),
         Error.DeltaDepthExceeded => .Err(Error.DeltaDepthExceeded),
         Error.DeltaCycle => .Err(Error.DeltaCycle),
         _ => ?,
     }
+}
+
+priv fn status_io_kind(
+    repo: Repo, opts: git.status.Options,
+) -> Option<std.sys.IoKind> needs { std.sys.Fs } fails { Error } {
+    try { let _ = git.status.status(repo, opts)?; .None }
+        catch { std.sys.IoError { kind, .. } => .Some(kind), _ => ? }
 }
 
 test "apply_delta and pack inflate bound eager pre-allocations and resolve delta chains iteratively" {
@@ -1550,7 +1523,7 @@ test "apply_delta and pack inflate bound eager pre-allocations and resolve delta
         ps_ok80.add_memory(idx_bomb.view_of(), p_ok80.view_of())?
         let (hk, hs): (ObjectKind, u64) = ps_ok80.read_header(oid_bomb)?
         assert hk is ObjectKind.Blob && hs == 80_000u64
-        let ok80: git.pack.RawObject = ps_ok80.read(oid_bomb)?
+        let ok80: git.object.Object = ps_ok80.read(oid_bomb)?
         assert ok80.data.len() == 80_000u64 && ok80.data[79_999u64] == 0u8
 
         // 3. D-6: iterative multi-hop OFS_DELTA + REF_DELTA chain, depth limit, and 2-node cycle.
@@ -1594,7 +1567,7 @@ test "apply_delta and pack inflate bound eager pre-allocations and resolve delta
         let ps_ch: git.pack.Set = git.pack.Set.empty(ObjectFormat.Sha1)
         ps_ch.max_delta_depth = 16u64
         ps_ch.add_memory(chain_idx.view_of(), chain_pack.view_of())?
-        let tip: git.pack.RawObject = ps_ch.read(prev_oid)?
+        let tip: git.object.Object = ps_ch.read(prev_oid)?
         assert tip.kind is ObjectKind.Blob && std.bytes.eq(tip.data.view_of(), b"0abcdefghijklmnop")
         let (tk, ts): (ObjectKind, u64) = ps_ch.read_header(prev_oid)?
         assert tk is ObjectKind.Blob && ts == 17u64
@@ -2116,48 +2089,46 @@ priv fn push_test_tree_entry(mut payload: Vec<u8>, mode_ascii: str, name: [u8], 
     for j in 0u64..20u64 { payload.push(oid.byte(j)) }
 }
 
-priv fn build_test_index_v2(paths: Vec<Vec<u8>>, modes: Vec<u32>, oids: Vec<Oid>) -> Vec<u8> {
-    build_test_index_v2_impl(paths, modes, oids, b"", false)
+priv fn build_test_index_v2(
+    paths: Vec<Vec<u8>>,
+    modes: Vec<u32>,
+    oids: Vec<Oid>,
+    tree_ext: Option<[u8]> = .None,
+    mtime_s: u32 = 1,
+    mtime_ns: u32 = 0,
+    size: u32 = 0,
+    ctime_s: u32 = 0,
+    ctime_ns: u32 = 0,
+    ino: u32 = 0,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"DIRC")
+    out.push_u32_be(2)
+    out.push_u32_be(paths.len().to_u32())
+    for i in 0..paths.len() {
+        let start = out.len()
+        let words: [u32; 10] = [ctime_s, ctime_ns, mtime_s, mtime_ns, 0, ino, modes[i], 0, 0, size]
+        for w in words { out.push_u32_be(w) }
+        for j in 0..20 { out.push(oids[i].byte(j)) }
+        let path = paths[i].view_of()
+        let flags: u16 = if path.len() >= 0x0FFF { 0x0FFF } else { path.len().to_u16() }
+        out.push_u16_be(flags)
+        out.push_bytes(path)
+        out.push(0)
+        while (out.len() - start) % 8 != 0 { out.push(0) }
+    }
+    if tree_ext is .Some(ext) {
+        out.push_bytes(b"TREE")
+        out.push_u32_be(ext.len().to_u32())
+        out.push_bytes(ext)
+    }
+    let sum = std.crypto.sha1(out.view_of())
+    out.push_bytes(sum)
+    out
 }
 
 priv fn build_test_index_v2_with_tree(paths: Vec<Vec<u8>>, modes: Vec<u32>, oids: Vec<Oid>, tree_ext: [u8]) -> Vec<u8> {
-    build_test_index_v2_impl(paths, modes, oids, tree_ext, true)
-}
-
-priv fn build_test_index_v2_impl(paths: Vec<Vec<u8>>, modes: Vec<u32>, oids: Vec<Oid>, tree_ext: [u8], include_tree: bool) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out.push('D'); out.push('I'); out.push('R'); out.push('C')
-    push_be32_t(mut out, 2u32)
-    push_be32_t(mut out, paths.len().to_u32())
-    for i in 0u64..paths.len() {
-        let start: u64 = out.len()
-        push_be32_t(mut out, 0u32)
-        push_be32_t(mut out, 0u32)
-        push_be32_t(mut out, 1u32)
-        push_be32_t(mut out, 0u32)
-        push_be32_t(mut out, 0u32)
-        push_be32_t(mut out, 0u32)
-        push_be32_t(mut out, modes[i])
-        push_be32_t(mut out, 0u32)
-        push_be32_t(mut out, 0u32)
-        push_be32_t(mut out, 0u32)
-        for j in 0u64..20u64 { out.push(oids[i].byte(j)) }
-        let path: [u8] = paths[i].view_of()
-        let flags: u16 = if path.len >= 0x0FFFu64 { 0x0FFFu16 } else { path.len.to_u16() }
-        out.push((flags >> 8).to_u8())
-        out.push((flags & 0xFF).to_u8())
-        out.push_bytes(path)
-        out.push(0u8)
-        while (out.len() - start) % 8u64 != 0u64 { out.push(0u8) }
-    }
-    if include_tree {
-        out.push('T'); out.push('R'); out.push('E'); out.push('E')
-        push_be32_t(mut out, tree_ext.len.to_u32())
-        out.push_bytes(tree_ext)
-    }
-    let sum: [u8; 20] = std.crypto.sha1(out.view_of())
-    for b in sum { out.push(b) }
-    out
+    build_test_index_v2(paths, modes, oids, .Some(tree_ext))
 }
 
 priv fn diff_test_tree_index(mut store: git.object.Store, tree_oid: Oid, ix_bytes: [u8]) -> Vec<git.diff.FileDiff> needs { std.sys.Fs } fails { git.index.Error, git.Error, std.sys.IoError } {
@@ -2217,14 +2188,8 @@ test "diff_tree_to_index compares raw tree bytes and tolerates unsorted trees" {
         let d3: Vec<git.diff.FileDiff> = diff_test_tree_index(mut store, tree3, ix3_mod.view_of())?
         assert d3.len() == 1u64 && d3[0u64].kind is git.diff.DeltaKind.Modified
         assert d3[0u64].path == std.text.from_utf8_lossy(p_a81.view_of())
-        match d3[0u64].old_oid {
-            .Some(x) => assert x == blob_b,
-            .None => assert false,
-        }
-        match d3[0u64].new_oid {
-            .Some(x) => assert x == blob_a,
-            .None => assert false,
-        }
+        assert d3[0].old_oid == .Some(blob_b)
+        assert d3[0].new_oid == .Some(blob_a)
 
         // 4. Non-UTF-8 subdirectory keeps raw path slicing and skips lossy cache-tree keys.
         let sub4: Vec<u8> = []
@@ -2258,14 +2223,8 @@ test "diff_tree_to_index compares raw tree bytes and tolerates unsorted trees" {
         push_test_tree_entry(mut t6, "100644", p_atxt.view_of(), blob_a)
         let tree6: Oid = write_test_loose_object(objects, ObjectKind.Tree, t6.view_of())?
         let ix6: Vec<u8> = build_test_index_v2([p_atxt.clone()], [file_mode], [blob_a])
-        let dup_rejected: bool = try {
-            let _ = diff_test_tree_index(mut store, tree6, ix6.view_of())?
-            false
-        } catch {
-            git.Error.BadObject { .. } => true,
-            _ => false,
-        }
-        assert dup_rejected
+        assert try { let _ = diff_test_tree_index(mut store, tree6, ix6.view_of())?; false }
+            catch { Error.BadObject => true, _ => false }
 
         // Non-adjacent duplicate in an unsorted tree also fails with BadObject.
         let t6b: Vec<u8> = []
@@ -2273,14 +2232,8 @@ test "diff_tree_to_index compares raw tree bytes and tolerates unsorted trees" {
         push_test_tree_entry(mut t6b, "100644", p_btxt.view_of(), blob_b)
         push_test_tree_entry(mut t6b, "100644", p_atxt.view_of(), blob_a)
         let tree6b: Oid = write_test_loose_object(objects, ObjectKind.Tree, t6b.view_of())?
-        let dup_unsorted_rejected: bool = try {
-            let _ = diff_test_tree_index(mut store, tree6b, ix6.view_of())?
-            false
-        } catch {
-            git.Error.BadObject { .. } => true,
-            _ => false,
-        }
-        assert dup_unsorted_rejected
+        assert try { let _ = diff_test_tree_index(mut store, tree6b, ix6.view_of())?; false }
+            catch { Error.BadObject => true, _ => false }
 
         // 7. TREE cache-tree entries with invalid UTF-8 are dropped, so diff falls back to a full compare.
         let p_dbad: Vec<u8> = test_raw_bytes([0x80u8])
@@ -2352,10 +2305,7 @@ test "diff_tree_to_index compares raw tree bytes and tolerates unsorted trees" {
         )
         let ix7r: git.index.Index = git.index.parse_with(ix7root.view_of(), git.index.Options { include_oids: true })?
         assert ix7r.is_sorted()
-        match ix7r.cache_tree().root() {
-            .Some(_) => (),
-            .None => assert false,
-        }
+        assert ix7r.cache_tree().root() is .Some
     }
 }
 
@@ -2537,10 +2487,7 @@ test "tracked executable file: status and diff respect core.filemode and host de
         assert strict[0].kind is .Modified
         assert strict[0].old_mode == 0x81ED
         assert strict[0].new_mode == 0x81A4
-        let .Some(strict_one) = git.diff.check_worktree_entry(repo, ix, 0, 0)? else {
-            assert false
-            return
-        }
+        let assert .Some(strict_one) = git.diff.check_worktree_entry(repo, ix, 0, 0)?
         assert strict_one.old_mode == 0x81ED
         assert strict_one.new_mode == 0x81A4
         if std.os.target() is .Windows {
@@ -2554,38 +2501,14 @@ test "tracked executable file: status and diff respect core.filemode and host de
             std.bytes.of_str("[core]\n\tfilemode = maybe\n\tfilemode = false\n"),
         )?
         assert repo.object_format()? == .Sha1
-        let st_bad = try {
-            let _ = git.status.status(repo, git.status.Options.default())?
-            false
-        } catch {
-            Error.BadGitFile => true,
-            e => fail e,
-        }
-        assert st_bad
-        let st_no_untracked_bad = try {
-            let _ = git.status.status(repo, no_untracked)?
-            false
-        } catch {
-            Error.BadGitFile => true,
-            e => fail e,
-        }
-        assert st_no_untracked_bad
-        let df_bad = try {
-            let _ = git.diff.diff_index_to_worktree(repo, ix, wt_opts)?
-            false
-        } catch {
-            Error.BadGitFile => true,
-            e => fail e,
-        }
-        assert df_bad
-        let ce_bad = try {
-            let _ = git.diff.check_worktree_entry(repo, ix, 0, 0)?
-            false
-        } catch {
-            Error.BadGitFile => true,
-            e => fail e,
-        }
-        assert ce_bad
+        assert try { let _ = git.status.status(repo, git.status.Options.default())?; false }
+            catch { Error.BadGitFile => true, _ => ? }
+        assert try { let _ = git.status.status(repo, no_untracked)?; false }
+            catch { Error.BadGitFile => true, _ => ? }
+        assert try { let _ = git.diff.diff_index_to_worktree(repo, ix, wt_opts)?; false }
+            catch { Error.BadGitFile => true, _ => ? }
+        assert try { let _ = git.diff.check_worktree_entry(repo, ix, 0, 0)?; false }
+            catch { Error.BadGitFile => true, _ => ? }
 
         // 6. Unsorted index fallback path also respects core.filemode = false.
         let uns_dir = join_host(tmp.path(), ["unsorted"])
@@ -2792,13 +2715,7 @@ test "status skips EPERM on child directories and propagates EPERM on gitignore"
             assert st[0].xy() == "??"
         }
         provide { StatusListFaultFs("locked", std.os.EIO) } {
-            let err_kind: Option<std.sys.IoKind> = try {
-                let _ = git.status.status(repo, git.status.Options.default())?
-                .None
-            } catch {
-                std.sys.IoError { kind, .. } => .Some(kind),
-                _ => ?,
-            }
+            let err_kind = status_io_kind(repo, git.status.Options.default())?
             assert err_kind == .Some(.Other { code: std.os.EIO })
         }
 
@@ -2807,14 +2724,7 @@ test "status skips EPERM on child directories and propagates EPERM on gitignore"
         for code in [std.os.EPERM, std.os.EACCES, std.os.EIO] {
             let want = std.sys.io_of(code, "").kind
             provide { OpenSuffixFaultFs(".gitignore", code) } {
-                let got: Option<std.sys.IoKind> = try {
-                    let _ = git.status.status(repo, git.status.Options.default())?
-                    .None
-                } catch {
-                    std.sys.IoError { kind, .. } => .Some(kind),
-                    _ => ?,
-                }
-                assert got == .Some(want)
+                assert status_io_kind(repo, git.status.Options.default())? == .Some(want)
             }
         }
         provide { OpenSuffixFaultFs(".gitignore", std.os.ELOOP) } {
@@ -2860,5 +2770,605 @@ test "pack admission treats EPERM reopening a recorded hardlinked source as stal
         }
         assert ps.pack_count() == 2
         assert std.bytes.eq(ps.read(oid)?.data.view_of(), b"payload")
+    }
+}
+
+test "parse_commit summary skips leading empty lines" {
+    let sig = "A <a@b> 1700000000 +0000"
+    let hdr = "tree ${Oid.zero(.Sha1).to_hex()}\nauthor ${sig}\ncommitter ${sig}\n\n"
+    let cases: [(str, str); 9] = [
+        ("", ""),
+        ("\n\n", ""),
+        ("\r\n\r\n", ""),
+        ("\r", ""),
+        ("\n\nhello\n\nbody", "hello"),
+        ("\r\nhello\r\nbody", "hello"),
+        ("\nhello", "hello"),
+        ("hello\r", "hello"),
+        ("\n\ncafé\n", "café"),
+    ]
+    for c in cases {
+        let raw = "${hdr}${c.0}"
+        let commit = git.object.parse_commit(.Sha1, raw)?
+        assert commit.summary == c.1
+        assert commit.message == c.0
+    }
+}
+
+priv fn format_test_lfs_pointer(data: [u8]) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(data))
+    "version https://git-lfs.github.com/spec/v1\noid sha256:${hex}\nsize ${data.len()}\n"
+}
+
+priv fn status_lines(entries: Vec<git.status.Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries { out.push("${e.xy()} ${e.path}") }
+    out
+}
+
+priv layer GrowAtOffsetFs(probe_at: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == probe_at && len == 1 { into.push_byte('!'); return 1 }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv layer FakeFileLenFs(suffix: str, real_len: u64, fake_len: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path.ends_with(suffix) { std.sys.Stat { len: fake_len, ..st } } else { st }
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.len == real_len { std.sys.Stat { len: fake_len, ..st } } else { st }
+    }
+    ..
+}
+
+priv layer OpenSuffixHowFaultFs(
+    suffix: str,
+    want_how: std.sys.OpenHow,
+    code: i32,
+    hits: std.sync.Shared<std.sync.Mutex<u64>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with(suffix) {
+            assert how == want_how
+            hits.with_mutex { n => n += 1 }
+            fail std.sys.io_of(code, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "status and worktree diff match touched Git LFS pointers and reject edits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-lfs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = join_host(tmp.path(), ["repo"])
+        let objects = join_host(dir, [".git", "objects"])
+        std.sys.Fs.make_dir_all(objects)?
+
+        let hello = b"hello"
+        let h_hex = std.enc.hex_32(std.crypto.sha256(hello))
+        let h_ptr = format_test_lfs_pointer(hello)
+        let h_upper = std.enc.hex_str_in(std.crypto.sha256(hello), .Upper)
+        let ver = "version https://git-lfs.github.com/spec/v1"
+        let z_ptr = format_test_lfs_pointer(b"")
+        let wrap_ptr = format_test_lfs_pointer(h_ptr)
+        let big: Vec<u8> = Vec.with_capacity_u8(100_000)
+        for _ in 0..100_000 { big.push('Z') }
+        let big_ptr = format_test_lfs_pointer(big.view_of())
+        let eq128: Vec<u8> = Vec.with_capacity_u8(128)
+        for _ in 0..128 { eq128.push('a') }
+        let eq128_ptr = format_test_lfs_pointer(eq128.view_of())
+        assert eq128_ptr.len() == 128
+        let attrs = "*.bin filter=lfs diff=lfs merge=lfs -text\n"
+
+        // Sorted root entries: (name, index_blob, write_object, mode, disk_text_or_none).
+        let rows: Vec<(str, str, bool, u32, Option<str>)> = [
+            (".gitattributes", attrs.clone(), true, 0x81A4, .Some(attrs)),
+            ("bad_crlf.bin", "${ver}\r\noid sha256:${h_hex}\r\nsize 5\r\n", true, 0x81A4, .Some("hello")),
+            ("bad_ext.bin", "${ver}\next-0-x sha256:${h_hex}\noid sha256:${h_hex}\nsize 5\n", true, 0x81A4, .Some("hello")),
+            ("bad_huge.bin", "${ver}\noid sha256:${h_hex}\nsize 9223372036854775808\n", true, 0x81A4, .Some("hello")),
+            ("bad_lz.bin", "${ver}\noid sha256:${h_hex}\nsize 05\n", true, 0x81A4, .Some("hello")),
+            ("bad_nolf.bin", "${ver}\noid sha256:${h_hex}\nsize 5", true, 0x81A4, .Some("hello")),
+            ("bad_swap.bin", "${ver}\nsize 5\noid sha256:${h_hex}\n", true, 0x81A4, .Some("hello")),
+            ("bad_trail.bin", "${ver}\noid sha256:${h_hex}\nsize 5x\n", true, 0x81A4, .Some("hello")),
+            ("bad_upper.bin", "${ver}\noid sha256:${h_upper}\nsize 5\n", true, 0x81A4, .Some("hello")),
+            ("big.bin", big_ptr, true, 0x81A4, .None),
+            ("clean.bin", h_ptr.clone(), true, 0x81A4, .Some("hello")),
+            ("deleted.bin", h_ptr.clone(), true, 0x81A4, .None),
+            ("empty.bin", "", true, 0x81A4, .Some("")),
+            ("exact128.bin", eq128_ptr, true, 0x81A4, .None),
+            ("missing_obj.bin", format_test_lfs_pointer(b"ghost"), false, 0x81A4, .Some("ghost")),
+            ("mode.bin", h_ptr.clone(), true, 0x81ED, .Some("hello")),
+            ("nested_ptr.bin", wrap_ptr, true, 0x81A4, .Some(h_ptr.clone())),
+            ("plain.txt", h_ptr.clone(), true, 0x81A4, .Some("hello")),
+            ("raw_diff.bin", "plain", true, 0x81A4, .Some("other")),
+            ("raw_same.bin", "plain", true, 0x81A4, .Some("plain")),
+            ("resized.bin", h_ptr.clone(), true, 0x81A4, .None),
+            ("same_len.bin", h_ptr.clone(), true, 0x81A4, .Some("world")),
+            ("unsmudged.bin", h_ptr.clone(), true, 0x81A4, .Some(h_ptr.clone())),
+            ("zero_ptr.bin", z_ptr.clone(), true, 0x81A4, .Some("")),
+            ("zero_ptr_raw.bin", z_ptr.clone(), true, 0x81A4, .Some(z_ptr)),
+        ]
+        let h_modes: Vec<str> = []
+        let names: Vec<str> = []
+        let oids: Vec<Oid> = []
+        let ix_modes: Vec<u32> = []
+        for (name, blob, store_obj, mode, disk) in rows {
+            let oid = if store_obj {
+                write_test_loose_object(objects, .Blob, blob)?
+            } else {
+                Oid.hash_object(.Sha1, .Blob, blob)
+            }
+            h_modes.push(if mode == 0x81ED { "100755" } else { "100644" })
+            names.push(name.clone())
+            oids.push(oid)
+            ix_modes.push(mode)
+            if disk is .Some(text) { std.sys.Fs.write(join_host(dir, [name.clone()]), std.bytes.of_str(text))? }
+        }
+        std.sys.Fs.write(join_host(dir, ["big.bin"]), big)?
+        std.sys.Fs.write(join_host(dir, ["exact128.bin"]), eq128)?
+        // Sparse file above MAX_WORKTREE_FILE (64 MiB): must O(1)-reject without opening or hashing.
+        {
+            let rfd = std.sys.Fs.open(join_host(dir, ["resized.bin"]), .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move rfd)
+            std.sys.Fs.truncate(rfd, 67_108_865)?
+        }
+
+        let repo = write_synthetic_repo(
+            dir, .Some("[core]\n\tfilemode = true\n"), h_modes, names, oids,
+            names, ix_modes, oids,
+        )?
+        let want: Vec<str> = [
+            " M bad_crlf.bin", " M bad_ext.bin", " M bad_huge.bin", " M bad_lz.bin",
+            " M bad_nolf.bin", " M bad_swap.bin", " M bad_trail.bin", " M bad_upper.bin", " D deleted.bin",
+            " M missing_obj.bin", " M mode.bin", " M nested_ptr.bin", " M plain.txt",
+            " M raw_diff.bin", " M resized.bin", " M same_len.bin", " M zero_ptr.bin",
+        ]
+        let ix = git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+        provide { OpenSuffixFaultFs("resized.bin", std.os.EIO) } {
+            assert status_lines(git.status.status(repo, git.status.Options.default())?) == want
+            assert status_lines(git.status.status(repo, git.status.Options { include_untracked: false })?) == want
+            assert status_lines(git.status.status(repo, git.status.Options { respect_ignore: false })?) == want
+            let diffs = git.diff.diff_index_to_worktree(repo, ix, git.diff.TreeDiffOptions.default())?
+            assert diffs.len() == want.len()
+            let bad_seen: u64 = 0
+            for fd in diffs {
+                if fd.path == "mode.bin" { assert fd.new_oid == fd.old_oid }
+                if fd.path == "resized.bin" || fd.path == "same_len.bin" { assert fd.new_oid.is_none() }
+                if std.text.starts_with(fd.path, "bad_") {
+                    // Rejected LFS pointers fall back to raw blob hashing (non-None new_oid).
+                    assert fd.new_oid.is_some()
+                    bad_seen += 1
+                }
+            }
+            assert bad_seen == 8
+        }
+        let .Some(clean_idx) = ix.find(b"clean.bin") else { assert false; return }
+        assert git.diff.check_worktree_entry(repo, ix, clean_idx, 0)? is .None
+        assert git.diff.check_worktree_entry_at(join_host(dir, ["clean.bin"]), ix, clean_idx, 0)? is .Some(_)
+        let .Some(big_idx) = ix.find(b"big.bin") else { assert false; return }
+        // Concurrent growth past ptr.size is caught by the 1-byte EOF probe.
+        provide { GrowAtOffsetFs(100_000) } {
+            assert git.diff.check_worktree_entry(repo, ix, big_idx, 0)? is .Some(_)
+        }
+        // Flip one byte in the second 64 KiB chunk to exercise streaming SHA-256 mismatch.
+        big[90_000] = 'Y'
+        std.sys.Fs.write(join_host(dir, ["big.bin"]), big)?
+        let .Some(big_fd) = git.diff.check_worktree_entry(repo, ix, big_idx, 0)? else { assert false; return }
+        assert big_fd.kind is .Modified
+        assert big_fd.new_oid.is_none()
+        // Clean sparse file above MAX_WORKTREE_FILE (64 MiB + 1 zero bytes) streams without error.
+        let huge_hex = "91990977345985aaf03af1358f4f989d7eaf985b58529efb72f613c588f6599a"
+        let huge_oid = write_test_loose_object(objects, .Blob, "${ver}\noid sha256:${huge_hex}\nsize 67108865\n")?
+        let huge_raw = build_test_index_v2([std.bytes.of_str("resized.bin")], [0x81A4], [huge_oid])
+        let huge_ix = git.index.parse_with(huge_raw.view_of(), git.index.Options.all_with_oids())?
+        assert git.diff.check_worktree_entry(repo, huge_ix, 0, 0)? is .None
+        // Smudged payload at SHA-256's 2^61-byte boundary fails ObjectTooLarge; unsmudged stays clean.
+        let cap_len: u64 = 0x2000_0000_0000_0000
+        let cap_ptr = "${ver}\noid sha256:${h_hex}\nsize ${cap_len}\n"
+        let cap_oid = write_test_loose_object(objects, .Blob, cap_ptr)?
+        let cap_raw = build_test_index_v2([std.bytes.of_str("cap.bin")], [0x81A4], [cap_oid])
+        let cap_ix = git.index.parse_with(cap_raw.view_of(), git.index.Options.all_with_oids())?
+        std.sys.Fs.write(join_host(dir, ["cap.bin"]), std.bytes.of_str("x"))?
+        provide { FakeFileLenFs("cap.bin", 1, cap_len) } {
+            assert try { let _ = git.diff.check_worktree_entry(repo, cap_ix, 0, 0)?; false }
+                catch { Error.ObjectTooLarge { size } => size == cap_len, _ => ? }
+        }
+        std.sys.Fs.write(join_host(dir, ["cap.bin"]), std.bytes.of_str(cap_ptr))?
+        assert git.diff.check_worktree_entry(repo, cap_ix, 0, 0)? is .None
+        // Stat-cache fast path matches Git's 32-bit munged sd_size for >= 4 GiB files without opening.
+        let four_g_path = join_host(dir, ["four_g.bin"])
+        std.sys.Fs.write(four_g_path, std.bytes.of_str("x"))?
+        let fg_st = std.sys.Fs.lstat(four_g_path)?
+        let fg_s = (fg_st.modified.ns / 1_000_000_000).to_u32()
+        let fg_ns = (fg_st.modified.ns % 1_000_000_000).to_u32()
+        let fg_idx_mtime = fg_s.to_i64() + 10
+        let fg_cases: [(u64, u32, bool); 5] = [
+            (0x1_0000_0000, 0x8000_0000, true),
+            (0x1_0000_002A, 42, true),
+            (0x2_0000_0000, 0x8000_0000, true),
+            (0x1_0000_0000, 0, false),
+            (0x1_0000_002A, 43, false),
+        ]
+        for (fake_len, idx_size, want_skip) in fg_cases {
+            let fg_ptr = "${ver}\noid sha256:${h_hex}\nsize ${fake_len}\n"
+            let fg_oid = write_test_loose_object(objects, .Blob, fg_ptr)?
+            let fg_raw = build_test_index_v2(
+                [std.bytes.of_str("four_g.bin")], [0x81A4], [fg_oid], .None, fg_s, fg_ns, idx_size,
+            )
+            let fg_ix = git.index.parse_with(fg_raw.view_of(), git.index.Options.all_with_oids())?
+            provide { FakeFileLenFs("four_g.bin", 1, fake_len) } {
+                provide { OpenSuffixFaultFs("four_g.bin", std.os.EIO) } {
+                    if want_skip {
+                        assert git.diff.check_worktree_entry(repo, fg_ix, 0, fg_idx_mtime)? is .None
+                    } else {
+                        let opened: bool = try {
+                            let _ = git.diff.check_worktree_entry(repo, fg_ix, 0, fg_idx_mtime)?
+                            false
+                        } catch {
+                            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EIO => true,
+                            _ => ?,
+                        }
+                        assert opened
+                    }
+                }
+            }
+        }
+        // A valid pointer misfiled under another Git blob OID fails ChecksumMismatch (no false clean).
+        let fake_oid = Oid.hash_object(.Sha1, .Blob, format_test_lfs_pointer(b"other"))
+        let fh = fake_oid.to_hex()
+        let fdir = join_host(objects, [fh[0..2].clone()])
+        std.sys.Fs.make_dir_all(fdir)?
+        let hh = Oid.hash_object(.Sha1, .Blob, h_ptr).to_hex()
+        let h_zlib = std.sys.Fs.read(join_host(objects, [hh[0..2].clone(), hh[2..hh.len()].clone()]))?
+        std.sys.Fs.write(join_host(fdir, [fh[2..fh.len()].clone()]), h_zlib)?
+        let fake_raw = build_test_index_v2([std.bytes.of_str("clean.bin")], [0x81A4], [fake_oid])
+        let fake_ix = git.index.parse_with(fake_raw.view_of(), git.index.Options.all_with_oids())?
+        assert try { let _ = git.diff.check_worktree_entry(repo, fake_ix, 0, 0)?; false }
+            catch { Error.ChecksumMismatch => true, _ => ? }
+        if !(std.os.target() is .Windows) {
+            let cp = join_host(dir, ["clean.bin"])
+            std.sys.Fs.remove(cp)?
+            std.sys.Fs.symlink("plain.txt", cp)?
+            let .Some(sym_fd) = git.diff.check_worktree_entry(repo, ix, clean_idx, 0)? else { assert false; return }
+            assert sym_fd.kind is .TypeChanged
+        }
+    }
+}
+
+test "status applies gitattributes filter=lfs precedence, quoting, and symlink policy" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-git-lfs-attrs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = join_host(tmp.path(), ["repo"])
+        let git_dir = join_host(dir, [".git"])
+        let objects = join_host(git_dir, ["objects"])
+        std.sys.Fs.make_dir_all(objects)?
+        std.sys.Fs.write(join_host(git_dir, ["HEAD"]), b"ref: refs/heads/main\n")?
+
+        let ptr = format_test_lfs_pointer(b"hello")
+        let ptr_oid = write_test_loose_object(objects, .Blob, ptr)?
+        let root_attrs = "*.bin filter=lfs\nunset.bin -filter\nunspec.bin !filter\nother.bin filter=other\n"
+        root_attrs.push("bare.bin filter\nupper.bin filter=LFS\norder_off.bin filter=lfs -filter\n")
+        root_attrs.push("order_on.bin -filter filter=lfs\nbadtok.dat filter=lfs @bad\n/rootonly.dat filter=lfs\n")
+        root_attrs.push("\"sp ace.dat\" filter=lfs\n\"oct\\040sp.dat\" filter=lfs\n*.{x,y} filter=lfs\n")
+        root_attrs.push("#comment.dat filter=lfs\n!neg.dat filter=lfs\n\\!bang.dat filter=lfs\n")
+        root_attrs.push("dir/ filter=lfs\n[attr]mac filter=lfs\n\"[attr]qmac\" filter=lfs\n\"[attr]\" filter=lfs\n")
+        root_attrs.push("builtin.dat filter=lfs builtin_x\n***/*.zzb filter=lfs\nsub/***/mid.zzc filter=lfs\n")
+        root_attrs.push("\"\\377.dat\" filter=lfs\n\u{FEFF}bom2.dat filter=lfs\n")
+        let line_ok = "len2047.dat filter=lfs"
+        while line_ok.len() < 2047 { line_ok.push(" ") }
+        let line_over = "len2048.dat filter=lfs"
+        while line_over.len() < 2048 { line_over.push(" ") }
+        root_attrs.push("${line_ok}\r\n${line_over}\r\n")
+        write_rel(dir, ".gitattributes", root_attrs)?
+        write_rel(dir, "sub/.gitattributes", "*.bin -filter\nkeep.bin filter=lfs\n")?
+        // Leading UTF-8 BOM on line 1 is stripped (unlike the later-line bom2.dat above).
+        write_rel(dir, "sub/deep/.gitattributes", "\u{FEFF}*.bin filter=lfs\n")?
+        write_rel(dir, ".git/info/attributes", "sub/info_on.bin filter=lfs\nsub/deep/info_off.bin !filter\n")?
+        std.sys.Fs.make_dir_all(join_host(dir, ["dirattr", ".gitattributes"]))?
+
+        // Sorted tracked paths (unborn HEAD -> `A ` when clean, `AM` when modified).
+        let cases: Vec<(str, bool)> = [
+            ("!bang.dat", true), ("#comment.dat", false), ("amac", false), ("aqmac", false),
+            ("badtok.dat", false), ("bare.bin", false), ("bom2.dat", false), ("builtin.dat", false),
+            ("dir/x", false), ("dirattr/ok.bin", true), ("len2047.dat", true), ("len2048.dat", false),
+            ("neg.dat", false), ("oct sp.dat", true),
+            ("order_off.bin", false), ("order_on.bin", true), ("other.bin", false),
+            ("rootonly.dat", true), ("sp ace.dat", true), ("sub/deep/c.zzb", true),
+            ("sub/deep/info_off.bin", false), ("sub/deep/mid.zzc", true), ("sub/deep/on.bin", true),
+            ("sub/deep/x/mid.zzc", true),
+            ("sub/info_on.bin", true), ("sub/keep.bin", true), ("sub/mid.zzc", true),
+            ("sub/off.bin", false), ("sub/rootonly.dat", false), ("t", true), ("t.x", false),
+            ("t.{x,y}", true), ("unset.bin", false), ("unspec.bin", false), ("upper.bin", false),
+            ("x.zzb", true),
+        ]
+        let raw_paths: Vec<Vec<u8>> = []
+        let modes: Vec<u32> = []
+        let oids: Vec<Oid> = []
+        let want_mod: Vec<str> = []
+        for (rel, is_clean) in cases {
+            write_rel(dir, rel, "hello")?
+            raw_paths.push(std.bytes.of_str(rel))
+            modes.push(0x81A4)
+            oids.push(ptr_oid)
+            if !is_clean { want_mod.push(rel.clone()) }
+        }
+        std.sys.Fs.write(join_host(git_dir, ["index"]), build_test_index_v2(raw_paths, modes, oids))?
+        let repo = open(dir)?
+        for opts in [git.status.Options.default(), git.status.Options { include_untracked: false }] {
+            let got_mod: Vec<str> = []
+            for e in git.status.status(repo, opts)? {
+                if e.worktree is .Modified { got_mod.push(e.path.clone()) }
+            }
+            assert got_mod == want_mod
+        }
+        // Symlinked .gitattributes (ELOOP) is ignored and opened with ReadNonBlockNoFollow;
+        // unreadable .gitattributes (EACCES) propagates.
+        let sub_attr = if std.os.target() is .Windows { "sub\\.gitattributes" } else { "sub/.gitattributes" }
+        let sub_hits = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move sub_hits)
+        provide { OpenSuffixHowFaultFs(sub_attr, .ReadNonBlockNoFollow, std.os.ELOOP, sub_hits) } {
+            let st = git.status.status(repo, git.status.Options { include_untracked: false })?
+            let saw_off = false
+            for e in st {
+                if e.path == "sub/off.bin" { saw_off = true; assert e.worktree is .Unchanged }
+            }
+            assert saw_off
+        }
+        assert (sub_hits.with_mutex { n => n }) == 1
+        provide { OpenSuffixFaultFs(sub_attr, std.os.EACCES) } {
+            let opts = git.status.Options { include_untracked: false }
+            assert status_io_kind(repo, opts)? == .Some(.Denied)
+        }
+        // info/attributes is opened with ReadNonBlock (following symlinks), and a symlink loop
+        // (ELOOP) is ignored; linked worktrees read common_dir.
+        let info_attr = if std.os.target() is .Windows { "info\\attributes" } else { "info/attributes" }
+        let info_hits = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move info_hits)
+        provide { OpenSuffixHowFaultFs(info_attr, .ReadNonBlock, std.os.ELOOP, info_hits) } {
+            let st = git.status.status(repo, git.status.Options { include_untracked: false })?
+            let saw_info = false
+            for e in st {
+                if e.path == "sub/info_on.bin" { saw_info = true; assert e.worktree is .Modified }
+            }
+            assert saw_info
+        }
+        assert (info_hits.with_mutex { n => n }) == 1
+        let wt_meta = join_host(git_dir, ["worktrees", "wt"])
+        let wt_dir = join_host(tmp.path(), ["wt"])
+        std.sys.Fs.make_dir_all(wt_meta)?
+        std.sys.Fs.write(join_host(wt_meta, ["HEAD"]), b"ref: refs/heads/wt\n")?
+        std.sys.Fs.write(join_host(wt_meta, ["commondir"]), b"../..\n")?
+        let wt_ix = build_test_index_v2([std.bytes.of_str("sub/info_on.bin")], [0x81A4], [ptr_oid])
+        std.sys.Fs.write(join_host(wt_meta, ["index"]), wt_ix)?
+        write_rel(wt_dir, ".git", "gitdir: ${wt_meta}\n")?
+        write_rel(wt_dir, "sub/info_on.bin", "hello")?
+        let wt_repo = open(wt_dir)?
+        assert wt_repo.git_dir != wt_repo.common_dir
+        assert sole_status(git.status.status(wt_repo, git.status.Options.default())?) == "A  sub/info_on.bin"
+        // Real POSIX symlinks: worktree .gitattributes is ignored while info/attributes is followed.
+        if !(std.os.target() is .Windows) {
+            let sub_target = join_host(tmp.path(), ["sub_attrs_target"])
+            let info_target = join_host(tmp.path(), ["info_attrs_target"])
+            std.sys.Fs.write(sub_target, b"*.bin -filter\n")?
+            std.sys.Fs.write(info_target, b"sub/deep/info_off.bin !filter\n")?
+            let sub_link = join_host(dir, ["sub", ".gitattributes"])
+            let info_link = join_host(git_dir, ["info", "attributes"])
+            std.sys.Fs.remove(sub_link)?
+            std.sys.Fs.symlink(sub_target, sub_link)?
+            std.sys.Fs.remove(info_link)?
+            std.sys.Fs.symlink(info_target, info_link)?
+            let st = git.status.status(repo, git.status.Options { include_untracked: false })?
+            let saw_off = false
+            let saw_info_off = false
+            for e in st {
+                if e.path == "sub/off.bin" { saw_off = true; assert e.worktree is .Unchanged }
+                if e.path == "sub/deep/info_off.bin" { saw_info_off = true; assert e.worktree is .Modified }
+            }
+            assert saw_off
+            assert saw_info_off
+        }
+        // A non-UTF-8 index path matching a raw-byte filter=lfs rule must not alias a distinct
+        // literal U+FFFD file carrying the smudged payload and report clean.
+        write_rel(dir, "\u{FFFD}.dat", "hello")?
+        let raw_name: Vec<u8> = [0xFF, '.', 'd', 'a', 't']
+        let raw_ix_bytes = build_test_index_v2([raw_name], [0x81A4], [ptr_oid])
+        let raw_ix = git.index.parse_with(raw_ix_bytes.view_of(), git.index.Options.all_with_oids())?
+        let .Some(raw_fd) = git.diff.check_worktree_entry(repo, raw_ix, 0, 0)? else { assert false; return }
+        assert raw_fd.kind is .Modified
+        let raw_diffs = git.diff.diff_index_to_worktree(repo, raw_ix, git.diff.TreeDiffOptions.default())?
+        assert raw_diffs.len() == 1
+        assert raw_diffs[0].kind is .Modified
+    }
+}
+
+test "Store.max_object_bytes bounds packed delta reads, headers, and cached entries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("git-store-budget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let obj_dir = join_host(tmp.path(), ["objects"])
+        let pack_dir = join_host(obj_dir, ["pack"])
+        std.sys.Fs.make_dir_all(pack_dir)?
+
+        // Base blob is 8 bytes; OFS_DELTA body is 6 bytes and expands to 16 bytes.
+        let oid_base: Oid = Oid.from_sha1([0x11u8; 20])
+        let oid_delta: Oid = Oid.from_sha1([0x22u8; 20])
+        let base_z: Vec<u8> = std.compress.deflate.deflate_zlib(b"01234567")
+        let dup_delta: [u8; 6] = [8u8, 16u8, 0x90u8, 8u8, 0x90u8, 8u8]
+        let delta_z: Vec<u8> = std.compress.deflate.deflate_zlib(dup_delta)
+
+        let pack_bytes: Vec<u8> = []
+        pack_bytes.push_bytes(b"PACK")
+        push_be32_t(mut pack_bytes, 2u32)
+        push_be32_t(mut pack_bytes, 2u32)
+        let off0: u64 = pack_bytes.len()
+        pack_bytes.push((3u8 << 4u8) | 8u8)
+        pack_bytes.push_bytes(base_z.view_of())
+        let off1: u64 = pack_bytes.len()
+        pack_bytes.push((6u8 << 4u8) | 6u8)
+        pack_bytes.push((off1 - off0).to_u8())
+        pack_bytes.push_bytes(delta_z.view_of())
+        let psum: [u8; 20] = std.crypto.sha1(pack_bytes.view_of())
+        for b in psum { pack_bytes.push(b) }
+
+        let idx_bytes: Vec<u8> = build_test_idx([oid_base, oid_delta], [off0, off1])
+        std.sys.Fs.write(join_host(pack_dir, ["pack-budget.pack"]), pack_bytes)?
+        std.sys.Fs.write(join_host(pack_dir, ["pack-budget.idx"]), idx_bytes)?
+
+        let store: git.object.Store = git.object.Store.open_dir(obj_dir, ObjectFormat.Sha1)?
+        // Budget 12 fits base (8) and delta body (6), but rejects reconstructed delta (16).
+        store.max_object_bytes = 12u64
+        assert try { let _ = store.read_header(oid_delta)?; false }
+            catch { Error.ObjectTooLarge => true, _ => ? }
+        assert try { let _ = store.read_blob(oid_delta)?; false }
+            catch { Error.ObjectTooLarge => true, _ => ? }
+        let base_ok: Vec<u8> = store.read_blob(oid_base)?
+        assert std.bytes.eq(base_ok.view_of(), b"01234567")
+
+        // Raising the budget to 16 resolves the delta and populates the base cache.
+        store.max_object_bytes = 16u64
+        let delta_ok: Vec<u8> = store.read_blob(oid_delta)?
+        assert std.bytes.eq(delta_ok.view_of(), b"0123456701234567")
+
+        // Lowering the budget again must still reject the cached 16-byte entry.
+        store.max_object_bytes = 12u64
+        assert try { let _ = store.read_blob(oid_delta)?; false }
+            catch { Error.ObjectTooLarge => true, _ => ? }
+
+        // Loose object with a small declared header (4) and 100-byte body stops at max_object_bytes.
+        let loose_raw: Vec<u8> = []
+        loose_raw.push_bytes(b"blob 4\0")
+        for _ in 0u64..100u64 { loose_raw.push('x') }
+        let loose_z: Vec<u8> = std.compress.deflate.deflate_zlib(loose_raw.view_of())
+        assert try { let _ = git.object.parse_loose(loose_z.view_of(), 8)?; false }
+            catch { Error.ObjectTooLarge => true, _ => ? }
+    }
+}
+
+test "check_worktree_entry detects same-size mtime-preserved inode and ctime changes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("git-stat-meta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = join_host(tmp.path(), ["repo"])
+        let git_dir = join_host(dir, [".git"])
+        std.sys.Fs.make_dir_all(join_host(git_dir, ["objects"]))?
+        std.sys.Fs.write(join_host(git_dir, ["HEAD"]), b"ref: refs/heads/main\n")?
+        let file = join_host(dir, ["a.txt"])
+        std.sys.Fs.write(file, b"bbbb\n")?
+        let st = std.sys.Fs.lstat(file)?
+        let st_ms: u32 = (st.modified.ns / 1_000_000_000i64).to_u32()
+        let st_mns: u32 = (st.modified.ns % 1_000_000_000i64).to_u32()
+        let st_cs: u32 = if st.changed.ns > 0i64 { (st.changed.ns / 1_000_000_000i64).to_u32() } else { 0u32 }
+        let st_cns: u32 = if st.changed.ns > 0i64 { (st.changed.ns % 1_000_000_000i64).to_u32() } else { 0u32 }
+        let st_ino: u32 = (st.inode & 0xFFFF_FFFFu64).to_u32()
+        let old_oid = Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, b"aaaa\n")
+        let later_index_mtime: i64 = st_ms.to_i64() + 100i64
+        let repo = open(dir)?
+
+        // v2 index recording a.txt with old_oid, matching size/mtime, and custom ctime/ino.
+        if st_ino != 0u32 {
+            let diff_ino: u32 = if st_ino == 1u32 { 2u32 } else { st_ino - 1u32 }
+            let raw_ino = build_test_index_v2(
+                [std.bytes.of_str("a.txt")], [0x81A4u32], [old_oid],
+                .None, st_ms, st_mns, 5u32, st_cs, st_cns, diff_ino,
+            )
+            let ix_ino = git.index.parse_with(raw_ino.view_of(), git.index.Options.with_oids())?
+            let fd_ino = git.diff.check_worktree_entry(repo, ix_ino, 0u64, later_index_mtime)?
+            assert fd_ino is .Some(_)
+        }
+        if !std.os.windows() && st_cs != 0u32 {
+            let diff_cs: u32 = if st_cs == 1u32 { 2u32 } else { st_cs - 1u32 }
+            let raw_ct = build_test_index_v2(
+                [std.bytes.of_str("a.txt")], [0x81A4u32], [old_oid],
+                .None, st_ms, st_mns, 5u32, diff_cs, st_cns, st_ino,
+            )
+            let ix_ct = git.index.parse_with(raw_ct.view_of(), git.index.Options.with_oids())?
+            let fd_ct = git.diff.check_worktree_entry(repo, ix_ct, 0u64, later_index_mtime)?
+            assert fd_ct is .Some(_)
+        }
+        if !std.os.windows() {
+            // Nonzero subsecond-only cached ctime (0, 500_000_000) is not the zero sentinel.
+            let raw_sub = build_test_index_v2(
+                [std.bytes.of_str("a.txt")], [0x81A4u32], [old_oid],
+                .None, st_ms, st_mns, 5u32, 0u32, 500_000_000u32, st_ino,
+            )
+            let ix_sub = git.index.parse_with(raw_sub.view_of(), git.index.Options.with_oids())?
+            if st.changed.ns != 0i64 && st.changed.ns != 500_000_000i64 {
+                assert git.diff.check_worktree_entry(repo, ix_sub, 0u64, later_index_mtime)? is .Some(_)
+            }
+            let neg_st = st
+            neg_st.changed = std.time.Timestamp { ns: -1_000_000_000i64 }
+            assert !git.internal.index_stat_matches(ix_sub, 0u64, neg_st)
+            let big_st = st
+            big_st.changed = std.time.Timestamp { ns: (std.u32.MAX.to_i64() + 1i64) * 1_000_000_000i64 }
+            assert !git.internal.index_stat_matches(ix_sub, 0u64, big_st)
+            let zero_st = st
+            zero_st.changed = std.time.Timestamp { ns: 0i64 }
+            assert git.internal.index_stat_matches(ix_sub, 0u64, zero_st)
+            assert !git.internal.index_stat_matches(ix_sub, 1u64, st)
+        }
+        // Matching size, mtime, ctime, and ino keeps the stat-clean fast path.
+        let raw_same = build_test_index_v2(
+            [std.bytes.of_str("a.txt")], [0x81A4u32], [old_oid],
+            .None, st_ms, st_mns, 5u32, st_cs, st_cns, st_ino,
+        )
+        let ix_same = git.index.parse_with(raw_same.view_of(), git.index.Options.with_oids())?
+        let fd_same = git.diff.check_worktree_entry(repo, ix_same, 0u64, later_index_mtime)?
+        assert fd_same is .None
+    }
+}
+
+test "check_worktree_entry bounds LFS pointer probe on oversized packed delta" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("git-lfs-delta-cap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = join_host(tmp.path(), ["repo"])
+        let git_dir = join_host(dir, [".git"])
+        let pack_dir = join_host(git_dir, ["objects", "pack"])
+        std.sys.Fs.make_dir_all(pack_dir)?
+        std.sys.Fs.write(join_host(git_dir, ["HEAD"]), b"ref: refs/heads/main\n")?
+        std.sys.Fs.write(join_host(dir, [".gitattributes"]), b"*.bin filter=lfs\n")?
+        std.sys.Fs.write(join_host(dir, ["big.bin"]), b"small\n")?
+
+        // Base blob is 8 bytes; OFS_DELTA declares dst_len = 6 MiB (3 << 21) with no trailing
+        // instructions. Under the 1 MiB LFS pointer probe cap, apply_delta stops at ObjectTooLarge
+        // before inspecting the empty body (which would fail BadDelta under the 64 MiB default).
+        let oid_base: Oid = Oid.from_sha1([0x33u8; 20])
+        let oid_delta: Oid = Oid.from_sha1([0x44u8; 20])
+        let base_z: Vec<u8> = std.compress.deflate.deflate_zlib(b"01234567")
+        let huge_delta: [u8; 5] = [8u8, 0x80u8, 0x80u8, 0x80u8, 0x03u8]
+        let delta_z: Vec<u8> = std.compress.deflate.deflate_zlib(huge_delta)
+
+        let pack_bytes: Vec<u8> = []
+        pack_bytes.push_bytes(b"PACK")
+        push_be32_t(mut pack_bytes, 2u32)
+        push_be32_t(mut pack_bytes, 2u32)
+        let off0: u64 = pack_bytes.len()
+        pack_bytes.push((3u8 << 4u8) | 8u8)
+        pack_bytes.push_bytes(base_z.view_of())
+        let off1: u64 = pack_bytes.len()
+        pack_bytes.push((6u8 << 4u8) | 5u8)
+        pack_bytes.push((off1 - off0).to_u8())
+        pack_bytes.push_bytes(delta_z.view_of())
+        let psum: [u8; 20] = std.crypto.sha1(pack_bytes.view_of())
+        for b in psum { pack_bytes.push(b) }
+
+        let idx_bytes: Vec<u8> = build_test_idx([oid_base, oid_delta], [off0, off1])
+        std.sys.Fs.write(join_host(pack_dir, ["pack-lfs.pack"]), pack_bytes)?
+        std.sys.Fs.write(join_host(pack_dir, ["pack-lfs.idx"]), idx_bytes)?
+
+        let ix_raw = build_test_index_v2([std.bytes.of_str("big.bin")], [0x81A4u32], [oid_delta])
+        let ix = git.index.parse_with(ix_raw.view_of(), git.index.Options.with_oids())?
+        let repo = open(dir)?
+        let assert .Some(fd) = git.diff.check_worktree_entry(repo, ix, 0, 0)?
+        assert fd.kind is .Modified
+        assert fd.new_oid is .Some(_)
     }
 }

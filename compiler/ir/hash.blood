@@ -129,9 +129,7 @@ priv const DERIVED_CV: [u32; 8] = std.hash.derive_key_cv_short("blood.derived.v1
 /// the same value, without re-compressing the domain per call.
 @inline
 priv fn digest_from_cv(cv: [u32; 8], bytes: [u8]) -> Hash {
-    let h = std.hash.Blake3.derive_key_from_cv(cv)
-    h.update(bytes)
-    hash_from_bytes(h.finish())
+    hash_from_bytes(std.hash.blake3_derive_key_from_cv(cv, bytes))
 }
 
 /// A recursive-group member's definition hash: BLAKE3 keyed "blood.member.v1" over the group
@@ -182,4 +180,91 @@ pub fn Hash.of_def(d: compiler.DefHash) -> Hash {
 /// either direction is the identity (hash_def_tests).
 pub fn Hash.def(h: Hash) -> compiler.DefHash {
     compiler.DefHash { a: h.a, b: h.b, c: h.c, d: h.d }
+}
+
+/// Domain tag authenticating individual 8 KiB chunks of `std.proof` hint slabs and `std.front`.
+pub const STD_PROOF_CHUNK_DOMAIN: str = "blood.query.std-proof-chunk.v1"
+
+/// Domain tags for hosted VM bytecode reuse and interactive REPL declarations/entries.
+pub const EVAL_HOSTED_DOMAIN: str = "blood.eval.hosted.v1"
+pub const REPL_DECL_DOMAIN: str = "blood.repl.decl.v1"
+pub const REPL_ENTRY_DOMAIN: str = "blood.repl.entry.v1"
+
+/// Reusable domain-separated BLAKE3 hasher for indexed wire chunks. Kept non-`Copy` because
+/// `std.hash.Blake3` holds the full chaining-value stack (~1.9 KiB).
+pub struct ChunkHasher {
+    priv inner: std.hash.Blake3
+}
+
+/// Construct a [[ChunkHasher]] keyed by `domain`.
+pub fn ChunkHasher.new(domain: str) -> ChunkHasher {
+    ChunkHasher { inner: std.hash.Blake3.derive_key(domain) }
+}
+
+/// Domain-separated 32-byte BLAKE3 digest of `chunk` bound to its zero-based chunk `index`.
+/// Hashes `chunk` first so full power-of-two chunks stay aligned on BLAKE3's SIMD fast path, then
+/// appends the fixed 8-byte little-endian `index` to prevent cross-chunk swapping. Returns raw
+/// `[u8; 32]` for direct writing or comparison against packed 32-byte wire digest tables.
+pub fn ChunkHasher.digest(mut h: ChunkHasher, chunk: [u8], index: u64) -> [u8; 32] {
+    h.inner.reset()
+    h.inner.update(chunk)
+    let tag: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut tag, 0, index)
+    h.inner.update(tag)
+    h.inner.finish()
+}
+
+/// Folds `tile_cvs` (each the non-root plain BLAKE3 chaining value of a complete
+/// `2^tile_shift`-chunk aligned tile, starting at chunk 0) followed by a non-empty `tail` of at
+/// most one tile into the plain BLAKE3 root `Hash`. Returns `.None` when `tile_cvs` or `tail` is
+/// empty, `tile_shift >= 54`, `tail` exceeds one tile, or total input bytes would exceed
+/// `std.u64.MAX`.
+pub fn Hash.from_blake3_tiles(tile_cvs: [[u32; 8]], tile_shift: u64, tail: [u8]) -> Option<Hash> {
+    if tile_cvs.is_empty() || tail.is_empty() || tile_shift >= 54 { return .None }
+    let chunk_len = std.hash.BLAKE3_CHUNK_LEN
+    let tile_chunks: u64 = 1u64 << tile_shift
+    let tile_bytes: u64 = tile_chunks * chunk_len
+    if tail.len() > tile_bytes { return .None }
+    let n_tiles = tile_cvs.len()
+    let max_tiles: u64 = (1u64 << (54 - tile_shift)) - 1
+    if n_tiles > max_tiles || (n_tiles == max_tiles && tail.len() == tile_bytes) { return .None }
+    // At most (54 - tile_shift) merged tile subtrees + tile_shift full tail subtrees + 1 partial
+    // chunk = 55 entries (when tail.len() == tile_bytes, at most (54 - tile_shift) + 1 <= 55).
+    let stack: [[u32; 8]; 55] = [[0; 8]; 55]
+    let depth: u64 = 0
+    for t in 0..n_tiles {
+        let cv: [u32; 8] = tile_cvs[t]
+        let count = t + 1
+        for _ in 0..count.trailing_zeros() {
+            depth -= 1
+            cv = std.hash.blake3_parent_cv(stack[depth], cv)
+        }
+        stack[depth] = cv
+        depth += 1
+    }
+    let full = tail.len() / chunk_len
+    let at: u64 = 0
+    let counter = n_tiles * tile_chunks
+    let bit = tile_chunks
+    while bit > 0 {
+        if (full & bit) != 0 {
+            let bytes = bit * chunk_len
+            stack[depth] = std.hash.blake3_subtree_cv(tail[at..at + bytes], counter)
+            depth += 1
+            at += bytes
+            counter += bit
+        }
+        bit = bit >> 1
+    }
+    if at < tail.len() {
+        stack[depth] = std.hash.blake3_chunk_cv(tail[at..tail.len()], counter)
+        depth += 1
+    }
+    let i = depth - 1
+    let acc = stack[i]
+    while i > 1 {
+        i -= 1
+        acc = std.hash.blake3_parent_cv(stack[i], acc)
+    }
+    .Some(hash_from_bytes(std.hash.blake3_parent_root(stack[0], acc)))
 }

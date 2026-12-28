@@ -84,6 +84,7 @@ priv struct PresWalk {
     priv pending: Vec<PresStep> = []
     priv debug: compiler.SourceScopes = compiler.SourceScopes {}
     priv active: Map<u64, u32> = Map.new()
+    priv or_depth: u64 = 0
     priv param_base: u32 = 0
     priv param_count: u64 = 0
     priv expr_active: ActiveBits = ActiveBits {}
@@ -146,7 +147,7 @@ priv fn pres_open(mut s: PresWalk, level: u64, slot: u32) {
         while s.debug.parent.len() <= slot.to_u64() { s.debug.parent.push(std.u32.MAX) }
         s.debug.parent[slot.to_u64()] = pres_innermost(s)
         s.scope.push(PresBinding { level: slot.to_u64(), prev: .None })
-    } else if s.target is .Scoped {
+    } else if s.target is .Scoped || (s.target is .Binders && s.or_depth > 0) {
         let prev = s.active.replace(level, slot)
         s.scope.push(PresBinding { level, prev })
     }
@@ -174,7 +175,7 @@ priv fn pres_bind(mut s: PresWalk, raw: str) -> Option<u32> {
 }
 
 priv fn pres_lookup(s: PresWalk, raw: str) -> Option<u32> {
-    if !(s.target is .Scoped) { return .None }
+    if !(s.target is .Scoped || (s.target is .Binders && s.or_depth > 0)) { return .None }
     let .Some(level) = parse_binder_level(raw) else { return .None }
     s.active.get_cloned(level)
 }
@@ -271,8 +272,16 @@ priv fn pres_walk_pat(d: Def, pat: std.meta.Pat, bind_fresh: bool, fuel: u64, mu
         }
         std.meta.PatNode.Or { alts } => {
             if alts.len() > 0 {
+                let outer_binders_or = s.target is .Binders && s.or_depth == 0
+                let mark = s.scope.len()
+                s.or_depth += 1
                 pres_walk_pat(d, alts[0], bind_fresh, next, mut s)
-                for k in 1..alts.len() { if s.cut { break }; pres_walk_pat(d, alts[k], false, next, mut s) }
+                for k in 1..alts.len() {
+                    if s.cut { break }
+                    pres_walk_pat(d, alts[k], false, next, mut s)
+                }
+                s.or_depth -= 1
+                if outer_binders_or { pres_truncate(mut s, mark) }
             }
         }
         std.meta.PatNode.Slice { prefix, rest, suffix } => {
@@ -590,7 +599,10 @@ priv fn pres_step_expr(d: Def, cur: std.meta.Expr, next: u64, depth: u64, mut s:
             pres_walk_expr(d, value, next, mut s)
             if !s.cut && on_fail is std.meta.OnFail.Default { fallback } { s.pending.push(PresStep.Expr { expr: fallback }) }
         }
-        std.meta.ExprNode.Quote { quote } => pres_walk_quote_tree(d, quote.tree, next, mut s)
+        .Quote { quote } => {
+            if s.target is .Scoped { s.out.expr_pres[cur.id] = pres_lookup(s, quote.builder) }
+            pres_walk_quote_tree(d, quote.tree, next, mut s)
+        }
         _ => ()
     }
 }

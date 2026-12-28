@@ -5,31 +5,50 @@ priv fn minimal_utc_v2() -> Vec<u8> {
     build_footer_only('2', "EST5EDT,M3.2.0,M11.1.0")
 }
 
-priv fn load_tz_err_full(dir: str, name: str) -> Option<TzError> needs { std.sys.Fs } {
+priv enum LoadOutcome { Ok, Tz(TzError), Io(std.sys.IoError) }
+
+@derive(Copy)
+priv enum LoadMode {
+    Direct,
+    Confined,
+    DirectIn(std.path.PathFlavor),
+    ConfinedIn(std.path.PathFlavor),
+}
+
+priv fn dir_outcome(mode: LoadMode, dir: str, name: str) -> LoadOutcome needs { std.sys.Fs } {
     try {
-        let _ = load_from_dir(dir, name)?
-        .None
+        let _ = match mode {
+            .Direct => load_from_dir(dir, name)?,
+            .Confined => load_from_dir_confined(dir, name)?,
+            .DirectIn(flavor) => load_from_dir_in(flavor, dir, name)?,
+            .ConfinedIn(flavor) => load_from_dir_confined(dir, name, flavor)?,
+        }
+        .Ok
     } catch {
-        TzError { kind, offset } => .Some(TzError { kind, offset }),
-        std.sys.IoError { .. } => .None,
+        TzError { kind, offset } => .Tz(TzError { kind, offset }),
+        std.sys.IoError { kind, path } => .Io(std.sys.IoError { kind, path }),
     }
 }
 
-priv fn load_tz_err(dir: str, name: str) -> Option<TzErrorKind> needs { std.sys.Fs } {
-    match load_tz_err_full(dir, name) {
-        .Some(err) => .Some(err.kind),
-        .None => .None,
+priv fn system_outcome(name: str) -> LoadOutcome needs { std.sys.Fs } {
+    try {
+        let _ = load_system(name)?
+        .Ok
+    } catch {
+        TzError { kind, offset } => .Tz(TzError { kind, offset }),
+        std.sys.IoError { kind, path } => .Io(std.sys.IoError { kind, path }),
     }
 }
 
-priv fn load_io_err(dir: str, name: str) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
-    try {
-        let _ = load_from_dir(dir, name)?
-        .None
-    } catch {
-        TzError { .. } => .None,
-        std.sys.IoError { kind, .. } => .Some(kind),
-    }
+priv fn assert_io_kind(got: LoadOutcome, kind: std.sys.IoKind) needs { std.test.Asserts } {
+    let assert .Io(err) = got
+    assert err.kind == kind
+}
+
+priv fn assert_io(got: LoadOutcome, kind: std.sys.IoKind, path: str) needs { std.test.Asserts } {
+    let assert .Io(err) = got
+    assert err.kind == kind
+    assert err.path == path
 }
 
 test "is_valid_zone_name rejects traversal, empty segments, slashes, NUL, and non-ASCII" {
@@ -57,11 +76,7 @@ test "is_valid_zone_name rejects traversal, empty segments, slashes, NUL, and no
     assert !is_valid_zone_name(std.bytes.to_str([97u8, 127u8, 98u8])?)
     assert !is_valid_zone_name("café")
 
-    let too_long: str = ""
-    for _ in 0u64..256u64 {
-        too_long.push("a")
-    }
-    assert !is_valid_zone_name(too_long)
+    assert !is_valid_zone_name(std.text.repeat("a", 256))
 }
 
 test "load_from_dir reads valid files, rejects traversal, missing files, directories, and oversized files" {
@@ -74,98 +89,32 @@ test "load_from_dir reads valid files, rejects traversal, missing files, directo
         assert tz.version() == .Some(2u8)
         assert tz.offset_at(utc_secs(2026, 7u8, 1u8, 0, 0, 0)).offset_secs == -14_400i32
 
-        // Traversal fails InvalidZoneName before touching Fs (even when target exists).
-        assert load_tz_err("/zi", "../zi/America/New_York") == .Some(.InvalidZoneName)
-        assert load_tz_err("/zi", "/zi/America/New_York") == .Some(.InvalidZoneName)
-        assert load_tz_err("/zi", "America/../America/New_York") == .Some(.InvalidZoneName)
-        assert load_tz_err("/zi", "") == .Some(.InvalidZoneName)
-        assert load_tz_err("/zi", "a//b") == .Some(.InvalidZoneName)
-        assert load_tz_err("/zi", "a\\b") == .Some(.InvalidZoneName)
-        assert load_tz_err("/zi", std.bytes.to_str([97u8, 0u8, 98u8])?) == .Some(.InvalidZoneName)
-
-        // InvalidZoneName reports the failing byte offset.
-        assert load_tz_err_full("/zi", "") == .Some(TzError { kind: .InvalidZoneName, offset: 0u64 })
-        assert load_tz_err_full("/zi", "/zi/America/New_York") == .Some(TzError { kind: .InvalidZoneName, offset: 0u64 })
-        assert load_tz_err_full("/zi", "../zi/America/New_York") == .Some(TzError { kind: .InvalidZoneName, offset: 0u64 })
-        assert load_tz_err_full("/zi", "America/../UTC") == .Some(TzError { kind: .InvalidZoneName, offset: 8u64 })
-        assert load_tz_err_full("/zi", "America/./UTC") == .Some(TzError { kind: .InvalidZoneName, offset: 8u64 })
-        assert load_tz_err_full("/zi", "America/") == .Some(TzError { kind: .InvalidZoneName, offset: 8u64 })
-        assert load_tz_err_full("/zi", "a//b") == .Some(TzError { kind: .InvalidZoneName, offset: 2u64 })
-        assert load_tz_err_full("/zi", "a\\b") == .Some(TzError { kind: .InvalidZoneName, offset: 1u64 })
-        assert load_tz_err_full("/zi", "C:UTC") == .Some(TzError { kind: .InvalidZoneName, offset: 1u64 })
-        assert load_tz_err_full("/zi", std.bytes.to_str([97u8, 0u8, 98u8])?) == .Some(TzError { kind: .InvalidZoneName, offset: 1u64 })
-        assert load_tz_err_full("/zi", "café") == .Some(TzError { kind: .InvalidZoneName, offset: 3u64 })
-        let too_long: str = ""
-        for _ in 0u64..256u64 {
-            too_long.push("a")
+        // Traversal and invalid names fail InvalidZoneName with the failing byte offset before
+        // touching Fs (even when the target exists).
+        let nul = std.bytes.to_str([97u8, 0u8, 98u8])?
+        for (name, offset) in [
+            ("", 0u64), ("/zi/America/New_York", 0u64), ("../zi/America/New_York", 0u64),
+            ("America/../America/New_York", 8u64), ("America/../UTC", 8u64),
+            ("America/./UTC", 8u64), ("America/", 8u64), ("a//b", 2u64), ("a\\b", 1u64),
+            ("C:UTC", 1u64), (nul, 1u64), ("café", 3u64), (std.text.repeat("a", 256), 255u64),
+        ] {
+            let assert .Tz(err) = dir_outcome(.Direct, "/zi", name)
+            assert err == TzError { kind: .InvalidZoneName, offset }
         }
-        assert load_tz_err_full("/zi", too_long) == .Some(TzError { kind: .InvalidZoneName, offset: 255u64 })
 
         // Malformed file reports TzError.
-        assert load_tz_err("/zi", "bad") == .Some(.Truncated)
+        assert dir_outcome(.Direct, "/zi", "bad") is .Tz(TzError { kind: .Truncated, .. })
 
         // Missing file and directory report IoError.
-        assert load_io_err("/zi", "America/Missing") == .Some(.NotFound)
-        assert load_io_err("/zi", "America") == .Some(.IsDir)
+        assert_io_kind(dir_outcome(.Direct, "/zi", "America/Missing"), .NotFound)
+        assert_io_kind(dir_outcome(.Direct, "/zi", "America"), .IsDir)
 
         // File exceeding MAX_TZIF_BYTES is rejected by read_regular_bounded_nofollow.
-        let big: Vec<u8> = Vec.with_capacity_u8(MAX_TZIF_BYTES + 1u64)
-        for _ in 0u64..(MAX_TZIF_BYTES + 1u64) {
-            big.push(0u8)
-        }
+        let big = oversized_bytes()
         assert expect_err(big) == .Some(.TooLarge)
         std.sys.Fs.write("/zi/huge", big)?
-        assert load_io_err("/zi", "huge") == .Some(.Invalid)
+        assert_io_kind(dir_outcome(.Direct, "/zi", "huge"), .Invalid)
     }
-}
-
-priv fn load_system_io_err(name: str) -> Option<std.sys.IoError> needs { std.sys.Fs } {
-    try {
-        let _ = load_system(name)?
-        .None
-    } catch {
-        TzError { .. } => .None,
-        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
-    }
-}
-
-priv fn load_system_tz_err(name: str) -> Option<TzError> needs { std.sys.Fs } {
-    try {
-        let _ = load_system(name)?
-        .None
-    } catch {
-        TzError { kind, offset } => .Some(TzError { kind, offset }),
-        std.sys.IoError { .. } => .None,
-    }
-}
-
-priv fn load_confined_io_err(dir: str, name: str) -> Option<std.sys.IoError> needs { std.sys.Fs } {
-    try {
-        let _ = load_from_dir_confined(dir, name)?
-        .None
-    } catch {
-        TzError { .. } => .None,
-        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
-    }
-}
-
-priv fn load_confined_tz_err(dir: str, name: str) -> Option<TzErrorKind> needs { std.sys.Fs } {
-    try {
-        let _ = load_from_dir_confined(dir, name)?
-        .None
-    } catch {
-        TzError { kind, .. } => .Some(kind),
-        std.sys.IoError { .. } => .None,
-    }
-}
-
-priv fn assert_io(got: Option<std.sys.IoError>, want_kind: std.sys.IoKind, want_path: str) {
-    let .Some(err) = got else {
-        assert false
-        return
-    }
-    assert err.kind == want_kind
-    assert err.path == want_path
 }
 
 priv fn host_zone_path(dir: str, name: str) -> str {
@@ -252,7 +201,7 @@ test "load_system follows confined symlinks and rejects escapes, loops, and over
         }
 
         // load_from_dir preserves its documented no-follow behavior on final-component symlinks.
-        assert load_io_err(zi, "UTC") is .Some(.Invalid)
+        assert_io_kind(dir_outcome(.Direct, zi, "UTC"), .Invalid)
 
         // Valid direct and symlinked zones load through load_system.
         let utc_info = load_system("UTC")?.offset_at(winter)
@@ -274,76 +223,52 @@ test "load_system follows confined symlinks and rejects escapes, loops, and over
         assert root_abs.offset_secs == -18_000
 
         // Escapes fail Denied and report the requested path rather than the outside target.
-        assert_io(load_system_io_err("EscapeAbs"), .Denied, host_zone_path(zi, "EscapeAbs"))
-        assert_io(load_system_io_err("EscapeRel"), .Denied, host_zone_path(zi, "EscapeRel"))
-        assert_io(load_system_io_err("EscapeSibling"), .Denied, host_zone_path(zi, "EscapeSibling"))
-        assert_io(
-            load_system_io_err("EscapeDangling"), .Denied, host_zone_path(zi, "EscapeDangling"),
-        )
-        assert_io(
-            load_system_io_err("EscapeDir/secret"), .Denied, host_zone_path(zi, "EscapeDir/secret"),
-        )
-        assert_io(load_system_io_err("SelfRoot"), .Denied, host_zone_path(zi, "SelfRoot"))
-        assert_io(load_system_io_err("Etc/Up"), .Denied, host_zone_path(zi, "Etc/Up"))
-        assert_io(
-            load_system_io_err("localtime_file"), .Denied, host_zone_path(zi, "localtime_file"),
-        )
-        assert_io(load_system_io_err("EscapeAbs/sub"), .NotDir, host_zone_path(zi, "EscapeAbs/sub"))
+        for name in [
+            "EscapeAbs", "EscapeRel", "EscapeSibling", "EscapeDangling",
+            "EscapeDir/secret", "SelfRoot", "Etc/Up", "localtime_file",
+        ] {
+            assert_io(system_outcome(name), .Denied, host_zone_path(zi, name))
+        }
+        assert_io(system_outcome("EscapeAbs/sub"), .NotDir, host_zone_path(zi, "EscapeAbs/sub"))
 
         // Intermediate hop returning inside root (Debian localtime) is accepted.
         let bounce = load_system("localtime")?.offset_at(winter)
         assert bounce.offset_secs == 0
         assert bounce.abbrev == "UTC"
 
-        // Loops and > MAX_SYMLINKS fail ELOOP.
-        assert_io(load_system_io_err("LoopSelf"), eloop, host_zone_path(zi, "LoopSelf"))
-        assert_io(load_system_io_err("LoopA"), eloop, host_zone_path(zi, "LoopA"))
-        assert_io(load_system_io_err("Hop0"), eloop, host_zone_path(zi, "Hop0"))
-
-        // Target kind, size, dangling, and parse errors propagate with the requested path.
-        assert load_system_tz_err("BadLink") is .Some(TzError { kind: .Truncated, .. })
-        assert_io(load_system_io_err("HugeLink"), .Invalid, host_zone_path(zi, "HugeLink"))
-        assert_io(load_system_io_err("DirLink"), .IsDir, host_zone_path(zi, "DirLink"))
-        assert_io(load_system_io_err("Dangling"), .NotFound, host_zone_path(zi, "Dangling"))
-        assert_io(load_system_io_err("FileSlash"), .NotDir, host_zone_path(zi, "FileSlash"))
-        assert_io(load_system_io_err("Etc/Missing"), .NotFound, host_zone_path(zi, "Etc/Missing"))
+        // Loops and > MAX_SYMLINKS fail ELOOP; target kind, size, dangling, and parse errors
+        // propagate with the requested path.
+        assert system_outcome("BadLink") is .Tz(TzError { kind: .Truncated, .. })
+        for (name, kind) in [
+            ("LoopSelf", eloop), ("LoopA", eloop), ("Hop0", eloop), ("HugeLink", .Invalid),
+            ("DirLink", .IsDir), ("Dangling", .NotFound), ("FileSlash", .NotDir),
+            ("Etc/Missing", .NotFound),
+        ] {
+            assert_io(system_outcome(name), kind, host_zone_path(zi, name))
+        }
 
         // Missing, non-directory, dangling-symlink, and looping roots fail cleanly.
         std.sys.Fs.symlink("/no_such_zi", "/zi_dangling_root")?
         std.sys.Fs.symlink("/zi_loop_root", "/zi_loop_root")?
-        assert_io(
-            load_confined_io_err("/no_such_zi", "UTC"),
-            .NotFound,
-            host_zone_path("/no_such_zi", "UTC"),
-        )
-        assert_io(
-            load_confined_io_err("/outside/secret", "UTC"),
-            .NotDir,
-            host_zone_path("/outside/secret", "UTC"),
-        )
-        assert_io(
-            load_confined_io_err("/zi_dangling_root", "UTC"),
-            .NotFound,
-            host_zone_path("/zi_dangling_root", "UTC"),
-        )
-        assert_io(
-            load_confined_io_err("/zi_loop_root", "UTC"),
-            eloop,
-            host_zone_path("/zi_loop_root", "UTC"),
-        )
-        assert_io(load_confined_io_err("", "UTC"), .NotFound, "UTC")
+        for (dir, kind) in [
+            ("/no_such_zi", std.sys.IoKind.NotFound), ("/outside/secret", .NotDir),
+            ("/zi_dangling_root", .NotFound), ("/zi_loop_root", eloop),
+        ] {
+            assert_io(dir_outcome(.Confined, dir, "UTC"), kind, host_zone_path(dir, "UTC"))
+        }
+        assert_io(dir_outcome(.Confined, "", "UTC"), .NotFound, "UTC")
         if !std.os.windows() {
             std.sys.Fs.write("/RootUtc", build_footer_only('2', "UTC0"))?
             assert load_from_dir_confined("/", "RootUtc")?.offset_at(winter).offset_secs == 0
         }
 
         // Traversal names fail InvalidZoneName.
-        let err_up = load_system_tz_err("../zoneinfo/Etc/UTC")
-        assert err_up is .Some(TzError { kind: .InvalidZoneName, offset: 0 })
-        let err_mid = load_system_tz_err("Etc/../Etc/UTC")
-        assert err_mid is .Some(TzError { kind: .InvalidZoneName, offset: 4 })
-        let err_abs = load_system_tz_err("$zi/Etc/UTC")
-        assert err_abs is .Some(TzError { kind: .InvalidZoneName, offset: 0 })
+        for (name, offset) in [
+            ("../zoneinfo/Etc/UTC", 0u64), ("Etc/../Etc/UTC", 4u64), ("$zi/Etc/UTC", 0u64),
+        ] {
+            let assert .Tz(err) = system_outcome(name)
+            assert err == TzError { kind: .InvalidZoneName, offset }
+        }
 
         // Flavor-aware path joining and Windows root containment (including verbatim and C:\).
         let posix = std.path.PathFlavor.Posix
@@ -356,14 +281,8 @@ test "load_system follows confined symlinks and rejects escapes, loops, and over
         std.sys.Fs.make_dir_all("/ZI")?
         let zi_st = std.sys.Fs.stat("/zi")?
         let zi_upper_st = std.sys.Fs.stat("/ZI")?
-        let .Some(zi_id) = zi_st.file_id() else {
-            assert false
-            return
-        }
-        let .Some(zi_upper_id) = zi_upper_st.file_id() else {
-            assert false
-            return
-        }
+        let assert .Some(zi_id) = zi_st.file_id()
+        let assert .Some(zi_upper_id) = zi_upper_st.file_id()
         assert zi_id != zi_upper_id
         assert is_strictly_under_root(win, "/zi/Etc/UTC", "/zi", zi_st)
         assert is_strictly_under_root(win, "/ZI/Etc/UTC", "/zi", zi_upper_st)
@@ -446,40 +365,20 @@ test "Windows is_strictly_under_root rejects unanchored and parent-segment paths
 
 test "load_system validates zone names before touching an absent root" {
     provide { std.sys.Fs.Empty } {
-        let got = load_system_tz_err("../etc/passwd")
-        assert got is .Some(TzError { kind: .InvalidZoneName, offset: 0 })
-        assert_io(load_system_io_err("UTC"), .NotFound, host_zone_path(DEFAULT_ZONEINFO_DIR, "UTC"))
+        let got = system_outcome("../etc/passwd")
+        assert got is .Tz(TzError { kind: .InvalidZoneName, offset: 0 })
+        assert_io(system_outcome("UTC"), .NotFound, host_zone_path(DEFAULT_ZONEINFO_DIR, "UTC"))
     }
 }
 
-test "load_from_dir_in and load_from_dir_confined_in join Windows zone paths" {
+test "load_from_dir_in and load_from_dir_confined join Windows zone paths" {
     provide { std.sys.Fs.Empty } {
         let win = std.path.PathFlavor.Windows
         let root = "\\\\?\\C:\\zi"
         let want = "\\\\?\\C:\\zi\\America\\New_York"
-        let direct: Option<std.sys.IoError> = try {
-            let _ = load_from_dir_in(win, root, "America/New_York")?
-            .None
-        } catch {
-            TzError { .. } => .None,
-            std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
-        }
-        assert_io(direct, .NotFound, want)
-        let confined: Option<std.sys.IoError> = try {
-            let _ = load_from_dir_confined_in(win, root, "America/New_York")?
-            .None
-        } catch {
-            TzError { .. } => .None,
-            std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
-        }
-        assert_io(confined, .NotFound, want)
-        let sys: Option<std.sys.IoError> = try {
-            let _ = load_from_dir_confined_in(win, "/usr/share/zoneinfo", "UTC")?
-            .None
-        } catch {
-            TzError { .. } => .None,
-            std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
-        }
+        assert_io(dir_outcome(.DirectIn(win), root, "America/New_York"), .NotFound, want)
+        assert_io(dir_outcome(.ConfinedIn(win), root, "America/New_York"), .NotFound, want)
+        let sys = dir_outcome(.ConfinedIn(win), "/usr/share/zoneinfo", "UTC")
         assert_io(sys, .NotFound, "/usr/share/zoneinfo\\UTC")
         assert join_zone_path(win, "/usr/share/zoneinfo", "UTC") == "/usr/share/zoneinfo\\UTC"
         assert join_zone_path(win, "", "UTC") == "UTC"
@@ -528,7 +427,7 @@ test "load_from_dir_confined handles real POSIX zoneinfo symlinks, escapes, and 
         std.sys.Fs.symlink("huge", "$real_zi/HugeLink")?
 
         // load_from_dir still refuses final-component symlinks via O_NOFOLLOW (ELOOP).
-        assert load_io_err(real_zi, "UTC") == .Some(eloop)
+        assert_io_kind(dir_outcome(.Direct, real_zi, "UTC"), eloop)
 
         // Debian-style relative, parent-relative, chained, and symlinked-root loads succeed.
         assert load_from_dir_confined(real_zi, "UTC")?.offset_at(winter).offset_secs == 0
@@ -539,16 +438,15 @@ test "load_from_dir_confined handles real POSIX zoneinfo symlinks, escapes, and 
         assert load_from_dir_confined(zi_link, "AbsViaLink")?.offset_at(winter).offset_secs == 0
 
         // Escapes, loops, dangling links, directories, oversized targets, and `..` fail closed.
-        assert_io(load_confined_io_err(real_zi, "EscapeAbs"), .Denied, "$real_zi/EscapeAbs")
-        assert_io(load_confined_io_err(real_zi, "EscapeRel"), .Denied, "$real_zi/EscapeRel")
-        assert_io(load_confined_io_err(real_zi, "EscapeSibling"), .Denied, "$real_zi/EscapeSibling")
-        let esc_dir = load_confined_io_err(real_zi, "EscapeDir/secret")
-        assert_io(esc_dir, .Denied, "$real_zi/EscapeDir/secret")
-        assert_io(load_confined_io_err(real_zi, "LoopA"), eloop, "$real_zi/LoopA")
-        assert_io(load_confined_io_err(real_zi, "Dangling"), .NotFound, "$real_zi/Dangling")
-        assert_io(load_confined_io_err(real_zi, "DirLink"), .IsDir, "$real_zi/DirLink")
-        assert_io(load_confined_io_err(real_zi, "HugeLink"), .Invalid, "$real_zi/HugeLink")
-        assert load_confined_tz_err(real_zi, "../zoneinfo/Etc/UTC") is .Some(.InvalidZoneName)
+        for (name, kind) in [
+            ("EscapeAbs", std.sys.IoKind.Denied), ("EscapeRel", .Denied),
+            ("EscapeSibling", .Denied), ("EscapeDir/secret", .Denied),
+            ("LoopA", eloop), ("Dangling", .NotFound), ("DirLink", .IsDir), ("HugeLink", .Invalid),
+        ] {
+            assert_io(dir_outcome(.Confined, real_zi, name), kind, "$real_zi/$name")
+        }
+        let up = dir_outcome(.Confined, real_zi, "../zoneinfo/Etc/UTC")
+        assert up is .Tz(TzError { kind: .InvalidZoneName, .. })
 
         // When the host ships a live UTC file strictly inside the canonical zoneinfo root
         // (including via a symlink), load_system loads it.

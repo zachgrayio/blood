@@ -31,14 +31,10 @@ priv fn store_u64_le(mut out: [u8], at: u64, w: u64) = @intrinsic("store_u64_le"
 priv fn store_u32_le(mut out: [u8], at: u64, w: u32) = @intrinsic("store_u32_le");
 @inline
 priv fn json_into_str(move b: buf<u8>, len: u64) -> str = @intrinsic("buf_into_str_unchecked");
-@inline
-priv fn json_type_id_lo<T: ?Discard>() -> u64 = @intrinsic("type_id_lo");
-@inline
-priv fn json_type_id_hi<T: ?Discard>() -> u64 = @intrinsic("type_id_hi");
 
 /// Whether `T` is [[std.json.Value]] (defined in `std/json/dom.blood` with only `Null`,
 /// `Bool`, `Number`, `Str`, `List`, and `Object` — no raw-byte variant; remove or gate this
-/// shortcut if a raw-byte variant is ever added). `type_id_lo`/`type_id_hi` hash each nominal's
+/// shortcut if a raw-byte variant is ever added). `std.mem.same_type` compares each nominal's
 /// 128-bit origin pre-layout (so aliases match while newtypes/wrappers stay distinct), and
 /// coherence/orphan rules allow only one `impl std.Json` for `Value`. Its writer emits only
 /// `str` text (escaping ASCII and copying UTF-8 unchanged), ASCII tokens, and grammar-checked
@@ -46,7 +42,7 @@ priv fn json_type_id_hi<T: ?Discard>() -> u64 = @intrinsic("type_id_hi");
 /// construction and [[std.json.encode]] need not re-scan it.
 @inline
 priv fn json_trusted_utf8<T>() -> bool {
-    json_type_id_lo<T>() == json_type_id_lo<std.json.Value>() && json_type_id_hi<T>() == json_type_id_hi<std.json.Value>()
+    std.mem.same_type<T, std.json.Value>()
 }
 
 /// `bytes` as an owned `str`: one copy when they are well-formed UTF-8 (a SIMD ASCII pass over
@@ -134,20 +130,40 @@ pub fn std.json.Bad.location(b: std.json.Bad, src: [u8]) -> std.json.Location {
     std.json.Location { offset: b.at, line, column }
 }
 
-/// One-line human-readable summary of `b` naming `field` (when set), `expected`, `found`, and `at`.
+/// Escapes `field` with RFC 8259 JSON string escapes (without enclosing quotes) so `Bad.format`
+/// and `Bad.format_in` keep diagnostics on one line.
+priv fn json_escape_field(field: str) -> str {
+    if std.json.find_escape(field, 0) == field.len() {
+        return field.clone()
+    }
+    let quoted = std.json.encode(field)
+    let bytes: [u8] = quoted
+    json_raw_str(bytes[1..bytes.len() - 1])
+}
+
+/// One-line human-readable summary of `b` naming `field` (when set, JSON-escaped), `expected`,
+/// `found`, and `at`.
 pub fn std.json.Bad.format(b: std.json.Bad) -> str {
     match b.field {
         .None => "expected ${b.expected}, found ${b.found} at byte ${b.at}",
-        .Some(f) => "field `${f}`: expected ${b.expected}, found ${b.found} at byte ${b.at}",
+        .Some(f) => {
+            let name = json_escape_field(f)
+            "field `${name}`: expected ${b.expected}, found ${b.found} at byte ${b.at}"
+        },
     }
 }
 
 /// One-line human-readable summary of `b` with one-based `line:column` resolved against `src`.
+/// Escapes `field` (when set) with JSON string escapes so the summary stays on one line.
 pub fn std.json.Bad.format_in(b: std.json.Bad, src: [u8]) -> str {
     let loc: std.json.Location = b.location(src)
     match b.field {
         .None => "expected ${b.expected}, found ${b.found} at ${loc.line}:${loc.column} (byte ${b.at})",
-        .Some(f) => "field `${f}`: expected ${b.expected}, found ${b.found} at ${loc.line}:${loc.column} (byte ${b.at})",
+        .Some(f) => {
+            let name = json_escape_field(f)
+            let pos = "${loc.line}:${loc.column} (byte ${b.at})"
+            "field `${name}`: expected ${b.expected}, found ${b.found} at ${pos}"
+        },
     }
 }
 
@@ -1084,12 +1100,10 @@ pub fn std.json.skip_unit_variant(bytes: [u8], mut at: u64, depth: u64, name: st
         if depth >= std.json.MAX_DEPTH - 1 { fail json_bad_depth(p, true) }
         at = p + 1
     } else {
-        let start: u64 = at
         let t: std.json.Token = std.Json.from_json_at(bytes, mut at, 0)?
-        if !(t is .Open) { fail std.json.Bad { at: start, field: .None, expected: name.clone(), found: t } }
+        if !(t is .Open) { fail json_derive_bad(p, name, t) }
     }
     loop (i: u64 = 0) {
-        let start: u64 = at
         let dp: u64 = std.json.skip_ws(bytes, at)
         let got: std.json.Token = if dp < n && bytes[dp] == ',' { at = dp + 1; .Comma }
             else if dp < n && bytes[dp] == '}' { at = dp + 1; .Close }
@@ -1097,10 +1111,15 @@ pub fn std.json.skip_unit_variant(bytes: [u8], mut at: u64, depth: u64, name: st
             else { std.json.lex(bytes, mut at) }
         let go: bool = match got {
             .Close => false,
-            .Comma => if i > 0 { true } else { fail std.json.Bad { at: start, field: .None, expected: "a key or `}`", found: got } },
-            .Str => if i == 0 { at = start; true } else { fail std.json.Bad { at: start, field: .None, expected: "a key or `}`", found: got } },
-            .End | .Other => fail std.json.Bad { at: std.json.skip_ws(bytes, start), field: .None, expected: "a JSON value", found: got },
-            other => fail std.json.Bad { at: start, field: .None, expected: "a key or `}`", found: other },
+            .Comma => if i > 0 { true } else { fail json_derive_bad(dp, "a key or `}`", got) },
+            .Str => if i == 0 {
+                at = dp
+                true
+            } else {
+                fail json_derive_bad(dp, "a key or `}`", got)
+            },
+            .End | .Other => fail json_derive_bad(dp, "a JSON value", got),
+            other => fail json_derive_bad(dp, "a key or `}`", other),
         }
         if !go { break }
         let ks: u64 = std.json.skip_ws(bytes, at)
@@ -1120,16 +1139,12 @@ pub fn std.json.skip_unit_variant(bytes: [u8], mut at: u64, depth: u64, name: st
         if at < n && bytes[at] == ':' {
             at += 1
         } else {
-            let cs: u64 = at
-            let c: std.json.Token = lex_punct_token(bytes, mut at)?
-            if !(c is .Colon) { fail std.json.Bad { at: cs, field: .None, expected: "`:`", found: c } }
+            json_derive_expect_token(bytes, mut at, .Colon, "`:`")?
         }
         std.json.skip_value_at(bytes, mut at, depth + 2)?
         continue(i + 1)
     }
-    let cs: u64 = at
-    let c: std.json.Token = lex_punct_token(bytes, mut at)?
-    if !(c is .Close) { fail std.json.Bad { at: cs, field: .None, expected: "`}`", found: c } }
+    json_derive_expect_token(bytes, mut at, .Close, "`}`")?
 }
 
 /// `x` as JSON text: `std.json.encode(p)` is `{"x":1,"y":2}` for a derived `Point`.

@@ -1,0 +1,460 @@
+namespace bl_app
+
+priv const MT_DT: f32 = 0.016666668
+
+@derive(Copy)
+priv enum MtMsg { None }
+
+priv fn mt_near(a: f32, b: f32, tol: f32) -> bool { std.f32.abs(a - b) <= tol }
+
+/// Frames until a spring lands, at 60 a second.
+priv fn mt_frames(s: MotSpring) -> u64 {
+    let live: MotSpring = s
+    let n: u64 = 1u64
+    while live.step(MT_DT) && n < 1000u64 { n += 1u64 }
+    n
+}
+
+priv fn mt_num_html(r: RollNum) -> str {
+    let v = web.View.new<MtMsg>()
+    r.draw(mut v)
+    v.render_html(.Static)
+}
+
+priv fn mt_sweep_html(s: SweepText) -> str {
+    let v = web.View.new<MtMsg>()
+    s.draw(mut v)
+    v.render_html(.Static)
+}
+
+priv fn mt_line_html(r: RollLine) -> str {
+    let v = web.View.new<MtMsg>()
+    r.draw("bs-lbl", mut v)
+    v.render_html(.Static)
+}
+
+priv fn mt_metric_html(m: MetricRoll) -> str {
+    let v = web.View.new<MtMsg>()
+    m.draw(mut v)
+    v.render_html(.Static)
+}
+
+priv fn mt_stamp_html(c: CopyStamp) -> str {
+    let v = web.View.new<MtMsg>()
+    c.draw(mut v)
+    v.render_html(.Static)
+}
+
+/// A row of three tabs at 10 px, 24 px down, and its reply to `request_measure`.
+priv fn mt_row() -> str { "10,24,300,20,\n10,24,60,18,a\n84,24,40,18,b\n138,24,50,18,c" }
+
+// ── Springs ──────────────────────────────────────────────────────────────────
+
+test "numbers print as short CSS" {
+    assert mot_num(0.0) == "0"
+    assert mot_num(-0.00001) == "0"
+    assert mot_num(1.5) == "1.5"
+    assert mot_num(-24.0) == "-24"
+    assert mot_num(100.0) == "100"
+    assert mot_num(0.12345) == "0.1235"
+    assert mt_near(mot_dt(16.0), 0.016, 0.00001)
+    assert mt_near(mot_dt(500.0), 0.033333, 0.00001)
+    assert mot_dt(-5.0) == 0.0
+    assert mot_dir(0u32, 2u32) == 1i32
+    assert mot_dir(2u32, 1u32) == -1i32
+}
+
+test "an underdamped spring follows its reference and passes the target once" {
+    let s = MotSpring.new(0.0, MOT_DIGIT_SECS, MOT_BOUNCE)
+    s.set_target(1.0)
+    assert s.step(MT_DT)
+    assert mt_near(s.x, 0.02376, 0.0001)
+    assert mt_near(s.v, 2.66523, 0.002)
+    assert s.step(MT_DT)
+    assert mt_near(s.x, 0.0834, 0.0001)
+    assert mt_near(s.v, 4.34909, 0.002)
+    let peak: f32 = 0.0
+    let frames: u64 = 3u64
+    while s.step(MT_DT) && frames < 1000u64 {
+        if s.x > peak { peak = s.x }
+        frames += 1u64
+    }
+    assert frames == 39u64
+    assert mt_near(peak, 1.00772, 0.0002)
+    assert s.x == 1.0
+    assert s.v == 0.0
+    assert s.is_settled()
+    assert !s.step(MT_DT)
+}
+
+test "a critically damped spring never passes the target" {
+    let s = MotSpring.new(0.0, 0.18, 0.0).with_eps(0.05)
+    s.set_target(100.0)
+    assert mt_frames(s) == 18u64
+    let last: f32 = 0.0
+    let steady = true
+    while s.step(MT_DT) {
+        if s.x < last || s.x > 100.0 { steady = false }
+        last = s.x
+    }
+    assert steady
+    assert s.x == 100.0
+}
+
+test "an overdamped spring lands" {
+    let s = MotSpring.new(0.0, 0.3, -0.3)
+    s.set_target(1.0)
+    assert mt_frames(s) == 50u64
+}
+
+test "a spring waits out its delay and keeps its speed when retargeted" {
+    let s = MotSpring.new(0.0, 0.3, 0.16)
+    s.set_target_with(1.0, 0.3, 0.16, 0.02)
+    assert s.step(MT_DT)
+    assert s.x == 0.0
+    assert s.step(MT_DT)
+    assert s.x == 0.0
+    assert s.step(MT_DT)
+    assert mt_near(s.x, 0.05008, 0.0002)
+    let speed: f32 = s.v
+    s.set_target(2.0)
+    assert s.v == speed
+    s.snap(3.0)
+    assert s.is_settled()
+    assert s.x == 3.0
+    s.set_target(3.0)
+    assert s.is_settled()
+}
+
+test "a glide step agrees with the spring at the same rate" {
+    let (x, v) = mot_glide_step(0.0, 0.0, 1.0, MOT_TAU / 0.18, MT_DT)
+    let (sx, sv) = mot_spring_at(0.18, 0.0, 0.0, 0.0, 1.0, MT_DT)
+    assert mt_near(x, sx, 0.000001)
+    assert mt_near(v, sv, 0.0001)
+    assert x > 0.0 && x < 1.0
+}
+
+// ── Tab spotlight ────────────────────────────────────────────────────────────
+
+test "tabs draw the settled look before they are measured" {
+    let s = TabSpot.new(1u32)
+    assert !s.ready
+    assert s.list_style() == ""
+    assert s.tab_style(1u32, 1u32) == "--spot-o:0px;--spot-l:0px;--spot-r:100%"
+    assert s.tab_style(0u32, 1u32) == "--spot-o:0px;--spot-l:-999px;--spot-r:-999px"
+    assert !s.select(0u32, false)
+    assert !s.ready
+    assert !s.apply_measure("", 0u32)
+    assert !s.apply_measure("0,0,0,0,", 0u32)
+    assert !s.ready
+}
+
+test "the first measure places the window and a selection glides it" {
+    let s = TabSpot.new(0u32)
+    assert s.apply_measure(mt_row(), 0u32)
+    assert s.ready
+    assert s.offsets.len() == 3u64
+    assert s.list_style() == "--spot-l:0.00px;--spot-r:60.00px"
+    assert s.tab_style(1u32, 0u32) == "--spot-o:74.00px"
+    assert !s.more && !s.less
+    assert !s.step(MT_DT, false)
+    assert !s.apply_measure(mt_row(), 0u32)
+
+    assert s.select(2u32, false)
+    assert s.step(MT_DT, false)
+    assert s.left.x > 0.0 && s.left.x < 128.0
+    assert s.right.x > 60.0 && s.right.x < 178.0
+    let frames: u64 = 0u64
+    while s.step(MT_DT, false) && frames < 1000u64 { frames += 1u64 }
+    assert frames < 30u64
+    assert s.list_style() == "--spot-l:128.00px;--spot-r:178.00px"
+}
+
+test "a measure mid-glide corrects the goal and one at rest does not glide" {
+    let s = TabSpot.new(0u32)
+    assert s.apply_measure(mt_row(), 0u32)
+    assert s.select(1u32, false)
+    assert s.step(MT_DT, false)
+    let at: f32 = s.left.x
+    assert s.apply_measure("10,24,300,20,\n10,24,70,18,a\n94,24,40,18,b\n148,24,50,18,c", 1u32)
+    assert s.left.x == at
+    assert s.left.target == 84.0
+    while s.step(MT_DT, false) { }
+    assert s.apply_measure(mt_row(), 1u32)
+    assert s.left.x == 74.0
+    assert !s.left.moving
+}
+
+test "reduced motion moves the window at once" {
+    let s = TabSpot.new(0u32)
+    assert s.apply_measure(mt_row(), 0u32)
+    assert !s.select(1u32, true)
+    assert s.list_style() == "--spot-l:74.00px;--spot-r:114.00px"
+    assert s.select(2u32, false)
+    assert !s.step(MT_DT, true)
+    assert s.list_style() == "--spot-l:128.00px;--spot-r:178.00px"
+}
+
+test "wrapped rows read as one line and long rows mark their hidden ends" {
+    let wrapped = TabSpot.new(0u32)
+    assert wrapped.apply_measure("0,0,100,40,\n0,0,60,20,\n0,20,50,20,", 0u32)
+    assert wrapped.offsets[1] == 100.0
+    let long = TabSpot.new(0u32)
+    assert long.apply_measure("0,0,100,20,\n-30,0,80,20,\n60,0,80,20,", 0u32)
+    assert long.more && long.less
+    assert long.scroll == 30.0
+    assert long.offsets[1] == 90.0
+    assert long.on_scroll(web.ScrollEvent.parse("0,0,20,20"))
+    assert long.more && !long.less
+}
+
+// ── Pages, layers and words ──────────────────────────────────────────────────
+
+test "a page fades out, swaps at no ink and fades in" {
+    let t = TravelFade.new(0u32)
+    assert t.container_style() == ""
+    assert !t.step(MT_DT, false)
+    assert t.set(2u32, false)
+    let swapped: u64 = 0u64
+    let clean = true
+    let frames: u64 = 0u64
+    while t.step(MT_DT, false) && frames < 1000u64 {
+        frames += 1u64
+        if swapped == 0u64 && t.shown == 2u32 {
+            swapped = frames
+            if t.opacity() > 0.0 { clean = false }
+        }
+    }
+    assert swapped > 2u64
+    assert clean
+    assert frames > swapped + 5u64
+    assert frames < 40u64
+    assert t.shown == 2u32
+    assert t.alpha == 1.0
+    assert t.container_style() == ""
+}
+
+test "going back mid-fade never shows the page between" {
+    let t = TravelFade.new(0u32)
+    assert t.set(1u32, false)
+    assert t.step(MT_DT, false)
+    assert t.set(0u32, false)
+    let kept = true
+    while t.step(MT_DT, false) { if t.shown != 0u32 { kept = false } }
+    assert kept
+    assert !t.set(1u32, true)
+    assert t.shown == 1u32
+    assert t.alpha == 1.0
+}
+
+test "words roll past each other and rest where the server drew them" {
+    let r = WordRoll.new(3u64, 0u32)
+    assert r.word_html(0u64) == " class='source-word' aria-hidden='false'"
+    let hidden = " class='source-word' aria-hidden='true' inert='' style='transform:translate3d(0,100%,0);opacity:0;visibility:hidden'"
+    assert r.word_html(1u64) == hidden
+    assert r.set(1u32, false)
+    assert r.step(MT_DT, false)
+    assert r.step(MT_DT, false)
+    let gone = r.layers.layers[0].side.x
+    let come = r.layers.layers[1].side.x
+    assert gone < 0.0 && gone > -1.0
+    assert mt_near(come - gone, 1.0, 0.0001)
+    assert r.layers.style(0u64).ends_with(";visibility:inherit")
+    let frames: u64 = 0u64
+    while r.step(MT_DT, false) && frames < 1000u64 { frames += 1u64 }
+    assert frames < 60u64
+    assert r.word_html(1u64) == " class='source-word' aria-hidden='false'"
+    assert r.word_html(2u64) == hidden
+}
+
+test "a jump over a layer never shows it" {
+    let s = LayerSet.new(.Page, 3u64, 0u32)
+    assert s.set(2u32, false)
+    let seen = false
+    while s.step(MT_DT, false) { if s.layers[1].ink.x > 0.0 { seen = true } }
+    assert !seen
+    assert s.style(0u64) == "visibility:hidden"
+    assert s.style(2u64) == ""
+}
+
+test "reduced motion fades layers in place" {
+    let s = LayerSet.new(.Page, 2u64, 0u32)
+    assert s.set(1u32, true)
+    assert s.step(MT_DT, true)
+    assert s.layers[1].side.x == 0.0
+    assert s.style(1u64).starts_with("opacity:")
+    while s.step(MT_DT, true) { }
+    assert s.style(1u64) == ""
+}
+
+test "a chart row fades with a lift" {
+    let r = RowFade.new(false)
+    assert r.style() == "opacity:0;transform:translate3d(0,-4px,0)"
+    assert r.set(true, 0.0, false)
+    while r.step(MT_DT) { }
+    assert r.style() == ""
+    assert !r.set(false, 0.0, true)
+    assert r.style() == "opacity:0;transform:translate3d(0,-4px,0)"
+}
+
+test "only the last copy's timer takes the stamp off" {
+    let c = CopyStamp.new()
+    let cmds = web.Cmds.new<MtMsg>()
+    let rest = mt_stamp_html(c)
+    assert !rest.contains("COPIED")
+    c.strike(9u32, mut cmds)
+    c.strike(9u32, mut cmds)
+    assert mt_stamp_html(c).contains("--bs-tilt:-1.3deg")
+    assert !c.expire()
+    assert c.count == 2u32
+    assert c.expire()
+    assert mt_stamp_html(c) == rest
+}
+
+// ── Rolling numbers ──────────────────────────────────────────────────────────
+
+test "printed values parse and print back" {
+    let a = RollVal.parse("1.68× faster")
+    assert a.has && a.n == 1.68 && a.d == 2u64 && a.unit == "× faster"
+    assert a.text() == "1.68× faster"
+    let b = RollVal.parse("1,545 ms")
+    assert b.n == 1545.0 && b.d == 0u64 && b.unit == " ms"
+    assert b.text() == "1,545 ms"
+    assert RollVal.parse("2026").text() == "2026"
+    assert RollVal.parse("-3.5%").text() == "-3.5%"
+    let word = RollVal.parse("—")
+    assert !word.has
+    assert word.text() == "—"
+    assert RollVal.num(1234567.0, 0u64, "").text() == "1,234,567"
+}
+
+test "wheels turn the way the value moved" {
+    assert mr_wheel_target(9.0, 0.0, 1.0) == 10.0
+    assert mr_wheel_target(0.0, 9.0, -1.0) == -1.0
+    assert mr_wheel_target(13.0, 7.0, 1.0) == 17.0
+    assert mr_wheel_target(13.0, 2.0, 0.0) == 12.0
+}
+
+test "a number turns its wheels and rests as plain text" {
+    let r = RollNum.new(19.0, 0u64)
+    let rest = "<span class=\"bn\"><span class=\"bn-copy\">19</span><span class=\"bm-layer bn-layer\" aria-hidden=\"true\"></span></span>"
+    assert mt_num_html(r) == rest
+    assert !r.step(MT_DT)
+    assert r.set(20.0, 0u64, false)
+    assert r.step(MT_DT)
+    assert r.step(MT_DT)
+    assert r.ticker.runs.len() == 2u64
+    let html = mt_num_html(r)
+    assert html.contains("data-live")
+    assert html.contains("bm-run bm-wheel")
+    assert html.contains("--bm-pitch:1em")
+    assert html.contains("text-shadow")
+    let frames: u64 = 0u64
+    while r.step(MT_DT) && frames < 1000u64 { frames += 1u64 }
+    assert frames > 30u64 && frames < 60u64
+    assert r.ticker.runs.len() == 0u64
+    assert mt_num_html(r) == mt_num_html(RollNum.new(20.0, 0u64))
+}
+
+test "columns come and go with the number of digits" {
+    let r = RollNum.new(999.0, 0u64)
+    assert r.set(1000.0, 0u64, false)
+    assert r.ticker.runs.len() == 5u64
+    while r.step(MT_DT) { }
+    assert mt_num_html(r).contains(">1,000<")
+    assert r.set(98.0, 0u64, false)
+    let leaving: u64 = 0u64
+    for i in 0..r.ticker.runs.len() { if r.ticker.runs[i].leaving { leaving += 1u64 } }
+    assert leaving == 3u64
+    assert r.step(MT_DT)
+    assert r.set(5000.0, 0u64, false)
+    let frames: u64 = 0u64
+    while r.step(MT_DT) && frames < 1000u64 { frames += 1u64 }
+    assert frames < 1000u64
+    assert mt_num_html(r) == mt_num_html(RollNum.new(5000.0, 0u64))
+}
+
+test "reduced motion sets a number at once" {
+    let r = RollNum.new(1.0, 0u64)
+    assert r.set(5.0, 0u64, false)
+    assert r.step(MT_DT)
+    assert !r.set(8.0, 0u64, true)
+    assert !r.step(MT_DT)
+    assert mt_num_html(r) == mt_num_html(RollNum.new(8.0, 0u64))
+}
+
+test "a metric's number glides aside for a longer unit" {
+    let m = MetricRoll.new(RollVal.parse("3.3 ms"))
+    let rest = mt_metric_html(m)
+    assert rest.starts_with("<span class=\"bn-val\"><span class=\"bn\">")
+    assert m.set(RollVal.parse("4.1 seconds"), 1i32, false)
+    assert m.num.shift.x == 5.0
+    assert m.unit.dir == -1i32
+    let frames: u64 = 0u64
+    while m.step(MT_DT) && frames < 1000u64 { frames += 1u64 }
+    assert mt_metric_html(m) == mt_metric_html(MetricRoll.new(RollVal.parse("4.1 seconds")))
+    assert m.set(RollVal.word("n/a"), 1i32, false)
+    while m.step(MT_DT) { }
+    assert m.set(RollVal.parse("3.3 ms"), 1i32, false)
+    assert m.num.shown.x == 0.0
+    while m.step(MT_DT) { }
+    assert mt_metric_html(m) == rest
+}
+
+test "a label rolls to a new face the way the reader stepped" {
+    let r = RollLine.new("parse", false)
+    let rest = mt_line_html(r)
+    assert rest.starts_with("<span class=\"bs-roll bs-roll-left bm-host bs-lbl\">")
+    assert !rest.contains("data-live")
+    assert !r.set("parse", 1i32, 0.0, false)
+    assert r.set("sort", -1i32, MOT_STAGGER, false)
+    assert r.ticker.target == -1i32
+    assert r.step(MT_DT)
+    assert r.ticker.reel.x == 0.0
+    while r.step(MT_DT) { }
+    assert mt_line_html(r) == mt_line_html(RollLine.new("sort", false))
+    assert !r.set("parse", 1i32, 0.0, true)
+    assert mt_line_html(r) == rest
+}
+
+// ── Sweeping text ────────────────────────────────────────────────────────────
+
+test "text sweeps under two masks and rests with none" {
+    let s = SweepText.new("cold build", false)
+    assert mt_sweep_html(s) == "<span class=\"bs-dec bs-dec-left\"><span class=\"bs-dec-text\">cold build</span><span class=\"bs-dec-live\" aria-hidden=\"true\"></span></span>"
+    assert !s.step(MT_DT)
+    assert s.set("warm build", 1i32, false)
+    assert s.first == 0u64 && s.last == 3u64
+    assert s.keep == "     build"
+    assert s.out == "cold      "
+    assert s.inn == "warm      "
+    let html = mt_sweep_html(s)
+    assert html.contains("mask-image:linear-gradient(90deg,rgba(0,0,0,0.000)")
+    assert html.contains("bs-tx-keep")
+    let frames: u64 = 1u64
+    while s.step(MT_DT) && frames < 1000u64 { frames += 1u64 }
+    assert frames == 14u64
+    assert mt_sweep_html(s) == mt_sweep_html(SweepText.new("warm build", false))
+}
+
+test "a sweep keeps its edge, its direction and its place when interrupted" {
+    let s = SweepText.new("ms", true)
+    assert s.set("seconds", -1i32, false)
+    assert s.out == "     m "
+    assert s.inn == "second "
+    let (ahead, _behind) = s.masks()
+    assert ahead.starts_with("linear-gradient(270deg")
+    assert s.step(MT_DT)
+    assert s.set("us", 1i32, false)
+    assert s.from == "ms"
+    assert s.cells == 2u64
+    assert !s.set("ns", 1i32, true)
+    assert !s.live
+    assert s.text == "ns"
+    // Snapping to the target already in flight stops the sweep instead of leaving it live.
+    assert s.set("ms", 1i32, false)
+    assert s.live
+    assert !s.set("ms", 1i32, true)
+    assert !s.live
+    assert s.text == "ms"
+}

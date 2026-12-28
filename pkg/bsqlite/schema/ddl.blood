@@ -4,10 +4,9 @@ namespace bsqlite;
 // Nothing here touches a page; it validates one statement and describes the rows the
 // writer must materialize, so a malformed or unsupported definition never reaches disk.
 //
-// write_table reuses parse_create_table for the physical column description, but
-// parses every constraint itself: defaults must be literals, collations must be known,
-// and generated columns, AUTOINCREMENT and partial or expression indexes
-// are refused instead of being approximated.
+// write_table builds the physical ColSpec list directly in its single validation pass
+// over CREATE TABLE, sharing type-end, default, generated-storage, column-spec, and slot
+// helpers with schema.blood instead of reparsing the canonical SQL.
 
 /// STRICT distinguishes BLOB from ANY even though both have blob affinity.
 @derive(Copy)
@@ -51,12 +50,19 @@ priv struct DdlName {
     priv name: Token,
 }
 
-/// One column's facts that the write layer must know before the physical ColSpec.
+/// One column's parsed facts gathered in `ddl_column` to build its `ColSpec` directly.
 priv struct ColDdl {
     priv name: str,
     priv at: u64,
+    priv decl: str = "",
     priv not_null: bool = false,
     priv coll: Collation = .Binary,
+    priv dflt: Dflt = .None,
+    priv dflt_text: Option<str> = .None,
+    priv generated: bool = false,
+    priv generated_expr: str = "",
+    priv generated_virtual: bool = false,
+    priv autoincrement: bool = false,
 }
 
 /// One PRIMARY KEY or UNIQUE constraint in statement order.
@@ -210,10 +216,7 @@ priv fn is_stat_table(name: str) -> bool {
 }
 
 priv fn ddl_col_constraint_start(b: [u8], t: Token) -> bool {
-    tok_is(b, t, "CONSTRAINT") || tok_is(b, t, "PRIMARY") || tok_is(b, t, "NOT") ||
-        tok_is(b, t, "NULL") || tok_is(b, t, "UNIQUE") || tok_is(b, t, "CHECK") ||
-        tok_is(b, t, "DEFAULT") || tok_is(b, t, "COLLATE") || tok_is(b, t, "REFERENCES") ||
-        tok_is(b, t, "GENERATED") || tok_is(b, t, "AS") || tok_is(b, t, "FOREIGN")
+    is_constraint_start(b, t) || tok_is(b, t, "FOREIGN")
 }
 
 priv fn ddl_table_constraint_start(b: [u8], t: Token) -> bool {
@@ -283,19 +286,21 @@ priv fn ddl_type_args(b: [u8], open: u64, close: u64) -> bool {
     true
 }
 
-/// Consumes a declared type: name+ [(signed-number [, signed-number])].
-priv fn ddl_type(b: [u8], from: u64, to: u64) -> u64 fails { Error } {
+/// Consumes a declared type: name+ [(signed-number [, signed-number])], appending it to `decl`.
+priv fn ddl_type(b: [u8], from: u64, to: u64, mut decl: str) -> u64 fails { Error } {
     let p: u64 = from
     let names: u64 = 0
     while p < to {
         let t: Token = lex_at(b, p)
         if t.kind == TK_END || t.off >= to { break }
         if t.kind == TK_BAD || tok_after(t) > to { fail Error.Sql { at: t.off } }
-        if ddl_col_constraint_start(b, t) { break }
+        if ends_declared_type(b, t, to) { break }
         if t.kind == TK_IDENT || t.kind == TK_QUOTED || t.kind == TK_STR {
             if t.kind == TK_IDENT && ddl_word_in(b, t, DDL_TYPE_WORDS) {
                 fail Error.Sql { at: t.off }
             }
+            if decl.len() > 0 { decl.push(" ") }
+            decl.push(span_text(b, t))
             names += 1
             p = tok_after(t)
             if p > to { fail Error.Sql { at: t.off } }
@@ -306,6 +311,7 @@ priv fn ddl_type(b: [u8], from: u64, to: u64) -> u64 fails { Error } {
             let close: u64 = find_close_paren(b, t.off)
             if close >= to || close >= b.len() { fail Error.Sql { at: t.off } }
             if !ddl_type_args(b, t.off, close) { fail Error.Sql { at: t.off } }
+            decl.push(raw_text(b, Token { kind: TK_IDENT, off: t.off, len: close + 1 - t.off }))
             p = close + 1
             if p < to {
                 let nx: Token = lex_at(b, p)
@@ -395,8 +401,9 @@ priv fn ddl_column(
         let t: Token = d.peek()
         if t.kind == TK_END || t.off >= to { break }
         if t.kind == TK_BAD || tok_after(t) > to { fail Error.Sql { at: t.off } }
-        if !seen && !ddl_col_constraint_start(b, t) {
-            d.at = ddl_type(b, d.at, to)?
+        if !seen && !ends_declared_type(b, t, to) {
+            d.at = ddl_type(b, d.at, to, mut col.decl)?
+            seen = true
             continue
         }
         if named is .None { start = d.at }
@@ -427,6 +434,7 @@ priv fn ddl_column(
             ddl_conflict(mut d, to, conflicts)?
             if d.is_word("AUTOINCREMENT") {
                 if desc { fail Error.Sql { at: d.peek().off } }
+                col.autoincrement = true
                 d.take()
             }
             let part: KeyPart = KeyPart { column, coll: .None, desc }
@@ -454,6 +462,7 @@ priv fn ddl_column(
                 let arg = lex_at(b, tok_after(first))
                 if arg.kind != TK_NUM && !tok_is(b, arg, "NULL") { fail Error.Unsupported }
             }
+            let start_at = d.at
             let (value, next) = parse_default(b, d.at, to, 0)
             if value is .Blob(hex) {
                 let bytes: Vec<u8> = []
@@ -466,13 +475,15 @@ priv fn ddl_column(
                 // structural SQLite validity on every occurrence (rejecting syntax
                 // errors, column/rowid refs, subqueries, parameters, windows, and
                 // aggregate FILTER clauses) while deferring unevaluable calls to `ss_default_exprs`.
-                if mode == .Strict { let _ = bind_default_expr(expr)? }
-                else { validate_stored_default_expr(expr)? }
+                if mode == .Strict { let _ = bind_default_expr(expr.text)? }
+                else { validate_stored_default_expr(expr.text)? }
             }
             if value is .Unsupported || next <= d.at || next > to {
                 if paren { fail Error.Sql { at: first.off } }
                 fail Error.Unsupported
             }
+            col.dflt = move value
+            col.dflt_text = .Some(default_span_text(b, start_at, next))
             d.at = next
             let nx: Token = d.peek()
             if nx.kind != TK_END && nx.off < to && !ddl_col_constraint_start(b, nx) {
@@ -488,14 +499,16 @@ priv fn ddl_column(
             sites.references.push(move clause)
         } else if tok_is(b, t, "GENERATED") || tok_is(b, t, "AS") {
             if tok_is(b, t, "GENERATED") {
-                if d.is_word("ALWAYS") { d.take() }
+                d.expect("ALWAYS")?
                 d.expect("AS")?
             }
             let open: Token = d.peek()
             if !tok_punct(b, open, '(') || tok_after(open) > to { fail Error.Sql { at: open.off } }
-            let (_, next) = ddl_check(b, open, to)?
+            let (expr, next) = ddl_check(b, open, to)?
             d.at = next
-            if d.is_word("STORED") || d.is_word("VIRTUAL") { let _ = d.take(); }
+            col.generated = true
+            col.generated_expr = move expr
+            col.generated_virtual = parse_generated_virtual(b, mut d.at, to)
         } else if tok_is(b, t, "FOREIGN") {
             fail Error.Sql { at: t.off }
         } else {
@@ -589,7 +602,8 @@ priv fn ddl_table_constraint_in(
             columns.push(ColumnId { raw: i.to_u32() })
         }
         d.expect("REFERENCES")?
-        let clause = ddl_reference(mut d, to, move columns, move parts)?
+        let children: Vec<Token> = if sites.collect { move parts } else { [] }
+        let clause = ddl_reference(mut d, to, move columns, move children)?
         sites.references.push(move clause)
         ddl_end_segment(b, d.at, to)?
     } else {
@@ -895,10 +909,15 @@ priv fn table_definition_with_key_in(
         }
     }
     let canonical: str = ddl_canonical("CREATE TABLE ", raw_text(b, q.name), b[after_name..rest_end])?
-    let specs: Vec<ColSpec> = parse_create_table(canonical)
-    if specs.len() != cols.len() { fail Error.Sql { at: open } }
-    for si in 0..specs.len() {
-        if !name_eq(specs[si].name, cols[si].name) { fail Error.Sql { at: cols[si].at } }
+    let col_count = cols.len()
+    let specs: Vec<ColSpec> = Vec.with_capacity(col_count)
+    let col_ats: Vec<u64> = Vec.with_capacity(col_count)
+    let stored: i64 = 0
+    for col in move cols {
+        col_ats.push(col.at)
+        let spec = build_col_spec(move col)
+        assign_column_slot(mut spec, mut stored)
+        specs.push(move spec)
     }
     let alias: Option<u64> = .None
     if pk is .Some(p) {
@@ -916,14 +935,17 @@ priv fn table_definition_with_key_in(
             }
         }
     }
-    let is_pk: Vec<bool> = Vec.filled(cols.len(), false)
+    let is_pk: Vec<bool> = Vec.filled(col_count, false)
     for kd in keys {
         if kd.primary {
-            for part in kd.parts { is_pk[part.column] = true }
+            for part in kd.parts {
+                is_pk[part.column] = true
+                if part.autoincrement { specs[part.column].autoincrement = true }
+            }
         }
     }
     let classes: Vec<StrictClass> = []
-    for si in 0..specs.len() {
+    for si in 0..col_count {
         let member: u64 = si
         specs[si].pk = is_pk[member]
         specs[si].integer_pk = false
@@ -931,17 +953,17 @@ priv fn table_definition_with_key_in(
             if a == member { specs[si].integer_pk = true }
         }
         if strict {
-            let class = ddl_strict_type(specs[si].decl, cols[si].at)?
+            let class = ddl_strict_type(specs[si].decl, col_ats[si])?
             if class is .Any { specs[si].affinity = .Blob }
             classes.push(class)
         }
     }
-    let required: Vec<bool> = []
-    for si in 0..cols.len() {
+    let required: Vec<bool> = Vec.with_capacity(col_count)
+    for si in 0..col_count {
         let member: u64 = si
         let is_alias: bool = false
         if alias is .Some(a) { if a == member { is_alias = true } }
-        let req: bool = cols[si].not_null ||
+        let req = specs[si].not_null ||
             (is_pk[member] && !is_alias && (without_rowid || strict))
         required.push(req)
     }
@@ -949,26 +971,27 @@ priv fn table_definition_with_key_in(
     if alias is .Some(a) { rowid_alias = .Some(a.to_u32()) }
     let autoinc: Option<u32> = .None
     let plain_cols: u64 = 0
-    for si in 0..specs.len() {
+    for si in 0..col_count {
         if !specs[si].generated { plain_cols += 1 }
     }
     if plain_cols == 0 { fail Error.Sql { at: open } }
-    for si in 0..specs.len() {
+    for si in 0..col_count {
         if specs[si].generated {
-            if !(specs[si].dflt is .None) { fail Error.Sql { at: cols[si].at } }
-            if specs[si].pk { fail Error.Sql { at: cols[si].at } }
-            if specs[si].generated_expr.len == 0 { fail Error.Sql { at: cols[si].at } }
+            if !(specs[si].dflt is .None) { fail Error.Sql { at: col_ats[si] } }
+            if specs[si].pk { fail Error.Sql { at: col_ats[si] } }
+            if specs[si].generated_expr.len() == 0 { fail Error.Sql { at: col_ats[si] } }
         }
         if specs[si].autoincrement {
             if without_rowid || specs[si].generated || !(specs[si].pk && alias == .Some(si) && decl_eq_integer(specs[si].decl)) {
-                fail Error.Sql { at: cols[si].at }
+                fail Error.Sql { at: col_ats[si] }
             }
-            if autoinc is .Some { fail Error.Sql { at: cols[si].at } }
+            if autoinc is .Some { fail Error.Sql { at: col_ats[si] } }
             autoinc = .Some(si.to_u32())
         }
     }
     let autos: Vec<DbIndex> = []
     let (primary, primary_index) = ddl_autos(keys, specs, name, alias, without_rowid, hash_key, mut autos)
+    if without_rowid { assign_without_rowid_slots(mut specs, primary.view_of()) }
     let table: Table = Table {
         name, root: 0, sql: canonical, cols: specs, rowid_alias, without_rowid, autoincrement: autoinc,
     }
@@ -981,7 +1004,8 @@ priv fn table_definition_with_key_in(
 /// Partial-index `WHERE` predicates are accepted when non-empty and validated by `bind_partial_expr`
 /// (a single scalar expression over `table`; qualified columns and `rowid` are permitted, while
 /// parameters, subqueries, aggregates, window functions, non-deterministic functions (including
-/// date/time calls with literal `'now'`, `'localtime'`, `'utc'`, or `'subsec'` arguments;
+/// date/time calls with literal `'now'`/`'subsec'`/`'subsecond'` time-values or
+/// `'localtime'`/`'utc'` modifiers;
 /// non-literal date/time arguments are not statically rejected), unbalanced parentheses, and trailing
 /// `LIMIT`/`OFFSET` clauses are refused),
 /// stored in `DbIndex.predicate`, and maintained on writes. The planner uses a partial index only for

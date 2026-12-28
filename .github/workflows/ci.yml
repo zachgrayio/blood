@@ -1,7 +1,7 @@
 name: ci
 
-# The public CI for anomalyco/blood. Every non-draft pull request runs `check` (the repository hygiene gate,
-# well under a minute, including the public installer and shell-tool self-tests). A PR that touches
+# The public CI for anomalyco/blood. Every non-draft pull request runs `check` (`blood-dev kaizen --strict`,
+# its Blood self-tests, and the public installer and shell-tool self-tests). A PR that touches
 # compiler inputs runs `stage1-build` (the pinned seed loads the bootstrap closure listed in
 # `tools/bootstrap-members.txt`, builds this PR's compiler and uploads `blood-stage1`), followed in
 # parallel by `compiler-build` (downstream validation), `compiler-tests` (PR compiler and std tests
@@ -49,7 +49,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -62,8 +62,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: tools/kaizen-check --strict
+      - name: Build blood-dev from this checkout
+        id: bdev
+        uses: ./.github/actions/build-bdev
+        with:
+          token: ${{ github.token }}
+      - name: blood-dev kaizen --strict
         env:
+          BDEV: ${{ steps.bdev.outputs.binary }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           MERGE_BASE: ${{ github.event.merge_group.base_sha }}
@@ -75,10 +81,25 @@ jobs:
               GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet origin "$MERGE_BASE"
             fi
             git cat-file -e "${MERGE_BASE}^{commit}" 2>/dev/null || { echo "::error::kaizen-check: merge_group base_sha $MERGE_BASE is unavailable"; exit 1; }
-            BASE_REF="$MERGE_BASE" sh tools/kaizen-check --strict
+            BASE_REF="$MERGE_BASE" "$BDEV" kaizen --strict
           else
-            BASE_REF="$BASE_REF" sh tools/kaizen-check --strict
+            BASE_REF="$BASE_REF" "$BDEV" kaizen --strict
           fi
+      - name: bdev kaizen self-tests
+        env:
+          BLOOD_STD_STORE: "0"
+          BDEV_REPO_ROOT: ${{ github.workspace }}
+          SEED_BLOOD: ${{ steps.bdev.outputs.seed-blood }}
+          BDEV_WS: ${{ steps.bdev.outputs.workspace-dir }}
+          BDEV_DB: ${{ steps.bdev.outputs.db-dir }}
+        run: |
+          set -euo pipefail
+          cd "$BDEV_WS"
+          "$SEED_BLOOD" --db "$BDEV_DB" test \
+            apps/bdev/kaizen_receipt_tests.blood \
+            apps/bdev/kaizen/parity_tests.blood \
+            apps/bdev/kaizen/docs_drift_tests.blood \
+            apps/bdev/docs_gate_tests.blood
       - name: Release scripts and seed manifest are valid
         run: |
           for f in .github/release/*.sh; do bash -n "$f"; done
@@ -87,7 +108,7 @@ jobs:
         run: sh tools/install/install_sh_test.sh
       - name: Public shell tool self-tests
         run: |
-          for t in tools/kaizen-check-test.sh tools/ci-select-compiler-tests-test.sh tools/release-readme-test.sh tools/smoke-real-pkg-test.sh; do
+          for t in tools/ci-select-compiler-tests-test.sh tools/release-readme-test.sh tools/smoke-real-pkg-test.sh; do
             sh "$t"
           done
 
@@ -307,10 +328,10 @@ jobs:
           # (cli.blood, cli_guide.blood, cli_parse.blood), the diagnostic codes, the stale-hint
           # scan inputs (ir/diag.blood, drive_core/why_summary.blood, diag/, check/, resolve/,
           # syntax/, lint/), the pkg/syntax keyword/scalar parity sources, the guide parity
-          # inputs, the wire version, the packages SKILL.md has to list, and the private-leak
-          # scan's roots, plus the scripts tools/stage-compiler-share-test.sh runs. (The std/
+          # inputs, the wire version, the packages SKILL.md has to list, plus the scripts
+          # tools/stage-compiler-share-test.sh runs. (The std/
           # service-wiring regression runs in compiler-tests instead.)
-          if match_scope "$CHANGED_FILE" -e '^(skills/|docs/|README\.md$|AGENTS\.md$|LICENSE$|workspace\.blood$|compiler/drive/skill_drift_tests\.blood$|compiler/drive/cli\.blood$|compiler/drive/cli_guide\.blood$|compiler/drive/cli_parse\.blood$|compiler/ir/codes\.blood$|compiler/ir/diag\.blood$|compiler/bir/bir\.blood$|compiler/drive_core/why_summary\.blood$|compiler/diag/|compiler/check/|compiler/resolve/|compiler/syntax/|compiler/lint/|compiler/codec/type/derive\.blood$|pkg/[^/]+/package\.blood$|pkg/syntax/syntax\.blood$|compiler/drive/guide_data\.blood$|apps/bdev/skill/|tools/kaizen-check$|tools/stage-compiler-share(-test)?\.sh$|\.github/release/((compiler-seed-pr|lib)\.sh|seed\.json)$|\.github/workflows/ci\.yml$)'; then OUT_SKILL=true; fi
+          if match_scope "$CHANGED_FILE" -e '^(skills/|docs/|README\.md$|AGENTS\.md$|LICENSE$|workspace\.blood$|compiler/drive/skill_drift_tests\.blood$|compiler/drive/cli\.blood$|compiler/drive/cli_guide\.blood$|compiler/drive/cli_parse\.blood$|compiler/ir/codes\.blood$|compiler/ir/diag\.blood$|compiler/bir/bir\.blood$|compiler/drive_core/why_summary\.blood$|compiler/diag/|compiler/check/|compiler/resolve/|compiler/syntax/|compiler/lint/|compiler/codec/type/derive\.blood$|pkg/[^/]+/package\.blood$|pkg/syntax/syntax\.blood$|compiler/drive/guide_data\.blood$|apps/bdev/skill/|tools/stage-compiler-share(-test)?\.sh$|\.github/release/((compiler-seed-pr|lib)\.sh|seed\.json)$|\.github/workflows/ci\.yml$)'; then OUT_SKILL=true; fi
           if match_scope "$CODE_CHANGED_FILE" -e '^(pkg/ui/|tools/ui-preview/|\.github/actions/|\.github/workflows/ci\.yml$)'; then OUT_UI=true; fi
           if match_scope "$CODE_CHANGED_FILE" -e '^(bench/everyday/|pkg/(bsqlite|csv|html|http|schedule|sql|tls|verify|diff)/)'; then OUT_BENCH=true; fi
           if match_scope "$CHANGED_FILE" -e '^(tools/install/install(\.sh|_sh_test\.sh)$|\.github/workflows/ci\.yml$)'; then OUT_INSTALL=true; fi
@@ -366,23 +387,18 @@ jobs:
           path: ~/.cache/blood-apt
           key: blood-apt-llvm23-ubuntu2404-v2
           lookup-only: true
+      - name: Checkout install-clang-23 action
+        if: steps.probe-apt.outcome == 'success' && steps.probe-apt.outputs.cache-hit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/install-clang-23
       - name: Download clang-23, lld-23, libclang-rt-23-dev, rsync, and time
         if: steps.probe-apt.outcome == 'success' && steps.probe-apt.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          tc="$HOME/.cache/blood-apt"
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
-            sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
-          echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" |
-            sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
-          sudo apt-get update -qq
-          sudo apt-get clean
-          sudo apt-get install -d -yqq --no-install-recommends clang-23 lld-23 libclang-rt-23-dev rsync time
-          compgen -G '/var/cache/apt/archives/clang-23_*.deb' >/dev/null
-          rm -rf -- "$tc"
-          mkdir -p "$tc/archives"
-          cp /var/cache/apt/archives/*.deb "$tc/archives/"
-          ls -1 "$tc/archives"
+        uses: ./.github/actions/install-clang-23
+        with:
+          download-only: 'true'
+          packages: clang-23 lld-23 libclang-rt-23-dev rsync time
       - name: Save LLVM 23 apt cache
         if: success() && steps.probe-apt.outcome == 'success' && steps.probe-apt.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -1329,7 +1345,6 @@ jobs:
           rm -rf -- "$RUNNER_TEMP/std-store" "$RUNNER_TEMP/std-store-cache" "$RUNNER_TEMP/bdev-src" "$RUNNER_TEMP/bdev-cache"
           BLOOD_STD_STORE=0 BLOOD_CACHE_DIR="$RUNNER_TEMP/std-store-cache" "$BLOOD_BIN" build --std-store "$RUNNER_TEMP/std-store"
           test -s "$RUNNER_TEMP/std-store/sysroot.k2"
-          chmod -R u+rwX,go+rX,go-w "$RUNNER_TEMP/std-store"
           mkdir -p "$RUNNER_TEMP/bdev-src/pkg" "$RUNNER_TEMP/bdev-src/apps"
           cp -R std "$RUNNER_TEMP/bdev-src/std"
           cp -R pkg/binfmt pkg/tar "$RUNNER_TEMP/bdev-src/pkg/"

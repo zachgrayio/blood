@@ -152,7 +152,7 @@ test "profile --prove propagates QueryFault from closed and selected_link instea
         assert cf_json.text.contains("host_refused")
 
         // Fault `selected_link` on the second root after `closed` succeeded: must exit 2 with
-        // QueryFault (both Superseded and Unavailable/I/O), never exit 0 as cold.
+        // QueryFault (both Superseded and I/O with path and errno), never exit 0 as cold.
         let link_trip = opens_two - 1u64
         let (lf_txt, lf_opens) = ppf_run(root, db, "lib.blood", blood.diag.RenderFormat.Compact, id.clone(), head_path, link_trip, PpfAction.SwapHead, alt_head)
         assert lf_txt.code == 2u8
@@ -160,9 +160,12 @@ test "profile --prove propagates QueryFault from closed and selected_link instea
         assert !lf_txt.text.contains("no checked function body")
         assert lf_opens == link_trip
 
+        let want_io = "I/O fault: $head_path: Permission denied (EACCES, errno ${std.os.EACCES})"
         let (lf_io, lf_io_opens) = ppf_run(root, db, "lib.blood", blood.diag.RenderFormat.Json, id.clone(), head_path, link_trip, PpfAction.IoFail, alt_head)
         assert lf_io.code == 2u8
-        assert lf_io.text.contains("unavailable")
+        let lf_io_doc = std.json.decode<V2HostRefusal>(lf_io.text.trim())?
+        assert !lf_io_doc.ok
+        assert lf_io_doc.message == want_io
         assert !lf_io.text.contains("no checked function body")
         assert lf_io_opens == link_trip
 
@@ -171,7 +174,7 @@ test "profile --prove propagates QueryFault from closed and selected_link instea
         let one_trip = opens_one - 3u64
         let (of_txt, of_opens) = ppf_run(root, db, "app.add", blood.diag.RenderFormat.Compact, id, head_path, one_trip, PpfAction.IoFail, alt_head)
         assert of_txt.code == 2u8
-        assert of_txt.text.contains("unavailable")
+        assert of_txt.text.contains(want_io)
         assert !of_txt.text.contains("no checked function body")
         assert of_opens == one_trip
     }
@@ -462,10 +465,11 @@ test "profile --prove --profdata matches IR PGO semicolon prefix via sym_labels 
 test "prof_k2_attach_std_proofs attaches proofs only after Roots scope for catalog or staged edit" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
-        let saved_env = bp_save_env(["BLOOD_VERIFY", "BLOOD_STD_SNAPSHOT", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        let saved_env = bp_save_env(["BLOOD_VERIFY", "BLOOD_STD_SNAPSHOT", "BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
         defer { bp_restore_env(saved_env) }
         bp_unsetenv("BLOOD_VERIFY")
         bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        bp_unsetenv("BLOOD_CACHE_DIR")
         let raw_dir = std.os.temp_dir(sse_tmp(), "ppf-attach-std")?
         let dir = std.sys.Fs.resolve(raw_dir)?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
@@ -535,9 +539,10 @@ test "profile --prove reuses std proofs once on a staged-catalog head" {
         let saved_env = bp_save_env([
             "BLOOD_VERIFY", "BLOOD_STD_SNAPSHOT", "BLOOD_QUERY_V2_COLD", "BLOOD_RT_NOCACHE",
             "BLOOD_NO_VERDICT_CACHE", "BLOOD_OBJ_CACHE", "BLOOD_QUERY_PROFILE",
-            "XDG_CACHE_HOME", "LOCALAPPDATA",
+            "BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA",
         ])
         defer { bp_restore_env(saved_env) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
         bp_unsetenv("BLOOD_VERIFY")
         bp_unsetenv("BLOOD_STD_SNAPSHOT")
         bp_unsetenv("BLOOD_QUERY_V2_COLD")
@@ -572,7 +577,14 @@ test "profile --prove reuses std proofs once on a staged-catalog head" {
         assert std.sys.Fs.exists(staged_catalog_path(cache))?
         assert !(std.sys.Fs.exists("${cache}/HEAD") ?? true)
 
-        let k2_std = "${cli_user_cache_dir()}/k2-std"
+        let want_cache_root = if std.path.host_flavor() is .Windows {
+            std.path.join_in(.Windows, std.path.join_in(.Windows, cache_home, "blood"), "cache")
+        } else {
+            "${cache_home}/blood"
+        }
+        let cache_root = cli_user_cache_dir()
+        assert cache_root == want_cache_root
+        let k2_std = "${cache_root}/k2-std"
         if std.sys.Fs.exists(k2_std) ?? false { std.os.remove_all(k2_std)? }
         assert !(std.sys.Fs.exists(k2_std) ?? true)
 

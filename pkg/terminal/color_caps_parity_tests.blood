@@ -25,29 +25,33 @@ test "color_caps parity: explicit width inference, CPR pair, mux gating, and wid
     assert !term_scaled_text_supported("kitty-wrapper", "0.40.0")
     assert !term_scaled_text_supported("foot", "1.21.0")
 
-    let kc = caps_from_term_env(Env {
-        term_name: "xterm-256color",
-        program: .Some("kitty"),
-        program_version: .Some("0.40.1"),
-    })
-    assert kc.explicit_width && kc.scaled_text
-    let kold = caps_from_term_env(Env {
-        term_name: "xterm-256color",
-        program: .Some("kitty"),
-        program_version: .Some("0.39.1"),
-    })
-    assert !kold.explicit_width && !kold.scaled_text
+    // TERM_PROGRAM never infers OSC 66 support; only force_explicit_width: .Some(true) sets explicit_width.
+    let env_cases: [(str, str, str); 9] = [
+        ("xterm-256color", "kitty", "0.40.1"),
+        ("xterm-kitty", "kitty", "0.40.1"),
+        ("xterm-256color", "xterm-kitty", "0.40.1"),
+        ("xterm-256color", "kitty", "0.39.1"),
+        ("xterm-256color", "foot", "1.21.0"),
+        ("foot", "foot", "1.21.0"),
+        ("xterm-256color", "foot-direct", "1.21.0"),
+        ("xterm-256color", "ghostty", "1.3.1"),
+        ("xterm-ghostty", "ghostty", "1.4.0"),
+    ]
+    let force_cases: [Option<bool>; 3] = [.None, .Some(false), .Some(true)]
+    for row in env_cases {
+        let (term, prog, ver) = row
+        for force in force_cases {
+            let c = caps_from_term_env(Env {
+                term_name: term.clone(),
+                program: .Some(prog.clone()),
+                program_version: .Some(ver.clone()),
+                force_explicit_width: force,
+            })
+            assert c.explicit_width == (force is .Some(true)) && !c.scaled_text
+        }
+    }
 
-    // force_explicit_width: .Some(true) on Kitty >= 0.40.0 still sets scaled_text consistently.
-    let kforced_kitty = caps_from_term_env(Env {
-        term_name: "xterm-256color",
-        program: .Some("kitty"),
-        program_version: .Some("0.40.1"),
-        force_explicit_width: .Some(true),
-    })
-    assert kforced_kitty.explicit_width && kforced_kitty.scaled_text
-
-    // Multiplexer presence gates automatic explicit_width inference in env and public width methods.
+    // Multiplexer presence gates explicit_width inference in public width methods.
     let k_tmux = caps_from_term_env(Env {
         term_name: "xterm-256color",
         has_tmux: true,
@@ -184,7 +188,7 @@ test "color_caps parity: explicit width inference, CPR pair, mux gating, and wid
         program: .Some("kitty"),
         program_version: .Some("0.40.1"),
     })
-    assert probed_w.explicit_width && probed_w.scaled_text
+    assert probed_w.infer_explicit_width() && probed_w.explicit_width && probed_w.scaled_text
     assert probed_w.apply_explicit_width_cpr(2, 2) && probed_w.explicit_width && !probed_w.scaled_text
     assert !probed_w.infer_explicit_width() && probed_w.explicit_width && !probed_w.scaled_text
 
@@ -193,13 +197,21 @@ test "color_caps parity: explicit width inference, CPR pair, mux gating, and wid
         program: .Some("kitty"),
         program_version: .Some("0.40.1"),
     })
-    assert neg_cpr.explicit_width && neg_cpr.scaled_text
+    assert neg_cpr.infer_explicit_width() && neg_cpr.explicit_width && neg_cpr.scaled_text
     assert neg_cpr.apply_reply_raw(b"\x1b[7;11R")
     assert neg_cpr.apply_reply_raw(b"\x1b[2;1R")
     assert neg_cpr.apply_reply_raw(b"\x1b[2;1R")
     assert !neg_cpr.explicit_width && !neg_cpr.scaled_text
     let _ = neg_cpr.apply_reply_raw(b"\x1bP>|kitty(0.40.1)\x1b\\")
     assert !neg_cpr.explicit_width && !neg_cpr.scaled_text
+
+    // Pre-setting explicit_width_probed suppresses XTVERSION inference until the CPR pair arrives.
+    let pending_cpr = caps_from_term_env(Env { term_name: "xterm-256color" })
+    pending_cpr.explicit_width_probed = true
+    assert pending_cpr.apply_reply_raw(b"\x1b[7;11R")
+    assert pending_cpr.apply_reply_raw(b"\x1bP>|kitty(0.40.1)\x1b\\") && !pending_cpr.explicit_width && !pending_cpr.scaled_text
+    assert pending_cpr.apply_reply_raw(b"\x1b[2;2R")
+    assert pending_cpr.apply_reply_raw(b"\x1b[2;3R") && pending_cpr.explicit_width && pending_cpr.scaled_text
     infer.force_width = .Some(.Wcwidth)
     assert infer.select_width_method() == .Wcwidth
 }
@@ -589,11 +601,8 @@ test "color_caps parity: unified XTVERSION via decoder and raw, version validato
     assert ew_ov.apply_reply_raw(b"\x1bP>|kitty(0.40.1)\x1b\\") && ew_ov.explicit_width && ew_ov.scaled_text
     ew_ov.force_explicit_width = .Some(false)
     assert ew_ov.apply_reply_raw(b"\x1bP>|foot(1.21.0)\x1b\\") && !ew_ov.explicit_width && !ew_ov.scaled_text
-    let cpr_ov = caps_from_term_env(Env {
-        term_name: "xterm-256color",
-        program: .Some("kitty"),
-        program_version: .Some("0.40.1"),
-    })
+    let cpr_ov = caps_from_term_env(Env { term_name: "xterm-256color" })
+    assert cpr_ov.apply_reply_raw(b"\x1bP>|kitty(0.40.1)\x1b\\") && cpr_ov.explicit_width && cpr_ov.scaled_text
     assert cpr_ov.apply_explicit_width_cpr(1, 1) && cpr_ov.explicit_width_probed && !cpr_ov.explicit_width
     cpr_ov.force_explicit_width = .Some(true)
     assert cpr_ov.apply_reply_raw(b"\x1bP>|XTerm(390)\x1b\\") && cpr_ov.explicit_width
@@ -1199,8 +1208,19 @@ test "color_caps parity: extended capability probe and option gating" {
     let out = std.bytes.Bytes.with_capacity(1024)
     write_caps_probe_extended(mut out, ExtendedProbeOptions {})
     let got = cap_test_text(out)
-    let want = "\u{1b}]10;?\u{1b}\\\u{1b}]11;?\u{1b}\\\u{1b}[6n\u{1b}[?1004$$p\u{1b}[?1016$$p\u{1b}[?2004$$p\u{1b}[?2026$$p\u{1b}[?2027$$p\u{1b}[?2031$$p\u{1b}P+q524742\u{1b}\\\u{1b}P+q5463\u{1b}\\\u{1b}P+q4d73\u{1b}\\\u{1b}[>q\u{1b}_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\\u{1b}[?2;1;0S\u{1b}[s\u{1b}[2H\u{1b}]66;w=1; \u{1b}\\\u{1b}[6n\u{1b}[2H\u{1b}]66;s=2; \u{1b}\\\u{1b}[6n\u{1b}[u\u{1b}]99;i=opentui-notifications:p=?;\u{1b}\\\u{1b}]1337;Capabilities\u{1b}\\\u{1b}]7501;?\u{1b}\\\u{1b}[?u\u{1b}[c"
-    assert got == want
+    let want = std.bytes.Bytes.with_capacity(512)
+    want.push_str("\u{1b}]10;?\u{1b}\\\u{1b}]11;?\u{1b}\\\u{1b}[6n")
+    want.push_str("\u{1b}[?1004$$p\u{1b}[?1016$$p\u{1b}[?2004$$p")
+    want.push_str("\u{1b}[?2026$$p\u{1b}[?2027$$p\u{1b}[?2031$$p")
+    want.push_str("\u{1b}P+q524742\u{1b}\\\u{1b}P+q5463\u{1b}\\\u{1b}P+q4d73\u{1b}\\\u{1b}[>q")
+    want.push_str("\u{1b}_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\\u{1b}[?2;1;0S")
+    want.push_str("\u{1b}7\u{1b}[2H\u{1b}]66;w=1; \u{1b}\\\u{1b}[6n")
+    want.push_str("\u{1b}[2H\u{1b}]66;s=2; \u{1b}\\\u{1b}[6n\u{1b}8")
+    want.push_str("\u{1b}]99;i=")
+    want.push_str(CAP_NOTIFY_QUERY_ID)
+    want.push_str(":p=?;\u{1b}\\")
+    want.push_str("\u{1b}]1337;Capabilities\u{1b}\\\u{1b}]7501;?\u{1b}\\\u{1b}[?u\u{1b}[c")
+    assert got == cap_test_text(want)
 
     let empty = std.bytes.Bytes.with_capacity(32)
     write_caps_probe_extended(mut empty, ExtendedProbeOptions {
@@ -1226,6 +1246,21 @@ test "color_caps parity: extended capability probe and option gating" {
     assert !p.contains("\u{1b}]10;?") && p.contains("\u{1b}]11;?")
     assert !p.contains("1016$$p") && p.contains("1004$$p")
     assert !p.contains("\u{1b}[?u") && !p.contains("\u{1b}[c")
+
+    let width_only = std.bytes.Bytes.with_capacity(64)
+    write_caps_probe_extended(mut width_only, ExtendedProbeOptions {
+        mouse: false, graphics: false, sixel: false, explicit_width: true,
+        notifications: false, program_status: false, osc10: false, osc11: false,
+        decrqm: false, xtgettcap: false, xtversion: false, cursor_position: false,
+        kitty: false, da1: false,
+    })
+    let want_width = std.bytes.Bytes.with_capacity(64)
+    want_width.push_str("\u{1b}7\u{1b}[2H\u{1b}]66;w=1; \u{1b}\\\u{1b}[6n")
+    want_width.push_str("\u{1b}[2H\u{1b}]66;s=2; \u{1b}\\\u{1b}[6n\u{1b}8")
+    let wt = cap_test_text(width_only)
+    assert wt == cap_test_text(want_width)
+    assert !wt.contains("\u{1b}[s")
+    assert !wt.contains("\u{1b}[u")
 }
 
 test "caps XTVERSION hazard parity, force_explicit_width clamps, mismatched and empty TERM_PROGRAM" {
@@ -1239,7 +1274,8 @@ test "caps XTVERSION hazard parity, force_explicit_width clamps, mismatched and 
     assert !raw_caps.apply_reply_raw(bad_bidi)
 
     // Post-construction force_explicit_width toggles apply on CPR and non-XTVERSION raw replies.
-    let cpr = caps_from_term_env(Env { term_name: "xterm-256color", program: .Some("kitty"), program_version: .Some("0.40.1") })
+    let cpr = caps_from_term_env(Env { term_name: "xterm-256color" })
+    assert cpr.apply_reply_raw(b"\x1bP>|kitty(0.40.1)\x1b\\")
     assert cpr.explicit_width
     assert cpr.scaled_text
     cpr.force_explicit_width = .Some(false)
@@ -1252,7 +1288,8 @@ test "caps XTVERSION hazard parity, force_explicit_width clamps, mismatched and 
     assert cpr.explicit_width
     assert !cpr.scaled_text
 
-    let raw_ew = caps_from_term_env(Env { term_name: "xterm-256color", program: .Some("kitty"), program_version: .Some("0.40.1") })
+    let raw_ew = caps_from_term_env(Env { term_name: "xterm-256color" })
+    assert raw_ew.apply_reply_raw(b"\x1bP>|kitty(0.40.1)\x1b\\") && raw_ew.explicit_width && raw_ew.scaled_text
     raw_ew.force_explicit_width = .Some(false)
     assert raw_ew.apply_reply_raw(b"\x1b[?1004;1$y")
     assert !raw_ew.explicit_width
@@ -1412,4 +1449,75 @@ test "Decoder max_string_bytes, last_overflow, and Caps.apply_decoded framing ga
     d_cpr.last_is_cpr = true
     assert c_gate.apply_decoded(d_cpr, ev_cpr, b"\x1b[1;2R")
     assert c_gate.cpr_startup_seen
+}
+
+test "caps_from_term_env clears inherited TERM_PROGRAM on specific TERM mismatch" {
+    // (term, program, version, kind, mux, width, width_2027_off, notify, kitty_kbd, osc8)
+    let cases: [(str, str, str, Kind, Mux, ui.tokens.WidthMethod, ui.tokens.WidthMethod, NotifyProto, bool, bool); 26] = [
+        ("xterm-kitty", "ghostty", "1.3.1", .Unknown, .None, .Unicode, .Unicode, .Osc99, true, true),
+        ("xterm-kitty", "vscode", "1.99.0", .Unknown, .None, .Unicode, .Unicode, .Osc99, true, true),
+        ("xterm-kitty", "konsole", "25.04.0", .Unknown, .None, .Unicode, .Unicode, .Osc99, true, true),
+        ("xterm-kitty", "Windows Terminal", "1.22.0", .Unknown, .None, .Unicode, .Unicode, .Osc99, true, true),
+        ("xterm-kitty", "alacritty", "0.15.0", .Unknown, .None, .Unicode, .Unicode, .Osc99, true, true),
+        ("xterm-ghostty", "kitty", "0.49.0", .Unknown, .None, .Unicode, .Wcwidth, .Osc777, true, true),
+        ("xterm-ghostty", "vscode", "1.99.0", .Unknown, .None, .Unicode, .Wcwidth, .Osc777, true, true),
+        ("alacritty", "ghostty", "1.3.1", .Unknown, .None, .Wcwidth, .Wcwidth, .None, true, true),
+        ("alacritty", "konsole", "25.04.0", .Unknown, .None, .Wcwidth, .Wcwidth, .None, true, true),
+        ("rxvt-unicode-256color", "ghostty", "1.3.1", .Unknown, .None, .Wcwidth, .Wcwidth, .Osc777, true, false),
+        ("rxvt-unicode-256color", "Windows Terminal", "1.22.0", .Unknown, .None, .Wcwidth, .Wcwidth, .Osc777, true, false),
+        ("xterm-ghostty", "ghostty", "1.3.1", .Ghostty, .None, .UnicodeWide, .Wcwidth, .Osc777, true, true),
+        ("xterm-ghostty", "libghostty", "1.3.1", .Libghostty, .None, .UnicodeWide, .Wcwidth, .Osc777, true, true),
+        ("xterm-kitty", "kitty", "0.49.0", .Kitty, .None, .Unicode, .Unicode, .Osc99, true, true),
+        ("alacritty", "alacritty", "0.15.0", .Alacritty, .None, .Wcwidth, .Wcwidth, .None, true, true),
+        ("rxvt-unicode-256color", "rxvt", "9.31.0", .Rxvt, .None, .Wcwidth, .Wcwidth, .Osc777, true, false),
+        ("urxvt-256color", "urxvt", "9.31.0", .Rxvt, .None, .Unicode, .Wcwidth, .Osc777, true, false),
+        ("vte-256color", "vte", "0.76.0", .Vte, .None, .Unicode, .Wcwidth, .Osc777, true, false),
+        ("gnome-256color", "vte", "0.76.0", .Vte, .None, .Unicode, .Wcwidth, .Osc777, true, false),
+        ("konsole-256color", "konsole", "25.04.0", .Konsole, .None, .Unicode, .Wcwidth, .None, true, false),
+        ("xterm-256color", "ghostty", "1.3.1", .Ghostty, .None, .UnicodeWide, .Wcwidth, .Osc777, true, true),
+        ("xterm-256color", "vscode", "1.99.0", .VSCode, .None, .Wcwidth, .Wcwidth, .None, false, true),
+        ("xterm-256color", "alacritty", "0.15.0", .Alacritty, .None, .Unicode, .Wcwidth, .None, true, true),
+        ("tmux-256color", "ghostty", "1.3.1", .Unknown, .Tmux, .Wcwidth, .Wcwidth, .None, true, false),
+        ("tmux-256color", "tmux", "3.6.0", .Tmux, .Tmux, .Unicode, .Wcwidth, .None, true, false),
+        ("screen-256color", "kitty", "0.49.0", .Unknown, .Screen, .Wcwidth, .Wcwidth, .None, true, false),
+    ]
+    for row in cases {
+        let (term, prog, ver, want_kind, want_mux, want_w, want_w0, want_notify, want_kk, want_osc8) = row
+        let c = caps_from_term_env(Env { term_name: term.clone(), program: .Some(prog.clone()), program_version: .Some(ver.clone()) })
+        assert c.kind == want_kind
+        assert c.mux == want_mux
+        assert c.width_method == want_w
+        assert c.notify == want_notify
+        assert c.kitty_keyboard == want_kk
+        assert c.osc8 == want_osc8
+        assert c.explicit_cursor_pos == (want_mux is .Tmux | .Screen || term.starts_with("alacritty") || want_kind is .Alacritty)
+        if want_kind is .Unknown {
+            assert c.term_name == "" && c.term_version == ""
+            assert c.ver_major == 0 && c.ver_minor == 0 && c.ver_patch == 0
+            assert !c.explicit_width
+        } else {
+            assert c.term_name == prog && c.term_version == ver
+        }
+        assert c.apply_reply_raw(b"\x1b[?2027;0$y")
+        assert c.width_method == want_w0
+    }
+    let kitty_wt = caps_from_term_env(Env { term_name: "xterm-kitty", has_wt_session: true })
+    assert kitty_wt.kind is .Unknown && kitty_wt.osc8 && kitty_wt.osc52 && kitty_wt.notify is .Osc99
+    let ghostty_vte = caps_from_term_env(Env { term_name: "xterm-ghostty", has_vte: true })
+    assert ghostty_vte.width_method == .Unicode
+    let vte_osc8 = caps_from_term_env(Env {
+        term_name: "vte-256color",
+        program: .Some("vte"),
+        program_version: .Some("0.76.0"),
+        vte_version: .Some("7600"),
+    })
+    assert vte_osc8.kind is .Vte && vte_osc8.osc8 && vte_osc8.term_name == "vte"
+    for term in ["xterm-kitty", "xterm-ghostty", "foot"] {
+        let c = caps_from_term_env(Env { term_name: term.clone(), has_alacritty: true })
+        assert !c.explicit_cursor_pos
+    }
+    let ghostty_alac = caps_from_term_env(Env { term_name: "xterm-256color", program: .Some("ghostty"), has_alacritty: true })
+    assert !ghostty_alac.explicit_cursor_pos
+    assert caps_from_term_env(Env { term_name: "xterm-256color", has_alacritty: true }).explicit_cursor_pos
+    assert caps_from_term_env(Env { term_name: "alacritty", has_alacritty: true }).explicit_cursor_pos
 }

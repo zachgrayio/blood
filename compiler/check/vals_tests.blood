@@ -332,3 +332,194 @@ fn get_view(xs: [Atomic<u64>]) -> std.Option<view Atomic<u64>> from { xs } { std
     assert vals_code("namespace va\npub fn entry(a: view std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) }\n", "va.entry")? == "type_mismatch"
     assert vals_code("namespace va\npub fn entry(a: view std.sync.Atomic<u64>) { a.store(1u64, .Relaxed) }\n", "va.entry")? == "type_mismatch"
 }
+
+priv const OBJC_BLOCK_TEST_HDR: str = """
+namespace std
+trait Discard {}
+trait Clone {}
+trait Copy {}
+@derive(Copy) pub struct Pinned {}
+namespace std.os
+@derive(Copy) pub struct BorrowedFd { priv raw: i32 }
+namespace objc
+@repr(transparent) pub linear struct ObjcBlock<Sig> { priv raw: u64 }
+@repr(transparent) pub linear struct OnceBlock<Sig> { priv raw: u64 }
+pub fn drop_block(move b: ObjcBlock<fn() -> ()>) { let ObjcBlock { raw } = move b; let _ = raw }
+pub fn drop_once(move b: OnceBlock<fn() -> ()>) { let OnceBlock { raw } = move b; let _ = raw }
+pub fn drop_u64(move b: ObjcBlock<fn(u64) -> ()>) { let ObjcBlock { raw } = move b; let _ = raw }
+namespace repro
+extern service Block {
+    @objc_block("repeatable") fn make(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
+    @objc_block("once") fn make_once(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
+    @objc_block("repeatable") fn make_u64(f: u64 -> ()) -> objc.ObjcBlock<fn(u64) -> ()>
+}
+@derive(Copy) struct Point { x: u64, y: u64 }
+@derive(Copy) @align(32) struct Big { a: u64 }
+@derive(Copy) struct WrapBig { b: Big }
+@derive(Copy) struct FieldBig { @align(32) a: u64 }
+@derive(Copy) @align(32) enum BigEnum { A(u64) }
+@derive(Copy) enum Opt<T> { Empty, Just(T) }
+struct Boxed { name: str }
+service Svc { fn ping() }
+layer WithStr: Svc { let s: str = "hi"; fn ping() {} }
+fn handler() needs { Svc } {}
+fn ghandler<T>(_x: T) needs { Svc } {}
+fn run_fn(f: () -> ()) { f() }
+fn use_str(_s: str) {}
+fn use_u64(_n: u64) {}
+fn use_slice(_s: [u8]) {}
+fn use_boxed(_b: Boxed) {}
+fn use_any<T>(_x: T) {}
+"""
+
+priv fn objc_block_first_word(d: blood.Diag) -> str {
+    for arg in d.args {
+        if arg is .Word(text) { return text.clone() }
+    }
+    ""
+}
+
+test "heap @objc_block rejects invalid captures at the capture site and accepts Copy" {
+    let drop_b = "; objc.drop_block(move b) }"
+    let drop_o = "; objc.drop_once(move b) }"
+    let tail = " })$drop_b"
+    let cases: Vec<(str, str)> = [
+        ("fn bad(s: str) needs { Block } { let b = Block.make({ => use_str(s)$tail",
+            "heap owner"),
+        ("fn bad(box: Boxed) needs { Block } { let b = Block.make({ => use_boxed(box)$tail",
+            "not declared `@derive(Copy)`, which moves"),
+        ("fn bad(s: str) needs { Block } { let b = Block.make({ => run_fn({ => use_str(s) })$tail",
+            "heap owner"),
+        ("fn bad(s: str) needs { Block } { let b = Block.make() { use_str(s) }$drop_b",
+            "heap owner"),
+        ("fn bad(mut n: u64) needs { Block } { let b = Block.make({ => n += 1$tail",
+            "mutably"),
+        ("fn bad(mut n: u64) needs { Block } { let b = Block.make_once({ => n += 1 })$drop_o",
+            "mutably"),
+        ("fn bad(s: [u8]) needs { Block } { let b = Block.make({ => use_slice(s)$tail",
+            "reference"),
+        ("fn bad<T>(x: T) needs { Block } { let b = Block.make({ => use_any(x)$tail",
+            "generic type parameter"),
+        ("fn bad<T>(x: Opt<T>) needs { Block } { let b = Block.make({ => use_any(x)$tail",
+            "generic type parameter"),
+        ("fn bad(s: str) needs { Block } { let b = Block.make_once({ => use_str(s) })$drop_o",
+            "heap owner"),
+        ("fn bad(s: [u8]) needs { Block } { let b = Block.make_once({ => use_slice(s) })$drop_o",
+            "reference"),
+        ("fn bad(p: std.Pinned) needs { Block } { let b = Block.make({ => use_any(p)$tail",
+            "non-escaping"),
+        ("fn bad(f: std.os.BorrowedFd) needs { Block } { let b = Block.make({ => use_any(f)$tail",
+            "non-escaping"),
+        ("fn bad(x: Big) needs { Block } { let b = Block.make({ => use_any(x)$tail",
+            "aligned to 32 bytes"),
+        ("fn bad(x: WrapBig) needs { Block } { let b = Block.make({ => use_any(x)$tail",
+            "aligned to 32 bytes"),
+        ("fn bad(x: FieldBig) needs { Block } { let b = Block.make({ => use_any(x)$tail",
+            "aligned to 32 bytes"),
+        ("fn bad(x: BigEnum) needs { Block } { let b = Block.make({ => use_any(x)$tail",
+            "aligned to 32 bytes"),
+        ("fn bad() needs { Block } { provide { WithStr } { let b = Block.make(handler)$drop_b }",
+            "heap owner"),
+        ("fn bad() needs { Block } { provide { WithStr } { "
+            .concat("let b = Block.make_once(handler)$drop_o }"),
+            "heap owner"),
+        ("fn bad() needs { Block } { provide { WithStr } { "
+            .concat("let b = Block.make_u64(ghandler); objc.drop_u64(move b) } }"),
+            "heap owner"),
+    ]
+    for (src, want) in cases {
+        let msg = try {
+            let _ = ct_check_program_at("$OBJC_BLOCK_TEST_HDR\n$src", "repro.bad", "repro.blood")?
+            "ACCEPTED"
+        } catch {
+            blood.Rejected { diags } => {
+                assert diags.len() >= 1
+                assert blood.code_name(diags[0].code) == "second_class_closure"
+                assert diags[0].site is .Expr
+                objc_block_first_word(diags[0])
+            }
+            _ => ?
+        }
+        assert msg.contains(want)
+    }
+
+    // Diagnostic points at the capture use, not a multi-statement outer or nested closure body.
+    let site_bodies = [
+        "use_u64(0); use_str(fruit)",
+        "use_u64(0); run_fn({ => use_u64(1); use_str(fruit) })",
+    ]
+    for inner in site_bodies {
+        let full = "$OBJC_BLOCK_TEST_HDR\nfn bad(fruit: str) needs { Block } { "
+            .concat("let b = Block.make({ => $inner })$drop_b")
+        let tree = blood.parse(full)?
+        let cap_id = try {
+            let _ = ct_check_program_at(full, "repro.bad", "repro.blood")?
+            std.u32.MAX
+        } catch {
+            blood.Rejected { diags } => match diags[0].site { .Expr(id) => id, _ => std.u32.MAX }
+            _ => ?
+        }
+        assert cap_id != std.u32.MAX
+        let names = blood.Names {
+            bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude(),
+        }
+        let rows = blood.resolve.resolve_items_at(
+            tree, [i.to_u32() for i in 0..tree.items.len()], names, "repro.blood",
+        )?
+        let pres = rows[rows.len() - 1]
+        let ci = cap_id.to_u64()
+        assert ci < pres.expr_offsets.len()
+        let lo = pres.expr_offsets[ci].to_u64()
+        let hi = pres.expr_ends[ci].to_u64()
+        let raw = std.bytes.of_str(full)
+        let span_text = std.bytes.to_str(raw[lo..hi])?
+        assert span_text == "fruit"
+    }
+
+    let good = [
+        "fn ok(n: u64) needs { Block } { let b = Block.make({ => use_u64(n) })$drop_b",
+        "fn ok(p: Point) needs { Block } { let b = Block.make({ => use_u64(p.x) })$drop_b",
+        "fn ok(n: u64) needs { Block } { let b = Block.make_once({ => use_u64(n) })$drop_o",
+    ]
+    for src in good {
+        let checked = ct_check_program_at("$OBJC_BLOCK_TEST_HDR\n$src", "repro.ok", "repro.blood")?
+        assert checked.cfg.blocks.rows.len() > 0
+    }
+
+    // Over-aligned nominals and fields set SHELL_NEEDS_FIELDS so shells cannot hide them.
+    let u64t = blood.TyNode.Int { signed: false, bits: 64 }
+    let orig = blood.NominalOrigin { a: 0x5072, b: 1 }
+    let f_ok = blood.SigField {
+        name: "a", ty: blood.Ordinal.of(0), has_default: false, private: false,
+    }
+    let f_big = blood.SigField { align: 32, ..f_ok.clone() }
+    let s_ok = fx_sig([u64t.clone()], .Struct {
+        origin: orig, fields: [f_ok.clone()], ownership: .Copy, align: 16,
+    })
+    let s_big = fx_sig([u64t.clone()], .Struct {
+        origin: orig, fields: [f_ok.clone()], ownership: .Copy, align: 32,
+    })
+    let s_fld = fx_sig([u64t.clone()], .Struct { origin: orig, fields: [f_big], ownership: .Copy })
+    let e_big = fx_sig([u64t], .Enum {
+        origin: orig, variants: [blood.SigVariant { name: "A", fields: [f_ok] }],
+        ownership: .Copy, align: 32,
+    })
+    let empty = blood.Sigs.empty()
+    let need = blood.SHELL_NEEDS_FIELDS
+    assert (blood.own.nominal_shell_facts(s_ok, empty, [], false).flags & need) == 0
+    assert (blood.own.nominal_shell_facts(s_big, empty, [], false).flags & need) != 0
+    assert (blood.own.nominal_shell_facts(s_fld, empty, [], false).flags & need) != 0
+    assert (blood.own.nominal_shell_facts(e_big, empty, [], false).flags & need) != 0
+    // Shell-stripped wrappers carrying non-escaping crossing flags are also rejected.
+    let stripped = fx_sig([], .Struct { origin: orig, fields: [], ownership: .Copy })
+    let sh_env = blood.Sigs {
+        slot: [0], defs: [blood.zero_hash()], sigs: [stripped], edges: [[]],
+        shells: [.Some(blood.ShellValue { flags: blood.SHELL_NON_PORTABLE, packet: 0 })],
+    }
+    let sh_tys = blood.Types { nodes: [.Named { slot: blood.SlotPath { slots: [0] }, args: [] }] }
+    let seen_t: Set<u64> = Set.new()
+    let seen_s: Set<u32> = Set.new()
+    assert blood.cfg.lower_block_cap_may_escape(
+        sh_tys, sh_env, blood.Ordinal.of(0), mut seen_t, mut seen_s,
+    ) is .Some(.NonEscaping)
+}

@@ -63,7 +63,7 @@ test "load --stage-only and clean scoped check publish a disposable staged catal
         assert !(std.sys.Fs.exists("$cache/checkout.pack") ?? true)
         assert !(std.sys.Fs.exists(catalog_index_file_in(cache.clone(), .Accepted).path) ?? true)
         assert !(std.sys.Fs.exists("$cache/sites") ?? true)
-        assert std.sys.Fs.exists("$cache/sources.stat")?
+        assert std.sys.Fs.exists("$cache/sources.stat")? == (std.os.target() is .Linux | .MacOs)
 
         // 2. First and second scoped `check a/` after `load --stage-only` both avoid `fallback_full_stage`.
         let chk_a = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: ["a/"] } }
@@ -216,11 +216,11 @@ test "staged catalog publication leaves accepted checkout.pack, sites, and prese
         assert got_acc.declarations.len() == 0 && got_acc.runtime.len() == 1 && got_acc.runtime[0].name == "sentinel.keep"
         let frozen_read = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: .Show { names: ["a.one"] } }
         match qv2_prepare(frozen_read.clone(), root.clone(), mut lib, id.clone()) {
-            .Ok(prep) => assert prep.decls.len() == 0
+            .Ok(prep) => assert prep.decls.len() == 0 && prep.catalog_slot is .Accepted
             .Err(_) => assert false
         }
         match k2_read_prepare_frozen(frozen_read, root.clone(), mut lib, id.clone()) {
-            .Some((prep, _)) => assert prep.decls.len() == 0
+            .Some((prep, _)) => assert prep.decls.len() == 0 && prep.catalog_slot is .Accepted
             .None => assert false
         }
 
@@ -667,13 +667,13 @@ test "frozen build after load --stage-only reuses staged-catalog and sources.sta
         qv2_check_coverage(mut p_load)
         assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
         assert std.sys.Fs.exists(staged_catalog_path(cache))?
-        assert std.sys.Fs.exists(stat_path)?
+        assert std.sys.Fs.exists(stat_path)? == (std.os.target() is .Linux | .MacOs)
 
         let tree_before = lc_tree(db)
         let head_before = std.sys.Fs.read("${k2_store_dir(db)}/HEAD")?
         let marker_before = std.sys.Fs.read(staged_checkout_path(db))?
         let staged_before = std.sys.Fs.read(staged_catalog_path(cache))?
-        let stat_before = std.sys.Fs.read(stat_path)?
+        let stat_before: Vec<u8> = if std.os.target() is .Linux | .MacOs { std.sys.Fs.read(stat_path)? } else { [] }
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db) }
 
         // 2. `--frozen build --dev` reuses `staged-catalog` and `sources.stat` without `fallback_full_stage` and writes nothing.
@@ -697,7 +697,7 @@ test "frozen build after load --stage-only reuses staged-catalog and sources.sta
         assert !(std.sys.Fs.exists("$cache/selected-build") ?? true)
         assert !(std.sys.Fs.exists("$db/k2-objects") ?? true)
         assert lc_tree(db) == tree_before
-        assert std.sys.Fs.read(stat_path)? == stat_before
+        if std.os.target() is .Linux | .MacOs { assert std.sys.Fs.read(stat_path)? == stat_before } else { assert !(std.sys.Fs.exists(stat_path)?) }
 
         // 3. `--frozen build --dev --emit-ir` also hits `staged-catalog` and `sources.stat`.
         let out_ir = "$dir/a-ir"
@@ -711,7 +711,7 @@ test "frozen build after load --stage-only reuses staged-catalog and sources.sta
         }
         assert std.sys.Fs.exists(out_ir)? && lc_tree(out_ir).len() > 0u64
         assert lc_tree(db) == tree_before
-        assert std.sys.Fs.read(stat_path)? == stat_before
+        if std.os.target() is .Linux | .MacOs { assert std.sys.Fs.read(stat_path)? == stat_before } else { assert !(std.sys.Fs.exists(stat_path)?) }
 
         // 4. `--frozen build --cdylib --state-type` keeps `.LazySource` (preserving trap source file:line) and hits `staged-catalog`.
         let host = blood.drive_core.host_target_triple()
@@ -730,7 +730,8 @@ test "frozen build after load --stage-only reuses staged-catalog and sources.sta
             assert staged_bytes_contain(so_bytes.view_of(), b"c/src/lib.blood:5")
         }
 
-        // 5. `--frozen build --export-rt` (`HostExport`, where `build` is false) also keeps `.LazySource` and embeds/reports exact trap source location.
+        // 5. `--frozen build --export-rt` (`HostExport`, which skips finished-artifact receipts)
+        // also keeps `.LazySource` and embeds/reports exact trap source location.
         if qv2_link_refusal(.HostExport, host, .None) is .None {
             let out_host = "$dir/a-host"
             let built_host = "$out_host$exe_ext"
@@ -779,11 +780,11 @@ test "frozen build after load --stage-only reuses staged-catalog and sources.sta
         assert std.sys.Fs.read("${k2_store_dir(db)}/HEAD")? == head_before
         assert std.sys.Fs.read(staged_checkout_path(db))? == marker_before
         assert std.sys.Fs.read(staged_catalog_path(cache))? == staged_before
-        assert std.sys.Fs.read(stat_path)? == stat_before
+        if std.os.target() is .Linux | .MacOs { assert std.sys.Fs.read(stat_path)? == stat_before } else { assert !(std.sys.Fs.exists(stat_path)?) }
 
         // 8. Missing `sources.stat` hashes sources (`CaptureReadHash.calls > 0`) yet still reuses `staged-catalog` without recreating `sources.stat`.
         if !(std.os.target() is .Windows) { lc_chmod_tree("u+w", db) }
-        std.sys.Fs.remove(stat_path)?
+        if std.os.target() is .Linux | .MacOs { std.sys.Fs.remove(stat_path)? }
         if !(std.os.target() is .Windows) { lc_chmod_tree("a-w", db) }
         let p_nostat = qv2_test_profile()
         assert qv2_run(CliInvocation { cmd: .Build { entry: "a.main", out: "$dir/a-ir-nostat", dev: true, emit_ir: true }, ..bld_ir.clone() }, root, mut lib, id, mut p_nostat)?.code == 0u8
@@ -1147,20 +1148,11 @@ priv fn staged_prepare_lint_scoped(
 
 test "bare check after staged cold test or load --stage-only attaches std proofs and seals StdPrefix" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let saved_env = bp_save_env([
-            "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE", "BLOOD_RT_SCRUB",
-            "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE",
-            "BLOOD_QUERY_PROFILE", "XDG_CACHE_HOME", "LOCALAPPDATA",
-        ])
+        let saved_env = staged_scoped_env()
         defer { bp_restore_env(saved_env) }
-        bp_unsetenv("BLOOD_QUERY_V2_COLD")
-        bp_unsetenv("BLOOD_VERIFY")
-        bp_unsetenv("BLOOD_RT_NOCACHE")
-        bp_unsetenv("BLOOD_RT_SCRUB")
-        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
-        bp_unsetenv("BLOOD_STD_SNAPSHOT")
-        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
-        blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "0")
+        let saved_dirs = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(saved_dirs) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
         let raw_dir = std.os.temp_dir(sse_tmp(), "qv2-staged-std-proofs")?
         let dir = std.sys.Fs.resolve(raw_dir)?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
@@ -1334,7 +1326,9 @@ test "bare check after staged cold test or load --stage-only attaches std proofs
 
         let inv_lint1 = CliInvocation { db: db_lint.clone(), branch: "main", format: .Compact, cmd: .Lint { targets: ["main.blood"], fix: Option<Apply>.None } }
         let lib_lint1 = staged_open_std("case4 lint1 std", mut disk, dir, id)
-        let owner_l1 = blood.store_v2.recover_tip(k2_store_dir(db_lint))?
+        let owner_l1 = blood.store_v2.recover_tip(
+            k2_store_dir(db_lint), query_std_backing(lib_lint1),
+        )?
         let p_lint1 = qv2_test_profile()
         let prep1 = staged_prepare_lint_scoped("case4 unchanged targeted lint", inv_lint1, proj_lint, mut lib_lint1, id, move owner_l1, ["main.blood"], blood.lint.LintConfig.empty(), mut p_lint1)
         match prep1 {
@@ -1349,7 +1343,9 @@ test "bare check after staged cold test or load --stage-only attaches std proofs
         std.sys.Fs.write("$proj_lint/main.blood", std.bytes.of_str("namespace t;\npub fn total(x: u64) -> u64 { std.std_helper(x) + 0u64 }\ntest \"adds\" { assert total(2u64) == 3u64 }\n"))?
         let inv_lint2 = CliInvocation { db: db_lint.clone(), branch: "main", format: .Compact, cmd: .Lint { targets: ["main.blood"], fix: Option<Apply>.None } }
         let lib_lint2 = staged_open_std("case4 lint2 std", mut disk, dir, id)
-        let owner_l2 = blood.store_v2.recover_tip(k2_store_dir(db_lint))?
+        let owner_l2 = blood.store_v2.recover_tip(
+            k2_store_dir(db_lint), query_std_backing(lib_lint2),
+        )?
         let p_lint2 = qv2_test_profile()
         let prep2 = staged_prepare_lint_scoped("case4 edited targeted lint", inv_lint2, proj_lint, mut lib_lint2, id, move owner_l2, ["main.blood"], blood.lint.LintConfig.empty(), mut p_lint2)
         match prep2 {
@@ -1399,6 +1395,7 @@ priv fn staged_b2976_prepare_race_db(
     let r_load = staged_qv2_run("b2976 race load stage-only", CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Load { dir: root.clone(), mode: .StageOnly } }, root, mut lib_load, id, mut p_load)
     if r_load.code != 0u8 { staged_report("b2976 race load stage-only", "code=${r_load.code} ${r_load.text}") }
     assert r_load.code == 0u8
+    staged_materialize_backing(db, lib_load)?
     std.os.remove_all(k2_cache_dir(db)) ?? ()
     let pin_g1 = blood.query.CacheStamp.of(blood.store_v2.recover_tip(k2_store_dir(db))?)
     let lib_b = staged_open_std("b2976 race accept std", mut disk, dir_b, id_b)
@@ -1416,6 +1413,21 @@ priv fn staged_b2976_prepare_race_db(
     assert seal_b.pin == pin_g1
     assert seal_b.domains != q_base.domains
     pin_g1
+}
+
+/// Convert a sealed fixture store into a self-contained private `backing` copy so
+/// cross-identity `BLOOD_VERIFY=1` race checks can read the same `pin_g1` without resetting.
+priv fn staged_materialize_backing(
+    db: str,
+    lib: QueryStd,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = k2_store_dir(db)
+    let seal = "$store/backing.seal"
+    if std.sys.Fs.exists(seal)? {
+        let pack = "${std_bundle(lib.dir, lib.key)}/backing.pack"
+        std.sys.Fs.write("$store/backing", std.sys.Fs.read(pack)?)?
+        std.sys.Fs.remove(seal)?
+    }
 }
 
 priv fn staged_advance_unprefixed_head(
@@ -1503,23 +1515,14 @@ priv fn staged_check_selected_build_unprefixed(
     assert !(std.sys.Fs.exists("${k2_cache_dir(db_sb)}/HEAD") ?? true)
 }
 
-test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix and keeps --frozen read-only" {
+test "full-stage fallback after staged-only checkout seals StdPrefix and keeps --frozen read-only" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let saved_env = bp_save_env([
-            "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE", "BLOOD_RT_SCRUB",
-            "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE",
-            "BLOOD_QUERY_PROFILE", "XDG_CACHE_HOME", "LOCALAPPDATA",
-        ])
+        let saved_env = staged_scoped_env()
         defer { bp_restore_env(saved_env) }
-        bp_unsetenv("BLOOD_QUERY_V2_COLD")
-        bp_unsetenv("BLOOD_VERIFY")
-        bp_unsetenv("BLOOD_RT_NOCACHE")
-        bp_unsetenv("BLOOD_RT_SCRUB")
-        bp_unsetenv("BLOOD_NO_VERDICT_CACHE")
-        bp_unsetenv("BLOOD_STD_SNAPSHOT")
-        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
-        blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "0")
-        let raw_dir = std.os.temp_dir(sse_tmp(), "qv2-b2976-full-stage")?
+        let saved_dirs = bp_save_env(["BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA"])
+        defer { bp_restore_env(saved_dirs) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
+        let raw_dir = std.os.temp_dir(sse_tmp(), "qv2-full-stage")?
         let dir = std.sys.Fs.resolve(raw_dir)?
         defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
         let cache_home = "$dir/xdg-cache"
@@ -1998,6 +2001,7 @@ test "qv2_b2976: full-stage fallback after staged-only checkout seals StdPrefix 
         let r_e2e_load = staged_qv2_run("b2976 e2e load stage-only", CliInvocation { db: db_e2e_race.clone(), branch: "main", format: .Compact, cmd: .Load { dir: proj_seq.clone(), mode: .StageOnly } }, proj_seq, mut lib_e2e_load, id, mut p_e2e_load)
         if r_e2e_load.code != 0u8 { staged_report("b2976 e2e load stage-only", "code=${r_e2e_load.code} ${r_e2e_load.text}") }
         assert r_e2e_load.code == 0u8
+        staged_materialize_backing(db_e2e_race, lib_e2e_load)?
         let pin_e2e = blood.query.CacheStamp.of(blood.store_v2.recover_tip(k2_store_dir(db_e2e_race))?)
         let e2e_cache = k2_cache_dir(db_e2e_race)
         let e2e_cat_path = staged_catalog_path(e2e_cache)
@@ -2074,9 +2078,10 @@ test "cold unfrozen scoped check commits staged head and catalog; repeat and edi
         let saved_env = bp_save_env([
             "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE",
             "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE",
-            "BLOOD_QUERY_PROFILE", "XDG_CACHE_HOME", "LOCALAPPDATA",
+            "BLOOD_QUERY_PROFILE", "BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA",
         ])
         defer { bp_restore_env(saved_env) }
+        bp_unsetenv("BLOOD_CACHE_DIR")
         bp_unsetenv("BLOOD_QUERY_V2_COLD")
         bp_unsetenv("BLOOD_VERIFY")
         bp_unsetenv("BLOOD_RT_NOCACHE")
@@ -2119,7 +2124,7 @@ test "cold unfrozen scoped check commits staged head and catalog; repeat and edi
         assert std.sys.Fs.exists(checkout_file_in(cache, .Staged).path)?
         assert std.sys.Fs.exists(catalog_index_file_in(cache, .Staged).path)?
         assert std.sys.Fs.exists(sites_file_in(cache, .Staged).path)?
-        assert std.sys.Fs.exists("$cache/sources.stat")?
+        assert std.sys.Fs.exists("$cache/sources.stat")? == (std.os.target() is .Linux | .MacOs)
         assert std.sys.Fs.exists("$cache/selected/HEAD")?
         assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
         assert !(std.sys.Fs.exists(accepted_catalog_path(cache)) ?? true)
@@ -2415,8 +2420,7 @@ test "unfrozen build after load --stage-only borrows staged workspace when layou
         assert !(std.sys.Fs.exists("$ucache/selected-build") ?? true)
 
         // 4. Editing after `load --stage-only` before any build seals `selected-build/HEAD`
-        // routes to the private build cursor so subsequent edits stay incremental (and a
-        // resident daemon stores the session under `build/cursor`, not `k2`).
+        // routes to the private build cursor so subsequent edits stay incremental.
         let eroot = "$dir/edit-before-build"
         std.os.mkdir_all("$eroot/src")?
         std.sys.Fs.write(
@@ -2440,36 +2444,18 @@ test "unfrozen build after load --stage-only borrows staged workspace when layou
             "$eroot/src/main.blood",
             std.bytes.of_str("namespace app\npub fn main() -> u8 { 11 }\n"),
         )?
-        let daemon: Option<DaemonState> = .Some(DaemonState {})
-        defer {
-            if std.mem.replace(mut daemon, .None) is .Some(d) {
-                let live = move d
-                daemon_state_close(mut live)
-            }
-        }
         let ebin = "$dir/eapp.bin"
         let ep1 = qv2_test_profile()
         let ebuild1 = CliInvocation {
             db: edb.clone(), branch: "main", format: .Compact,
             cmd: .Build { entry: "app.main", out: ebin.clone(), dev: true },
         }
-        let er1 = qv2_run_in_resident(
-            mut daemon, ebuild1, eroot, mut lib, id, mut ep1,
-            Qv2RunOpts { emit_retention: .Keep },
-        )?
+        let er1 = qv2_run(ebuild1, eroot, mut lib, id, mut ep1)?
         assert er1.code == 0
         assert std.sys.Fs.exists("$ecache/build/cursor/HEAD")?
         assert !(std.sys.Fs.exists("$ecache/selected-build") ?? true)
         assert std.sys.Fs.read("$edb/k2/HEAD")? == ek2_before
         assert std.sys.Fs.exists(staged_catalog_path(ecache))?
-        if daemon is .Some(ds) {
-            let slots = ds.slots.values_view()
-            assert slots.len() == 1
-            assert slots[0].stores.contains("$ecache/build/cursor")
-            assert !slots[0].stores.contains(k2_store_dir(edb))
-        } else {
-            assert false
-        }
         std.sys.Fs.write(
             "$eroot/src/main.blood",
             std.bytes.of_str("namespace app\npub fn main() -> u8 { 22 }\n"),
@@ -2479,10 +2465,7 @@ test "unfrozen build after load --stage-only borrows staged workspace when layou
             db: edb, branch: "main", format: .Compact,
             cmd: .Build { entry: "app.main", out: ebin, dev: true },
         }
-        let er2 = qv2_run_in_resident(
-            mut daemon, ebuild2, eroot, mut lib, id, mut ep2,
-            Qv2RunOpts { emit_retention: .Keep },
-        )?
+        let er2 = qv2_run(ebuild2, eroot, mut lib, id, mut ep2)?
         assert er2.code == 0
         assert ep2.query is .Some(eq2) && eq2.rebuilds == 0
         assert !(std.sys.Fs.exists("$ecache/selected-build") ?? true)
@@ -2663,15 +2646,25 @@ test "dirty scoped check over verified workspace seal reuses it read-only and la
     }
 }
 
-/// Saves and clears the cache/profile knobs shared by the staged-only advance tests.
+/// Saves and clears the four `BLOOD_RT_*` allocator-check knobs so inner `engine: .Vm` runs are not refused.
+priv fn qv2_clear_rt_env() -> Vec<(str, Option<str>)> needs { std.os.Libc } {
+    let names: Vec<str> = ["BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW"]
+    let saved = bp_save_env(names)
+    for name in names { bp_unsetenv(name) }
+    saved
+}
+
+/// Saves and clears the cache, allocator-check, and profile knobs shared by the staged-only tests.
 priv fn staged_scoped_env() -> Vec<(str, Option<str>)> needs { std.os.Libc } {
-    let saved = bp_save_env([
-        "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE",
-        "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE",
-        "BLOOD_QUERY_PROFILE",
+    let saved = qv2_clear_rt_env()
+    let extra = bp_save_env([
+        "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY",
+        "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT",
+        "BLOOD_OBJ_CACHE", "BLOOD_QUERY_PROFILE",
     ])
+    for (name, prev) in extra { saved.push((name.clone(), prev.clone())) }
     for name in [
-        "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY", "BLOOD_RT_NOCACHE",
+        "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY",
         "BLOOD_NO_VERDICT_CACHE", "BLOOD_STD_SNAPSHOT",
     ] { bp_unsetenv(name) }
     blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
@@ -2927,6 +2920,205 @@ test "scoped check advances staged-only head on PendingDecl, NonFnEdit, and Cata
             assert std.sys.Fs.read("$cache/HEAD")? == sealed_head
             assert !(std.sys.Fs.exists(staged_checkout_path(db)) ?? true)
         }
+    }
+}
+
+priv fn staged_test_once(
+    mut disk: blood.drive_core.Disk, dir: str, inv: CliInvocation, req: TestRequest,
+    root: str, id: blood.emit.BinaryIdentity,
+) -> (K2Receipt, blood.drive_core.RunProfile)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { NotFound, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt, HostRefusal }
+{
+    let lib = kf_open_std(mut disk, dir, id)?
+    let prof = qv2_test_profile()
+    let rec = k2_test_checkout(mut disk, inv, req, root, root, mut lib, id, mut prof)?
+    (rec, prof)
+}
+
+test "blood test advances staged-only head on checkout_edit fallbacks" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_env = staged_scoped_env()
+        defer { bp_restore_env(saved_env) }
+        let dir = std.sys.Fs.resolve(std.os.temp_dir(sse_tmp(), "qv2-staged-test-adv")?)?
+        defer { std.os.remove_all(dir) ?? () }
+        kf_seed_std(dir)?
+        let root = "$dir/ws"
+        let other = "$dir/other"
+        let a_src = "namespace a\ntest \"ok\" { assert one() == 1u64 }\n"
+        let b0 = "namespace b\npub enum Mode { A }\npub fn b1() -> u64 { 1 }\n"
+        let b_final = "namespace b\npub enum Mode { A, B }\npriv fn b1() -> u64 { 1 }\npub struct Added { x: u64 }\n"
+        let sib_src = "namespace b\npub fn sib() -> u64 { 0 }\n"
+        for (ws, b_src, sib) in [
+            (root.clone(), b0.clone(), "sib.blood"),
+            (other.clone(), "${b_final}pub struct Other { z: u64 }\n", "sib2.blood"),
+        ] {
+            std.os.mkdir_all("$ws/a/src")?
+            std.os.mkdir_all("$ws/b/src")?
+            for (rel, src) in [
+                ("workspace.blood", "Workspace { members: [\"a\", \"b\"] }\n"),
+                ("a/package.blood", "Package { name: \"a\", version: \"0.1.0\" }\n"),
+                ("b/package.blood", "Package { name: \"b\", version: \"0.1.0\" }\n"),
+                ("a/src/lib.blood", "namespace a\npub fn one() -> u64 { 1u64 }\n"),
+            ] { std.sys.Fs.write("$ws/$rel", std.bytes.of_str(src))? }
+            std.sys.Fs.write("$ws/a/src/a_tests.blood", std.bytes.of_str(a_src))?
+            std.sys.Fs.write("$ws/b/src/lib.blood", std.bytes.of_str(b_src))?
+            std.sys.Fs.write("$ws/b/src/$sib", std.bytes.of_str(sib_src))?
+        }
+        let disk = blood.drive_core.system_disk()
+        let db = "$dir/db"
+        let store = k2_store_dir(db)
+        let cache = k2_cache_dir(db)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(149), "")?
+        let stage_ord = blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()
+        let req = TestRequest { targets: ["a/src/a_tests.blood"], engine: .Vm }
+        let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: req.clone() }, verb: "test" }
+        let b_path = "$root/b/src/lib.blood"
+
+        // 0. Cold test seeds staged-only generation 1 without sealing BranchGreen.
+        let (r_seed, _) = staged_test_once(mut disk, dir, inv, req, root, id)?
+        assert r_seed.ok && r_seed.passed == 1
+        assert blood.store_v2.recover_tip(store)?.owner().generation.value == 1
+        assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
+
+        // 1. PendingDecl, NonFnEdit, and CatalogMismatch (visibility flip) each advance once so
+        //    the repeat `blood test` skips `FallbackFullStage`.
+        let steps: Vec<(str, blood.drive_core.QueryFallback)> = [
+            ("${b0}pub struct Added { x: u64 }\n", .PendingDecl),
+            ("namespace b\npub enum Mode { A, B }\npub fn b1() -> u64 { 1 }\npub struct Added { x: u64 }\n", .NonFnEdit),
+            (b_final.clone(), .CatalogMismatch),
+        ]
+        for i in 0..steps.len() {
+            let (src, want_fb) = steps[i]
+            let want_gen = i + 2
+            std.sys.Fs.write(b_path, std.bytes.of_str(src))?
+            let (r_ed, p_ed) = staged_test_once(mut disk, dir, inv, req, root, id)?
+            assert r_ed.ok && r_ed.passed == 1 && p_ed.stats[stage_ord].calls == 1
+            let .Some(q_ed) = p_ed.query else { assert false; return }
+            assert q_ed.fallback == want_fb
+            let tip = blood.store_v2.recover_tip(store)?
+            assert tip.owner().generation.value == want_gen
+            assert k2_head_is_staged_only(db, blood.query.CacheStamp.of(tip))
+            assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
+            let (r_rep, p_rep) = staged_test_once(mut disk, dir, inv, req, root, id)?
+            assert r_rep.ok && r_rep.passed == 1 && p_rep.stats[stage_ord].calls == 0
+            assert blood.store_v2.recover_tip(store)?.owner().generation.value == want_gen
+        }
+
+        // 2. Pure rename (LayoutChanged, zero semantic edits) advances via an empty candidate.
+        let pin4 = blood.query.CacheStamp.of(blood.store_v2.recover_tip(store)?)
+        std.sys.Fs.remove("$root/b/src/sib.blood")?
+        std.sys.Fs.write("$root/b/src/sib2.blood", std.bytes.of_str(sib_src))?
+        let (r_ren, p_ren) = staged_test_once(mut disk, dir, inv, req, root, id)?
+        assert r_ren.ok && r_ren.passed == 1 && p_ren.stats[stage_ord].calls == 1
+        assert p_ren.query is .Some(q_ren) && q_ren.fallback is .LayoutChanged
+        let tip5 = blood.store_v2.recover_tip(store)?
+        let pin5 = blood.query.CacheStamp.of(tip5)
+        assert tip5.owner().generation.value == 5 && pin5.snapshot.image == pin4.snapshot.image
+        assert k2_head_is_staged_only(db, pin5)
+        let (r_ren2, p_ren2) = staged_test_once(mut disk, dir, inv, req, root, id)?
+        assert r_ren2.ok && r_ren2.passed == 1 && p_ren2.stats[stage_ord].calls == 0
+
+        // 3. Domain mismatch on an unchanged checkout, another root sharing `--db`, a projected
+        //    checkout (unrelated parse error), `--read-only-store`, and `BLOOD_QUERY_V2_COLD=1`
+        //    all leave the staged-only head at generation 5.
+        let id2 = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(151), "")?
+        let lib_dom = kf_open_std(mut disk, dir, id)?
+        let p_dom = qv2_test_profile()
+        let r_dom = k2_test_checkout(mut disk, inv, req, root, root, mut lib_dom, id2, mut p_dom)?
+        assert r_dom.ok && p_dom.stats[stage_ord].calls == 1
+        assert p_dom.query is .Some(q_dom) && q_dom.fallback is .CatalogMismatch
+        assert blood.store_v2.recover_tip(store)?.owner().generation.value == 5
+
+        let (r_oth, p_oth) = staged_test_once(mut disk, dir, inv, req, other, id)?
+        assert r_oth.ok && p_oth.stats[stage_ord].calls == 1
+        assert blood.store_v2.recover_tip(store)?.owner().generation.value == 5
+
+        std.sys.Fs.write("$root/b/src/sib2.blood", std.bytes.of_str("namespace b\npub fn broken(\n"))?
+        let (r_proj, p_proj) = staged_test_once(mut disk, dir, inv, req, root, id)?
+        assert r_proj.ok && r_proj.passed == 1 && p_proj.stats[stage_ord].calls == 1
+        assert blood.store_v2.recover_tip(store)?.owner().generation.value == 5
+        std.sys.Fs.write("$root/b/src/sib2.blood", std.bytes.of_str(sib_src))?
+
+        std.sys.Fs.write(b_path, std.bytes.of_str("${b_final}pub struct Drift { d: u64 }\n"))?
+        let inv_ro = CliInvocation { read_only_store: true, ..inv.clone() }
+        let ro_refused = try {
+            let _ = staged_test_once(mut disk, dir, inv_ro, req, root, id)?
+            false
+        } catch {
+            HostRefusal { .. } => true
+            _ => ?
+        }
+        assert ro_refused && blood.store_v2.recover_tip(store)?.owner().generation.value == 5
+
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "1")
+        let (r_cold, p_cold) = staged_test_once(mut disk, dir, inv, req, root, id)?
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        assert r_cold.ok && p_cold.stats[stage_ord].calls == 1
+        assert blood.store_v2.recover_tip(store)?.owner().generation.value == 5
+        std.sys.Fs.write(b_path, std.bytes.of_str(b_final))?
+        assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
+
+        // 3b. A transient marker-read fault at open (leaving `prior` pinned at gen 5) is cleared
+        //     once the locked warm staged-only advance moves `owner.owner()` to gen 6.
+        let b_race = "${b_final}pub struct Race { r: u64 }\n"
+        std.sys.Fs.write(b_path, std.bytes.of_str(b_race))?
+        let m_opens = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move m_opens)
+        let m_opens_layer = m_opens.share()
+        let m_target = staged_checkout_path(db)
+        let (r_race, p_race) = provide { Fs.StagedOpenFail(move m_target, 1, move m_opens_layer) } {
+            staged_test_once(mut disk, dir, inv, req, root, id)?
+        }
+        assert std.sync.Shared.with_mutex(m_opens, { c => c }) >= 3
+        assert r_race.ok && p_race.stats[stage_ord].calls == 1
+        assert blood.store_v2.recover_tip(store)?.owner().generation.value == 6
+        assert !(std.sys.Fs.exists("$cache/HEAD") ?? true)
+
+        // 4. Once bare check seals `BranchGreen`, `blood test` fallbacks never move `k2/HEAD`.
+        let bare = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check([]) }
+        let lib_seal = kf_open_std(mut disk, dir, id)?
+        let p_seal = qv2_test_profile()
+        assert qv2_run(bare, root, mut lib_seal, id, mut p_seal)?.code == 0
+        assert blood.store_v2.recover_tip(store)?.owner().generation.value == 6
+        assert !(std.sys.Fs.exists(staged_checkout_path(db)) ?? true)
+        let sealed_head = std.sys.Fs.read("$cache/HEAD")?
+        let b_after = "${b_race}pub struct After { y: u64 }\n"
+        std.sys.Fs.write(b_path, std.bytes.of_str(b_after))?
+        let (r_post, p_post) = staged_test_once(mut disk, dir, inv, req, root, id)?
+        assert r_post.ok && p_post.stats[stage_ord].calls == 1
+        assert blood.store_v2.recover_tip(store)?.owner().generation.value == 6
+        assert std.sys.Fs.read("$cache/HEAD")? == sealed_head
+        assert !(std.sys.Fs.exists(staged_checkout_path(db)) ?? true)
+
+        // 5. After a stale-backing reload onto a concurrent staged-only gen-1 head, a warm
+        //    staged-only advance to gen 2 clears `reloaded_prior` so it cannot stay pinned at gen 1.
+        let s2 = "$dir/s2"
+        defer { k2_test_thaw("$s2/sysroot") }
+        assert qv2_std_source(s2, "${KF_ASSERTS_SHIM}pub fn extra_v2() -> u64 { 2u64 }\n")? == 0u8
+        let id2 = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(150), "")?
+        let lib2_chk = kf_open_std(mut disk, s2, id2)?
+        let stale_owner = blood.store_v2.recover_tip(store, query_std_backing(lib2_chk))?
+        let chk_a = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check(["a/"]) }
+        let p_rst = qv2_test_profile()
+        assert qv2_run(chk_a, root, mut lib2_chk, id2, mut p_rst)?.code == 0
+        let rst_tip = blood.store_v2.recover_tip(store)?
+        assert rst_tip.owner().generation.value == 1
+        assert k2_head_is_staged_only(db, blood.query.CacheStamp.of(rst_tip))
+        std.sys.Fs.write(b_path, std.bytes.of_str("${b_after}pub struct AfterReset { w: u64 }\n"))?
+        let lib2_t = kf_open_std(mut disk, s2, id2)?
+        let r_q = qv2_request(db, inv.cmd, id2)
+        let r_prof = qv2_test_profile()
+        let r_phase = blood.drive_core.start_span(mut r_prof, .Discover)
+        let r_tgt = blood.query.CloseTarget { triple: blood.drive_core.host_target_triple() }
+        let r_args: Vec<K2TargetArg> = [k2_target_arg("a/src/a_tests.blood", "a/src/a_tests.blood")]
+        let r_prep = qv2_admit_and_stage_checkout(
+            mut disk, inv, root, mut lib2_t, mut stale_owner, mut r_q, mut r_prof, mut r_phase,
+            move r_tgt, r_args.view_of(),
+        )?
+        assert r_prep.owner_reset is .Changed && !r_prep.was_cold
+        assert stale_owner.owner().generation.value == 2
+        assert r_prep.reloaded_prior is .None
     }
 }
 
@@ -3231,14 +3423,17 @@ test "frozen keeps store auto-sync and map after load --stage-only while read-on
         assert ro_chk.code == 1u8 && ro_chk.text.contains("--read-only-store needs an accepted head")
         assert !(std.sys.Fs.exists("${k2_store_dir(db)}/HEAD") ?? true)
 
-        // 2. After load --stage-only, --read-only-store map refuses (no accepted catalog), while
-        //    --frozen map succeeds and --frozen check initializes and seals the store.
+        // 2. After load --stage-only, --read-only-store map reads the matching staged catalog and
+        //    refuses once it is removed, while --frozen map succeeds and --frozen check seals.
         let p_st = qv2_test_profile()
         assert qv2_run(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: .Load { dir: root.clone(), mode: .StageOnly } }, root, mut QueryStd {}, id, mut p_st)?.code == 0u8
         let map_cmd = Command.Query { cmd: QueryCmd.Map { req: MapRequest {} } }
-        match qv2_prepare(CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: map_cmd.clone() }, root, mut QueryStd {}, id) {
+        let ro_map = CliInvocation { db: db.clone(), branch: "main", read_only_store: true, format: .Compact, cmd: map_cmd.clone() }
+        assert qv2_prepare(ro_map, root, mut QueryStd {}, id) is .Ok(prep) && prep.catalog_slot is .Staged
+        std.sys.Fs.remove(staged_catalog_path(cache))?
+        match qv2_prepare(ro_map, root, mut QueryStd {}, id) {
             .Ok { .. } => assert false
-            .Err { error } => assert error.code == 1u8 && error.text.contains("the accepted catalog is unavailable for --read-only-store")
+            .Err { error } => assert error.code == 1u8 && error.text.contains(FROZEN_NO_CATALOG_MESSAGE)
         }
         assert qv2_prepare(CliInvocation { db: db.clone(), branch: "main", frozen: true, format: .Compact, cmd: map_cmd }, root, mut QueryStd {}, id) is .Ok { .. }
 

@@ -6,16 +6,37 @@ pub struct RawParse {
     pub diagnostics: Vec<Diagnostic>
 }
 
+@derive(Copy)
+priv enum FieldOptionConstraint {
+    Jstype,
+    Lazy,
+    UnverifiedLazy,
+    Weak,
+}
+
+@derive(Copy)
+priv struct FieldOptionCheck {
+    priv field_offset: u64
+    priv span: Span
+    priv kind: FieldOptionConstraint
+}
+
+priv struct ParsedProto {
+    priv parsed: RawParse
+    priv field_options: Vec<FieldOptionCheck> = []
+}
+
 priv struct Cursor {
     priv file: str
     priv tokens: Vec<Token>
-    priv at: u64
-    priv diags: Vec<Diagnostic>
+    priv at: u64 = 0
+    priv diags: Vec<Diagnostic> = []
+    priv field_options: Vec<FieldOptionCheck> = []
 }
 
 priv fn fault(c: Cursor, code: Code, msg: str) -> ParseFault {
-    let t: Token = c.tokens[c.at].clone()
-    ParseFault { file: c.file.clone(), span: Span { line: t.line, col: t.col, offset: t.offset }, code, message: msg.clone() }
+    let span = tok_span(c.tokens[c.at])
+    ParseFault { file: c.file.clone(), span, code, message: msg.clone() }
 }
 
 priv fn tok_span(t: Token) -> Span {
@@ -67,6 +88,20 @@ priv fn expect_word(mut c: Cursor, what: str) -> str fails { ParseFault } {
         return t.text.clone()
     }
     fail fault(c, .Syntax, "expected ${what}")
+}
+
+/// Consumes one or more adjacent string literal tokens and concatenates their decoded text.
+priv fn expect_string(mut c: Cursor, what: str) -> str fails { ParseFault } {
+    if !(c.tokens[c.at].kind is .Str) {
+        fail fault(c, .Syntax, "expected ${what}")
+    }
+    let out = c.tokens[c.at].text.clone()
+    advance(mut c)
+    while c.tokens[c.at].kind is .Str {
+        out.push(c.tokens[c.at].text)
+        advance(mut c)
+    }
+    out
 }
 
 priv fn reject_here(mut c: Cursor, code: Code, msg: str) {
@@ -197,10 +232,9 @@ priv fn parse_reserved(
     advance(mut c) // reserved
     if cur(c).kind is TokKind.Str {
         while true {
-            let t = cur(c)
-            if !(t.kind is TokKind.Str) { fail fault(c, .Syntax, "expected reserved name string") }
-            names.push(ReservedName { name: t.text.clone(), span: tok_span(t) })
-            advance(mut c)
+            let span = tok_span(c.tokens[c.at])
+            let name = expect_string(mut c, "reserved name string")?
+            names.push(ReservedName { name, span })
             if !eat_punct(mut c, ",") { break }
         }
         expect_punct(mut c, ";", "after reserved names")?
@@ -233,37 +267,134 @@ priv struct FieldOptionsOut {
 }
 
 @derive(Copy, Eq)
-priv enum OptionTarget { Field, EnumValue }
+priv enum OptionTarget { Field(u64), EnumValue }
 
-// Parenthesized extensions and these standard options do not affect our codecs.
-priv fn skip_field_option(mut c: Cursor, target: OptionTarget) fails { ParseFault } {
-    let name = cur(c)
-    if name.kind is TokKind.Word {
-        let known = match name.text {
-            "debug_redact" | "features" | "feature_support" => true,
-            "ctype" | "jstype" | "lazy" | "unverified_lazy" | "weak"
-            | "retention" | "targets" | "edition_defaults" => target is .Field,
+@derive(Copy)
+priv enum EnumOption { Ctype, Jstype, Retention, Targets }
+
+@derive(Copy)
+priv enum StandardOption {
+    Bool(u32, Option<FieldOptionConstraint>),
+    Enum(EnumOption),
+    Message(u32),
+    RepeatedMessage,
+}
+
+priv fn standard_option(name: str, target: OptionTarget) -> Option<StandardOption> {
+    let is_field = target is .Field
+    match name {
+        "debug_redact" => .Some(.Bool(1u32 << 3u32, .None)),
+        "features" => .Some(.Message(1u32 << 10u32)),
+        "feature_support" => .Some(.Message(1u32 << 11u32)),
+        "lazy" if is_field => .Some(.Bool(1u32 << 4u32, .Some(.Lazy))),
+        "unverified_lazy" if is_field => .Some(.Bool(1u32 << 5u32, .Some(.UnverifiedLazy))),
+        "weak" if is_field => .Some(.Bool(1u32 << 6u32, .Some(.Weak))),
+        "ctype" if is_field => .Some(.Enum(.Ctype)),
+        "jstype" if is_field => .Some(.Enum(.Jstype)),
+        "retention" if is_field => .Some(.Enum(.Retention)),
+        "targets" if is_field => .Some(.Enum(.Targets)),
+        "edition_defaults" if is_field => .Some(.RepeatedMessage),
+        _ => .None,
+    }
+}
+
+priv fn enum_option_bit(kind: EnumOption) -> Option<u32> {
+    match kind {
+        .Ctype => .Some(1u32 << 7u32),
+        .Jstype => .Some(1u32 << 8u32),
+        .Retention => .Some(1u32 << 9u32),
+        .Targets => .None,
+    }
+}
+
+priv fn valid_enum_option_value(kind: EnumOption, value: str) -> bool {
+    match kind {
+        .Ctype => match value {
+            "STRING" | "CORD" | "STRING_PIECE" => true,
             _ => false,
-        }
-        if !known {
-            if target is .EnumValue {
-                reject_here(mut c, .IllegalTypeOrLabel, "unknown enum value option '${name.text}'")
-            } else if name.text == "default" {
-                reject_here(mut c, .IllegalTypeOrLabel, "explicit default values are not allowed in proto3")
-            } else {
-                reject_here(mut c, .IllegalTypeOrLabel, "unknown field option '${name.text}'")
+        },
+        .Jstype => match value {
+            "JS_NORMAL" | "JS_STRING" | "JS_NUMBER" => true,
+            _ => false,
+        },
+        .Retention => match value {
+            "RETENTION_UNKNOWN" | "RETENTION_RUNTIME" | "RETENTION_SOURCE" => true,
+            _ => false,
+        },
+        .Targets => match value {
+            "TARGET_TYPE_UNKNOWN" | "TARGET_TYPE_FILE" | "TARGET_TYPE_EXTENSION_RANGE"
+            | "TARGET_TYPE_MESSAGE" | "TARGET_TYPE_FIELD" | "TARGET_TYPE_ONEOF"
+            | "TARGET_TYPE_ENUM" | "TARGET_TYPE_ENUM_ENTRY" | "TARGET_TYPE_SERVICE"
+            | "TARGET_TYPE_METHOD" => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn mark_seen_option(mut c: Cursor, mut seen: u32, bit: u32) {
+    if (seen & bit) != 0 {
+        let name = cur(c).text
+        reject_here(mut c, .IllegalTypeOrLabel, "duplicate option '${name}'")
+    }
+    seen = seen | bit
+}
+
+priv fn parse_enum_option(mut c: Cursor, kind: EnumOption) -> str fails { ParseFault } {
+    let name = cur(c).text
+    advance(mut c)
+    expect_punct(mut c, "=", "after option name")?
+    let val = cur(c)
+    if !(val.kind is .Word) || !valid_enum_option_value(kind, val.text) {
+        fail fault(c, .Syntax, "invalid value for ${name}")
+    }
+    advance(mut c)
+    val.text
+}
+
+priv fn closing_delimiter(c: Cursor) -> Option<u8> {
+    if is_punct(c, "{") { .Some('}') }
+    else if is_punct(c, "[") { .Some(']') }
+    else if is_punct(c, "(") { .Some(')') }
+    else if is_punct(c, "<") { .Some('>') }
+    else { .None }
+}
+
+priv fn parse_aggregate_option(mut c: Cursor) fails { ParseFault } {
+    let name = cur(c).text
+    advance(mut c)
+    expect_punct(mut c, "=", "after option name")?
+    if !eat_punct(mut c, "{") {
+        fail fault(c, .Syntax, "expected '{' aggregate value for ${name}")
+    }
+    let expected: Vec<u8> = ['}']
+    while !expected.is_empty() && !at_eof(c) {
+        if closing_delimiter(c) is .Some(close) {
+            expected.push(close)
+        } else if is_punct(c, "}") || is_punct(c, "]") || is_punct(c, ")") || is_punct(c, ">") {
+            let t = cur(c)
+            let want = expected.pop() ?? 0u8
+            if t.text.byte(0) != want {
+                fail fault(c, .Syntax, "unexpected '${t.text}' in field options")
             }
         }
-    } else if !is_punct(c, "(") {
-        fail fault(c, .Syntax, "unexpected '${name.text}' in field options")
+        advance(mut c)
     }
-    parse_option_name(mut c)?
-    // Skip one option value, descending into nested aggregates but stopping at commas.
+    if !expected.is_empty() {
+        fail fault(c, .Syntax, "unclosed '{' in ${name}")
+    }
+}
+
+/// Skips one non-empty option value, descending into nested aggregates and stopping at `,` or `]`.
+priv fn skip_option_value(mut c: Cursor) fails { ParseFault } {
+    if at_eof(c) || is_punct(c, ",") || is_punct(c, "]") {
+        fail fault(c, .Syntax, "expected option value")
+    }
     let depth: u64 = 0
     while !at_eof(c) {
         if depth == 0 && (is_punct(c, ",") || is_punct(c, "]")) { break }
-        if is_punct(c, "(") || is_punct(c, "[") || is_punct(c, "{") || is_punct(c, "<") { depth += 1 }
-        else if is_punct(c, ")") || is_punct(c, "]") || is_punct(c, "}") || is_punct(c, ">") {
+        if is_punct(c, "(") || is_punct(c, "[") || is_punct(c, "{") || is_punct(c, "<") {
+            depth += 1
+        } else if is_punct(c, ")") || is_punct(c, "]") || is_punct(c, "}") || is_punct(c, ">") {
             if depth == 0 {
                 let t = cur(c)
                 fail fault(c, .Syntax, "unexpected '${t.text}' in field options")
@@ -274,32 +405,90 @@ priv fn skip_field_option(mut c: Cursor, target: OptionTarget) fails { ParseFaul
     }
 }
 
-priv fn parse_field_options(mut c: Cursor, target: OptionTarget) -> FieldOptionsOut fails { ParseFault } {
+/// Validates standard options that do not affect our codecs, and skips parenthesized extensions.
+priv fn skip_field_option(mut c: Cursor, target: OptionTarget, mut seen: u32) fails { ParseFault } {
+    let name = cur(c)
+    if name.kind is .Word {
+        if standard_option(name.text, target) is .Some(opt) {
+            let span = tok_span(name)
+            match opt {
+                .Bool(bit, constraint) => {
+                    mark_seen_option(mut c, mut seen, bit)
+                    let enabled = parse_bool_option(mut c)?
+                    if enabled && constraint is .Some(kind) && target is .Field(field_offset) {
+                        c.field_options.push(FieldOptionCheck { field_offset, span, kind })
+                    }
+                },
+                .Enum(kind) => {
+                    if enum_option_bit(kind) is .Some(bit) {
+                        mark_seen_option(mut c, mut seen, bit)
+                    }
+                    let value = parse_enum_option(mut c, kind)?
+                    if kind is .Jstype && value != "JS_NORMAL"
+                        && target is .Field(field_offset) {
+                        c.field_options.push(
+                            FieldOptionCheck { field_offset, span, kind: .Jstype },
+                        )
+                    }
+                },
+                .Message(bit) => {
+                    if peek(c, 1).kind is .Punct && peek(c, 1).text == "." {
+                        seen = seen | bit
+                        parse_option_name(mut c)?
+                        skip_option_value(mut c)?
+                    } else {
+                        mark_seen_option(mut c, mut seen, bit)
+                        parse_aggregate_option(mut c)?
+                    }
+                },
+                .RepeatedMessage => parse_aggregate_option(mut c)?,
+            }
+            return
+        }
+        if target is .EnumValue {
+            reject_here(mut c, .IllegalTypeOrLabel, "unknown enum value option '${name.text}'")
+        } else if name.text == "default" {
+            reject_here(
+                mut c,
+                .IllegalTypeOrLabel,
+                "explicit default values are not allowed in proto3",
+            )
+        } else {
+            reject_here(mut c, .IllegalTypeOrLabel, "unknown field option '${name.text}'")
+        }
+    } else if !is_punct(c, "(") {
+        fail fault(c, .Syntax, "unexpected '${name.text}' in field options")
+    }
+    parse_option_name(mut c)?
+    skip_option_value(mut c)?
+}
+
+priv fn parse_field_options(
+    mut c: Cursor,
+    target: OptionTarget,
+) -> FieldOptionsOut fails { ParseFault } {
     let packed: Option<bool> = .None
     let json_name: Option<str> = .None
     let deprecated: bool = false
+    let seen: u32 = 0
     if !eat_punct(mut c, "[") { return FieldOptionsOut {} }
-    while !at_eof(c) && !is_punct(c, "]") {
+    loop {
+        if at_eof(c) || is_punct(c, "]") || is_punct(c, ",") {
+            fail fault(c, .Syntax, "expected option name")
+        }
         if is_word(c, "deprecated") {
+            mark_seen_option(mut c, mut seen, 1u32 << 0u32)
             deprecated = parse_bool_option(mut c)?
         } else if target is .Field && is_word(c, "packed") {
+            mark_seen_option(mut c, mut seen, 1u32 << 1u32)
             packed = .Some(parse_bool_option(mut c)?)
         } else if target is .Field && is_word(c, "json_name") {
+            mark_seen_option(mut c, mut seen, 1u32 << 2u32)
             advance(mut c)
             expect_punct(mut c, "=", "after json_name")?
-            let t = cur(c)
-            if !(t.kind is TokKind.Str) {
-                fail fault(c, .Syntax, "expected string literal for json_name")
-            }
-            let val: str = t.text.clone()
-            advance(mut c)
-            while cur(c).kind is TokKind.Str {
-                val.push(cur(c).text)
-                advance(mut c)
-            }
-            json_name = .Some(val)
+            json_name = .Some(expect_string(mut c, "string literal for json_name")?)
         } else {
-            skip_field_option(mut c, target)?
+            skip_field_option(mut c, target, mut seen)?
         }
         if !eat_punct(mut c, ",") { break }
     }
@@ -307,12 +496,7 @@ priv fn parse_field_options(mut c: Cursor, target: OptionTarget) -> FieldOptions
     FieldOptionsOut { packed, json_name, deprecated }
 }
 
-priv fn parse_option_statement(mut c: Cursor) fails { ParseFault } {
-    advance(mut c) // option
-    parse_option_body(mut c)?
-}
-
-priv fn parse_map_field(mut c: Cursor, label: RawLabel, label_span: Option<Span>) -> RawField fails { ParseFault } {
+priv fn parse_map_field(mut c: Cursor, label: RawLabel) -> RawField fails { ParseFault } {
     let start: Token = cur(c)
     advance(mut c) // map
     expect_punct(mut c, "<", "after map")?
@@ -320,16 +504,13 @@ priv fn parse_map_field(mut c: Cursor, label: RawLabel, label_span: Option<Span>
     expect_punct(mut c, ",", "between map key and value")?
     let value: str = parse_type_name(mut c)?
     expect_punct(mut c, ">", "after map value type")?
-    let name_tok: Token = cur(c)
-    if !(name_tok.kind is TokKind.Word) { fail fault(c, .Syntax, "expected map field name") }
-    advance(mut c)
+    let name = expect_word(mut c, "map field name")?
     expect_punct(mut c, "=", "after field name")?
     let number: i64 = parse_signed_int(mut c, .InvalidFieldNumber, "field number")?
-    let fopts: FieldOptionsOut = parse_field_options(mut c, .Field)?
+    let fopts: FieldOptionsOut = parse_field_options(mut c, .Field(start.offset))?
     expect_punct(mut c, ";", "after field")?
-    let _ = label_span
     RawField {
-        name: name_tok.text.clone(), number, label,
+        name, number, label,
         type_name: "", is_map: true, map_key: key, map_value: value,
         packed: fopts.packed, json_name: fopts.json_name, deprecated: fopts.deprecated, span: tok_span(start),
     }
@@ -338,28 +519,15 @@ priv fn parse_map_field(mut c: Cursor, label: RawLabel, label_span: Option<Span>
 priv fn parse_field(mut c: Cursor) -> RawField fails { ParseFault } {
     let start: Token = cur(c)
     let label: RawLabel = .Singular
-    let has_label: bool = false
     if is_word(c, "optional") || is_word(c, "repeated") || is_word(c, "required") {
-        let w: str = cur(c).text.clone()
+        let w = c.tokens[c.at].text
         if w == "optional" { label = .Optional }
         else if w == "repeated" { label = .Repeated }
         else { label = .Required }
-        has_label = true
         advance(mut c)
-        if is_word(c, "group") {
-            advance(mut c)
-            reject_here(mut c, .IllegalTypeOrLabel, "proto3 does not support group fields")
-            let _ = expect_word(mut c, "group name")?
-            expect_punct(mut c, "=", "after group name")?
-            let _ = parse_signed_int(mut c, .InvalidFieldNumber, "field number")?
-            skip_balanced(mut c, "{", "}")?
-            let t = cur(c)
-            let _ = t
-            return RawField { name: "group", number: 0, label, type_name: "group", is_map: false, map_key: "", map_value: "", packed: .None, span: tok_span(start) }
-        }
     }
     if is_word(c, "map") && peek(c, 1u64).kind is TokKind.Punct && peek(c, 1u64).text == "<" {
-        return parse_map_field(mut c, label, .None)?
+        return parse_map_field(mut c, label)?
     }
     if is_word(c, "group") {
         advance(mut c)
@@ -370,17 +538,14 @@ priv fn parse_field(mut c: Cursor) -> RawField fails { ParseFault } {
         skip_balanced(mut c, "{", "}")?
         return RawField { name: "group", number: 0, label, type_name: "group", is_map: false, map_key: "", map_value: "", packed: .None, span: tok_span(start) }
     }
-    let _ = has_label
     let type_name: str = parse_type_name(mut c)?
-    let name_tok: Token = cur(c)
-    if !(name_tok.kind is TokKind.Word) { fail fault(c, .Syntax, "expected field name") }
-    advance(mut c)
+    let name = expect_word(mut c, "field name")?
     expect_punct(mut c, "=", "after field name")?
     let number: i64 = parse_signed_int(mut c, .InvalidFieldNumber, "field number")?
-    let fopts: FieldOptionsOut = parse_field_options(mut c, .Field)?
+    let fopts: FieldOptionsOut = parse_field_options(mut c, .Field(start.offset))?
     expect_punct(mut c, ";", "after field")?
     RawField {
-        name: name_tok.text.clone(), number, label,
+        name, number, label,
         type_name, is_map: false, map_key: "", map_value: "",
         packed: fopts.packed, json_name: fopts.json_name, deprecated: fopts.deprecated, span: tok_span(start),
     }
@@ -395,16 +560,11 @@ priv fn parse_oneof(mut c: Cursor) -> RawOneof fails { ParseFault } {
     while !at_eof(c) && !is_punct(c, "}") {
         if eat_punct(mut c, ";") { continue }
         if is_word(c, "option") {
-            parse_option_statement(mut c)?
+            advance(mut c)
+            parse_option_body(mut c)?
             continue
         }
-        if is_word(c, "map") && peek(c, 1u64).kind is TokKind.Punct && peek(c, 1u64).text == "<" {
-            let f: RawField = parse_map_field(mut c, .Singular, .None)?
-            fields.push(f)
-            continue
-        }
-        let f: RawField = parse_field(mut c)?
-        fields.push(f)
+        fields.push(parse_field(mut c)?)
     }
     expect_punct(mut c, "}", "to close oneof")?
     RawOneof { name, fields, span: tok_span(start) }
@@ -437,9 +597,7 @@ priv fn parse_enum(mut c: Cursor) -> RawEnum fails { ParseFault } {
             continue
         }
         let vt = cur(c)
-        if !(vt.kind is TokKind.Word) { fail fault(c, .Syntax, "expected enum value name") }
-        let vname: str = vt.text.clone()
-        advance(mut c)
+        let vname = expect_word(mut c, "enum value name")?
         expect_punct(mut c, "=", "after enum value name")?
         let num: i64 = parse_signed_int(mut c, .InvalidEnum, "enum value")?
         let opts = parse_field_options(mut c, .EnumValue)?
@@ -453,10 +611,7 @@ priv fn parse_enum(mut c: Cursor) -> RawEnum fails { ParseFault } {
 priv fn parse_message(mut c: Cursor, depth: u64) -> RawMessage fails { ParseFault } {
     let start: Token = cur(c)
     if depth >= MAX_NESTING_DEPTH {
-        fail ParseFault {
-            file: c.file.clone(), span: tok_span(start), code: .Syntax,
-            message: "message nesting exceeds ${MAX_NESTING_DEPTH} levels",
-        }
+        fail fault(c, .Syntax, "message nesting exceeds ${MAX_NESTING_DEPTH} levels")
     }
     advance(mut c) // message
     let name: str = expect_word(mut c, "message name")?
@@ -470,6 +625,16 @@ priv fn parse_message(mut c: Cursor, depth: u64) -> RawMessage fails { ParseFaul
     while !at_eof(c) && !is_punct(c, "}") {
         if eat_punct(mut c, ";") { continue }
         if is_word(c, "option") {
+            if peek(c, 1).kind is .Word && peek(c, 1).text == "map_entry" {
+                advance(mut c)
+                reject_here(
+                    mut c,
+                    .IllegalTypeOrLabel,
+                    "map_entry should not be set explicitly; use map<KeyType, ValueType> instead",
+                )
+                parse_option_body(mut c)?
+                continue
+            }
             parse_declaration_option(mut c, mut deprecated)?
             continue
         }
@@ -493,10 +658,7 @@ priv fn parse_message(mut c: Cursor, depth: u64) -> RawMessage fails { ParseFaul
             continue
         }
         if is_word(c, "extend") {
-            advance(mut c)
-            reject_here(mut c, .IllegalTypeOrLabel, "proto3 does not support extend")
-            let _ = parse_type_name(mut c)?
-            skip_balanced(mut c, "{", "}")?
+            skip_extend(mut c)?
             continue
         }
         let f: RawField = parse_field(mut c)?
@@ -575,28 +737,37 @@ priv fn parse_import(mut c: Cursor) -> RawImport fails { ParseFault } {
     } else if is_word(c, "weak") {
         advance(mut c)
     }
-    let t = cur(c)
-    if !(t.kind is TokKind.Str) { fail fault(c, .Syntax, "expected import path string") }
-    advance(mut c)
+    let path = expect_string(mut c, "import path string")?
     expect_punct(mut c, ";", "after import path")?
-    RawImport { path: t.text.clone(), public, span: tok_span(start) }
+    RawImport { path, public, span: tok_span(start) }
 }
 
-priv fn parse_file_tokens(path: str, move tokens: Vec<Token>, source_sha256: str) -> RawParse {
-    let c: Cursor = Cursor { file: path.clone(), tokens, at: 0, diags: Vec.new<Diagnostic>() }
+priv fn skip_extend(mut c: Cursor) fails { ParseFault } {
+    advance(mut c)
+    reject_here(mut c, .IllegalTypeOrLabel, "proto3 does not support extend")
+    let _ = parse_type_name(mut c)?
+    skip_balanced(mut c, "{", "}")?
+}
+
+priv fn parse_fault_result(move f: ParseFault) -> RawParse {
+    RawParse {
+        raw: .None,
+        diagnostics: [Diagnostic { code: f.code, file: f.file, span: f.span, message: f.message }],
+    }
+}
+
+priv fn parse_file_tokens(
+    path: str, move tokens: Vec<Token>, source_sha256: str,
+) -> ParsedProto {
+    let c = Cursor { file: path.clone(), tokens }
     try {
-        let syntax: str = ""
-        let has_syntax: bool = false
+        let syntax: Option<str> = .None
         let deprecated: bool = false
         let file_span: Span = tok_span(cur(c))
         if is_word(c, "syntax") {
             advance(mut c)
             expect_punct(mut c, "=", "after syntax")?
-            let st = cur(c)
-            if !(st.kind is TokKind.Str) { fail fault(c, .Syntax, "expected syntax string") }
-            syntax = st.text.clone()
-            has_syntax = true
-            advance(mut c)
+            syntax = .Some(expect_string(mut c, "syntax string")?)
             expect_punct(mut c, ";", "after syntax")?
         }
         let package: str = ""
@@ -613,67 +784,48 @@ priv fn parse_file_tokens(path: str, move tokens: Vec<Token>, source_sha256: str
                 if p.len > 0 && p.byte(0) == '.' { fail fault(c, .Syntax, "package name cannot be absolute") }
                 package = p
                 expect_punct(mut c, ";", "after package")?
-                continue
-            }
-            if is_word(c, "import") {
-                let im: RawImport = parse_import(mut c)?
-                imports.push(im)
-                continue
-            }
-            if is_word(c, "option") {
+            } else if is_word(c, "import") {
+                imports.push(parse_import(mut c)?)
+            } else if is_word(c, "option") {
                 parse_declaration_option(mut c, mut deprecated)?
-                continue
+            } else if is_word(c, "message") {
+                messages.push(parse_message(mut c, 0)?)
+            } else if is_word(c, "enum") {
+                enums.push(parse_enum(mut c)?)
+            } else if is_word(c, "service") {
+                services.push(parse_service(mut c)?)
+            } else if is_word(c, "extend") {
+                skip_extend(mut c)?
+            } else {
+                fail fault(c, .Syntax, "expected top-level declaration")
             }
-            if is_word(c, "message") {
-                let m: RawMessage = parse_message(mut c, 0u64)?
-                messages.push(m)
-                continue
-            }
-            if is_word(c, "enum") {
-                let e: RawEnum = parse_enum(mut c)?
-                enums.push(e)
-                continue
-            }
-            if is_word(c, "service") {
-                let s: RawService = parse_service(mut c)?
-                services.push(s)
-                continue
-            }
-            if is_word(c, "extend") {
-                advance(mut c)
-                reject_here(mut c, .IllegalTypeOrLabel, "proto3 does not support extend")
-                let _ = parse_type_name(mut c)?
-                skip_balanced(mut c, "{", "}")?
-                continue
-            }
-            fail fault(c, .Syntax, "expected top-level declaration")
         }
         let raw: RawFile = RawFile {
-            path: path.clone(), syntax, has_syntax, deprecated, package,
+            path: path.clone(), syntax, deprecated, package,
             imports, enums, messages, services, span: file_span,
-            source_sha256: source_sha256.clone(), from_descriptor: false,
+            source_sha256: source_sha256.clone(),
         }
-        RawParse { raw: .Some(raw), diagnostics: c.diags }
+        ParsedProto {
+            parsed: RawParse { raw: .Some(raw), diagnostics: std.mem.take(mut c.diags) },
+            field_options: std.mem.take(mut c.field_options),
+        }
     } catch {
-        f => RawParse {
-            raw: .None,
-            diagnostics: [Diagnostic { code: f.code, file: f.file, span: f.span, message: f.message }],
-        },
+        f => ParsedProto { parsed: parse_fault_result(move f) },
     }
 }
 
-/// Parses one `.proto` source file. Lexical or grammar errors return a diagnostic at the token.
-pub fn parse_proto(path: str, source: str) -> RawParse {
+/// Parses one `.proto` source file and returns deferred field-option type checks sorted by offset.
+priv fn parse_proto_with_options(path: str, source: str) -> ParsedProto {
     let digest: str = std.enc.hex_32(std.crypto.sha256(source))
     let lexed = try {
         lex_all(path, source)?
     } catch {
-        f => {
-            return RawParse {
-                raw: .None,
-                diagnostics: [Diagnostic { code: f.code, file: f.file, span: f.span, message: f.message }],
-            }
-        },
+        f => return ParsedProto { parsed: parse_fault_result(move f) },
     }
     parse_file_tokens(path, move lexed.tokens, digest)
+}
+
+/// Parses one `.proto` source file. Lexical or grammar errors return a diagnostic at the token.
+pub fn parse_proto(path: str, source: str) -> RawParse {
+    parse_proto_with_options(path, source).parsed
 }

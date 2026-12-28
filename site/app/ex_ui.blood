@@ -1,0 +1,929 @@
+/// Native UI exhibit: the blood-lang.org `#ui` section.
+/// The drum machine is painted on `#cv-beat` with BWC2, overlaid with real
+/// accessible `<button>` controls in `.ui-controls`, and voiced through the
+/// shared sfx bank (BWAU PCM voices).
+namespace bl_app
+
+priv const BEAT_TABS_SEL: str = "#ui .bs-chart-tabs"
+priv const BEAT_REQ_SPOT: u32 = 6u32
+priv const BEAT_REQ_WIN_RESIZE: u32 = 7u32
+priv const BEAT_REQ_LIT_BASE: u32 = 200u32
+priv const BEAT_VOICE_BASE: u32 = 3000u32
+priv const BEAT_VOICE_SLOTS: u32 = 16u32
+
+@derive(Copy, Eq, Show)
+pub enum BeatMsg {
+    Tab(u8)
+    TabScroll
+    Press(u32)
+    Hover(u32)
+    Leave(u32)
+    Focus(u32)
+    Blur(u32)
+    Key(u32)
+    PtrDown
+    PtrUp
+}
+
+pub struct BeatState {
+    pub os: u8
+    pub rows: [[u8; 4]; 4]
+    pub beat: u8
+    pub playing: bool
+    pub paused_for_motion: bool
+    pub bpm: u32
+    pub step: u32
+    pub phase_ms: f32
+    pub hit_age: f32
+    pub tap_age: f32
+    pub tapped: u32
+    pub hover: u32
+    pub focus: u32
+    pub ptr_focus: bool
+    pub lit: u8
+    pub lit_gen: u32
+    pub status: str
+    pub time: f32
+    pub now_ms: f64
+    pub css_w: f32
+    pub css_h: f32
+    pub dpr: f32
+    pub muted: bool
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+    pub started: bool
+    pub armed: bool
+    pub sfx_loaded: bool
+    pub beat_vseq: u32
+    pub sfx: SfxGate
+    pub raf_on: bool
+    pub needs_paint: bool
+    pub sprites_ready: bool
+    pub kawaii: bool
+    pub dancing: bool
+    pub dance_col: u32
+    pub dance: DanceClock
+    pub spot: TabSpot
+    pub chant: u8
+    pub chant_bar: i32
+}
+
+priv fn beat_patterns() -> [[u8; 4]; 4] {
+    [
+        [0x29u8, 0x44u8, 0xD5u8, 0x89u8],
+        [0x33u8, 0x80u8, 0x44u8, 0x11u8],
+        [0x01u8, 0x10u8, 0xA4u8, 0x09u8],
+        [0x55u8, 0x44u8, 0xFFu8, 0x6Bu8]
+    ]
+}
+
+pub fn beat_new(init: str) -> BeatState {
+    let _ = init.len()
+    BeatState {
+        os: 0u8,
+        rows: beat_patterns(),
+        beat: 0u8,
+        playing: false,
+        paused_for_motion: false,
+        bpm: 96u32,
+        step: 0u32,
+        phase_ms: 0.0,
+        hit_age: 1000.0,
+        tap_age: 1000.0,
+        tapped: 0u32,
+        hover: BEAT_CTRL_NONE,
+        focus: BEAT_CTRL_NONE,
+        ptr_focus: false,
+        lit: 0u8,
+        lit_gen: 0u32,
+        status: "",
+        time: 0.0,
+        now_ms: -1.0,
+        css_w: 500.0,
+        css_h: 352.0,
+        dpr: 1.0,
+        muted: false,
+        visible: true,
+        hidden: false,
+        reduced: false,
+        started: false,
+        armed: false,
+        sfx_loaded: false,
+        beat_vseq: 0u32,
+        sfx: SfxGate.new(),
+        raf_on: false,
+        needs_paint: false,
+        sprites_ready: false,
+        kawaii: false,
+        dancing: false,
+        dance_col: 255u32,
+        dance: DanceClock.new(),
+        spot: TabSpot.new(0u32),
+        chant: 0u8,
+        chant_bar: 0i32,
+    }
+}
+
+pub fn beat_init(mut s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
+    cmds.observe_resize(1u32, "#cv-beat")
+    cmds.observe_visible(2u32, "")
+    cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
+    cmds.subscribe(4u32, "visibility")
+    cmds.fonts_ready(5u32)
+    cmds.subscribe(BEAT_REQ_WIN_RESIZE, "resize")
+    s.spot.request_measure(BEAT_REQ_SPOT, BEAT_TABS_SEL, mut cmds)
+    beat_art_paint(s, true, mut cmds)
+    s.sprites_ready = true
+    beat_wake(mut s, mut cmds)
+}
+
+priv fn beat_select_tab(mut s: BeatState, os: u8, mut cmds: web.Cmds<BeatMsg>) -> bool {
+    let next: u8 = if os > 2u8 { 2u8 } else { os }
+    if next == s.os { return false }
+    s.os = next
+    s.hover = BEAT_CTRL_NONE
+    let kw = s.kawaii
+    let muted = s.muted
+    let red = s.reduced
+    let now = s.now_ms
+    let _ = s.spot.select(next.to_u32(), red)
+    sfx_tab_idx(next.to_u32(), 1.0, kw, muted, red, mut s.sfx, now, mut cmds)
+    beat_art_paint(s, false, mut cmds)
+    s.needs_paint = true
+    beat_wake(mut s, mut cmds)
+    true
+}
+
+pub fn beat_on(mut s: BeatState, move msg: BeatMsg, ev: web.Event, mut cmds: web.Cmds<BeatMsg>) -> bool {
+    match msg {
+        .Tab(os) => {
+            cmds.broadcast_sticky("section_active", "ui")
+            beat_select_tab(mut s, os, mut cmds)
+        }
+        .TabScroll => s.spot.on_scroll(web.ScrollEvent.parse(ev.value))
+        .PtrDown => {
+            s.ptr_focus = true
+            if s.focus != BEAT_CTRL_NONE {
+                s.focus = BEAT_CTRL_NONE
+                beat_art_paint(s, false, mut cmds)
+            }
+            false
+        }
+        .PtrUp => {
+            s.ptr_focus = false
+            false
+        }
+        .Hover(id) => {
+            if s.hover != id {
+                s.hover = id
+                beat_art_paint(s, false, mut cmds)
+            }
+            false
+        }
+        .Leave(id) => {
+            if s.hover == id {
+                s.hover = BEAT_CTRL_NONE
+                beat_art_paint(s, false, mut cmds)
+            }
+            false
+        }
+        .Focus(id) => {
+            if s.ptr_focus {
+                s.ptr_focus = false
+                return false
+            }
+            if s.focus != id {
+                s.focus = id
+                beat_art_paint(s, false, mut cmds)
+            }
+            false
+        }
+        .Blur(id) => {
+            if s.focus == id {
+                s.focus = BEAT_CTRL_NONE
+                beat_art_paint(s, false, mut cmds)
+            }
+            false
+        }
+        .Key(id) => {
+            let ke = web.KeyEvent.parse(ev.value)
+            s.ptr_focus = false
+            if ke.mods == 0u32 && !ke.repeat && (ke.key == "Enter" || ke.key == " ") {
+                s.armed = true
+            }
+            if ke.mods == 0u32 && id < 32u32 {
+                let row = id / 8u32
+                let col = id % 8u32
+                let next: u32 = if ke.key == "ArrowLeft" {
+                    row * 8u32 + (col + 7u32) % 8u32
+                } else if ke.key == "ArrowRight" {
+                    row * 8u32 + (col + 1u32) % 8u32
+                } else if ke.key == "ArrowUp" {
+                    ((row + 3u32) % 4u32) * 8u32 + col
+                } else if ke.key == "ArrowDown" {
+                    ((row + 1u32) % 4u32) * 8u32 + col
+                } else {
+                    BEAT_CTRL_NONE
+                }
+                if next != BEAT_CTRL_NONE {
+                    cmds.prevent_default()
+                    cmds.stop_propagation()
+                    s.focus = next
+                    cmds.focus_sel_no_scroll("#beat-c-${next}")
+                    beat_art_paint(s, false, mut cmds)
+                }
+            }
+            false
+        }
+        .Press(id) => {
+            s.ptr_focus = false
+            beat_press(mut s, id, mut cmds)
+        }
+    }
+}
+
+pub fn beat_notify(mut s: BeatState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<BeatMsg>) -> bool {
+    if kind == web.HOST_RESIZE.to_u32() {
+        let r = web.ResizeEvent.parse(payload)
+        let was_wide: bool = s.css_w >= 440.0
+        s.css_w = std.f32.max(100.0, r.width.to_f32())
+        s.css_h = std.f32.max(60.0, r.height.to_f32())
+        s.dpr = std.f32.min(2.0, std.f32.max(1.0, r.dpr.to_f32()))
+        let now_wide: bool = s.css_w >= 440.0
+        let lw: f32 = if now_wide { 500.0 } else { 360.0 }
+        let sc: f32 = s.css_w / lw
+        cmds.set_style_sel("#ui .ui-window", "--w", if now_wide { "500" } else { "360" })
+        cmds.set_style_sel("#ui .ui-window", "--scale", "${sc}")
+        if !now_wide && s.focus >= BEAT_CTRL_PRESET0 && s.focus < BEAT_CTRL_PRESET0 + 4u32 {
+            s.focus = BEAT_CTRL_NONE
+        }
+        if !now_wide && s.hover >= BEAT_CTRL_PRESET0 && s.hover < BEAT_CTRL_PRESET0 + 4u32 {
+            s.hover = BEAT_CTRL_NONE
+        }
+        s.spot.request_measure(BEAT_REQ_SPOT, BEAT_TABS_SEL, mut cmds)
+        beat_art_paint(s, false, mut cmds)
+        if was_wide != now_wide {
+            s.needs_paint = true
+            beat_wake(mut s, mut cmds)
+            return true
+        }
+        return false
+    }
+    if kind == web.HOST_WINDOW_RESIZE.to_u32() {
+        s.spot.request_measure(BEAT_REQ_SPOT, BEAT_TABS_SEL, mut cmds)
+        return false
+    }
+    if kind == web.HOST_MEASURE_ALL.to_u32() && req_id == BEAT_REQ_SPOT {
+        let os_u = s.os.to_u32()
+        let redraw = s.spot.apply_measure(payload, os_u)
+        if s.spot.left.moving || s.spot.right.moving { beat_wake(mut s, mut cmds) }
+        return redraw
+    }
+    if kind == web.HOST_TIMEOUT.to_u32() {
+        let want = BEAT_REQ_LIT_BASE + (s.lit_gen & 1023u32)
+        if req_id == want && s.lit != 0u8 {
+            s.lit = 0u8
+            return true
+        }
+        return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let v = web.VisibleEvent.parse(payload)
+        s.visible = v.visible
+        if !s.visible {
+            beat_silence(s, mut cmds)
+            if s.dancing {
+                s.dancing = false
+                s.dance_col = 255u32
+                cmds.set_style_sel("#ui .ui-window", "transform", "")
+            }
+            return false
+        }
+        let changed = false
+        if !s.started {
+            s.started = true
+            if !s.reduced {
+                s.playing = true
+                s.phase_ms = 0.0
+                beat_art_paint(s, false, mut cmds)
+                changed = true
+            }
+        }
+        beat_wake(mut s, mut cmds)
+        return changed
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        if s.hidden { beat_silence(s, mut cmds) }
+        else { beat_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        let red: bool = payload.trim() == "1"
+        if red == s.reduced { return false }
+        s.reduced = red
+        let changed = false
+        if red {
+            beat_silence(s, mut cmds)
+            s.hit_age = 1000.0
+            s.tap_age = 1000.0
+            let was_spot = s.spot.left.moving || s.spot.right.moving
+            let os_u = s.os.to_u32()
+            let _ = s.spot.select(os_u, true)
+            if was_spot { changed = true }
+            if s.dancing {
+                s.dancing = false
+                s.dance_col = 255u32
+                cmds.set_style_sel("#ui .ui-window", "transform", "")
+            }
+            if s.playing && !s.paused_for_motion {
+                s.paused_for_motion = true
+                s.playing = false
+                s.phase_ms = 0.0
+                changed = true
+            }
+            beat_art_paint(s, false, mut cmds)
+        } else if s.paused_for_motion {
+            s.paused_for_motion = false
+            s.playing = true
+            s.phase_ms = 0.0
+            beat_art_paint(s, false, mut cmds)
+            beat_wake(mut s, mut cmds)
+            changed = true
+        }
+        return changed
+    }
+    if kind == web.HOST_FONTS_READY.to_u32() {
+        s.spot.request_measure(BEAT_REQ_SPOT, BEAT_TABS_SEL, mut cmds)
+        beat_art_paint(s, false, mut cmds)
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" {
+            let next: bool = bm.data == "1"
+            if next != s.muted {
+                s.muted = next
+                if next { beat_silence(s, mut cmds) }
+                return true
+            }
+            return false
+        }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            if on != s.kawaii {
+                s.kawaii = on
+                s.dance.on_kawaii(on)
+                s.spot.request_measure(BEAT_REQ_SPOT, BEAT_TABS_SEL, mut cmds)
+                beat_art_paint(s, true, mut cmds)
+                s.sprites_ready = true
+                return true
+            }
+            return false
+        }
+        if bm.topic == "tab_step" {
+            if bm.data == "ui,1" {
+                let next = (s.os + 1u8) % 3u8
+                return beat_select_tab(mut s, next, mut cmds)
+            }
+            if bm.data == "ui,-1" {
+                let next = (s.os + 2u8) % 3u8
+                return beat_select_tab(mut s, next, mut cmds)
+            }
+            return false
+        }
+        if bm.topic == "chant" {
+            let p = bm.data.split(",")
+            let n = p.len()
+            let ci: i32 = if n > 0u64 { std.num.parse_i32(p[0]) ?? 0i32 } else { 0i32 }
+            let nb: i32 = if n > 1u64 { std.num.parse_i32(p[1]) ?? 0i32 } else { 0i32 }
+            let nc: u8 = if ci <= 0i32 { 0u8 } else if ci > 3i32 { 3u8 } else { ci.to_u8() }
+            let parity_diff = (nb % 2i32 != 0i32) != (s.chant_bar % 2i32 != 0i32)
+            let changed = nc != s.chant || (nc == 2u8 && parity_diff)
+            s.chant = nc
+            s.chant_bar = nb
+            if changed {
+                s.spot.request_measure(BEAT_REQ_SPOT, BEAT_TABS_SEL, mut cmds)
+                return true
+            }
+            return false
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active {
+                beat_silence(s, mut cmds)
+                beat_wake(mut s, mut cmds)
+            } else if s.dancing {
+                beat_wake(mut s, mut cmds)
+            }
+            return false
+        }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false
+        let fe = web.FrameEvent.parse(payload)
+        s.now_ms = fe.now_ms
+        let dt: f32 = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32()))
+        let spot_was = s.spot.left.moving || s.spot.right.moving
+        let spot_redraw = false
+        let red = s.reduced
+        if spot_was {
+            let still_spot = s.spot.step(mot_dt(fe.dt_ms), red)
+            s.spot.apply_styles(BEAT_TABS_SEL, mut cmds)
+            if !still_spot { spot_redraw = true }
+        }
+        let df = s.dance.step(fe.now_ms.to_f32(), red)
+        let canvas_dirty = s.needs_paint || s.playing || s.hit_age < 640.0 || s.tap_age < 640.0 || s.dancing || df.active
+        if !s.reduced { s.time += dt / 1000.0 }
+        s.hit_age += dt
+        s.tap_age += dt
+        if !s.reduced && df.active {
+            if !s.dancing {
+                s.dancing = true
+                s.dance_col = 255u32
+                beat_silence(s, mut cmds)
+            }
+            let col = (std.f32.floor(df.bar_phase * 8.0).to_i32() & 7i32).to_u32()
+            if col != s.dance_col {
+                s.dance_col = col
+                s.step = col
+                s.hit_age = 0.0
+            }
+            let ty: f32 = 0.0 - 6.0 * df.bounce + 2.0 * df.kick
+            let factor: f32 = if df.kawaii || s.kawaii { 2.0 } else { 1.2 }
+            let rot: f32 = df.sway * factor
+            let tr = "translateY(${beat_fmt(ty)}px) rotate(${beat_fmt(rot)}deg)"
+            cmds.set_style_sel("#ui .ui-window", "transform", tr)
+        } else {
+            if s.dancing {
+                cmds.set_style_sel("#ui .ui-window", "transform", "")
+                s.dancing = false
+                s.dance_col = 255u32
+                s.phase_ms = 0.0
+                canvas_dirty = true
+            }
+            if s.playing {
+                let step_ms: f32 = 30000.0 / s.bpm.to_f32()
+                s.phase_ms += dt
+                let guard: u32 = 0u32
+                while s.phase_ms >= step_ms && guard < 4u32 {
+                    s.phase_ms -= step_ms
+                    s.step = (s.step + 1u32) % 8u32
+                    s.hit_age = if s.reduced { 1000.0 } else { 0.0 }
+                    if !s.dance.active {
+                        let cur_step = s.step
+                        beat_emit_step(mut s, cur_step, mut cmds)
+                    }
+                    guard += 1u32
+                }
+            }
+        }
+        if canvas_dirty {
+            beat_art_paint(s, false, mut cmds)
+            s.needs_paint = false
+        }
+        beat_wake(mut s, mut cmds)
+        return spot_redraw
+    }
+    false
+}
+
+pub fn beat_draw(s: BeatState, mut v: web.View<BeatMsg>) {
+    let os_key: str = match s.os { 0u8 => "browser", 1u8 => "macOS", _ => "Linux" }
+    let try_lead: str = if s.os == 0u8 { "a drum machine. " } else if s.os == 1u8 { "in a macOS window. " } else { "in a Linux window. " }
+    let lw: f32 = if s.css_w >= 440.0 { 500.0 } else { 360.0 }
+    let sc: f32 = s.css_w / lw
+    let w_style: str = if lw > 420.0 { "--w:500;--scale:${sc}" } else { "--w:360;--scale:${sc}" }
+    let cv_w: str = if lw > 420.0 { "1000" } else { "720" }
+    v.section { v =>
+        v.class("bs-band")
+        v.id("ui")
+        v.div { v =>
+            v.class("bs-rail")
+            v.h2 { v => v.text("native ui") }
+            v.p { v => v.text("build native apps in Blood. the same code runs on macOS, Linux and in the browser.") }
+            v.el("a") { v =>
+                v.class("bs-rail-link")
+                v.href("https://github.com/anomalyco/blood/tree/HEAD/pkg/ui")
+                v.text("pkg/ui ")
+                v.svg_el("svg") { v =>
+                    v.class("bs-out")
+                    v.attr("viewBox", "0 0 12 12")
+                    v.attr("fill", "none")
+                    v.attr("stroke", "currentColor")
+                    v.attr("stroke-width", "1.5")
+                    v.attr("stroke-linecap", "square")
+                    v.attr("stroke-linejoin", "miter")
+                    v.aria_hidden()
+                    v.svg_el("path") { v =>
+                        v.attr("d", "M2.25 9.75 9.5 2.5")
+                        v.attr("vector-effect", "non-scaling-stroke")
+                    }
+                    v.svg_el("path") { v =>
+                        v.attr("d", "M4.25 2.25H9.75V7.75")
+                        v.attr("vector-effect", "non-scaling-stroke")
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class("bs-body bs-explain")
+            v.div { v =>
+                v.class("bs-charts-head bs-charts-head-only")
+                beat_tabs(mut v, s)
+            }
+            v.p { v =>
+                v.class("try")
+                v.text(try_lead)
+                v.span { v => v.class("try-act"); v.text("tap a drum.") }
+            }
+            v.div { v =>
+                v.class("ui-demo")
+                v.div { v =>
+                    v.class("ui-window")
+                    v.attr("data-os", os_key)
+                    v.role("group")
+                    v.aria_label("Drum machine")
+                    v.attr("style", w_style)
+                    v.div { v =>
+                        v.class("ui-surface")
+                        v.el("img") { v => v.attr("src", "./beat-still.png"); v.attr("alt", ""); v.attr("loading", "lazy"); v.attr("decoding", "async") }
+                        v.canvas { v =>
+                            v.id("cv-beat")
+                            v.attr("width", cv_w)
+                            v.attr("height", "704")
+                            v.aria_hidden()
+                        }
+                        v.span { v => v.class("bs-sr-only"); v.role("status"); v.text(s.status) }
+                        beat_controls(mut v, s, lw)
+                    }
+                }
+                v.div { v =>
+                    v.class("home-source")
+                    beat_source_rows(mut v, s.lit)
+                }
+            }
+        }
+    }
+}
+
+priv fn beat_ctrl_btn(
+    mut v: web.View<BeatMsg>, os: u8, lw: f32, id: u32,
+    label: str, toggleable: bool, pressed: bool,
+) {
+    let (x, y, w, h, _r) = beat_ctrl_rect(os, lw, id)
+    if !(w > 0.0 && h > 0.0) { return }
+    v.button { v =>
+        v.type_attr("button")
+        v.id("beat-c-${id}")
+        v.aria_label(label)
+        if toggleable {
+            v.aria("pressed", if pressed { "true" } else { "false" })
+        }
+        v.style_attr("left:${mot_num(x)}px;top:${mot_num(y)}px;width:${mot_num(w)}px;height:${mot_num(h)}px")
+        v.on_click(.Press(id))
+        v.on_pointer_enter(.Hover(id))
+        v.on_pointer_leave(.Leave(id))
+        v.on_focus(.Focus(id))
+        v.on_blur(.Blur(id))
+        v.on_keydown(.Key(id))
+    }
+}
+
+priv fn beat_pad_btns(mut v: web.View<BeatMsg>, s: BeatState, lw: f32) {
+    let bi = s.beat.to_u64()
+    for track in 0..4u64 {
+        let tname = beat_track_name(track)
+        let row_bits = s.rows[bi][track]
+        for col in 0..8u64 {
+            let id = (track * 8u64 + col).to_u32()
+            let on = (row_bits & (1u8 << col.to_u8())) != 0u8
+            beat_ctrl_btn(mut v, s.os, lw, id, "${tname}, step ${col + 1u64}", true, on)
+        }
+    }
+}
+
+priv fn beat_preset_btns(mut v: web.View<BeatMsg>, s: BeatState, lw: f32) {
+    if !(lw > 420.0) { return }
+    for i in 0..4u64 {
+        let iu = i.to_u8()
+        beat_ctrl_btn(mut v, s.os, lw, BEAT_CTRL_PRESET0 + i.to_u32(), beat_preset_name(iu), true, s.beat == iu)
+    }
+}
+
+priv fn beat_play_btn(mut v: web.View<BeatMsg>, s: BeatState, lw: f32) {
+    let label = if s.playing { "pause" } else { "play" }
+    beat_ctrl_btn(mut v, s.os, lw, BEAT_CTRL_PLAY, label, false, false)
+}
+
+priv fn beat_tempo_btns(mut v: web.View<BeatMsg>, s: BeatState, lw: f32) {
+    beat_ctrl_btn(mut v, s.os, lw, BEAT_CTRL_SLOWER, "slower", false, false)
+    beat_ctrl_btn(mut v, s.os, lw, BEAT_CTRL_FASTER, "faster", false, false)
+}
+
+priv fn beat_controls(mut v: web.View<BeatMsg>, s: BeatState, lw: f32) {
+    v.div { v =>
+        v.class("ui-controls")
+        v.on_pointer_down(.PtrDown)
+        v.on_pointer_up(.PtrUp)
+        v.on_pointer_cancel(.PtrUp)
+        if s.os == 1u8 {
+            beat_preset_btns(mut v, s, lw)
+            beat_tempo_btns(mut v, s, lw)
+            beat_play_btn(mut v, s, lw)
+            beat_pad_btns(mut v, s, lw)
+        } else if s.os == 2u8 {
+            beat_play_btn(mut v, s, lw)
+            beat_pad_btns(mut v, s, lw)
+            beat_preset_btns(mut v, s, lw)
+            beat_tempo_btns(mut v, s, lw)
+        } else {
+            beat_pad_btns(mut v, s, lw)
+            beat_play_btn(mut v, s, lw)
+            beat_preset_btns(mut v, s, lw)
+            beat_tempo_btns(mut v, s, lw)
+        }
+    }
+}
+
+priv fn beat_tab(mut v: web.View<BeatMsg>, s: BeatState, os: u8, label: str) {
+    let active = s.os == os
+    let shown = bench_chant_word(s.chant, s.chant_bar, os.to_u32(), 3u32, label)
+    v.button { v =>
+        v.type_attr("button")
+        v.role("tab")
+        v.tabindex(if active { "0" } else { "-1" })
+        v.aria("selected", if active { "true" } else { "false" })
+        if active { v.attr("data-current", "") }
+        v.style_attr(s.spot.tab_style(os.to_u32(), s.os.to_u32()))
+        v.on_click(.Tab(os))
+        v.text(shown)
+    }
+}
+
+priv fn beat_tabs(mut v: web.View<BeatMsg>, s: BeatState) {
+    v.div { v =>
+        v.class("bs-chart-tabs")
+        v.role("tablist")
+        v.aria_label("Demo platform")
+        s.spot.list_attrs(mut v)
+        v.on_scroll(.TabScroll)
+        beat_tab(mut v, s, 0u8, "browser")
+        beat_tab(mut v, s, 1u8, "macOS")
+        beat_tab(mut v, s, 2u8, "Linux")
+        s.spot.draw_anchor(mut v)
+    }
+}
+
+@overflow(wrap)
+priv fn beat_mark(mut s: BeatState, kind: u8, mut cmds: web.Cmds<BeatMsg>) {
+    s.lit = kind
+    s.lit_gen += 1u32
+    cmds.timeout(BEAT_REQ_LIT_BASE + (s.lit_gen & 1023u32), 580u32)
+}
+
+priv fn beat_press(mut s: BeatState, id: u32, mut cmds: web.Cmds<BeatMsg>) -> bool {
+    s.armed = true
+    let changed = false
+    if id < 32u32 {
+        beat_toggle_pad(mut s, (id / 8u32).to_u64(), (id % 8u32).to_u64(), mut cmds)
+        changed = true
+    } else if id == BEAT_CTRL_PLAY {
+        beat_toggle_play(mut s, mut cmds)
+        changed = true
+    } else if id == BEAT_CTRL_SLOWER {
+        beat_tempo(mut s, -4i32, mut cmds)
+        changed = true
+    } else if id == BEAT_CTRL_FASTER {
+        beat_tempo(mut s, 4i32, mut cmds)
+        changed = true
+    } else if id >= BEAT_CTRL_PRESET0 && id < BEAT_CTRL_PRESET0 + 4u32 {
+        changed = beat_load(mut s, (id - BEAT_CTRL_PRESET0).to_u8(), mut cmds)
+    }
+    if changed {
+        beat_art_paint(s, false, mut cmds)
+        beat_wake(mut s, mut cmds)
+    }
+    changed
+}
+
+priv fn beat_load(mut s: BeatState, idx: u8, mut cmds: web.Cmds<BeatMsg>) -> bool {
+    let next: u8 = if idx > 3u8 { 0u8 } else { idx }
+    if next == s.beat { return false }
+    s.beat = next
+    s.status = beat_preset_name(next)
+    beat_mark(mut s, 2u8, mut cmds)
+    beat_tick(mut s, mut cmds)
+    true
+}
+
+priv fn beat_tempo(mut s: BeatState, delta: i32, mut cmds: web.Cmds<BeatMsg>) {
+    let cur: i32 = s.bpm.to_i32()
+    let next: i32 = std.num.clamp<i32>(cur + delta, 60i32, 180i32)
+    if next != cur { s.bpm = next.to_u32() }
+    s.status = "${s.bpm} bpm"
+    beat_mark(mut s, 3u8, mut cmds)
+    beat_tick(mut s, mut cmds)
+}
+
+priv fn beat_toggle_pad(mut s: BeatState, row: u64, col: u64, mut cmds: web.Cmds<BeatMsg>) {
+    let bi: u64 = s.beat.to_u64()
+    let bit: u8 = 1u8 << col.to_u8()
+    let was = (s.rows[bi][row] & bit) != 0u8
+    s.rows[bi][row] = s.rows[bi][row] ^ bit
+    s.tapped = (row * 8u64 + col).to_u32()
+    s.tap_age = if s.reduced { 1000.0 } else { 0.0 }
+    let state_word = if !was { "on" } else { "off" }
+    s.status = "${beat_track_name(row)} step ${col + 1u64} ${state_word}"
+    beat_mark(mut s, 1u8, mut cmds)
+    if !was {
+        beat_voice(mut s, row.to_u32(), col.to_u32(), 1.0, mut cmds)
+    } else {
+        beat_tick(mut s, mut cmds)
+    }
+}
+
+priv fn beat_toggle_play(mut s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
+    s.paused_for_motion = false
+    if s.playing {
+        s.playing = false
+        s.phase_ms = 0.0
+        s.status = "paused"
+    } else {
+        s.playing = true
+        s.started = true
+        s.phase_ms = 0.0
+        s.status = "playing, ${s.bpm} bpm"
+    }
+    beat_mark(mut s, 4u8, mut cmds)
+    beat_tick(mut s, mut cmds)
+}
+
+priv fn beat_wake(mut s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
+    let spot_moving: bool = s.spot.left.moving || s.spot.right.moving
+    let moving: bool = s.needs_paint || s.playing || spot_moving || s.hit_age < 640.0 || s.tap_age < 640.0 || s.dance.active || s.dancing
+    let allowed: bool = s.needs_paint || s.playing || !s.reduced
+    if s.visible && !s.hidden && allowed && moving && !s.raf_on {
+        cmds.raf(10u32)
+        s.raf_on = true
+    }
+}
+
+priv fn beat_fmt(v: f32) -> str {
+    let sc = (v * 100.0).to_i32()
+    let neg = sc < 0i32
+    let a = if neg { 0i32 - sc } else { sc }
+    let whole = a / 100i32
+    let frac = a % 100i32
+    let sign = if neg { "-" } else { "" }
+    if frac < 10i32 { "${sign}${whole}.0${frac}" } else { "${sign}${whole}.${frac}" }
+}
+
+priv fn beat_can_sound(s: BeatState) -> bool {
+    s.armed && sfx_audible(s.muted, s.reduced) && s.visible && !s.hidden && !s.dance.active && !s.dancing
+}
+
+priv fn beat_ensure_sfx(mut s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
+    if !s.sfx_loaded {
+        sfx_load_beat(mut cmds)
+        s.sfx_loaded = true
+    }
+}
+
+@overflow(wrap)
+priv fn beat_next_voice(mut s: BeatState) -> u32 {
+    let slot = s.beat_vseq & (BEAT_VOICE_SLOTS - 1u32)
+    s.beat_vseq += 1u32
+    BEAT_VOICE_BASE + slot
+}
+
+priv fn beat_silence(s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
+    if !s.sfx_loaded || s.beat_vseq == 0u32 { return }
+    let a = web.AudioBuf.new()
+    for i in 0..BEAT_VOICE_SLOTS.to_u64() {
+        a.stop(BEAT_VOICE_BASE + i.to_u32(), 0.0)
+    }
+    let ab = a.to_vec()
+    cmds.audio_bytes(ab.view_of())
+}
+
+/// Stereo pan matching BeatSound.blood.
+priv fn beat_track_pan(row: u32) -> f32 {
+    if row == 0u32 { 0.0 } else if row == 1u32 { -0.07 } else if row == 2u32 { 0.14 } else { -0.10 }
+}
+
+/// Pitch ratio for bass (D-minor in dark mode, C-major pentatonic in Kawaii Mode; BeatSound.blood).
+priv fn beat_voice_rate(row: u32, step: u32, kawaii: bool) -> f32 {
+    if row != 3u32 { return 1.0 }
+    let st = (step % 8u32).to_u64()
+    if kawaii {
+        let kw: [f32; 8] = [130.81, 130.81, 146.83, 164.81, 196.0, 220.0, 196.0, 164.81]
+        return kw[st] / 130.81
+    }
+    let dark: [f32; 8] = [73.42, 73.42, 87.31, 87.31, 98.0, 110.0, 98.0, 110.0]
+    dark[st] / 73.42
+}
+
+priv fn beat_voice_id(row: u32, step: u32, kawaii: bool) -> u32 {
+    if row == 2u32 && (step % 2u32) == 1u32 {
+        return if kawaii { SFX_BEAT_HAT_ODD_KW } else { SFX_BEAT_HAT_ODD }
+    }
+    let base: u32 = if kawaii { SFX_BEAT_KICK_KW } else { SFX_BEAT_KICK }
+    base + row
+}
+
+priv fn beat_tick(mut s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
+    if !beat_can_sound(s) { return }
+    beat_ensure_sfx(mut s, mut cmds)
+    let id: u32 = if s.kawaii { SFX_BEAT_TICK_KW } else { SFX_BEAT_TICK }
+    let vid = beat_next_voice(mut s)
+    sfx_play_at(id, vid, 1.0, 1.0, 0.0, 0.0, false, mut cmds)
+}
+
+priv fn beat_emit_step(mut s: BeatState, step: u32, mut cmds: web.Cmds<BeatMsg>) {
+    if !beat_can_sound(s) { return }
+    let mask: u8 = 1u8 << (step % 8u32).to_u8()
+    let bi: u64 = s.beat.to_u64()
+    let hits: u32 = 0u32
+    for r in 0..4u64 {
+        if (s.rows[bi][r] & mask) != 0u8 { hits += 1u32 }
+    }
+    if hits == 0u32 { return }
+    // Trim stacked simultaneous hits to match BeatSfx.ts playBeatVoices.
+    let gain: f32 = if hits >= 4u32 { 0.56 } else if hits == 3u32 { 0.58 } else if hits == 2u32 { 0.74 } else { 1.0 }
+    for r in 0..4u64 {
+        if (s.rows[bi][r] & mask) != 0u8 {
+            beat_voice(mut s, r.to_u32(), step, gain, mut cmds)
+        }
+    }
+}
+
+priv fn beat_voice(mut s: BeatState, row: u32, step: u32, gain: f32, mut cmds: web.Cmds<BeatMsg>) {
+    if !beat_can_sound(s) { return }
+    beat_ensure_sfx(mut s, mut cmds)
+    let id: u32 = beat_voice_id(row, step, s.kawaii)
+    let vid = beat_next_voice(mut s)
+    sfx_play_at(id, vid, gain, beat_voice_rate(row, step, s.kawaii), beat_track_pan(row), 0.0, false, mut cmds)
+}
+
+priv fn beat_source_rows(mut v: web.View<BeatMsg>, lit: u8) {
+    let rows: [str; 38] = [
+        r#"<span><span class="tk-k">match</span> s<span class="tk-p">.</span>os <span class="tk-p">{</span></span>"#,
+        r#"  <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Web</span></span></span><span> <span class="tk-p">=&gt;</span> <span class="tk-f">web</span><span class="tk-p">(</span><span class="tk-k">mut</span> v<span class="tk-p">,</span> s<span class="tk-p">,</span> p<span class="tk-p">)</span></span>"#,
+        r#"  <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Mac</span></span></span><span> <span class="tk-p">=&gt;</span> <span class="tk-f">mac</span><span class="tk-p">(</span><span class="tk-k">mut</span> v<span class="tk-p">,</span> s<span class="tk-p">,</span> wide<span class="tk-p">,</span> p<span class="tk-p">)</span></span>"#,
+        r#"  <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Linux</span></span></span><span> <span class="tk-p">=&gt;</span> <span class="tk-f">linux</span><span class="tk-p">(</span><span class="tk-k">mut</span> v<span class="tk-p">,</span> s<span class="tk-p">,</span> p<span class="tk-p">)</span></span>"#,
+        r#"<span><span class="tk-p">}</span></span>"#,
+        r#""#,
+        r#"<span><span class="tk-k">pub fn</span> <span class="tk-f">on</span><span class="tk-p">(</span><span class="tk-k">mut</span> s<span class="tk-p">:</span> <span class="tk-t">State</span><span class="tk-p">,</span> <span class="tk-k">move</span> msg<span class="tk-p">:</span> <span class="tk-t">Msg</span><span class="tk-p">,</span></span>"#,
+        r#"<span>  <span class="tk-k">mut</span> cmds<span class="tk-p">:</span> ui<span class="tk-p">.</span><span class="tk-t">Cmds</span><span class="tk-p">&lt;</span><span class="tk-t">Msg</span><span class="tk-p">&gt;) {</span></span>"#,
+        r#"<span>  <span class="tk-k">match</span> msg <span class="tk-p">{</span></span>"#,
+        r#"    <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Toggle</span><span class="tk-p">(</span>i<span class="tk-p">)</span></span></span><span> <span class="tk-p">=&gt; {</span></span>"#,
+        r#"<span>      <span class="tk-k">let</span> bit <span class="tk-p">=</span> <span class="tk-n">1u8</span> <span class="tk-p">&lt;&lt; (</span>i <span class="tk-p">%</span> <span class="tk-n">8u64</span><span class="tk-p">).</span><span class="tk-f">to_u8</span><span class="tk-p">()</span></span>"#,
+        r#"<span>      s<span class="tk-p">.</span>rows<span class="tk-p">[</span>s<span class="tk-p">.</span>beat<span class="tk-p">][</span>i <span class="tk-p">/</span> <span class="tk-n">8u64</span><span class="tk-p">]</span> ^<span class="tk-p">=</span> bit</span>"#,
+        r#"<span>      s<span class="tk-p">.</span>tapped <span class="tk-p">=</span> i<span class="tk-p">;</span> s<span class="tk-p">.</span>tap <span class="tk-p">=</span> <span class="tk-n">0u64</span></span>"#,
+        r#"<span>      <span class="tk-f">stir</span><span class="tk-p">(</span><span class="tk-k">mut</span> s<span class="tk-p">,</span> <span class="tk-k">mut</span> cmds<span class="tk-p">)</span></span>"#,
+        r#"<span>    <span class="tk-p">}</span></span>"#,
+        r#"    <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Load</span><span class="tk-p">(</span>i<span class="tk-p">)</span></span></span><span> <span class="tk-p">=&gt;</span> s<span class="tk-p">.</span>beat <span class="tk-p">=</span> i</span>"#,
+        r#"    <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Tempo</span><span class="tk-p">(</span>bpm<span class="tk-p">)</span></span></span><span> <span class="tk-p">=&gt;</span> s<span class="tk-p">.</span>bpm <span class="tk-p">=</span></span>"#,
+        r#"<span>      std<span class="tk-p">.</span>num<span class="tk-p">.</span>clamp<span class="tk-p">&lt;</span><span class="tk-t">u64</span><span class="tk-p">&gt;(</span>bpm<span class="tk-p">,</span> <span class="tk-n">60u64</span><span class="tk-p">,</span> <span class="tk-n">180u64</span><span class="tk-p">)</span></span>"#,
+        r#"    <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Play</span></span></span><span> <span class="tk-p">=&gt; {</span></span>"#,
+        r#"<span>      s<span class="tk-p">.</span>playing <span class="tk-p">=</span> !s<span class="tk-p">.</span>playing<span class="tk-p">;</span> s<span class="tk-p">.</span>gen <span class="tk-p">+=</span> <span class="tk-n">1u64</span></span>"#,
+        r#"<span>      <span class="tk-k">if</span> s<span class="tk-p">.</span>playing <span class="tk-p">&amp;&amp;</span> !s<span class="tk-p">.</span>dancing <span class="tk-p">{</span></span>"#,
+        r#"<span>        cmds<span class="tk-p">.</span><span class="tk-f">after</span><span class="tk-p">(</span><span class="tk-f">beat_of</span><span class="tk-p">(</span>s<span class="tk-p">.</span>bpm<span class="tk-p">), .</span><span class="tk-t">Tick</span><span class="tk-p">(</span>s<span class="tk-p">.</span>gen<span class="tk-p">))</span></span>"#,
+        r#"<span>      <span class="tk-p">}</span></span>"#,
+        r#"<span>    <span class="tk-p">}</span></span>"#,
+        r#"    <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Tick</span><span class="tk-p">(</span>g<span class="tk-p">)</span></span></span><span> <span class="tk-p">=&gt;</span> <span class="tk-k">if</span> s<span class="tk-p">.</span>playing <span class="tk-p">&amp;&amp;</span> g <span class="tk-p">==</span> s<span class="tk-p">.</span>gen <span class="tk-p">{</span></span>"#,
+        r#"<span>      <span class="tk-k">let</span> next <span class="tk-p">= (</span>s<span class="tk-p">.</span>step <span class="tk-p">+</span> <span class="tk-n">1u64</span><span class="tk-p">) %</span> <span class="tk-n">8u64</span></span>"#,
+        r#"<span>      <span class="tk-f">strike</span><span class="tk-p">(</span><span class="tk-k">mut</span> s<span class="tk-p">,</span> next<span class="tk-p">,</span> <span class="tk-k">mut</span> cmds<span class="tk-p">)</span></span>"#,
+        r#"<span>      cmds<span class="tk-p">.</span><span class="tk-f">after</span><span class="tk-p">(</span><span class="tk-f">beat_of</span><span class="tk-p">(</span>s<span class="tk-p">.</span>bpm<span class="tk-p">), .</span><span class="tk-t">Tick</span><span class="tk-p">(</span>g<span class="tk-p">))</span></span>"#,
+        r#"<span>    <span class="tk-p">}</span></span>"#,
+        r#"    <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Frame</span></span></span><span> <span class="tk-p">=&gt; {</span></span>"#,
+        r#"<span>      <span class="tk-k">if</span> s<span class="tk-p">.</span>age <span class="tk-p">&lt;</span> <span class="tk-t">REST</span> <span class="tk-p">{</span> s<span class="tk-p">.</span>age <span class="tk-p">+=</span> <span class="tk-n">1u64</span> <span class="tk-p">}</span></span>"#,
+        r#"<span>      <span class="tk-k">if</span> s<span class="tk-p">.</span>tap <span class="tk-p">&lt;</span> <span class="tk-t">REST</span> <span class="tk-p">{</span> s<span class="tk-p">.</span>tap <span class="tk-p">+=</span> <span class="tk-n">1u64</span> <span class="tk-p">}</span></span>"#,
+        r#"<span>      s<span class="tk-p">.</span>moving <span class="tk-p">=</span> s<span class="tk-p">.</span>age <span class="tk-p">&lt;</span> <span class="tk-t">REST</span> <span class="tk-p">||</span> s<span class="tk-p">.</span>tap <span class="tk-p">&lt;</span> <span class="tk-t">REST</span></span>"#,
+        r#"<span>      <span class="tk-k">if</span> s<span class="tk-p">.</span>moving <span class="tk-p">{</span> cmds<span class="tk-p">.</span><span class="tk-f">after</span><span class="tk-p">(</span><span class="tk-t">FRAME</span><span class="tk-p">, .</span><span class="tk-t">Frame</span><span class="tk-p">) }</span></span>"#,
+        r#"<span>    <span class="tk-p">}</span></span>"#,
+        r#"    <span class="source-args"><span><span class="tk-p">.</span><span class="tk-t">Host</span><span class="tk-p">(</span>h<span class="tk-p">)</span></span></span><span> <span class="tk-p">=&gt;</span> <span class="tk-f">follow</span><span class="tk-p">(</span><span class="tk-k">mut</span> s<span class="tk-p">,</span> h<span class="tk-p">,</span> <span class="tk-k">mut</span> cmds<span class="tk-p">)</span></span>"#,
+        r#"<span>  <span class="tk-p">}</span></span>"#,
+        r#"<span><span class="tk-p">}</span></span>"#
+    ]
+    for i in 0..rows.len() {
+        let html: str = if i == 9u64 && lit == 1u8 {
+            r#"    <span class="source-args" data-lit=""><span><span class="tk-p">.</span><span class="tk-t">Toggle</span><span class="tk-p">(</span>i<span class="tk-p">)</span></span></span><span> <span class="tk-p">=&gt; {</span></span>"#
+        } else if i == 15u64 && lit == 2u8 {
+            r#"    <span class="source-args" data-lit=""><span><span class="tk-p">.</span><span class="tk-t">Load</span><span class="tk-p">(</span>i<span class="tk-p">)</span></span></span><span> <span class="tk-p">=&gt;</span> s<span class="tk-p">.</span>beat <span class="tk-p">=</span> i</span>"#
+        } else if i == 16u64 && lit == 3u8 {
+            r#"    <span class="source-args" data-lit=""><span><span class="tk-p">.</span><span class="tk-t">Tempo</span><span class="tk-p">(</span>bpm<span class="tk-p">)</span></span></span><span> <span class="tk-p">=&gt;</span> s<span class="tk-p">.</span>bpm <span class="tk-p">=</span></span>"#
+        } else if i == 18u64 && lit == 4u8 {
+            r#"    <span class="source-args" data-lit=""><span><span class="tk-p">.</span><span class="tk-t">Play</span></span></span><span> <span class="tk-p">=&gt; {</span></span>"#
+        } else {
+            rows[i].clone()
+        }
+        v.span { v =>
+            v.class("source-row")
+            v.code { v => v.class("source-text"); v.raw_html(web.SafeHtml.raw_trusted(html.clone())) }
+        }
+    }
+}

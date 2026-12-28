@@ -7,6 +7,18 @@ priv fn sort_entries(mut v: Vec<std.sys.DirEntry>) {
     })
 }
 
+priv fn errno_of<T>(r: Result<T, std.os.Errno>) -> i32 {
+    if r is .Err(e) { e.code } else { 0 }
+}
+
+priv fn temp_file_error_kind(prefix: str) -> Option<std.sys.IoKind>
+    needs { std.sys.Env, std.sys.Fs } {
+    try {
+        std.fs_ops.TempFile.remove(std.fs_ops.TempFile.create(prefix)?)
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+}
+
 test "ensure_parent creates nested parent directories and ignores bare names" {
     provide { std.os.Libc } {
         std.fs_ops.ensure_parent("bare-file.txt")?
@@ -55,13 +67,7 @@ test "write_atomic writes and replaces files cleanly and Fs.read_text reports mi
         assert std.sys.Fs.read_text(empty_file)? == ""
 
         let missing_parent: str = std.path.join(root, "no-such-dir/file.txt")
-        let err_code: i32 = try {
-            std.fs_ops.write_atomic(missing_parent, v1.view_of())?
-            0
-        } catch {
-            std.os.Errno { code } => code,
-        }
-        assert err_code == std.os.ENOENT
+        assert errno_of(try std.fs_ops.write_atomic(missing_parent, v1.view_of())) == std.os.ENOENT
 
         std.os.remove_all(root)?
     }
@@ -113,6 +119,24 @@ test "walk_dir lists a tree depth first in name order with depth and kind" {
         assert again.len() == got.len()
         assert again.get(2)?.path == got.get(2)?.path
 
+        let is_win = std.os.target() is .Windows
+        let literal = is_win
+            && std.path.win_kind_seps_literal(std.path.parse_win_prefix(root).kind)
+        if !literal {
+            let slashed = std.fs_ops.walk_dir(std.text.concat(root, "/"))?
+            assert slashed.len() == got.len()
+            for i in 0..got.len() {
+                assert slashed[i].path == got[i].path
+            }
+        }
+        if is_win {
+            let bslashed = std.fs_ops.walk_dir(std.text.concat(root, "\\"))?
+            assert bslashed.len() == got.len()
+            for i in 0..got.len() {
+                assert bslashed[i].path == got[i].path
+            }
+        }
+
         std.os.remove_all(root)?
     }
 }
@@ -124,12 +148,7 @@ test "walk_dir answers empty for an empty directory and fails on a missing root"
         assert got.len() == 0
         std.os.remove_all(root)?
 
-        let missing: bool = try {
-            std.fs_ops.walk_dir(root)?.len() == 0
-        } catch {
-            std.sys.IoError { .. } => true,
-        }
-        assert missing
+        assert (std.fs_ops.walk_dir(root) ?? []).is_empty()
     }
 }
 
@@ -137,32 +156,15 @@ test "TempFile keeps a unique file on close, appends across writes, and removes 
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let one: std.fs_ops.TempFile = std.fs_ops.TempFile.create("b2_fs_ops_tf")?
         let p1: str = one.path()
-        let ex1: Result<bool, std.sys.IoError> = try {
+        let ok1 = {
+            errdefer std.fs_ops.TempFile.remove(move one)
             let ok = std.sys.Fs.exists(p1)?
-            let hello: Vec<u8> = std.bytes.of_str("hello ")
-            one.write_all(hello.view_of())?
-            let world: Vec<u8> = std.bytes.of_str("world")
-            one.write_all(world.view_of())?
-            .Ok(ok)
-        } catch {
-            e => .Err(e),
-        }
-        let ok1: bool = match move ex1 {
-            .Err(e) => {
-                std.fs_ops.TempFile.remove(move one)
-                fail e
-            },
-            .Ok(ok) => ok,
+            one.write_all(b"hello ")?
+            one.write_all(b"world")?
+            ok
         }
         std.fs_ops.TempFile.close(move one)?
-        defer {
-            let _ = try {
-                std.sys.Fs.remove(p1)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-        }
+        defer { let _ = (try std.sys.Fs.remove(p1)).ok() }
         assert ok1
         if std.os.target_os() < 2u8 { assert file_perm(p1)? == 384u16 }
         assert std.sys.Fs.read_text(p1)? == "hello world"
@@ -244,12 +246,8 @@ priv fn file_perm(path: str) -> u16 fails { std.os.Errno } {
 priv fn make_file_with_mode(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target_os() >= 2u8 { return }
     let fd: std.os.Fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 384)?
-    let err: Option<i32> = try {
-        provide { std.sys.FsSys } { let _ = std.sys.FsSys.fchmod(fd.raw, mode)? }
-        Option.None
-    } catch { std.os.Errno { code } => Option.Some(code) }
-    std.os.close_quiet(move fd)
-    if err is Option.Some(code) { fail std.os.Errno { code } }
+    defer std.os.close_quiet(move fd)
+    provide { std.sys.FsSys } { let _ = std.sys.FsSys.fchmod(fd.raw, mode)? }
 }
 
 test "replace_file creates new files 0600 and preserves existing regular file modes" {
@@ -301,12 +299,8 @@ test "o_directory selects Linux arm64 16384, x86_64 65536, Darwin 1048576 and ch
         std.os.save_atomic(file, body.view_of())?
         let dfd: std.os.Fd = std.os.open(root, std.os.O_RDONLY | std.os.o_directory(), 0)?
         std.os.close_quiet(move dfd)
-        let err: i32 = try {
-            let ffd: std.os.Fd = std.os.open(file, std.os.O_RDONLY | std.os.o_directory(), 0)?
-            std.os.close_quiet(move ffd)
-            0
-        } catch { std.os.Errno { code } => code }
-        assert err == std.os.ENOTDIR
+        let odir = try std.os.open(file, std.os.O_RDONLY | std.os.o_directory(), 0)
+        assert errno_of(odir.map({ move ffd => std.os.close_quiet(move ffd) })) == std.os.ENOTDIR
         std.os.remove_all(root)?
     }
 }
@@ -319,14 +313,7 @@ test "TempFile rejects invalid prefixes, falls back on empty TMPDIR, and works o
         if std.os.target_os() < 2u8 { assert base == "/tmp" }
         std.sys.Fs.make_dir_all(base)?
         for bad in ["a/b", "../x", "a\\b", ".", "..", "x\0y"] {
-            let invalid: bool = try {
-                let t: std.fs_ops.TempFile = std.fs_ops.TempFile.create(bad)?
-                std.fs_ops.TempFile.remove(move t)
-                false
-            } catch {
-                std.sys.IoError { kind, .. } => kind is .Invalid,
-            }
-            assert invalid
+            assert temp_file_error_kind(bad) == .Some(.Invalid)
         }
         let ep: str = {
             let empty_tf: std.fs_ops.TempFile = std.fs_ops.TempFile.create("b2_tf_empty_tmp")?
@@ -421,14 +408,7 @@ test "TempFile retries collisions, exhausts 64 names, and propagates missing-dir
             let taken: str = std.path.join_in(flavor, "/vtmp", std.os.temp_name("", full_prefix, 0i32, n))
             std.sys.Fs.write(taken, std.bytes.of_str("full"))?
         }
-        let full_kind: std.sys.IoKind = try {
-            let t: std.fs_ops.TempFile = std.fs_ops.TempFile.create(full_prefix)?
-            std.fs_ops.TempFile.remove(move t)
-            std.sys.IoKind.Invalid
-        } catch {
-            std.sys.IoError { kind, .. } => kind,
-        }
-        assert full_kind == std.sys.IoKind.Exists
+        assert temp_file_error_kind(full_prefix) == .Some(.Exists)
         let beyond: str = std.path.join_in(flavor, "/vtmp", std.os.temp_name("", full_prefix, 0i32, 64u64))
         assert !std.sys.Fs.exists(beyond)?
     }
@@ -438,14 +418,7 @@ test "TempFile retries collisions, exhausts 64 names, and propagates missing-dir
         ("TMP", "/no_such_dir"),
     ])?
     provide { std.sys.MemFs, std.sys.Env.Fixed(move missing_env) } {
-        let missing_kind: std.sys.IoKind = try {
-            let t: std.fs_ops.TempFile = std.fs_ops.TempFile.create("b2_tf_missing")?
-            std.fs_ops.TempFile.remove(move t)
-            std.sys.IoKind.Invalid
-        } catch {
-            std.sys.IoError { kind, .. } => kind,
-        }
-        assert missing_kind == std.sys.IoKind.NotFound
+        assert temp_file_error_kind("b2_tf_missing") == .Some(.NotFound)
     }
 }
 
@@ -455,12 +428,8 @@ priv fn run_sh_ok(script: str, arg1: str) -> bool {
     std.sys.arg(mut cmd, script)
     std.sys.arg(mut cmd, "sh")
     std.sys.arg(mut cmd, arg1)
-    try {
-        let out: std.sys.Output = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
-        out.status is std.sys.Exit.Code { code: 0 }
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    let out = provide { std.sys.SystemProcess } { try std.sys.Process.run_status(cmd) }
+    out is .Ok(o) && o.status is .Code { code: 0 }
 }
 
 test "Fs.list and os.list_dir skip non-UTF-8 dirents without dropping valid siblings" {
@@ -505,21 +474,15 @@ test "DirFd open_dir_nofollow, open_dir_at_nofollow, fstatat, unlink_at and CSta
         std.sys.Fs.write(f_path, std.bytes.of_str("hello-dirfd"))?
         assert run_sh_ok("ln -s sub \"$1/symdir\" && ln -s file.bin \"$1/symfile\"", root.clone())
 
-        let sym_err: i32 = try {
-            let d: std.os.DirFd = std.os.DirFd.open_dir_nofollow(std.path.join(root, "symdir"))?
-            std.os.DirFd.close_quiet(move d)
-            0
-        } catch { std.os.Errno { code } => code }
+        let sym = try std.os.DirFd.open_dir_nofollow(std.path.join(root, "symdir"))
+        let sym_err = errno_of(sym.map({ move d => std.os.DirFd.close_quiet(move d) }))
         assert sym_err == std.os.ELOOP || sym_err == std.os.ENOTDIR
 
         let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(root)?
         defer std.os.DirFd.close_quiet(move dir)
 
-        let sub_sym_err: i32 = try {
-            let d: std.os.DirFd = dir.open_dir_at_nofollow("symdir")?
-            std.os.DirFd.close_quiet(move d)
-            0
-        } catch { std.os.Errno { code } => code }
+        let sub_sym = try dir.open_dir_at_nofollow("symdir")
+        let sub_sym_err = errno_of(sub_sym.map({ move d => std.os.DirFd.close_quiet(move d) }))
         assert sub_sym_err == std.os.ELOOP || sub_sym_err == std.os.ENOTDIR
 
         let sub: std.os.DirFd = dir.open_dir_at_nofollow("sub")?
@@ -545,8 +508,7 @@ test "DirFd open_dir_nofollow, open_dir_at_nofollow, fstatat, unlink_at and CSta
         assert (std.sys.stat_mode(st_sym) & 61440u16) == 40960u16
         assert (std.sys.stat_mode(st_follow) & 61440u16) == 32768u16 && std.sys.stat_size(st_follow) == 11i64
 
-        let nul_err: i32 = try { let _ = dir.fstatat("bad\0name", 0)?; 0 } catch { std.os.Errno { code } => code }
-        assert nul_err == std.os.EINVAL
+        assert errno_of(try dir.fstatat("bad\0name", 0)) == std.os.EINVAL
 
         dir.unlink_at("hard.bin", 0)?
         assert std.sys.stat_nlink(dir.fstatat("file.bin", std.os.AT_SYMLINK_NOFOLLOW)?) == 1u64
@@ -598,10 +560,8 @@ test "remove_all deletes depth-260 directory tree with bounded open DirFds and n
     provide { std.os.Libc, std.sys.SystemFs } {
         let root: str = std.os.temp_dir("/tmp", "b2_rm_deep")?
         let ext: str = std.os.temp_dir("/tmp", "b2_rm_deep_ext")?
-        defer {
-            let _ = try { std.os.remove_all(root.clone())?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
-            let _ = try { std.os.remove_all(ext.clone())?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
-        }
+        defer { let _ = (try std.os.remove_all(ext)).ok() }
+        defer { let _ = (try std.os.remove_all(root)).ok() }
         let survivor: str = std.path.join(ext, "keep.txt")
         std.sys.Fs.write(survivor, std.bytes.of_str("safe"))?
 
@@ -663,32 +623,15 @@ test "ensure_parent rejects embedded NUL without creating dirs and handles file 
         let nul_dir: str = std.path.join(root, "never_created")
         let nul_path: str = nul_dir.clone()
         nul_path.push("/bad\0leaf")
-        let nul_code: i32 = try {
-            std.fs_ops.ensure_parent(nul_path)?
-            0i32
-        } catch {
-            std.os.Errno { code } => code,
-        }
-        assert nul_code == std.os.EINVAL
+        assert errno_of(try std.fs_ops.ensure_parent(nul_path)) == std.os.EINVAL
         assert !std.os.exists(nul_dir)?
 
-        let bare_nul: i32 = try {
-            std.fs_ops.ensure_parent("bare\0name")?
-            0i32
-        } catch {
-            std.os.Errno { code } => code,
-        }
-        assert bare_nul == std.os.EINVAL
+        assert errno_of(try std.fs_ops.ensure_parent("bare\0name")) == std.os.EINVAL
 
         let blocker: str = std.path.join(root, "blocker.txt")
         let payload: Vec<u8> = std.bytes.of_str("x");
         { std.fs_ops.write_atomic(blocker, payload.view_of())?; }
-        let collide: i32 = try {
-            std.fs_ops.ensure_parent(std.path.join(blocker, "child.txt"))?
-            0i32
-        } catch {
-            std.os.Errno { code } => code,
-        }
+        let collide = errno_of(try std.fs_ops.ensure_parent(std.path.join(blocker, "child.txt")))
         assert collide == std.os.EEXIST
 
         if std.os.target_os() < 2u8 {
@@ -744,12 +687,7 @@ test "write_atomic cleans up temp files on failure and replaces symlinks without
         let body: Vec<u8> = std.bytes.of_str("new")
         let sub: str = std.path.join(root, "as_dir")
         std.os.mkdir_all(sub)?
-        let dir_err: i32 = try {
-            { std.fs_ops.write_atomic(sub, body.view_of())?; }
-            0i32
-        } catch {
-            std.os.Errno { code } => code,
-        }
+        let dir_err = errno_of(try std.fs_ops.write_atomic(sub, body.view_of()))
         assert dir_err == std.os.EISDIR || dir_err == std.os.ENOTEMPTY || dir_err == std.os.EEXIST
         // No leftover `.as_dir.blood-tmp-*` sibling file in `root`.
         assert std.sys.Fs.list(root)?.len() == 1u64
@@ -765,13 +703,7 @@ test "write_atomic cleans up temp files on failure and replaces symlinks without
             assert std.sys.Fs.read_text(target)? == "orig"
         }
 
-        let empty_err: i32 = try {
-            { std.fs_ops.write_atomic("", body.view_of())?; }
-            0i32
-        } catch {
-            std.os.Errno { code } => code,
-        }
-        assert empty_err == std.os.ENOENT
+        assert errno_of(try std.fs_ops.write_atomic("", body.view_of())) == std.os.ENOENT
     }
 }
 
@@ -842,13 +774,7 @@ test "walk_dir skips a child directory permission denies and names it in the rep
         }
         assert shut
         // A privileged host (root) still lists it: the case under test does not exist there.
-        let still_listable: bool = try {
-            let _ = std.sys.Fs.list(locked)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if still_listable { return }
+        if (try std.sys.Fs.list(locked)).is_ok() { return }
 
         let got: Vec<std.fs_ops.WalkEntry> = std.fs_ops.walk_dir(root)?
         assert got.len() == 4u64
@@ -890,6 +816,110 @@ test "ensure_parent warm fast path avoids heap allocations and handles >255-byte
     }
 }
 
+namespace std.fs_ops
+
+priv layer WalkSepFs: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.ends_with("sub") {
+            return [std.sys.DirEntry { name: "x.txt", kind: .File }]
+        }
+        if dir == "nested/" {
+            return [
+                std.sys.DirEntry { name: "abc", kind: .File },
+                std.sys.DirEntry { name: "sub", kind: .Dir },
+            ]
+        }
+        if dir == r#"\\?/"# || dir == r#"\\?//"# {
+            return [std.sys.DirEntry { name: "GLOBALROOT", kind: .File }]
+        }
+        [std.sys.DirEntry { name: "abc", kind: .File }]
+    }
+    ..
+}
+
+test "walk_dir trims trailing non-root Windows separators and preserves prefixes" {
+    provide { std.sys.Fs.Empty } {
+        provide { WalkSepFs } {
+            let cases: [(str, str); 30] = [
+                ("", "abc"),
+                ("dir", r#"dir\abc"#),
+                ("dir/", r#"dir\abc"#),
+                (r#"dir\"#, r#"dir\abc"#),
+                ("dir//", r#"dir\abc"#),
+                (r#"dir\/"#, r#"dir\abc"#),
+                (r#"dir/\"#, r#"dir\abc"#),
+                (r#"dir\\"#, r#"dir\abc"#),
+                ("a/b/", r#"a/b\abc"#),
+                ("C:/", "C:/abc"),
+                (r#"C:\"#, r#"C:\abc"#),
+                ("C://", "C:/abc"),
+                (r#"C:\/"#, r#"C:\abc"#),
+                ("C:", "C:abc"),
+                ("/", "/abc"),
+                (r#"\"#, r#"\abc"#),
+                (r#"\\srv\sh/"#, r#"\\srv\sh/abc"#),
+                ("//srv/sh/", "//srv/sh/abc"),
+                (r#"\\srv\sh\dir/"#, r#"\\srv\sh\dir\abc"#),
+                (r#"\\.\pipe/"#, r#"\\.\pipe/abc"#),
+                (r#"\\?/"#, r#"\\?/GLOBALROOT"#),
+                (r#"\\?//"#, r#"\\?/GLOBALROOT"#),
+                ("//./", "//./abc"),
+                ("//?/", "//?/abc"),
+                (r#"\\./"#, r#"\\./abc"#),
+                (r#"\\?\C:\dir/"#, r#"\\?\C:\dir/\abc"#),
+                (r#"\\?\C:\dir\"#, r#"\\?\C:\dir\abc"#),
+                ("café/", r#"café\abc"#),
+                ("0123456789abcdefghi/", r#"0123456789abcdefghi\abc"#),
+                ("0123456789abcdefghij/", r#"0123456789abcdefghij\abc"#),
+            ]
+            let skipped: Vec<str> = []
+            for (root, want) in cases {
+                let got = walk_entries(.Windows, root, mut skipped)?
+                assert got.len() == 1
+                assert got[0].path == want
+            }
+            let dev = walk_entries(.Windows, r#"\\?/"#, mut skipped)?
+            let dev_path = dev[0].path
+            assert dev_path == std.path.join_in(.Windows, r#"\\?/"#, "GLOBALROOT")
+            let dev_wp = std.path.parse_win_prefix(dev_path)
+            assert dev_wp.kind is .Device
+            assert !std.path.win_kind_seps_literal(dev_wp.kind)
+            let dev_child = std.path.join_in(.Windows, dev_path, "x")
+            assert std.path.is_under_in(.Windows, dev_child, r#"\\?/GLOBALROOT"#)
+
+            let nested = walk_entries(.Windows, "nested/", mut skipped)?
+            assert nested.len() == 3
+            assert nested[0].path == r#"nested\abc"#
+            assert nested[1].path == r#"nested\sub"#
+            assert nested[2].path == r#"nested\sub\x.txt"#
+
+            let posix = walk_entries(.Posix, "dir//", mut skipped)?
+            assert posix.len() == 1
+            assert posix[0].path == "dir//abc"
+            assert skipped.is_empty()
+        }
+    }
+}
+
+@target(os: "windows")
+test "walk_dir uses Windows flavor for trailing separators on Windows" {
+    provide { std.sys.Fs.Empty } {
+        provide { WalkSepFs } {
+            let nested = std.fs_ops.walk_dir("nested/")?
+            assert nested.len() == 3
+            assert nested[0].path == r#"nested\abc"#
+            assert nested[1].path == r#"nested\sub"#
+            assert nested[2].path == r#"nested\sub\x.txt"#
+            let dev = std.fs_ops.walk_dir(r#"\\?/"#)?
+            assert dev.len() == 1
+            assert dev[0].path == r#"\\?/GLOBALROOT"#
+            let dev2 = std.fs_ops.walk_dir(r#"\\?//"#)?
+            assert dev2.len() == 1
+            assert dev2[0].path == r#"\\?/GLOBALROOT"#
+        }
+    }
+}
+
 test "walk_dir with trailing slash avoids cloning the directory prefix" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let root: str = std.os.temp_dir("/tmp", "b2_fs_ops_walk_prefix_alloc")?
@@ -909,9 +939,31 @@ test "walk_dir with trailing slash avoids cloning the directory prefix" {
 
         assert no_slash_got.len() == 1u64 && slash_got.len() == 1u64
         assert slash_got[0u64].path == no_slash_got[0u64].path
-        assert b1 - b0 < a1 - a0
+        assert b1 - b0 == a1 - a0
+    }
+    // Against an in-memory single-entry directory, a heap-owned non-SSO root adds only 2 heap
+    // allocs (root.clone() and the joined entry path), with no directory-prefix allocation.
+    provide { std.sys.Fs.Empty } {
+        provide { WalkSepFs } {
+            let long_root = std.text.concat("0123456789abcdefghij", "0123456789")
+            let long_slash = std.text.concat(long_root, "/")
+            let _w = std.fs_ops.walk_dir("d")?
+            let s0 = std.perf.heap_allocs()
+            let _short = std.fs_ops.walk_dir("d")?
+            let s1 = std.perf.heap_allocs()
+            let l0 = std.perf.heap_allocs()
+            let _long = std.fs_ops.walk_dir(long_root)?
+            let l1 = std.perf.heap_allocs()
+            let t0 = std.perf.heap_allocs()
+            let _slash = std.fs_ops.walk_dir(long_slash)?
+            let t1 = std.perf.heap_allocs()
+            assert l1 - l0 == (s1 - s0) + 2
+            assert t1 - t0 == l1 - l0
+        }
     }
 }
+
+namespace std.fs_ops_tests
 
 test "Fs.read_text and read_text_os round-trip SSO edges, UTF-8, multi-KB, and reject invalid UTF-8" {
     provide { std.os.Libc, std.sys.SystemFs } {
@@ -950,22 +1002,12 @@ test "Fs.read_text and read_text_os round-trip SSO edges, UTF-8, multi-KB, and r
         let bad_offs: [u64; 3] = [0u64, 3u64, 5u64]
         for idx: u64 in 0..3 {
             std.sys.Fs.write(p, bad_cases[idx].clone())?
-            let got_err: Option<u64> = try {
-                let _ = std.sys.Fs.read_text(p)?
-                Option<u64>.None
-            } catch {
-                std.Malformed { at } => Option<u64>.Some(at),
-                std.sys.IoError { .. } => Option<u64>.None,
-            }
-            assert got_err == Option.Some(bad_offs[idx])
-            let got_os_err: Option<u64> = try {
-                let _ = std.sys.Fs.read_text_os(p_os)?
-                Option<u64>.None
-            } catch {
-                std.Malformed { at } => Option<u64>.Some(at),
-                std.sys.IoError { .. } => Option<u64>.None,
-            }
-            assert got_os_err == Option.Some(bad_offs[idx])
+            let got_err: Option<u64> = try { let _ = std.sys.Fs.read_text(p)?; .None }
+                catch { std.Malformed { at } => .Some(at), std.sys.IoError => .None }
+            assert got_err == .Some(bad_offs[idx])
+            let got_os_err: Option<u64> = try { let _ = std.sys.Fs.read_text_os(p_os)?; .None }
+                catch { std.Malformed { at } => .Some(at), std.sys.IoError => .None }
+            assert got_os_err == .Some(bad_offs[idx])
         }
     }
 }

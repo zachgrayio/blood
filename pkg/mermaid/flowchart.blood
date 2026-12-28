@@ -30,6 +30,62 @@ priv struct FlwEdgeOp {
     priv label: Option<str>
 }
 
+@derive(Copy)
+priv enum IdentListKind {
+    ClassDef
+    ClassTarget
+    ClassAssign
+}
+
+priv fn FlwParser.expect_stmt_end(mut p: FlwParser, src: str, move message: str) fails { Error } {
+    flw_skip_hspace(src, mut p)
+    if !flw_is_stmt_end(src, p.pos) {
+        fail .Syntax { line: p.line, col: flw_col(p), message: move message }
+    }
+}
+
+priv fn FlwParser.read_ident_list(
+    mut p: FlwParser,
+    src: str,
+    kind: IdentListKind,
+) -> Vec<str> fails { Error } {
+    let items: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    loop {
+        let start_col = flw_col(p)
+        let ident = flw_read_ident(src, mut p)
+        if ident.len() == 0 {
+            let message = match kind {
+                .ClassDef => "expected class name after 'classDef'",
+                .ClassTarget => "expected node identifier in 'class' statement",
+                .ClassAssign => "expected class name in 'class' statement",
+            }
+            fail .Syntax { line: p.line, col: flw_col(p), message }
+        }
+        match kind {
+            .ClassTarget => flw_check_key(ident, p.line, start_col)?,
+            .ClassDef | .ClassAssign => flw_check_class_name(ident, p.line, flw_col(p))?,
+        }
+        if !seen.contains(ident) {
+            if kind is .ClassAssign && items.len().to_u32() >= MAX_CLASSES_PER_NODE {
+                fail .LimitExceeded {
+                    kind: .Classes,
+                    limit: MAX_CLASSES_PER_NODE.to_u64(),
+                    line: p.line,
+                    col: flw_col(p),
+                }
+            }
+            let _ = seen.insert(ident.clone())
+            items.push(move ident)
+        }
+        flw_skip_hspace(src, mut p)
+        if p.pos >= src.len() || src.byte(p.pos) != ',' { break }
+        p.pos += 1
+        flw_skip_hspace(src, mut p)
+    }
+    items
+}
+
 priv fn flw_parse_subgraph(src: str, mut p: FlwParser, kw_line: u32, kw_col: u32) fails { Error } {
     if p.subgraphs.len().to_u32() >= p.limits.max_subgraphs {
         fail .LimitExceeded { kind: .Subgraphs, limit: p.limits.max_subgraphs.to_u64(), line: kw_line, col: kw_col }
@@ -39,17 +95,13 @@ priv fn flw_parse_subgraph(src: str, mut p: FlwParser, kw_line: u32, kw_col: u32
     }
     flw_skip_hspace(src, mut p)
     let idx = p.subgraphs.len()
-    let auto_key = "subgraph_$idx"
-    let key = auto_key.clone()
+    let key = "subgraph_$idx"
     let title: str = ""
     if !flw_is_stmt_end(src, p.pos) {
         if src.byte(p.pos) == '"' {
             let q = flw_read_quoted(src, mut p)?
             title = flw_decode_checked_quoted(q, kw_line, kw_col)?
-            flw_skip_hspace(src, mut p)
-            if !flw_is_stmt_end(src, p.pos) {
-                fail .Syntax { line: p.line, col: flw_col(p), message: "unexpected tokens after subgraph title" }
-            }
+            p.expect_stmt_end(src, "unexpected tokens after subgraph title")?
         } else {
             let rest_start = p.pos
             let first = flw_read_ident(src, mut p)
@@ -60,10 +112,7 @@ priv fn flw_parse_subgraph(src: str, mut p: FlwParser, kw_line: u32, kw_col: u32
                 p.pos += 1
                 title = flw_read_until_closer(src, mut p, "]", ol, oc)?
                 key = move first
-                flw_skip_hspace(src, mut p)
-                if !flw_is_stmt_end(src, p.pos) {
-                    fail .Syntax { line: p.line, col: flw_col(p), message: "unexpected tokens after subgraph title" }
-                }
+                p.expect_stmt_end(src, "unexpected tokens after subgraph title")?
             } else {
                 p.pos = rest_start
                 let rest = flw_read_stmt_rest(src, mut p, true)
@@ -103,36 +152,14 @@ priv fn flw_parse_direction(src: str, mut p: FlwParser) fails { Error } {
     } else {
         p.dir = d
     }
-    flw_skip_hspace(src, mut p)
-    if !flw_is_stmt_end(src, p.pos) {
-        fail .Syntax { line: p.line, col: flw_col(p), message: "unexpected tokens after direction" }
-    }
+    p.expect_stmt_end(src, "unexpected tokens after direction")?
 }
 
 priv fn flw_parse_class_def(src: str, mut p: FlwParser) fails { Error } {
     flw_skip_hspace(src, mut p)
     let line = p.line
     let col = flw_col(p)
-    let names: Vec<str> = []
-    let seen: std.BTreeSet<str> = std.BTreeSet.new()
-    loop {
-        let name = flw_read_ident(src, mut p)
-        if name.len() == 0 {
-            fail .Syntax { line: p.line, col: flw_col(p), message: "expected class name after 'classDef'" }
-        }
-        flw_check_class_name(name, p.line, flw_col(p))?
-        if !seen.contains(name) {
-            let _ = seen.insert(name.clone())
-            names.push(move name)
-        }
-        flw_skip_hspace(src, mut p)
-        if p.pos < src.len() && src.byte(p.pos) == ',' {
-            p.pos += 1
-            flw_skip_hspace(src, mut p)
-        } else {
-            break
-        }
-    }
+    let names = p.read_ident_list(src, .ClassDef)?
     let rest = flw_read_stmt_rest(src, mut p, false)
     let st = ent_parse_style_decls(rest)
     for i in 0..names.len() {
@@ -155,50 +182,8 @@ priv fn flw_parse_class_assign(src: str, mut p: FlwParser) fails { Error } {
     flw_skip_hspace(src, mut p)
     let line = p.line
     let col = flw_col(p)
-    let ids: Vec<str> = []
-    let seen_ids: std.BTreeSet<str> = std.BTreeSet.new()
-    loop {
-        let id_col = flw_col(p)
-        let id_s = flw_read_ident(src, mut p)
-        if id_s.len() == 0 {
-            fail .Syntax { line: p.line, col: flw_col(p), message: "expected node identifier in 'class' statement" }
-        }
-        flw_check_key(id_s, p.line, id_col)?
-        if !seen_ids.contains(id_s) {
-            let _ = seen_ids.insert(id_s.clone())
-            ids.push(move id_s)
-        }
-        flw_skip_hspace(src, mut p)
-        if p.pos < src.len() && src.byte(p.pos) == ',' {
-            p.pos += 1
-            flw_skip_hspace(src, mut p)
-        } else {
-            break
-        }
-    }
-    let cls_list: Vec<str> = []
-    let seen_cls: std.BTreeSet<str> = std.BTreeSet.new()
-    loop {
-        let cls = flw_read_ident(src, mut p)
-        if cls.len() == 0 {
-            fail .Syntax { line: p.line, col: flw_col(p), message: "expected class name in 'class' statement" }
-        }
-        flw_check_class_name(cls, p.line, flw_col(p))?
-        if !seen_cls.contains(cls) {
-            if cls_list.len().to_u32() >= MAX_CLASSES_PER_NODE {
-                fail .LimitExceeded { kind: .Classes, limit: MAX_CLASSES_PER_NODE.to_u64(), line: p.line, col: flw_col(p) }
-            }
-            let _ = seen_cls.insert(cls.clone())
-            cls_list.push(move cls)
-        }
-        flw_skip_hspace(src, mut p)
-        if p.pos < src.len() && src.byte(p.pos) == ',' {
-            p.pos += 1
-            flw_skip_hspace(src, mut p)
-        } else {
-            break
-        }
-    }
+    let ids = p.read_ident_list(src, .ClassTarget)?
+    let cls_list = p.read_ident_list(src, .ClassAssign)?
     for i in 0..ids.len() {
         if flw_lookup_known_sub(p, ids[i]) is .Some(si) {
             for ci in 0..cls_list.len() {
@@ -211,10 +196,7 @@ priv fn flw_parse_class_assign(src: str, mut p: FlwParser) fails { Error } {
             }
         }
     }
-    flw_skip_hspace(src, mut p)
-    if !flw_is_stmt_end(src, p.pos) {
-        fail .Syntax { line: p.line, col: flw_col(p), message: "unexpected tokens after 'class' statement" }
-    }
+    p.expect_stmt_end(src, "unexpected tokens after 'class' statement")?
 }
 
 priv fn flw_parse_style_stmt(src: str, mut p: FlwParser) fails { Error } {
@@ -264,10 +246,7 @@ priv fn flw_parse_flowchart(src: str, limits: Limits, move header: HeaderInfo) -
             let _ = p.sub_stack.try_pop()
             let _ = p.sub_lines.try_pop()
             let _ = p.sub_cols.try_pop()
-            flw_skip_hspace(src, mut p)
-            if !flw_is_stmt_end(src, p.pos) {
-                fail .Syntax { line: p.line, col: flw_col(p), message: "unexpected tokens after 'end'" }
-            }
+            p.expect_stmt_end(src, "unexpected tokens after 'end'")?
         } else if b0 == 's' && flw_match_keyword(src, p.pos, "subgraph") {
             p.pos += 8
             flw_parse_subgraph(src, mut p, sline, scol)?
@@ -334,10 +313,7 @@ priv fn flw_parse_flowchart(src: str, limits: Limits, move header: HeaderInfo) -
                 lhs = move rhs
                 rhs = move tmp
             }
-            flw_skip_hspace(src, mut p)
-            if !flw_is_stmt_end(src, p.pos) {
-                fail .Syntax { line: p.line, col: flw_col(p), message: "unexpected trailing tokens" }
-            }
+            p.expect_stmt_end(src, "unexpected trailing tokens")?
         }
     }
 

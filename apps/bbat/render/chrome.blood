@@ -219,6 +219,25 @@ priv fn render_decode_utf8(line: [u8], at: u64) -> (u32, u64) {
     (cp, dec.len)
 }
 
+/// Display width of one escaped invalid UTF-8 byte (`\xXX`) under `-A`.
+priv const SHOW_ALL_BYTE_WIDTH: u64 = 4
+/// Display width of one escaped C1 control (`\u{xx}`) under `-A`.
+priv const SHOW_ALL_C1_WIDTH: u64 = 6
+
+/// How `-A` renders one non-ASCII unit decoded by `render_decode_utf8`.
+@derive(Copy)
+priv enum ShowAllNonAscii { InvalidByte, C1, Scalar }
+
+/// Classify a decoded non-ASCII `(cp, len)` pair (caller ensures the lead byte is `>= 0x80`).
+/// Every valid non-ASCII UTF-8 scalar has `len >= 2`, so `len == 1` distinguishes an invalid byte
+/// from a valid 3-byte `U+FFFD`.
+@inline(always)
+priv fn render_classify_non_ascii(cp: u32, len: u64) -> ShowAllNonAscii {
+    if len == 1 { return .InvalidByte }
+    if cp >= 0x80 && cp <= 0x9F { return .C1 }
+    .Scalar
+}
+
 /// Consume one display unit for both measurement and wrapping. Retained terminal
 /// escapes have zero width and cannot be split, except in explicit show-all mode.
 @inline(always)
@@ -232,6 +251,14 @@ priv fn render_cell(line: [u8], i: u64, col: u64, tabw: u64, show_all: bool, car
     }
     if b < 0x80 { return (i + 1, if show_all && caret { 2 } else { 1 }) }
     let (cp, len) = render_decode_utf8(line, i)
+    if show_all {
+        let w = match render_classify_non_ascii(cp, len) {
+            .InvalidByte => SHOW_ALL_BYTE_WIDTH,
+            .C1 => SHOW_ALL_C1_WIDTH,
+            .Scalar => std.text.char_width(std.text.Char(cp)),
+        }
+        return (i + len, w)
+    }
     (i + len, std.text.char_width(std.text.Char(cp)))
 }
 
@@ -348,7 +375,8 @@ priv fn render_push_content(mut out: std.bytes.Bytes, src: [u8], from: u64, to: 
 }
 
 /// `-A` notation: spaces become `·`, tabs become `↹` or a `├──┤` run, CR/LF/DEL and controls become
-/// their U+24xx pictures (caret mode uses `^X` instead).
+/// their U+24xx pictures (caret mode uses `^X` instead), C1 controls become `\u{xx}`, and invalid
+/// UTF-8 bytes become `\xXX` (matching `bat` in both notations).
 priv fn render_push_show_all(mut out: std.bytes.Bytes, src: [u8], from: u64, to: u64, opts: RenderOpts, mut col: u64) {
     let tabw: u64 = render_tab_width(opts)
     let caret: bool = opts.show_all_notation is .Caret
@@ -402,9 +430,24 @@ priv fn render_push_show_all(mut out: std.bytes.Bytes, src: [u8], from: u64, to:
             col += 1
             i += 1
         } else {
-            let (cp, len): (u32, u64) = render_decode_utf8(src[0..to], i)
-            out.push_bytes(src[i..i + len])
-            col += std.text.char_width(std.text.Char(cp))
+            let (cp, len) = render_decode_utf8(src[0..to], i)
+            match render_classify_non_ascii(cp, len) {
+                .InvalidByte => {
+                    out.push_bytes(b"\\x")
+                    out.push_hex(b.to_u64(), 2, .Upper)
+                    col += SHOW_ALL_BYTE_WIDTH
+                },
+                .C1 => {
+                    out.push_bytes(b"\\u{")
+                    out.push_hex(cp.to_u64(), 2, .Lower)
+                    out.push_byte('}')
+                    col += SHOW_ALL_C1_WIDTH
+                },
+                .Scalar => {
+                    out.push_bytes(src[i..i + len])
+                    col += std.text.char_width(std.text.Char(cp))
+                },
+            }
             i += len
         }
     }

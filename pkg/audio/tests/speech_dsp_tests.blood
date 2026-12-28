@@ -443,6 +443,171 @@ test "vad_probs_to_segments guards overflow and extreme i64.MAX padding" {
     assert vad_probs_to_segments(two.view_of(), 100, 512, p, mut ss, mut es) == -3
 }
 
+priv fn vad_split_params() -> VadParams {
+    // 160 ms = 2560 samples; subtracting one 512-sample frame splits every 5 frames.
+    VadParams {
+        neg_threshold: 0.25
+        min_speech_ms: 0
+        min_silence_ms: 200
+        speech_pad_ms: 0
+        max_speech_ms: 160
+        ..VadParams.silero_default()
+    }
+}
+
+priv fn assert_vad_segments(
+    probs: [f32],
+    n_samples: i64,
+    frame_samples: i64,
+    p: VadParams,
+    want_starts: [i64],
+    want_ends: [i64],
+) needs { std.test.Asserts } {
+    assert want_starts.len() == want_ends.len()
+    let cap = std.num.max(probs.len(), want_starts.len()) + 1
+    let s: Vec<i64> = Vec.filled(cap, 0)
+    let e: Vec<i64> = Vec.filled(cap, 0)
+    let ss: [i64] = s.view_of_mut()
+    let es: [i64] = e.view_of_mut()
+    let n = vad_probs_to_segments(probs, n_samples, frame_samples, p, mut ss, mut es)
+    assert n == want_starts.len().to_i64()
+    for i in 0..want_starts.len() {
+        assert s[i] == want_starts[i]
+        assert e[i] == want_ends[i]
+    }
+}
+
+test "vad_probs_to_segments keeps active speech across hard max_speech_ms splits" {
+    let p = vad_split_params()
+
+    // Consecutive hard splits and a 1-sample partial final frame keep every split frame.
+    assert_vad_segments([0.9; 12], 6144, 512, p, [0, 2560, 5120], [2560, 5120, 6144])
+    assert_vad_segments([0.9; 6], 2561, 512, p, [0, 2560], [2560, 2561])
+
+    // Tiny max_speech_ms (negative internal limit) splits every frame; i64.MAX does not overflow.
+    let tiny = VadParams { max_speech_ms: 1, ..p }
+    assert_vad_segments([0.9; 4], 2048, 512, tiny, [0, 512, 1024, 1536], [512, 1024, 1536, 2048])
+    let huge = VadParams { speech_pad_ms: 30, ..tiny }
+    let half = std.i64.MAX / 2
+    assert_vad_segments([0.9, 0.9], std.i64.MAX, half, huge, [0, half], [half, std.i64.MAX])
+
+    // Outer padding applies while an abutting hard split keeps a zero-sample seam (220 ms -> 2048).
+    let padded = VadParams { max_speech_ms: 220, min_silence_ms: 0, speech_pad_ms: 30, ..p }
+    let framed: [f32; 8] = [0.0, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.0]
+    assert_vad_segments(framed, 4096, 512, padded, [32, 3072], [3072, 4064])
+
+    // Default 250 ms min_speech (4000): 8 trailing frames (4096) survive only with frame 16 kept.
+    let def = VadParams { max_speech_ms: 600, ..VadParams.silero_default() }
+    assert_vad_segments([0.9; 24], 12_288, 512, def, [0, 8192], [8192, 12_288])
+
+    // Exact neg_threshold and NaN stay active; silence and open dips stop at the split frame.
+    let at_neg: [f32; 8] = [0.9, 0.9, 0.9, 0.9, 0.9, 0.25, 0.25, 0.25]
+    assert_vad_segments(at_neg, 4096, 512, p, [0, 2560], [2560, 4096])
+    let open_dip: [f32; 8] = [0.9, 0.9, 0.9, 0.9, 0.0, 0.4, 0.4, 0.0]
+    assert_vad_segments(open_dip, 4096, 512, p, [0], [2560])
+    let closed_short: [f32; 7] = [0.9, 0.9, 0.9, 0.9, 0.0, 0.9, 0.4]
+    assert_vad_segments(closed_short, 3584, 512, p, [0, 2560], [2560, 3584])
+    let sil_at_split: [f32; 8] = [0.9, 0.9, 0.9, 0.9, 0.9, 0.0, 0.9, 0.9]
+    assert_vad_segments(sil_at_split, 4096, 512, p, [0, 3072], [2560, 4096])
+    let nan_at_split: [f32; 8] = [0.9, 0.9, 0.9, 0.9, 0.9, std.f32.NAN, 0.4, 0.4]
+    assert_vad_segments(nan_at_split, 4096, 512, p, [0, 2560], [2560, 4096])
+    let nan_in_dip: [f32; 8] = [0.9, 0.9, 0.9, 0.9, 0.0, std.f32.NAN, 0.4, 0.9]
+    assert_vad_segments(nan_in_dip, 4096, 512, p, [0, 3584], [2560, 4096])
+}
+
+test "vad_probs_to_segments resumes at candidate-gap splits and tracks open dips" {
+    let p = VadParams { min_silence_at_max_speech_ms: 0, ..vad_split_params() }
+    let p_prev = VadParams { use_max_possible_silence: 0, ..p }
+
+    // Candidate gap closing right on split frame 5 (2560) resumes there in both modes.
+    let gap_parity: [f32; 7] = [0.9, 0.9, 0.0, 0.0, 0.0, 0.9, 0.4]
+    assert_vad_segments(gap_parity, 3584, 512, p, [0, 2560], [1024, 3584])
+    assert_vad_segments(gap_parity, 3584, 512, p_prev, [0, 2560], [1024, 3584])
+
+    // Longest of two candidate gaps is picked when it closes on split frame 7 (3584).
+    let p224 = VadParams { max_speech_ms: 224, ..p }
+    let later_longer: [f32; 8] = [0.9, 0.0, 0.9, 0.9, 0.0, 0.0, 0.0, 0.9]
+    assert_vad_segments(later_longer, 4096, 512, p224, [0, 3584], [2048, 4096])
+
+    // With min_silence_at_max_speech_ms = 0, a stopped hard split must clear its open dip.
+    let dip_reset: [f32; 12] = [0.9, 0.9, 0.9, 0.9, 0.0, 0.4, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9]
+    assert_vad_segments(dip_reset, 6144, 512, p, [0, 3072, 5632], [2560, 5632, 6144])
+
+    // Resuming at an earlier gap keeps a newer open dip, blocking a later hard-split resume.
+    let gap_open_dip: [f32; 10] = [0.9, 0.0, 0.0, 0.9, 0.0, 0.4, 0.4, 0.4, 0.4, 0.4]
+    assert_vad_segments(gap_open_dip, 5120, 512, p, [0, 1536], [512, 4096])
+    assert_vad_segments(gap_open_dip, 5120, 512, p_prev, [0, 1536], [512, 4096])
+
+    // A preserved open dip reaching min_silence_ms on the split frame closes the resumed segment.
+    let p_sil64 = VadParams { min_silence_ms: 64, ..p }
+    let gap_sil_exit: [f32; 6] = [0.9, 0.0, 0.9, 0.0, 0.0, 0.0]
+    assert_vad_segments(gap_sil_exit, 3072, 512, p_sil64, [0, 1024], [512, 1536])
+}
+
+@seed(20261228)
+prop "vad_probs_to_segments preserves active speech and segment bounds across splits" {
+    let prob_pool: [f32; 6] = [0.0, 0.25, 0.375, 0.5, 0.9, std.f32.NAN]
+    let win_pool: [i64; 4] = [1, 160, 512, 1600]
+    let max_pool: [u32; 7] = [0, 1, 32, 64, 128, 200, 400]
+    let sil_pool: [u32; 6] = [0, 10, 50, 100, 200, 500]
+    let sil_max_pool: [u32; 5] = [0, 10, 50, 98, 200]
+    let pad_pool: [u32; 4] = [0, 10, 30, 100]
+    let samples_per_ms = (SDSP_SAMPLE_RATE / 1_000).to_i64()
+
+    let n_probs = 1 + std.Gen.below(32)
+    let probs: Vec<f32> = Vec.with_capacity(n_probs)
+    for _ in 0..n_probs { probs.push(prob_pool[std.Gen.below(6)]) }
+    let w = win_pool[std.Gen.below(4)]
+    let n_samples = (n_probs - 1).to_i64() * w + 1 + std.Gen.below(w.to_u64()).to_i64()
+
+    let p = VadParams {
+        min_silence_ms: sil_pool[std.Gen.below(6)]
+        speech_pad_ms: pad_pool[std.Gen.below(4)]
+        max_speech_ms: max_pool[std.Gen.below(7)]
+        min_silence_at_max_speech_ms: sil_max_pool[std.Gen.below(5)]
+        use_max_possible_silence: std.Gen.below(2).to_u32()
+        ..vad_split_params()
+    }
+
+    let s: Vec<i64> = Vec.filled(n_probs, 0)
+    let e: Vec<i64> = Vec.filled(n_probs, 0)
+    let ss: [i64] = s.view_of_mut()
+    let es: [i64] = e.view_of_mut()
+    let n = vad_probs_to_segments(probs.view_of(), n_samples, w, p, mut ss, mut es)
+    assert n >= 0
+    let count = n.to_u64()
+    let max_samples = p.max_speech_ms.to_i64() * samples_per_ms
+    let pad_samples = p.speech_pad_ms.to_i64() * samples_per_ms
+    let check_cap = p.max_speech_ms > 0 && max_samples >= w + 2 * pad_samples
+    for k in 0..count {
+        assert s[k] >= 0
+        assert s[k] < e[k]
+        assert e[k] <= n_samples
+        if k > 0 { assert s[k] >= e[k - 1] }
+        if check_cap { assert e[k] - s[k] <= max_samples }
+    }
+
+    // Every active frame stays covered; unpadded segments start on active frame boundaries.
+    let ep = LiveVadEndpoint.new(p.threshold, p.neg_threshold, 32)
+    let seg: u64 = 0
+    let seen_starts: u64 = 0
+    for i in 0..n_probs {
+        let lo = i.to_i64() * w
+        let active = ep.step(probs[i]) != 0
+        while seg < count && e[seg] <= lo { seg += 1 }
+        if p.speech_pad_ms == 0 && seg < count && s[seg] == lo {
+            assert active
+            seen_starts += 1
+        }
+        if active {
+            assert seg < count
+            assert s[seg] <= lo
+            assert std.num.min(lo + w, n_samples) <= e[seg]
+        }
+    }
+    if p.speech_pad_ms == 0 { assert seen_starts == count }
+}
+
 test "LiveVadEndpoint clamps derived negative threshold to stay <= threshold" {
     let ep = LiveVadEndpoint.new(0.005, -1.0, 32)
     assert ep.neg_threshold <= ep.threshold

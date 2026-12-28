@@ -1,0 +1,433 @@
+/// Requiem particle tick kernel: storm, bullet-time freeze, and the 4-wave log-spiral vortex.
+namespace bl_req
+
+pub fn ReqSim.step_particles(
+    mut s: ReqSim,
+    dt: f32,
+    mode: i32,
+    fury: f32,
+    vw: f32,
+    vh: f32,
+    sx: f32,
+    sy: f32,
+    drop_x: f32,
+    drop_y: f32,
+    slant: f32,
+    ret_prog: f32,
+    freeze_k: f32,
+) -> u32 {
+    let step_dt: f32 = if dt > 0.0 && std.f32.is_finite(dt) {
+        if dt > 0.05 { 0.05 } else { dt }
+    } else {
+        0.0
+    }
+    let vw_s: f32 = if std.f32.is_finite(vw) && vw > 32.0 { vw } else { 1280.0 }
+    let vh_s: f32 = if std.f32.is_finite(vh) && vh > 32.0 { vh } else { 800.0 }
+    let sx_s: f32 = rs_finite_f32(sx, 0.0)
+    let sy_s: f32 = rs_finite_f32(sy, 0.0)
+    let dx_s: f32 = rs_finite_f32(drop_x, vw_s * 0.5)
+    let dy_s: f32 = rs_finite_f32(drop_y, vh_s * 0.42)
+    let owner_x: f32 = sx_s + dx_s
+    let owner_y: f32 = sy_s + dy_s
+    let fury_s: f32 = rs_clampf(rs_finite_f32(fury, 0.0), 0.0, 3.0)
+    let slant_s: f32 = rs_clampf(rs_finite_f32(slant, 0.0), -1.5, 1.5)
+    let home_k: f32 = rs_clamp01f(rs_finite_f32(ret_prog, 0.0))
+    let fk_raw: f32 = rs_clamp01f(rs_finite_f32(freeze_k, 0.0))
+    let bead_k: f32 = fk_raw
+    let time_scale: f32 = 1.0 - (1.0 - RS_SLOW_MO) * bead_k
+
+    // Handle mode transitions cleanly.
+    let prev_mode: i32 = s.last_part_mode
+    if mode != prev_mode {
+        s.last_part_mode = mode
+        if mode != RS_MODE_RETURN {
+            s.home_latched = false
+            // Release any leftover vortex-latched particles when switching back to normal modes.
+            if prev_mode == RS_MODE_RETURN {
+                let ci: u64 = 0u64
+                while ci < s.hw {
+                    if s.pst[ci] == RS_ST_HOME { rs_kill_particle(mut s, ci) }
+                    ci += 1u64
+                }
+            }
+        }
+        s.mode_t = 0.0
+        if mode == RS_MODE_STORM { s.rain_debt = 0.0 }
+        if mode == RS_MODE_FREEZE {
+            if s.rain_live < 400u32 {
+                rs_prefill_droplets_in(mut s, RS_FREEZE_FILL, vw_s, vh_s, sx_s, sy_s, dx_s, dy_s)
+            } else {
+                rs_thin_rain(mut s, RS_FREEZE_KEEP)
+            }
+        } else if mode == RS_MODE_RETURN {
+            if prev_mode != RS_MODE_FREEZE && s.rain_live < 400u32 {
+                rs_prefill_droplets_in(mut s, RS_FREEZE_FILL, vw_s, vh_s, sx_s, sy_s, dx_s, dy_s)
+            }
+            rs_latch_home_waves(mut s, vw_s, vh_s, owner_x, owner_y)
+        }
+    }
+
+    // If return mode is active (or re-looped from 0) and nothing is latched yet, latch now.
+    if mode == RS_MODE_RETURN && (!s.home_latched || (s.live == 0u32 && home_k < 0.38)) {
+        if s.live == 0u32 {
+            rs_prefill_droplets_in(mut s, RS_FREEZE_FILL, vw_s, vh_s, sx_s, sy_s, dx_s, dy_s)
+        }
+        rs_latch_home_waves(mut s, vw_s, vh_s, owner_x, owner_y)
+    }
+
+    let eff_dt: f32 = step_dt * time_scale
+    s.part_clock = s.part_clock + eff_dt
+    s.mode_t = s.mode_t + step_dt
+    let climb: f32 = rs_clamp01f(s.climb)
+    // Each act's weather eases in over its first three seconds.
+    let settle: f32 = rs_clamp01f(s.mode_t / 3.0)
+
+    // Continuous spawning per active stage mode.
+    if step_dt > 0.0 {
+        if mode == RS_MODE_STIR || mode == RS_MODE_FLOAT || mode == RS_MODE_STORM {
+            let ember_rate: f32 = if mode == RS_MODE_STIR {
+                60.0 + 190.0 * climb
+            } else if mode == RS_MODE_FLOAT {
+                60.0 + 60.0 * climb
+            } else {
+                90.0 + 80.0 * climb + 60.0 * fury_s
+            }
+            s.ember_debt = s.ember_debt + ember_rate * step_dt
+            let guard_e: u32 = 0u32
+            while s.ember_debt >= 1.0 && guard_e < 64u32 {
+                s.ember_debt = s.ember_debt - 1.0
+                let (nr1, rx) = rs_rand01(s.part_rng)
+                let (nr2, ry) = rs_rand01(nr1)
+                s.part_rng = nr2
+                let _ = rs_spawn_one_ember(mut s, sx_s + rx * vw_s, sy_s + vh_s + 6.0 + ry * 54.0, false, climb, false)
+                guard_e += 1u32
+            }
+        }
+
+        if mode == RS_MODE_FLOAT {
+            s.mote_debt = s.mote_debt + 20.0 * (0.4 + 0.6 * settle) * step_dt
+            let guard_m: u32 = 0u32
+            while s.mote_debt >= 1.0 && guard_m < 32u32 {
+                s.mote_debt = s.mote_debt - 1.0
+                let _ = rs_spawn_one_mote(mut s, vw_s, vh_s, sx_s, sy_s, false)
+                guard_m += 1u32
+            }
+        }
+
+        if mode == RS_MODE_STORM {
+            // Calm, overdrive, apocalypse: how many drops may hang in the air, and how hard it rains toward that.
+            let rain_cap: u32 = if fury_s >= 2.0 { 2000u32 } else if fury_s >= 1.0 { 1600u32 } else { 700u32 }
+            let rain_rate: f32 = 640.0 * (if fury_s >= 2.0 { 3.8 } else if fury_s >= 1.0 { 2.7 } else { 1.1 })
+            let ease: f32 = settle * settle * (3.0 - 2.0 * settle)
+            s.rain_debt = s.rain_debt + rain_rate * (0.12 + 0.88 * ease) * step_dt
+            let guard_r: u32 = 0u32
+            while s.rain_debt >= 1.0 && guard_r < 128u32 {
+                s.rain_debt = s.rain_debt - 1.0
+                if s.rain_live >= rain_cap {
+                    s.rain_debt = 0.0
+                    break
+                }
+                if rs_spawn_one_rain(mut s, vw_s, vh_s, sx_s, sy_s, slant_s, false, false) < 0i32 {
+                    s.rain_debt = 0.0
+                    break
+                }
+                guard_r += 1u32
+            }
+        }
+    }
+
+    // Step all live particles.
+    let bottom: f32 = sy_s + vh_s + 40.0
+    let top_kill: f32 = sy_s - vh_s * 0.5
+    let raining: bool = mode == RS_MODE_STORM
+    let rain_couple: f32 = rs_clamp01f(eff_dt * (3.0 + 3.0 * fury_s))
+    let clock: f32 = s.part_clock
+
+    let i: u64 = 0u64
+    while i < s.hw {
+        let st: u8 = s.pst[i]
+        if st != RS_ST_DEAD {
+            if st == RS_ST_RAIN {
+                let layer: u8 = s.player[i]
+                let term: f32 = 1850.0 * rs_layer_speed(layer) * 1.15
+                let next_vy: f32 = s.pvy[i] + RS_RAIN_GRAVITY * eff_dt * (0.5 + 0.25 * layer.to_f32())
+                let vy: f32 = if next_vy > term { term } else { next_vy }
+                let vx: f32 = s.pvx[i] + (vy * slant_s - s.pvx[i]) * rain_couple
+                let nx: f32 = s.px[i] + vx * eff_dt
+                let ny: f32 = s.py[i] + vy * eff_dt
+                s.pvx[i] = vx
+                s.pvy[i] = vy
+                if ny > bottom {
+                    if !raining {
+                        rs_kill_particle(mut s, i)
+                    } else {
+                        let (nr1, ry) = rs_rand01(s.part_rng)
+                        let (nr2, rx) = rs_rand01(nr1)
+                        s.part_rng = nr2
+                        ny = sy_s - 10.0 - ry * 80.0
+                        nx = rs_respawn_rain_x(sx_s, vw_s, vh_s, slant_s, rx)
+                        s.px[i] = nx
+                        s.py[i] = ny
+                    }
+                } else {
+                    s.px[i] = nx
+                    s.py[i] = ny
+                }
+            } else if st == RS_ST_MOTE {
+                let sd: f32 = s.pseed[i]
+                let age: f32 = s.pt[i] + eff_dt
+                s.pt[i] = age
+                let drift: f32 = rs_fast_sin(clock * (0.9 + sd * 1.3) + sd * 40.0) * 18.0
+                let nx: f32 = s.px[i] + (drift + s.pvx[i]) * eff_dt
+                let ny: f32 = s.py[i] + s.pvy[i] * eff_dt
+                s.px[i] = nx
+                s.py[i] = ny
+                if age > s.plife[i] || ny < top_kill || ny > bottom + 60.0 || mode == RS_MODE_DOWN {
+                    rs_kill_particle(mut s, i)
+                }
+            } else if st == RS_ST_EMBER {
+                let sd: f32 = s.pseed[i]
+                let vy: f32 = s.pvy[i] - (240.0 + 520.0 * climb) * eff_dt
+                let waver: f32 = rs_fast_sin(clock * (2.6 + sd * 3.5) + sd * 30.0) * 150.0
+                let vx: f32 = s.pvx[i] + (waver + slant_s * 260.0 - s.pvx[i] * 0.9) * eff_dt
+                let nx: f32 = s.px[i] + vx * eff_dt
+                let ny: f32 = s.py[i] + vy * eff_dt
+                s.pvx[i] = vx
+                s.pvy[i] = vy
+                s.px[i] = nx
+                s.py[i] = ny
+                if ny < sy_s - 80.0 || ny > bottom + 120.0 {
+                    rs_kill_particle(mut s, i)
+                }
+            } else if st == RS_ST_HOME {
+                if home_k >= s.plife[i] {
+                    rs_kill_particle(mut s, i)
+                    s.gulped = s.gulped + 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Pack active GPU marks (`RS_MARK_FLOATS = 8`) in far-to-near painter's order.
+    let vis_top: f32 = sy_s - 90.0
+    let vis_bot: f32 = sy_s + vh_s + 90.0
+    let vis_left: f32 = sx_s - 160.0
+    let vis_right: f32 = sx_s + vw_s + 160.0
+    let out_n: u64 = 0u64
+
+    // Pass 1..3: Rain / Freeze droplets / Bar 19 vortex streaks layered far (0) -> mid (1) -> near (2).
+    let layer: u8 = 0u8
+    while layer < 3u8 {
+        let shut: f32 = rs_layer_shutter(layer)
+        let lay_tone: f32 = layer.to_f32()
+        let idx: u64 = 0u64
+        while idx < s.hw && out_n < RS_MAX_MARKS {
+            let st: u8 = s.pst[idx]
+            if st == RS_ST_HOME && s.player[idx] == layer {
+                let sd: f32 = s.pseed[idx]
+                let bead_r: f32 = rs_layer_bead_r(layer, sd)
+                let arrive: f32 = s.plife[idx]
+                let denom: f32 = if arrive - RS_RECOIL_END > 0.05 { arrive - RS_RECOIL_END } else { 0.05 }
+                let p: f32 = rs_clamp01f((home_k - RS_RECOIL_END) / denom)
+                // In flight: the droplet drawn out along the path it has just covered, a ribbon of two
+                // runs that follows the spiral's bend; the faster it goes the longer and hotter it is.
+                let far_k: f32 = if home_k > RS_RIBBON { home_k - RS_RIBBON } else { 0.0 }
+                let near_k: f32 = if home_k > RS_RIBBON * 0.45 { home_k - RS_RIBBON * 0.45 } else { 0.0 }
+                let (fx, fy) = rs_home_spiral_xy(s.phr[idx], s.pha[idx], arrive, s.pt[idx], far_k, owner_x, owner_y)
+                let (tx, ty) = rs_home_spiral_xy(s.phr[idx], s.pha[idx], arrive, s.pt[idx], near_k, owner_x, owner_y)
+                let (hx0, hy0) = rs_home_spiral_xy(s.phr[idx], s.pha[idx], arrive, s.pt[idx], home_k, owner_x, owner_y)
+                let hx: f32 = hx0
+                let hy: f32 = hy0
+                if home_k < RS_RECOIL_END {
+                    // The vacuum takes hold: a shiver through everything.
+                    let sh: f32 = rs_fast_sin((RS_PI * home_k) / RS_RECOIL_END) * 1.3
+                    hx = hx + rs_fast_sin(s.mode_t * 97.0 + sd * 61.0) * sh
+                    hy = hy + rs_fast_sin(s.mode_t * 89.0 + sd * 43.0 + RS_HALF_PI) * sh
+                }
+                if hy >= vis_top && hy <= vis_bot {
+                    let dx_m: f32 = hx - tx
+                    let dy_m: f32 = hy - ty
+                    let stretch: f32 = std.f32.sqrt(dx_m * dx_m + dy_m * dy_m)
+                    let fade: f32 = if p > 0.9 { (1.0 - p) * 10.0 } else { 1.0 }
+                    if stretch < 2.0 * bead_r + 3.0 {
+                        let w_drop: f32 = 2.0 * bead_r * (0.45 + 0.55 * fade)
+                        out_n = rs_put_mark(
+                            mut s.marks.slice_mut(0u64, RS_MARKS_BUF_LEN),
+                            out_n,
+                            tx - sx_s,
+                            ty - sy_s,
+                            hx - sx_s,
+                            hy - sy_s,
+                            if w_drop > 0.8 { w_drop } else { 0.8 },
+                            RS_MARK_DROPLET,
+                            lay_tone,
+                            sd,
+                        )
+                    } else {
+                        let burn: f32 = rs_clamp01f((stretch - 2.0 * bead_r) / 70.0) * (0.5 + 0.5 * p)
+                        let cap_w: f32 = std.f32.min(std.f32.min(2.0 * bead_r * 0.9, 1.0 + stretch / 45.0), 3.6)
+                        let run_w: f32 = std.f32.max(0.9, cap_w) * (0.5 + 0.5 * fade)
+                        let ox_m: f32 = tx - fx
+                        let oy_m: f32 = ty - fy
+                        // The ribbon's older run, cooler and finer; then the run that has just gone, white-hot.
+                        if ox_m * ox_m + oy_m * oy_m > 2.25 {
+                            out_n = rs_put_mark(
+                                mut s.marks.slice_mut(0u64, RS_MARKS_BUF_LEN),
+                                out_n,
+                                fx - sx_s,
+                                fy - sy_s,
+                                tx - sx_s,
+                                ty - sy_s,
+                                run_w * 0.7,
+                                RS_MARK_EMBER,
+                                burn * 0.5,
+                                sd,
+                            )
+                        }
+                        out_n = rs_put_mark(
+                            mut s.marks.slice_mut(0u64, RS_MARKS_BUF_LEN),
+                            out_n,
+                            tx - sx_s,
+                            ty - sy_s,
+                            hx - sx_s,
+                            hy - sy_s,
+                            run_w,
+                            RS_MARK_EMBER,
+                            burn,
+                            sd,
+                        )
+                        // And the bead at its head.
+                        out_n = rs_put_mark(
+                            mut s.marks.slice_mut(0u64, RS_MARKS_BUF_LEN),
+                            out_n,
+                            hx - sx_s - (dx_m / stretch) * 0.5,
+                            hy - sy_s - (dy_m / stretch) * 0.5,
+                            hx - sx_s,
+                            hy - sy_s,
+                            std.f32.max(1.0, 2.0 * bead_r * (1.0 - 0.65 * p)) * fade,
+                            RS_MARK_DROPLET,
+                            lay_tone,
+                            sd,
+                        )
+                    }
+                }
+            } else if st == RS_ST_RAIN && s.player[idx] == layer {
+                let py_i: f32 = s.py[idx]
+                let px_i: f32 = s.px[idx]
+                if py_i >= vis_top && py_i <= vis_bot && px_i >= vis_left && px_i <= vis_right {
+                    let sd: f32 = s.pseed[idx]
+                    let bead_r: f32 = rs_layer_bead_r(layer, sd)
+                    let vx: f32 = s.pvx[idx]
+                    let vy: f32 = s.pvy[idx]
+                    let sp_raw: f32 = std.f32.sqrt(vx * vx + vy * vy)
+                    let sp: f32 = if sp_raw > 0.001 { sp_raw } else { 1.0 }
+                    let cx_m: f32 = px_i - sx_s
+                    let cy_m: f32 = py_i - sy_s
+                    if bead_k > 0.02 {
+                        let len: f32 = sp * shut * time_scale
+                        let w_b: f32 = s.pr[idx] + (2.0 * bead_r - s.pr[idx]) * bead_k
+                        out_n = rs_put_mark(
+                            mut s.marks.slice_mut(0u64, RS_MARKS_BUF_LEN),
+                            out_n,
+                            cx_m - (vx / sp) * len,
+                            cy_m - (vy / sp) * len,
+                            cx_m,
+                            cy_m,
+                            w_b,
+                            RS_MARK_DROPLET,
+                            lay_tone,
+                            sd,
+                        )
+                    } else {
+                        let raw_len: f32 = sp * shut
+                        let len: f32 = if raw_len > 5.0 { raw_len } else { 5.0 }
+                        out_n = rs_put_mark(
+                            mut s.marks.slice_mut(0u64, RS_MARKS_BUF_LEN),
+                            out_n,
+                            cx_m - (vx / sp) * len,
+                            cy_m - (vy / sp) * len,
+                            cx_m,
+                            cy_m,
+                            s.pr[idx],
+                            RS_MARK_NEEDLE,
+                            lay_tone,
+                            sd,
+                        )
+                    }
+                }
+            }
+            idx += 1u64
+        }
+
+        // Choir motes sit just behind mid-rain after the far layer (`layer == 0`).
+        if layer == 0u8 {
+            let mi: u64 = 0u64
+            while mi < s.hw && out_n < RS_MAX_MARKS {
+                if s.pst[mi] == RS_ST_MOTE {
+                    let py_m: f32 = s.py[mi]
+                    let px_m: f32 = s.px[mi]
+                    if py_m >= vis_top && py_m <= vis_bot && px_m >= vis_left && px_m <= vis_right {
+                        let age: f32 = s.pt[mi]
+                        let rem: f32 = (s.plife[mi] - age) * 1.5
+                        let f_in: f32 = if age * 2.0 < 1.0 { age * 2.0 } else { 1.0 }
+                        let fade: f32 = if rem < f_in { rem } else { f_in }
+                        if fade > 0.05 {
+                            let cx_m: f32 = px_m - sx_s
+                            let cy_m: f32 = py_m - sy_s
+                            out_n = rs_put_mark(
+                                mut s.marks.slice_mut(0u64, RS_MARKS_BUF_LEN),
+                                out_n,
+                                cx_m,
+                                cy_m,
+                                cx_m,
+                                cy_m,
+                                s.pr[mi] * (0.6 + 0.4 * fade),
+                                RS_MARK_DOT,
+                                0.0,
+                                s.pseed[mi],
+                            )
+                        }
+                    }
+                }
+                mi += 1u64
+            }
+        }
+        layer += 1u8
+    }
+
+    // Pass 4: the rising embers, over the rain.
+    let ei: u64 = 0u64
+    while ei < s.hw && out_n < RS_MAX_MARKS {
+        let st: u8 = s.pst[ei]
+        if st == RS_ST_EMBER {
+            let py_e: f32 = s.py[ei]
+            let px_e: f32 = s.px[ei]
+            if py_e >= vis_top && py_e <= vis_bot && px_e >= vis_left && px_e <= vis_right {
+                let vx: f32 = s.pvx[ei]
+                let vy: f32 = s.pvy[ei]
+                let sp_raw: f32 = std.f32.sqrt(vx * vx + vy * vy)
+                let sp: f32 = if sp_raw > 0.001 { sp_raw } else { 1.0 }
+                let l0: f32 = sp * 0.034 * time_scale
+                let len: f32 = rs_clampf(l0, 2.5, 70.0)
+                let cx_e: f32 = px_e - sx_s
+                let cy_e: f32 = py_e - sy_s
+                out_n = rs_put_mark(
+                    mut s.marks.slice_mut(0u64, RS_MARKS_BUF_LEN),
+                    out_n,
+                    cx_e - (vx / sp) * len,
+                    cy_e - (vy / sp) * len,
+                    cx_e,
+                    cy_e,
+                    s.pr[ei],
+                    RS_MARK_EMBER,
+                    s.plife[ei],
+                    s.pseed[ei],
+                )
+            }
+        }
+        ei += 1u64
+    }
+
+    out_n.to_u32()
+}

@@ -571,7 +571,8 @@ test "--all --case scans every manifest, diff, and contract suite and fails clos
 test "spawn_argv preserves trailing newlines and non-UTF-8 bytes in raw args" {
     if std.os.windows() { return }
     let want: Vec<u8> = [0x61u8, 0xff, 0x0a, 0x0a]
-    let (_, argv) = spawn_argv("/bin/echo", [.Raw { bytes: want.clone() }, .Text { s: "tail" }])
+    let (shell, argv) = spawn_argv("/bin/echo", [.Raw { bytes: want.clone() }, .Text { s: "tail" }])
+    assert shell == (if std.os.linux() { "/bin/sh" } else { "/bin/dash" })
     assert argv[0] == "-c" && argv[1].contains("printf -- 'a\\377\\012\\012'") && argv[1].contains("%x}")
     provide { TestHost } {
         let dir: str = make_temp_dir("bconform-raw-nl-")?
@@ -620,7 +621,7 @@ test "missing counterpart SKIP in process manifest names command and override va
     provide { TestHost } {
         let cat: str = which("cat") ?? "/bin/cat"
         let run: ManifestRun = run_manifest(m, false, std.sys.Clock.now() + 60000000000, .Some(cat), .None)?
-        assert run.report.count(.Skip) == 1 && run.report.count(.Diff) == 0
+        assert run.report.count(.Skip) == 1 && run.report.count(.Diff) == 0 && run.report.cases[0].missing_binary
         assert run.report.cases[0].reason == .Some("counterpart definitely-missing-cp-xyz not found on PATH; set BCONFORM_DEFINITELY_MISSING_CP_XYZ")
     }
 }
@@ -661,21 +662,24 @@ test "run_diff_case honors skip_reason before missing binaries and tool_only exe
                 args: [],
                 skip_reason: .Some("gated before counterpart"),
             },
+            DiffCase { id: "missing-cp", args: [] },
         ]
         let p: Prepared = Prepared { root: dir.clone(), corpus_dir: dir.clone(), cases }
         let r: ToolReport = run_prepared("t", "cp", p, .Some(tool), .None, DiffOptions {})?
         assert !path_exists(marker)
         let first: CaseResult = result_named(r, "skip-tool-only@cp")
-        assert first.status == .Skip && first.reason == .Some("explicit skip")
+        assert first.status == .Skip && first.reason == .Some("explicit skip") && !first.missing_binary
         let second: CaseResult = result_named(r, "skip-over-missing-cp@cp")
-        assert second.status == .Skip && second.reason == .Some("gated before counterpart")
+        assert second.status == .Skip && second.reason == .Some("gated before counterpart") && second.missing_binary
+        let third: CaseResult = result_named(r, "missing-cp@cp")
+        assert third.status == .Skip && third.missing_binary
         let p2: Prepared = Prepared {
             root: dir.clone(),
             corpus_dir: dir.clone(),
             cases: [DiffCase { id: "skip-over-missing-tool", args: [], skip_reason: .Some("gated before tool") }],
         }
         let r2: ToolReport = run_prepared("t", "cp", p2, .None, .None, DiffOptions {})?
-        assert r2.cases[0].status == .Skip && r2.cases[0].reason == .Some("gated before tool")
+        assert r2.cases[0].status == .Skip && r2.cases[0].reason == .Some("gated before tool") && r2.cases[0].missing_binary
     }
 }
 
@@ -894,8 +898,13 @@ esac")?
         let comp: CaseResult = result_named(r, "completions-bash@contract")
         assert comp.status == .Diff && comp.differences[0].contains("help text")
         if path_exists("/dev/full") {
-            assert result_named(r, "help-dev-full@contract").status == .Diff
-            assert result_named(r, "version-dev-full@contract").status == .Diff
+            let help_full: CaseResult = result_named(r, "help-dev-full@contract")
+            assert help_full.status == .Diff
+            assert help_full.observed_tool is .Some(Observation { stdout_sha: .None, .. })
+            assert help_full.observed_tool is .Some(Observation { stderr_sha: .Some(_), .. })
+            let ver_full: CaseResult = result_named(r, "version-dev-full@contract")
+            assert ver_full.status == .Diff
+            assert ver_full.observed_tool is .Some(Observation { stdout_sha: .None, .. })
         }
 
         // 2. Banner + Usage: prose on --completions bash is still rejected as help text.
@@ -1016,14 +1025,127 @@ test "contract suite catches Clap double-dash rejection, /dev/full signal crash,
             let cj: str = std.text.from_utf8_lossy(std.sys.Fs.read(rep_c)?)
             assert cj.contains("\"SKIP\": 24") && cj.contains("\"help-ok@contract\"")
 
-            // 4. Missing rg/zstd in bgrep diff suite and missing bfd with old fd 9.0.0 still report missing_binary: true (not masked by probe/corpus/version skip).
-            let r_bg: ToolReport = run_diff_suite(.Bgrep, DiffOptions { selected: .Some("regex-bstart") })?
+            // 4. Missing rg/zstd in bgrep diff suite and missing bfd with old fd 9.0.0 still report missing_binary: true
+            //    with every other dependency supplied so an earlier tool_path is .None check cannot short-circuit.
+            let r_bg: ToolReport = run_diff_suite(.Bgrep, DiffOptions { tool: .Some(dummy.clone()), selected: .Some("regex-bstart") })?
             assert r_bg.cases.len() == 1 && r_bg.cases[0].status == .Skip && r_bg.cases[0].missing_binary
-            let r_zstd: ToolReport = run_diff_suite(.Bgrep, DiffOptions { selected: .Some("zstd-z") })?
-            assert r_zstd.cases.len() == 1 && r_zstd.cases[0].status == .Skip && r_zstd.cases[0].missing_binary
+            let r_zstd: ToolReport = run_diff_suite(.Bgrep, DiffOptions { tool: .Some(dummy.clone()), counterpart: .Some(dummy.clone()), selected: .Some("zstd-z") })?
+            assert r_zstd.cases.len() == 1 && r_zstd.cases[0].status == .Skip && r_zstd.cases[0].reason == .Some("no zstd on PATH") && r_zstd.cases[0].missing_binary
+            let rep_z_ok: str = std.path.join(dir, "z-ok.json")
+            assert run_cli(["--diff", "bgrep", "--tool", dummy.clone(), "--counterpart", dummy.clone(), "--filter", "z", "--json", rep_z_ok]) == 0
+            let rep_z_req: str = std.path.join(dir, "z-req.json")
+            assert run_cli(["--diff", "bgrep", "--tool", dummy.clone(), "--counterpart", dummy.clone(), "--filter", "z", "--require-all", "--json", rep_z_req]) == 2
             let old_fd: str = make_script(dir, "old-fd", "echo \"fd 9.0.0\"")?
             let r_fd: ToolReport = run_diff_suite(.Bfd, DiffOptions { counterpart: .Some(old_fd), selected: .Some("exact-and-min") })?
             assert r_fd.cases.len() == 1 && r_fd.cases[0].status == .Skip && r_fd.cases[0].missing_binary
+
+            // Present zstd with rg lacking -z skips without missing_binary; failing zstd fails Fatal.
+            let zbin: str = std.path.join(dir, "zbin")
+            make_dirs(zbin)?
+            let _ = make_script(zbin, "zstd", "printf 'zst-stub'")?
+            let no_z_rg: str = make_script(dir, "no-z-rg", "for a in \"$$@\"; do [ \"$$a\" = \"-z\" ] && exit 2; done; printf 'ripgrep 15.0.0\\n'")?
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("PATH", zbin)?) } {
+                let r_noz: ToolReport = run_diff_suite(.Bgrep, DiffOptions { tool: .Some(dummy.clone()), counterpart: .Some(no_z_rg), selected: .Some("zstd-z") })?
+                assert r_noz.cases.len() == 1 && r_noz.cases[0].status == .Skip && !r_noz.cases[0].missing_binary
+                assert r_noz.cases[0].reason == .Some("rg 15.0.0 has no zstd")
+            }
+            let zbad: str = std.path.join(dir, "zbad")
+            make_dirs(zbad)?
+            let _ = make_script(zbad, "zstd", "exit 1")?
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("PATH", zbad)?) } {
+                let zerr: str = try {
+                    let _ = run_diff_suite(.Bgrep, DiffOptions { tool: .Some(dummy.clone()), counterpart: .Some(dummy.clone()), selected: .Some("zstd-z") })?
+                    ""
+                } catch { Fatal { msg } => msg }
+                assert zerr.contains("zstd -q -c failed")
+            }
+
+            // 5. Diverged/skipped process-manifest cases and missing-only-counterpart still fail closed under --require-all.
+            write_file(std.path.join(manifests_dir, "ok.json"), std.bytes.of_str("{\"tool\":\"dummy\",\"counterparts\":{\"dummy\":\"dummy\"},\"cases\":[{\"use\":\"help\",\"counterpart\":\"dummy\",\"expect\":{\"exitCode\":0}}]}"))?
+            let div_json: str = "{\"tool\":\"dummy\",\"counterparts\":{\"gone\":\"missing-cp-xyz\"},\"divergences\":{\"help@gone\":\"known diff\"},\"cases\":[{\"use\":\"help\",\"counterpart\":\"gone\",\"expect\":{\"exitCode\":0}},{\"use\":\"version\",\"counterpart\":\"gone\",\"skip\":\"gated\",\"expect\":{\"exitCode\":0}}]}"
+            write_file(std.path.join(manifests_dir, "div.json"), std.bytes.of_str(div_json))?
+            let (dm, _) = read_manifest(std.bytes.of_str(div_json))?
+            let dr: ManifestRun = run_manifest(dm, false, std.sys.Clock.now() + 60000000000, .Some(dummy.clone()), .None)?
+            assert dr.report.cases.len() == 2
+            assert dr.report.cases[0].reason == .Some("known diff") && dr.report.cases[0].missing_binary
+            assert dr.report.cases[1].reason == .Some("gated") && dr.report.cases[1].missing_binary
+            let rep_div_ok: str = std.path.join(dir, "div-ok.json")
+            assert run_cli(["--all", "--case", "help", "--json", rep_div_ok]) == 0
+            let rep_div_req: str = std.path.join(dir, "div-req.json")
+            assert run_cli(["--all", "--case", "help", "--require-all", "--json", rep_div_req]) == 2
         }
+    }
+}
+
+test "contract suite rejects exec failures, unrelated flag errors, and broken -- without Clap tip" {
+    if std.os.windows() { return }
+    provide { TestHost } {
+        std.sys.Process.ignore_sigpipe()
+        let dir: str = make_temp_dir("bconform-contract-neg-")?
+        defer { remove_tree_quiet(dir) }
+
+        // 1. Exec/loader failures (126/127) fail closed via check_spawn_health across contract cases,
+        //    without appending a second stderr-phrase diff.
+        let bad_interp: str = std.path.join(dir, "bad-interp")
+        write_file(bad_interp, std.bytes.of_str("#!/nonexistent/bconform-interp\nexit 0\n"))?
+        must_set_mode(bad_interp, 493)?
+        let r_interp: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(bad_interp), selected: .Some("invalid-utf8-flag") })?
+        assert r_interp.cases[0].status == .Diff && r_interp.cases[0].differences.len() == 1 && r_interp.cases[0].differences[0].contains("exec failure")
+        let plain_interp: str = std.path.join(dir, "plain-interp")
+        write_file(plain_interp, [])?
+        let noexec_interp: str = std.path.join(dir, "noexec-interp")
+        write_file(noexec_interp, std.bytes.of_str("#!$plain_interp\nexit 0\n"))?
+        must_set_mode(noexec_interp, 493)?
+        let r_noexec: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(noexec_interp), selected: .Some("invalid-utf8-flag") })?
+        assert r_noexec.cases[0].status == .Diff && r_noexec.cases[0].differences.len() == 1 && r_noexec.cases[0].differences[0].contains("126")
+        let exit_126: str = make_script(dir, "exit126.sh", "printf 'No such file or directory\\n' >&2; exit 126")?
+        for cid in ["invalid-utf8-flag", "double-dash"] {
+            let r_126: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(exit_126.clone()), selected: .Some(cid.clone()) })?
+            assert r_126.cases[0].status == .Diff && r_126.cases[0].differences.len() == 1 && r_126.cases[0].differences[0].contains("126")
+        }
+        if path_exists("/dev/full") {
+            let r_df: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(exit_126), selected: .Some("help-dev-full") })?
+            assert r_df.cases[0].status == .Diff && r_df.cases[0].differences[0].contains("126")
+        }
+
+        // 2. unknown-*-flag fails on positional-file open (dummy file), ENOENT, missing value, and missing operand/command.
+        let opens_path: str = make_script(dir, "opens-path.sh", "if [ -f \"$$1\" ]; then exit 0; fi; printf 'open failed\\n' >&2; exit 1")?
+        for cid in ["unknown-long-flag", "unknown-short-flag"] {
+            let ro: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(opens_path.clone()), selected: .Some(cid.clone()) })?
+            assert ro.cases[0].status == .Diff
+        }
+        let wrong_errs: [str; 4] = [
+            "No such file or directory",
+            "error: a value is required for '-Z' but none was supplied",
+            "bdiff: missing operand after '-Z'",
+            "bproto: missing command",
+        ]
+        for i in 0..wrong_errs.len() {
+            let m: str = make_script(dir, "wrong-$i.sh", "printf '%s\\n' \"${wrong_errs[i]}\" >&2; exit 2")?
+            let rw: ToolReport = run_contract_suite("bgrep", DiffOptions { tool: .Some(m), selected: .Some("unknown-short-flag") })?
+            assert rw.cases[0].status == .Diff && rw.cases[0].differences[0].contains("unrelated failure")
+        }
+
+        // 3. double-dash catches ignored `--` via `-- --help`, `: bad command line`, and `unknown command '--'`,
+        //    while accepting a conforming zero-positional Clap root that rejects `-- --help` as a positional.
+        let ignores_dd: str = make_script(dir, "ignores-dd.sh", "if [ \"$$1\" = \"--\" ]; then shift; fi; if [ \"$$1\" = \"--help\" ]; then printf 'Usage: m [OPTIONS]\\n'; exit 0; fi; printf \"error: unexpected argument '%s' found\\n\" \"$$1\" >&2; exit 2")?
+        let r_ign: ToolReport = run_contract_suite("bdev", DiffOptions { tool: .Some(ignores_dd), selected: .Some("double-dash") })?
+        assert r_ign.cases[0].status == .Diff && r_ign.cases[0].differences[0].contains("--help after --")
+
+        let ok_nopos: str = make_script(dir, "ok-nopos.sh", "if [ \"$$1\" = \"--help\" ]; then printf 'Usage: m [OPTIONS]\\n'; exit 0; fi; if [ \"$$1\" = \"--\" ]; then shift; fi; printf \"error: unexpected argument '%s' found\\n\" \"$$1\" >&2; exit 2")?
+        let r_ok: ToolReport = run_contract_suite("bdev", DiffOptions { tool: .Some(ok_nopos), selected: .Some("double-dash") })?
+        assert r_ok.cases[0].status == .Pass
+
+        let bad_cli: str = make_script(dir, "bad-cli.sh", "printf 'bhash: bad command line; try bhash --help\\n' >&2; exit 2")?
+        let r_bc: ToolReport = run_contract_suite("bhash", DiffOptions { tool: .Some(bad_cli), selected: .Some("double-dash") })?
+        assert r_bc.cases[0].status == .Diff && r_bc.cases[0].differences[0].contains("after --")
+
+        let rej_dd: str = make_script(dir, "rej-dd.sh", "printf \"bproto: unknown command '--'\\n\" >&2; exit 2")?
+        let r_rd: ToolReport = run_contract_suite("bproto", DiffOptions { tool: .Some(rej_dd), selected: .Some("double-dash") })?
+        assert r_rd.cases[0].status == .Diff && r_rd.cases[0].differences[0].contains("rejected --")
+
+        let help_sig: str = make_script(dir, "help-sig.sh", "if [ \"$$1\" = \"--help\" ]; then kill -TERM $$$$; fi; if [ \"$$1\" = \"--\" ]; then shift; fi; if [ \"$$1\" = \"--help\" ]; then printf 'Usage: m\\n'; exit 0; fi; printf \"error: unexpected argument '%s' found\\n\" \"$$1\" >&2; exit 2")?
+        let r_hs: ToolReport = run_contract_suite("bdev", DiffOptions { tool: .Some(help_sig), selected: .Some("double-dash") })?
+        assert r_hs.cases[0].status == .Diff && r_hs.cases[0].differences[0].contains("signal")
     }
 }

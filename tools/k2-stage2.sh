@@ -132,7 +132,7 @@ BLOOD_STD_STORE=$stdstore; export BLOOD_STD_STORE
 
 say "Stage 2 builds and runs a fresh app that exits 37"
 mkdir -p "$app/src"
-printf '%s\n' 'Package { name: "app", src: "src", entry: "app.main", batches: [Batch { name: "app", include: ["src/"] }] }' \
+printf '%s\n' 'Package { name: "app", src: "src", entry: "app.main" }' \
   >"$app/package.blood"
 printf '%s\n' 'namespace app;' 'pub fn main() -> u8 { 37 }' >"$app/src/main.blood"
 # A helper's Asserts requirement is implicit at a test root. Exercise both outcomes:

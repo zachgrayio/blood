@@ -39,8 +39,7 @@ test "fast INSERT appends across splits and agrees with reads, commit and reopen
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE w(id INTEGER PRIMARY KEY, val INT, kind INT); BEGIN")?
-        let st = db.prepare("INSERT INTO w VALUES(?1, ?2, ?3)")?
-        let run = try {
+        with_prepared(mut db, "INSERT INTO w VALUES(?1, ?2, ?3)") { mut st, mut db =>
             assert st.plan.fast is .Some
             let total = db.total_changes()
             let fast = 0u64
@@ -63,9 +62,7 @@ test "fast INSERT appends across splits and agrees with reads, commit and reopen
             // leaves no cached edge; the next row descends again.
             assert fast > 9800
             assert db.session.pager.observed.compiles == 1
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT")?
         assert connection_int(mut db, "SELECT count(*) FROM w")? == 10000
         assert connection_int(mut db, "SELECT max(id) - min(id) FROM w")? == 9999
@@ -107,17 +104,14 @@ priv fn fi_fill(path: str) needs { std.sys.Fs } fails { Error } {
 
 priv fn fi_fill_rows(mut db: Database) needs { std.sys.Fs } fails { Error } {
     let _ = db.exec("CREATE TABLE w(id INTEGER PRIMARY KEY, val INT, kind INT); BEGIN")?
-    let st = db.prepare("INSERT INTO w VALUES(?1, ?2, ?3)")?
-    let run = try {
+    with_prepared(mut db, "INSERT INTO w VALUES(?1, ?2, ?3)") { mut st, mut db =>
         for k in 1..3001 {
             st.bind(1, .Int(k.to_i64()))?
             st.bind(2, .Int(k.to_i64()))?
             if st.step(mut db)? != .Done { fail Error.Corrupt }
             st.reset(mut db)?
         }
-    }
-    checked_finish(move st, mut db)?
-    if run is .Err(e) { fail e }
+    }?
     let _ = db.exec("COMMIT")?
 }
 
@@ -126,8 +120,7 @@ test "fast INSERT assigns rowids, defaults and affinity like ordinary DML" {
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY, t TEXT, n NUMERIC, d INT DEFAULT 7, s TEXT DEFAULT 'x', r REAL); INSERT INTO a VALUES(1,'a',1,1,'a',1); BEGIN")?
-        let st = db.prepare("INSERT INTO a(t, n, r) VALUES(?1, ?2, 5)")?
-        let run = try {
+        with_prepared(mut db, "INSERT INTO a(t, n, r) VALUES(?1, ?2, 5)") { mut st, mut db =>
             assert st.plan.fast is .Some
             for _ in 0..3 {
                 st.bind(1, .Int(5))?
@@ -137,13 +130,10 @@ test "fast INSERT assigns rowids, defaults and affinity like ordinary DML" {
             }
             assert db.last_insert_rowid() == 4 && db.changes() == 1
             assert db.session.insert.mark is .Some
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         let where_ok = "SELECT count(*) FROM a WHERE typeof(t)='text' AND t='5' AND typeof(n)='integer' AND n=12 AND d=7 AND s='x' AND typeof(r)='real'"
         assert connection_int(mut db, where_ok)? == 3
-        let rowid = db.prepare("INSERT INTO a(rowid, t) VALUES(?1, ?2)")?
-        let named = try {
+        with_prepared(mut db, "INSERT INTO a(rowid, t) VALUES(?1, ?2)") { mut rowid, mut db =>
             assert rowid.plan.fast is .Some
             assert fi_row(mut rowid, mut db, .Real(10.0), 0)? == .Done
             assert db.last_insert_rowid() == 10
@@ -151,9 +141,7 @@ test "fast INSERT assigns rowids, defaults and affinity like ordinary DML" {
             assert db.last_insert_rowid() == 11
             assert fi_row(mut rowid, mut db, .Text([50, 48]), 0)? == .Done
             assert db.last_insert_rowid() == 20
-        }
-        checked_finish(move rowid, mut db)?
-        if named is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT")?
         assert connection_int(mut db, "SELECT sum(id) FROM a")? == 1 + 2 + 3 + 4 + 10 + 11 + 20
         assert connection_int(mut db, "SELECT count(*) FROM a WHERE id >= 10 AND t = '0'")? == 3
@@ -165,8 +153,7 @@ test "fast INSERT respects savepoints, ROLLBACK TO and ROLLBACK" {
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); BEGIN")?
-        let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
-        let run = try {
+        with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut st, mut db =>
             fi_rows(mut st, mut db, 1, 100)?
             assert statement_run(mut db, "SAVEPOINT s1")? == .Done
             fi_rows(mut st, mut db, 101, 400)?
@@ -191,9 +178,7 @@ test "fast INSERT respects savepoints, ROLLBACK TO and ROLLBACK" {
             assert statement_run(mut db, "BEGIN")? == .Done
             fi_rows(mut st, mut db, 161, 170)?
             assert statement_run(mut db, "COMMIT")? == .Done
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         assert connection_int(mut db, "SELECT count(*) FROM t")? == 170
         assert connection_int(mut db, "SELECT max(id) FROM t")? == 170
     }
@@ -249,8 +234,7 @@ test "fast INSERT falls back to ordinary DML with exact errors and counters" {
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT NOT NULL); BEGIN")?
-        let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
-        let run = try {
+        with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut st, mut db =>
             fi_rows(mut st, mut db, 1, 3)?
             let total = db.total_changes()
             assert (try fi_row(mut st, mut db, .Int(2), 1)) is .Err(.Constraint)
@@ -273,9 +257,7 @@ test "fast INSERT falls back to ordinary DML with exact errors and counters" {
             assert db.changes() == 1 && random != std.i64.MAX && random > 0
             assert db.total_changes() == total + 5
             assert connection_int(mut db, "SELECT count(*) FROM t")? == 8
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         let _ = db.exec("ROLLBACK")?
         assert connection_int(mut db, "SELECT count(*) FROM t")? == 0
     }
@@ -295,48 +277,45 @@ test "fast INSERT plans only plain shapes and leaves the rest to ordinary DML" {
         assert fi_plan(mut db, "INSERT OR IGNORE INTO p VALUES(?1, ?2)")?
         assert fi_plan(mut db, "INSERT INTO s VALUES(?1, ?2)")?
         assert fi_plan(mut db, "INSERT INTO c VALUES(?1, ?2)")?
+        let _ = db.exec(
+            "CREATE TABLE ckd(id INTEGER PRIMARY KEY, v TEXT CHECK(date(v) IS NOT NULL))"
+        )?
         assert fi_plan(mut db, "INSERT INTO tr VALUES(?1, ?2)")?
+        let _ = db.exec(
+            "CREATE TABLE pu(id INTEGER PRIMARY KEY, v INT); CREATE INDEX ipu ON pu(v) WHERE v > 0"
+        )?
+        assert fi_plan(mut db, "INSERT INTO ck VALUES(?1, ?2)")?
+        assert fi_plan(mut db, "INSERT INTO u VALUES(?1, ?2)")?
         for sql in ["INSERT OR REPLACE INTO p VALUES(?1, ?2)", "INSERT INTO p VALUES(?1, ?2) RETURNING id",
                     "INSERT INTO p VALUES(?1, ?2 + 1)", "INSERT INTO p VALUES(?1, ?2), (?1 + 1, ?2)",
                     "INSERT INTO p VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET v = 0", "INSERT INTO p SELECT ?1, ?2",
-                    "INSERT INTO ai VALUES(?1, ?2)", "INSERT INTO ck VALUES(?1, ?2)", "INSERT INTO u VALUES(?1, ?2)",
+                    "INSERT INTO ai VALUES(?1, ?2)", "INSERT INTO ckd VALUES(?1, ?2)",
+                    "INSERT INTO pu VALUES(?1, ?2)",
                     "INSERT INTO g(id, v) VALUES(?1, ?2)", "INSERT INTO ts(id, v) VALUES(?1, ?2)", "INSERT INTO wr VALUES(?1, ?2)",
                     "INSERT OR FAIL INTO p VALUES(?1, ?2)"] {
             assert !fi_plan(mut db, sql)?
         }
         let _ = db.exec("PRAGMA foreign_keys = ON; BEGIN; INSERT INTO p VALUES(1, 1)")?
-        let ign = db.prepare("INSERT OR IGNORE INTO p VALUES(?1, ?2)")?
-        let ignored = try {
+        with_prepared(mut db, "INSERT OR IGNORE INTO p VALUES(?1, ?2)") { mut ign, mut db =>
             assert fi_row(mut ign, mut db, .Int(2), 2)? == .Done
             assert db.changes() == 1
             assert fi_row(mut ign, mut db, .Int(2), 9)? == .Done
             assert db.changes() == 0 && db.last_insert_rowid() == 2
-        }
-        checked_finish(move ign, mut db)?
-        if ignored is .Err(e) { fail e }
-        let strict = db.prepare("INSERT INTO s VALUES(?1, ?2)")?
-        let typed = try {
+        }?
+        with_prepared(mut db, "INSERT INTO s VALUES(?1, ?2)") { mut strict, mut db =>
             assert fi_row(mut strict, mut db, .Int(1), 1)? == .Done
             assert fi_row(mut strict, mut db, .Int(2), 2)? == .Done
             st_text(mut strict, mut db)?
-        }
-        checked_finish(move strict, mut db)?
-        if typed is .Err(e) { fail e }
-        let child = db.prepare("INSERT INTO c VALUES(?1, ?2)")?
-        let referenced = try {
+        }?
+        with_prepared(mut db, "INSERT INTO c VALUES(?1, ?2)") { mut child, mut db =>
             assert fi_row(mut child, mut db, .Int(1), 1)? == .Done
             assert (try fi_row(mut child, mut db, .Int(2), 99)) is .Err(.Constraint)
-        }
-        checked_finish(move child, mut db)?
-        if referenced is .Err(e) { fail e }
-        let fired = db.prepare("INSERT INTO tr VALUES(?1, ?2)")?
-        let triggered = try {
+        }?
+        with_prepared(mut db, "INSERT INTO tr VALUES(?1, ?2)") { mut fired, mut db =>
             assert fi_row(mut fired, mut db, .Int(1), 5)? == .Done
             assert fi_row(mut fired, mut db, .Int(2), 6)? == .Done
             assert connection_int(mut db, "SELECT sum(x) FROM lg")? == 11
-        }
-        checked_finish(move fired, mut db)?
-        if triggered is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT")?
         assert connection_int(mut db, "SELECT sum(v) FROM p")? == 3
         assert connection_int(mut db, "SELECT count(*) FROM s")? == 2
@@ -434,8 +413,7 @@ test "fast INSERT measures operands before copying and leaves outsized rows to o
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE b(id INTEGER PRIMARY KEY, x, y); BEGIN")?
-        let st = db.prepare("INSERT INTO b VALUES(?1, ?2, ?2)")?
-        let run = try {
+        with_prepared(mut db, "INSERT INTO b VALUES(?1, ?2, ?2)") { mut st, mut db =>
             assert st.plan.fast is .Some
             st.bind(1, .Int(1))?
             st.bind(2, .Blob(Vec.filled(10, 7u8)))?
@@ -460,9 +438,7 @@ test "fast INSERT measures operands before copying and leaves outsized rows to o
             assert db.changes() == 0 && db.total_changes() == total
             assert fi_scratch_clear(db)
             st.bind(2, .Null)?
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT")?
         assert connection_int(mut db, "SELECT count(*) FROM b")? == 2
         assert connection_int(mut db, "SELECT sum(length(x)) + sum(length(y)) FROM b")? == 6020
@@ -559,8 +535,7 @@ test "fast INSERT reports a transient read error in its descent and leaves the t
             let _ = db.exec("CREATE TABLE z(id INTEGER PRIMARY KEY, v INT, k INT); INSERT INTO z SELECT id, val, kind FROM w")?
             let _ = db.exec("PRAGMA cache_size = 10; BEGIN; UPDATE z SET v = 0 WHERE id = 1")?
             assert db.session.pager.lease.guard is .Private
-            let st = db.prepare("INSERT INTO w VALUES(?1, ?2, ?3)")?
-            let run = try {
+            with_prepared(mut db, "INSERT INTO w VALUES(?1, ?2, ?3)") { mut st, mut db =>
                 assert st.plan.fast is .Some
                 // Point reads across z evict the committed right edge of w.
                 for k in 1..30 { let _ = connection_int(mut db, "SELECT v FROM z WHERE id = ${k * 100}")? }
@@ -571,9 +546,7 @@ test "fast INSERT reports a transient read error in its descent and leaves the t
                 assert db.changes() == 0 && db.total_changes() == total && fi_scratch_clear(db)
                 assert fi_row(mut st, mut db, .Int(3001), 1)? == .Done
                 assert db.session.insert.mark is .Some && db.total_changes() == total + 1
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
             let _ = db.exec("COMMIT")?
             assert connection_int(mut db, "SELECT count(*) FROM w")? == 3001
         }
@@ -592,15 +565,12 @@ test "fast INSERT leaves an IdleLocked index lease to ordinary DML" {
         defer Database.close(move db)
         let _ = db.exec("BEGIN; INSERT INTO t VALUES(1, 3)")?
         assert db.session.pager.lease.guard is .IdleLocked
-        let st = db.prepare("INSERT INTO t VALUES(?1, ?2)")?
-        let run = try {
+        with_prepared(mut db, "INSERT INTO t VALUES(?1, ?2)") { mut st, mut db =>
             assert st.plan.fast is .Some
             fi_rows(mut st, mut db, 2, 20)?
             assert db.session.insert.mark is .None
             assert connection_int(mut db, "SELECT sum(id) FROM t")? == 20 * 21 / 2
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 

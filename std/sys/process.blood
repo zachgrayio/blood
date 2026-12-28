@@ -480,8 +480,18 @@ pub fn std.sys.Process.run(cmd: std.sys.Command) -> std.sys.Output from {} needs
     output
 }
 
-/// The machine's process layer. A failure is an `IoError` naming the program or the
-/// `Stream.File` that can't be opened.
+/// The machine's process layer. A failure is an `IoError` naming the program, working directory,
+/// or `Stream.File` that could not be used.
+///
+/// On Windows, `program` resolves under [[std.sys.WhichMode.BinaryOnly]] (only `.exe` and `.com`,
+/// appending `.exe`/`.com` entries from `PATHEXT` or defaulting to both when none are listed, and
+/// searching only fully-qualified `PATH` directories for bare names without implicitly searching
+/// the current directory) so `CreateProcessW` cannot implicitly route batch files through
+/// `cmd.exe`. Naming a `.bat` or `.cmd` file (even if missing) fails with `IoKind.Invalid`, as
+/// does an existing non-binary file named with an explicit path or a dotted bare name when no
+/// permitted candidate matches. Other lookup misses (for example bare `npm` when only `npm.cmd` is
+/// on `PATH`) fail with `IoKind.NotFound`. Run batch files through [[std.sys.shell_command]] or
+/// [[std.sys.Command.win_shell]] instead.
 pub layer std.sys.SystemProcess: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         if cmd.program.len == 0 {
@@ -842,11 +852,13 @@ priv fn batch_window(
     let next: u64 = 0;
     let idle_us: i32 = BATCH_NAP_MIN_US;
     let prior: std.sys.SigSet = provide { std.sys.ProcSys } { hold_signals() };
+    let term_hold = provide { std.sys.ProcSys } { hold_sigterm_latch(prior) }
+    let watch_term = term_hold.owned
     let failed: Option<std.sys.IoError> = try {
         let poller: std.sys.Poller = provide { std.os.Libc } { provide { std.sys.Poll.Live } { std.sys.Poll.open()? } };
         let events: Vec<std.sys.PollEvent> = Vec.new();
         let stepped: Option<std.sys.IoError> = loop {
-            if provide { std.sys.ProcSys } { signal_pending(prior) } {
+            if (watch_term && run_sigterm_pending()) || provide { std.sys.ProcSys } { signal_pending(prior) } {
                 break Option.Some(std.sys.io_of(std.os.EINTR, ""))
             };
             let finished: Vec<u64> = Vec.new();
@@ -905,8 +917,37 @@ priv fn batch_window(
         },
         Option.None => Result.Ok(results),
     };
-    provide { std.sys.ProcSys } { release_signals(prior) };
+    let reraise_term = provide { std.sys.ProcSys } {
+        let action = run_sigterm_release_take(move term_hold)
+        release_signals(prior)
+        action
+    }
+    if std.os.linux() {
+        match reraise_term {
+            .Quiet => ()
+            .RaiseSelf => run_sigterm_raise_self()
+            .KillProcess => {
+                let self_pid = std.os.current_pid()
+                if self_pid > 0 && self_pid.to_u64() <= std.sys.PID_MAX {
+                    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(self_pid.to_i32(), std.os.SIGTERM) }
+                }
+            }
+        }
+    }
     answer
+}
+
+/// On Linux, latches process-directed `SIGTERM` while a batch runs so delivery to another thread
+/// whose mask does not block `SIGTERM` (such as an idle runtime worker) still lets each active
+/// `batch_window` kill and reap its child process groups before the final owner re-raises an
+/// unconsumed `SIGTERM`. Returns an unheld guard off Linux (on macOS, XNU `sigprocmask` is
+/// process-wide), when the caller already blocked `SIGTERM` (for example a Linux `SignalWatcher`),
+/// or when an unowned disposition is not `SIG_DFL`. `SIGINT` and `SIGHUP` remain unlatched.
+priv fn hold_sigterm_latch(prior: std.sys.SigSet) -> SigtermHold needs { std.sys.ProcSys } {
+    if !std.os.linux() { return SigtermHold { owned: false } }
+    let term_bit: u64 = 1u64 << (std.os.SIGTERM - 1).to_u64()
+    if (prior.words[0] & term_bit) != 0 { return SigtermHold { owned: false } }
+    run_sigterm_hold_default()
 }
 
 /// Holds `BATCH_GUARD_BITS` back from this thread and answers the mask it had before, which each
@@ -1051,13 +1092,13 @@ pub fn std.sys.run_capture_batch(window: Vec<std.sys.Command>, width: u64) -> Ve
     }
 }
 
-/// One argv word as the `str` the C argv marshal reads: the word's own bytes, byte for byte.
-/// A POSIX argv entry is a byte string, and the marshal (`__blood_argv_copy`) copies one
-/// verbatim, refusing only an embedded NUL, so a name the OS stores as bytes that are not UTF-8
-/// reaches the child as itself. This is the only place a word becomes a `str`, it is private to
-/// this file, and nothing reads the result as text: [[command_of_raw]] and
-/// `env_map_os_words_for` hand it to the spawn/`execve` and the `Command` dies with the window.
-/// Takes raw bytes for the C argv `Vec<str>` bridge.
+/// One argv or `envp` word as the `str` the C argv marshal reads: its own bytes, byte for byte.
+/// A POSIX argv or `envp` entry is a byte string, and the marshal (`__blood_argv_copy`) copies
+/// one verbatim, refusing only an embedded NUL, so non-UTF-8 OS bytes reach the child as-is.
+/// This is the only place a word becomes a `str`, it is private to `std`, and nothing reads the
+/// result as text: [[command_of_raw]], `env_map_os_words_for`, and
+/// `inherited_env_without_profile_stats` hand it straight to spawn/`execve`.
+/// Takes raw bytes for the C argv/`envp` `Vec<str>` bridge.
 priv fn os_word(word: [u8]) -> str = @intrinsic("str_from_utf8_unchecked");
 
 /// Encodes `env`'s validated entries as `KEY=VALUE` OS words (carrying raw non-UTF-8 POSIX bytes

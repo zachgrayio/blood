@@ -23,6 +23,8 @@
 ///   omitted parameter type or omitted `-> R`. Stand-in `TyNode.Unit` slots stay until seal.
 /// - `Open.LoopInitType { expr, index }`: a `loop` state initializer with no written type. Its
 ///   `ty` is a `TyNode.Unit` stand-in until seal.
+/// - `Open.BracedEnumInit { expr }`: an empty-braced, untyped, explicit-owner `EnumInit` with an
+///   uppercase-leading variant (`X.Y {}`), so check rejects it when `X` is a `const`.
 ///
 /// Refusals carry `Site.Text` spans of the parsed source: no definition exists yet.
 ///
@@ -211,6 +213,10 @@ pub struct Ctx {
     /// Whether unbound-name misses skip `near_bound` (another file failed to parse, or a parallel
     /// worker discards faults for main-thread retry).
     priv hints: UnboundHints = .Full
+    /// Optional miss-only fallback overlay moved from `DotSnapshot.fallback` for this item.
+    priv fallback: Option<Box<FallbackNames>> = .None
+    /// Whether the item being resolved is a `fn` or `Sig` (so `SelfRef` cannot own fields/members).
+    priv self_is_fn: bool = false
     /// Whether the item's own name means `SelfRef` (fn, struct, enum, trait), not a slot.
     allow_self: bool
     /// Whether a module-private item of the same name is written in this item's namespace:
@@ -417,6 +423,21 @@ pub fn bind(mut c: Ctx, mut scope: Scope, name: str) {
 pub fn bind_named(mut c: Ctx, mut scope: Scope, name: str) {
     c.binders.push(name.clone())
     if name.len == 0 { scope.depth = scope.depth + 1 } else { bind(mut c, mut scope, name) }
+}
+
+/// Reserve one synthetic binder level with a presentation label disjoint from `scope` and `avoid`
+/// and no lexical spelling that source code can capture.
+priv fn fresh_binder(mut c: Ctx, scope: Scope, prefix: str, avoid: Set<str>) -> (u32, Scope) {
+    let label = loop (i: u64 = 0) {
+        let name = "$prefix$i"
+        if !avoid.contains_str(name) && level_of(c, scope, name) is .None { break name }
+        continue(i + 1)
+    }
+    c.binders.push(label)
+    let level = scope.depth
+    let inner = scope
+    bind(mut c, mut inner, "")
+    (level, inner)
 }
 
 /// The innermost level named `name`, if any.
@@ -926,14 +947,11 @@ pub fn resolve_session_new(move docs: Map<u32, Vec<u64>>, move snapshot: DotSnap
         names: blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() },
         index: snapshot.index,
         index_ready: snapshot.index_ready,
-        batch_local: snapshot.batch_local,
-        batch_local_ready: snapshot.batch_local_ready,
-        batch_allowed_vec: snapshot.batch_allowed_vec,
-        batch_allowed_set: snapshot.batch_allowed_set,
-        batch_allowed_ready: snapshot.batch_allowed_ready,
         path: move snapshot.path,
         trust: snapshot.trust,
+        fallback: move snapshot.fallback,
         hints: snapshot.hints,
+        local_dots: move snapshot.local_dots,
     }
     let names: Vec<blood.Names> = Vec.with_capacity<blood.Names>(1)
     names.push(move snapshot.names)
@@ -952,52 +970,27 @@ pub fn resolve_session_reuse(mut sess: Session, move docs: Map<u32, Vec<u64>>, m
         names: new_names,
         index,
         index_ready,
-        batch_local,
-        batch_local_ready,
-        batch_allowed_vec,
-        batch_allowed_set,
-        batch_allowed_ready,
         path,
         trust,
+        fallback,
         hints,
+        local_dots,
     } = move snapshot
-    // `dot_candidates_into_with_batch` overwrites both maps with fresh ones, so idle capacity is never reused.
+    // `dot_candidates_into` overwrites `index` with a fresh map, so idle capacity is never reused.
     let index_next: Map<str, Vec<blood.DotCandidate>> = if index_ready {
         move index
     } else {
         Map.new()
     }
-    let batch_local_next: Map<str, Vec<DotBatchRow>> = if batch_local_ready {
-        move batch_local
-    } else {
-        Map.new()
-    }
-    let batch_allowed_vec_next: Vec<u64> = if batch_allowed_ready {
-        move batch_allowed_vec
-    } else {
-        let kept: Vec<u64> = std.mem.take(mut sess.snap_rest.batch_allowed_vec)
-        scratch_reset_vec(mut kept, RESOLVE_SCRATCH_MAX_VEC)
-        kept
-    }
-    let batch_allowed_set_next: Set<u64> = if batch_allowed_ready {
-        move batch_allowed_set
-    } else {
-        let kept: Set<u64> = std.mem.take(mut sess.snap_rest.batch_allowed_set)
-        scratch_reset_set(mut kept, RESOLVE_SCRATCH_MAX_MAP)
-        kept
-    }
     sess.snap_rest = DotSnapshot {
         names: blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: Map.new() },
         index: move index_next,
         index_ready,
-        batch_local: move batch_local_next,
-        batch_local_ready,
-        batch_allowed_vec: move batch_allowed_vec_next,
-        batch_allowed_set: move batch_allowed_set_next,
-        batch_allowed_ready,
         path: move path,
         trust,
+        fallback: move fallback,
         hints,
+        local_dots: move local_dots,
     }
     sess.names.clear()
     sess.names.push(move new_names)
@@ -1031,15 +1024,24 @@ pub fn resolve_session_reuse(mut sess: Session, move docs: Map<u32, Vec<u64>>, m
     sess.scratch.near_cache = .None
 }
 
+/// Move the active fallback overlay out of `sess` so a caller reusing one overlay across files
+/// can pass it into the next [[DotSnapshot]] without cloning.
+pub fn Session.take_fallback(mut sess: Session) -> Option<Box<FallbackNames>> {
+    std.mem.take(mut sess.snap_rest.fallback)
+}
+
+/// Borrow the active fallback overlay slot on `sess`.
+pub fn Session.fallback(sess: Session) -> view Option<Box<FallbackNames>> from { sess } {
+    sess.snap_rest.fallback
+}
+
 /// The one way an item is resolved, unsealed: `s` and `names` move into its `Ctx` and come back
 /// intact on every path (ok or failure), with quote-appended nodes truncated, so no caller copies a
 /// `Surface` or `Names` to resolve one item. `rest` gives the file path and the dot-call index
 /// cache; its own `names` are not read.
 pub fn resolve_moved(move s: blood.Surface, move names: blood.Names, item: u32, docs: Map<u32, Vec<u64>>, mut rest: DotSnapshot) -> Resolving {
     let sc = SessionScratch {}
-    let empty_dots: Map<str, Vec<DotBatchRow>> = Map.new<str, Vec<DotBatchRow>>()
-    let empty_allowed: Vec<str> = []
-    resolve_moved_with(move s, move names, item, docs, mut rest, mut sc, false, false, empty_dots, empty_allowed.view_of())
+    resolve_moved_with(move s, move names, item, docs, mut rest, mut sc, false, false)
 }
 
 priv fn session_priv_init(s: blood.Surface, mut sc: SessionScratch) {
@@ -1079,7 +1081,7 @@ priv fn session_priv_contains(keys: Set<str>, mut qbuf: std.bytes.Bytes, ns: str
     keys.contains_bytes(qbuf.view_of())
 }
 
-priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item: u32, docs: Map<u32, Vec<u64>>, mut rest: DotSnapshot, mut sc: SessionScratch, use_session_cache: bool, record_refs: bool, batch_dots: Map<str, Vec<DotBatchRow>>, allowed_dots: [str]) -> Resolving {
+priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item: u32, docs: Map<u32, Vec<u64>>, mut rest: DotSnapshot, mut sc: SessionScratch, use_session_cache: bool, record_refs: bool) -> Resolving {
     if item.to_u64() >= s.items.len() { return Resolving { out: ItemOut.Unsupported { err: no_item() }, s, names } }
     let idx = item.to_u64()
     let it: blood.SurfaceItem = s.items[idx].clone()
@@ -1097,12 +1099,7 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
         priv_ready = true
         if sc.has_priv {
             if s.items.len() <= 12 {
-                for pi in 0..s.items.len() {
-                    if s.items[pi].private_item && s.items[pi].name == it.name {
-                        let same_ns = if s.items[pi].ns != "" { s.items[pi].ns == ns } else { s.ns == ns }
-                        if same_ns { priv_self_val = true; break }
-                    }
-                }
+                priv_self_val = surface_has_priv_item(s, ns, it.name)
             } else {
                 priv_self_val = session_priv_contains(sc.priv_keys, mut sc.qbuf, ns, it.name)
             }
@@ -1137,7 +1134,7 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
     let ql_hi = if ql_sc != 0 { sc.ql_base_hi } else { 0u64 }
     let c: Ctx = Ctx {
         s, names, ns, name: it.name.clone(), path: std.mem.take(mut rest.path), trust: rest.trust,
-        hints: rest.hints,
+        hints: rest.hints, fallback: std.mem.take(mut rest.fallback), self_is_fn: it.kind is .Fn | .Sig,
         allow_self: false, priv_self: priv_self_val, priv_self_ready: priv_ready,
         generics: [], params: 0, d, open: [],
         expr_offsets: std.mem.take(mut sc.expr_offsets), expr_ends: std.mem.take(mut sc.expr_ends),
@@ -1170,6 +1167,7 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
         blood.Unsupported { feature, site } => KindRes.Unsupported { err: blood.Unsupported { feature, site } }
     }
     rest.path = std.mem.take(mut c.path)
+    rest.fallback = std.mem.take(mut c.fallback)
     if use_session_cache && !sc.ql_base_ready && c.ql_scanned >= orig_exprs {
         // Re-scan only if quote_lower expanded past orig_exprs before updating base; exact when scanned == orig_exprs
         if c.ql_scanned == orig_exprs {
@@ -1197,7 +1195,7 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
             }
             c.d.kind = kind
             let dots = std.mem.take(mut sc.dots)
-            dot_candidates_into_with_batch(c.names, c.d, c.open, mut rest, batch_dots, allowed_dots, mut dots)
+            dot_candidates_into(c.names, c.d, c.open, mut rest, mut dots)
             scratch_restore_base(
                 mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels,
                 move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans,
@@ -1241,18 +1239,9 @@ pub fn item_out(move out: ItemOut) -> Presented fails { blood.Rejected, blood.Un
 /// Resolve `item` of the `Surface` held in 1-element `surf_slot` with zero copies of `Surface`,
 /// `Names`, or `Presented`: both move out of their 1-element slots and back on every path.
 pub fn resolve_session_item(mut sess: Session, mut surf_slot: Vec<blood.Surface>, item: u32) -> ItemOut {
-    let empty_dots: Map<str, Vec<DotBatchRow>> = Map.new<str, Vec<DotBatchRow>>()
-    let empty_allowed: Vec<str> = []
-    resolve_session_item_with_dots(mut sess, mut surf_slot, item, empty_dots, empty_allowed.view_of())
-}
-
-/// Like [[resolve_session_item]], borrowing a shared read-only `batch_dots` companion index scoped
-/// to `allowed_dots` (the file's `refs.dot_members`) so callers need not project global public dot
-/// candidates into `sess`'s per-file `Names`.
-pub fn resolve_session_item_with_dots(mut sess: Session, mut surf_slot: Vec<blood.Surface>, item: u32, batch_dots: Map<str, Vec<DotBatchRow>>, allowed_dots: [str]) -> ItemOut {
     let s = surf_slot.pop() ?? return ItemOut.Unsupported { err: no_item() }
     let names = sess.names.pop() ?? { surf_slot.push(move s); return ItemOut.Unsupported { err: no_item() } }
-    let r = resolve_moved_with(move s, move names, item, sess.docs, mut sess.snap_rest, mut sess.scratch, true, sess.record_refs, batch_dots, allowed_dots)
+    let r = resolve_moved_with(move s, move names, item, sess.docs, mut sess.snap_rest, mut sess.scratch, true, sess.record_refs)
     surf_slot.push(move r.s)
     sess.names.push(move r.names)
     r.out
@@ -1327,10 +1316,7 @@ pub fn resolve_session_recycle(
 /// Resolve item 0 of a freshly parsed derive stub `ds` reusing `sess`'s `Names` and `DotSnapshot`.
 pub fn resolve_session_stub(mut sess: Session, move ds: blood.Surface, ddocs: Map<u32, Vec<u64>>) -> ItemOut {
     let names = sess.names.pop() ?? return ItemOut.Unsupported { err: no_item() }
-    // Derive stubs carry only a `SurfaceTypeKind` header (no expressions, hence no open `DotCall`s).
-    let empty_dots: Map<str, Vec<DotBatchRow>> = Map.new<str, Vec<DotBatchRow>>()
-    let empty_allowed: Vec<str> = []
-    let r = resolve_moved_with(move ds, move names, 0u32, ddocs, mut sess.snap_rest, mut sess.scratch, false, false, empty_dots, empty_allowed.view_of())
+    let r = resolve_moved_with(move ds, move names, 0u32, ddocs, mut sess.snap_rest, mut sess.scratch, false, false)
     sess.names.push(move r.names)
     r.out
 }
@@ -1346,7 +1332,13 @@ pub fn resolve_unsealed(s: blood.Surface, item: u32, index: Map<u32, Vec<u64>>, 
 priv fn resolve_indexed(s: blood.Surface, item: u32, index: Map<u32, Vec<u64>>, mut snapshot: DotSnapshot) -> Presented fails { blood.Rejected, blood.Unsupported } {
     let raw = resolve_unsealed(s, item, index, mut snapshot)?
     let d: blood.Def = seal_def(raw.draft.def, s.items[item.to_u64()].span)?
+    let expr_offsets = raw.expr_offsets
+    let expr_ends = raw.expr_ends
+    order_bundle_expr_spans(raw.draft.def, mut expr_offsets, mut expr_ends)
     let slots = slot_names(d, snapshot.names)
     let p = blood.Presentation { slots, ..raw.presentation }
-    Presented { draft: blood.Draft { def: d, open: raw.draft.open, dots: raw.draft.dots }, presentation: p, expr_offsets: raw.expr_offsets, expr_ends: raw.expr_ends, ref_sites: raw.ref_sites }
+    Presented {
+        draft: blood.Draft { def: d, open: raw.draft.open, dots: raw.draft.dots },
+        presentation: p, expr_offsets, expr_ends, ref_sites: raw.ref_sites,
+    }
 }

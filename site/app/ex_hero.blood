@@ -1,0 +1,960 @@
+/// Hero exhibit: exact blood-lang.org hero header with ink-field shader, corner bar,
+/// lockup, stamps, agent/terminal tabs, copy command and sound toggle.
+namespace bl_app
+
+priv const HERO_REQ_COPY_AGENT: u32 = 30u32
+priv const HERO_REQ_TABS: u32 = 60u32
+priv const HERO_REQ_STAR_RESIZE: u32 = 61u32
+priv const HERO_REQ_COPY_RECT: u32 = 62u32
+priv const HERO_REQ_COPY_TERM: u32 = 63u32
+priv const HERO_REQ_INK_RECT: u32 = 64u32
+priv const HERO_GROOVE_BPM_TEXT: str = "122"
+
+pub struct HeroState {
+    pub w: f32
+    pub h: f32
+    pub dpr: f32
+    pub time: f32
+    pub stir: f32
+    pub tab: u32
+    pub spot: TabSpot
+    pub pages: LayerSet
+    pub copy_agent: CopyStamp
+    pub copy_term: CopyStamp
+    pub jump: JumpState
+    pub muted: bool
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+    pub kawaii: bool
+    pub groove_on: bool
+    pub groove_bpm: f32
+    pub groove_kick_flip: bool
+    pub groove_beat_count: u32
+    pub dance: DanceClock
+    pub animating: bool
+    pub raf_on: bool
+    pub gpu_init: bool
+    pub ink: HeroInkField
+    pub star: HeroStar
+    pub drop_x: f32
+    pub drop_y: f32
+    pub drop_left: f32
+    pub drop_top: f32
+    pub drop_w: f32
+    pub drop_h: f32
+    pub drop_rect_ok: bool
+    pub hero_top: f32
+    pub top_ok: bool
+    pub drop_ok: bool
+    pub ink_left: f32
+    pub ink_top: f32
+    pub scroll_y: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeroMsg {
+    Hover
+    Leave
+    Down
+    Tab(u32)
+    CopyDown
+    CopyCmd
+    ToggleMute
+    StarEnter
+    StarFocus
+    StarMove
+    StarLeave
+    StarDown
+    StarUp
+    StarClick
+}
+
+pub fn hero_new(init: str) -> HeroState {
+    let first = init.trim()
+    let tab = if first == "terminal" { 1u32 } else { 0u32 }
+    HeroState {
+        w: 1280.0, h: 779.0, dpr: 1.0, time: 0.0, stir: 0.0,
+        tab: tab,
+        spot: TabSpot.new(tab),
+        pages: LayerSet.new(.Page, 2u64, tab),
+        copy_agent: CopyStamp.new(),
+        copy_term: CopyStamp.new(),
+        jump: JumpState.new(),
+        muted: false,
+        visible: true, hidden: false, reduced: false,
+        kawaii: false, groove_on: false, groove_bpm: 0.0,
+        groove_kick_flip: false, groove_beat_count: 0u32,
+        dance: DanceClock.new(),
+        animating: true, raf_on: false, gpu_init: false,
+        ink: hero_ink_new(), star: hero_star_new(),
+        drop_x: 0.0, drop_y: 0.0, drop_left: 0.0, drop_top: 0.0, drop_w: 1.0, drop_h: 1.0,
+        drop_rect_ok: false, hero_top: 0.0, top_ok: false, drop_ok: false,
+        ink_left: 0.0, ink_top: -160.0, scroll_y: 0.0,
+    }
+}
+
+pub fn hero_init(mut s: HeroState, mut cmds: web.Cmds<HeroMsg>) {
+    let a = web.AudioBuf.new()
+    a.set_master_gain(1.0)
+    a.set_muted(s.muted)
+    let ab = a.to_vec()
+    cmds.audio_bytes(ab.view_of())
+    sfx_load_core(mut cmds)
+    cmds.storage_get(31u32, "blood:sfx-muted")
+    cmds.observe_resize(1u32, "#cv-hero-gl")
+    cmds.observe_resize(HERO_REQ_STAR_RESIZE, "#cv-star")
+    cmds.observe_visible(2u32, "#top")
+    cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
+    cmds.subscribe(4u32, "visibility")
+    s.jump.init(mut cmds)
+    hero_measure_all(mut cmds)
+    s.spot.request_measure(HERO_REQ_TABS, "#top .bs-tabs", mut cmds)
+    hero_star_refresh(mut s.star, false, false, mut cmds)
+    hero_paint(mut s, mut cmds)
+    hero_wake(mut s, mut cmds)
+}
+
+priv fn hero_measure_all(mut cmds: web.Cmds<HeroMsg>) {
+    cmds.measure(34u32, ".bs-lockup-drop")
+    cmds.measure(35u32, "#top")
+    cmds.measure(36u32, "#cv-star")
+    cmds.measure(37u32, ".star-link")
+    cmds.measure(HERO_REQ_INK_RECT, "#cv-hero-gl")
+}
+
+pub fn hero_on(mut s: HeroState, move msg: HeroMsg, ev: web.Event, mut cmds: web.Cmds<HeroMsg>) -> bool {
+    let changed = false
+    match msg {
+        .Hover => {
+            if !s.reduced {
+                let (lx, ly, cx, cy) = hero_pointer(s, ev.value)
+                if s.ink.has_ptr {
+                    let dx = lx - s.ink.ptr_tx
+                    let dy = ly - s.ink.ptr_ty
+                    let d = std.f32.hypot(dx, dy) / std.f32.max(1.0, std.f32.min(s.w, s.h))
+                    s.stir = std.f32.min(1.0, s.stir + d * 2.2)
+                }
+                hero_ink_pointer(mut s.ink, lx, ly)
+                hero_star_move(mut s.star, cx, cy)
+                hero_wake(mut s, mut cmds)
+            }
+        }
+        .Leave => {
+            hero_ink_leave(mut s.ink)
+            hero_star_leave(mut s.star)
+        }
+        .Down => {
+            if !s.reduced {
+                let (lx, ly, cx, cy) = hero_pointer(s, ev.value)
+                let on_drop = hero_drop_hit(s, cx, cy)
+                let (dx, dy) = hero_drop_at(s)
+                let px = if on_drop { dx } else { lx }
+                let py = if on_drop { dy } else { ly }
+                let strength = if on_drop { 1.0 } else { 0.85 }
+                let kick = if on_drop { HERO_INK_DROP_KICK } else { HERO_INK_HERO_KICK }
+                let clk = s.time
+                hero_ink_press(mut s.ink, px, py, lx, ly, strength, kick, clk)
+                if on_drop { sfx_ui(SFX_DROP, s.kawaii, s.muted, mut cmds) }
+                s.stir = 1.0
+                hero_wake(mut s, mut cmds)
+            }
+        }
+        .Tab(next) => {
+            cmds.broadcast_sticky("section_active", "hero")
+            if hero_select_tab(mut s, next, mut cmds) { changed = true }
+        }
+        .CopyDown => {
+            // Copy clicks emit a single bloom centered on .bs-copy rather than #top's pointerdown.
+        }
+        .CopyCmd => {
+            let tab = s.tab
+            cmds.clipboard_write(hero_cmd_text(tab))
+            if tab == 0u32 {
+                s.copy_agent.strike(HERO_REQ_COPY_AGENT, mut cmds)
+            } else {
+                s.copy_term.strike(HERO_REQ_COPY_TERM, mut cmds)
+            }
+            cmds.broadcast("hero_copy", "1")
+            if !s.reduced {
+                sfx_ui(SFX_COPY, s.kawaii, s.muted, mut cmds)
+                cmds.measure_all(HERO_REQ_COPY_RECT, "#cv-hero-gl, #top .ink-scene[aria-hidden=\"false\"] .bs-copy")
+            }
+            changed = true
+        }
+        .ToggleMute => {
+            s.muted = !s.muted
+            let a = web.AudioBuf.new()
+            a.unlock()
+            a.set_muted(s.muted)
+            let ab = a.to_vec()
+            cmds.audio_bytes(ab.view_of())
+            cmds.storage_set("blood:sfx-muted", if s.muted { "1" } else { "0" })
+            cmds.broadcast_sticky("mute", if s.muted { "1" } else { "0" })
+            if !s.muted && !s.reduced { sfx_ui(SFX_TICK, s.kawaii, false, mut cmds) }
+            if s.muted {
+                cmds.broadcast("groove_stop", "1")
+                hero_groove_clear(mut s, mut cmds)
+            }
+            changed = true
+        }
+        .StarEnter => {
+            let reduced = s.reduced
+            hero_star_enter(mut s.star, reduced)
+            hero_wake(mut s, mut cmds)
+        }
+        .StarFocus => {
+            if s.jump.tabbed {
+                let reduced = s.reduced
+                hero_star_enter(mut s.star, reduced)
+                hero_wake(mut s, mut cmds)
+            }
+        }
+        .StarMove => {
+            if !s.reduced {
+                let pe = web.PointerEvent.parse(ev.value)
+                hero_star_move_local(mut s.star, pe.x.to_f32(), pe.y.to_f32(), pe.width.to_f32(), pe.height.to_f32())
+                hero_wake(mut s, mut cmds)
+            }
+        }
+        .StarLeave => {
+            hero_star_leave(mut s.star)
+            hero_wake(mut s, mut cmds)
+        }
+        .StarDown => {
+            hero_star_down(mut s.star)
+            hero_wake(mut s, mut cmds)
+        }
+        .StarUp => {
+            hero_star_up(mut s.star)
+            hero_wake(mut s, mut cmds)
+        }
+        .StarClick => {
+            let reduced = s.reduced
+            hero_star_click(mut s.star, reduced)
+            if !reduced { sfx_ui(SFX_STAR, s.kawaii, s.muted, mut cmds) }
+            hero_wake(mut s, mut cmds)
+        }
+    }
+    changed
+}
+
+priv fn hero_select_tab(mut s: HeroState, next: u32, mut cmds: web.Cmds<HeroMsg>) -> bool {
+    if next == s.tab { return false }
+    s.tab = next
+    let reduced = s.reduced
+    let _ = s.spot.select(next, reduced)
+    let _ = s.pages.set(next, reduced)
+    if !reduced { sfx_tab(1.0, s.kawaii, s.muted, mut cmds) }
+    hero_wake(mut s, mut cmds)
+    true
+}
+
+priv fn hero_groove_clear(mut s: HeroState, mut cmds: web.Cmds<HeroMsg>) {
+    if !s.groove_on && s.groove_bpm == 0.0 { return }
+    s.groove_on = false
+    s.groove_bpm = 0.0
+    s.groove_kick_flip = false
+    s.groove_beat_count = 0u32
+    cmds.remove_doc_attr("data-groove")
+    cmds.remove_doc_attr("data-kick")
+    cmds.set_style_sel("html", "--bs-beat", "")
+}
+
+priv fn hero_ink_beat(mut s: HeroState, beat: u32, strength: f32) {
+    if !s.visible || s.reduced || s.w <= 0.0 { return }
+    let (fx, fy): (f32, f32) = match beat % 8u32 {
+        0u32 => (-1.0, -1.0),
+        1u32 => (0.74, 0.34),
+        2u32 => (0.42, 0.74),
+        3u32 => (0.88, 0.64),
+        4u32 => (-1.0, -1.0),
+        5u32 => (0.3, 0.4),
+        6u32 => (0.66, 0.72),
+        _ => (0.84, 0.3),
+    }
+    let (px, py): (f32, f32) = if fx < 0.0 {
+        if s.drop_ok { (s.drop_x, s.drop_y) } else { (s.w * 0.2, s.h * 0.4) }
+    } else {
+        (s.w * fx, s.h * fy)
+    }
+    let kick_scale = HERO_INK_DROP_KICK * std.f32.min(strength, 1.4)
+    let clk = s.time
+    hero_ink_emit(mut s.ink, px, py, strength, kick_scale, clk)
+}
+
+priv fn hero_groove_apply(mut s: HeroState, data: str, mut cmds: web.Cmds<HeroMsg>) {
+    s.dance.on_groove(data)
+    if !s.dance.active {
+        hero_groove_clear(mut s, mut cmds)
+        return
+    }
+    let bpm: f32 = if s.dance.bpm > 30.0 { s.dance.bpm } else { 122.0 }
+    if !s.groove_on {
+        s.groove_on = true
+        s.groove_beat_count = 0u32
+        cmds.set_doc_attr("data-groove", "2")
+    }
+    if std.f32.abs(bpm - s.groove_bpm) > 0.01 {
+        s.groove_bpm = bpm
+        cmds.set_style_sel("html", "--bs-beat", "${mot_fix(60.0 / bpm, 4u64)}s")
+    }
+    let kick = s.dance.kick_in
+    if kick > 0.35 {
+        s.groove_kick_flip = !s.groove_kick_flip
+        cmds.set_doc_attr("data-kick", if s.groove_kick_flip { "a" } else { "b" })
+        let amp = std.f32.min(1.0, 0.55 + kick * 0.45)
+        let beat = s.groove_beat_count
+        s.groove_beat_count = beat + 1u32
+        hero_ink_beat(mut s, beat, amp)
+        hero_wake(mut s, mut cmds)
+    }
+}
+
+pub fn hero_notify(mut s: HeroState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<HeroMsg>) -> bool {
+    if kind == web.HOST_TIMEOUT.to_u32() {
+        if req_id == HERO_REQ_COPY_AGENT { return s.copy_agent.expire() }
+        if req_id == HERO_REQ_COPY_TERM { return s.copy_term.expire() }
+        if s.jump.on_timeout(req_id) { return false }
+        let hidden = s.hidden
+        let _ = hero_star_on_timeout(mut s.star, req_id, hidden, mut cmds)
+        return false
+    }
+    if kind == web.HOST_WINDOW_KEY.to_u32() {
+        if req_id == JUMP_REQ_KEY {
+            let groove_on = s.groove_on
+            let _ = s.jump.on_key(web.KeyEvent.parse(payload), groove_on, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_WINDOW_INTERACT.to_u32() {
+        s.jump.on_interact(payload)
+        return false
+    }
+    if kind == web.HOST_WINDOW_SCROLL.to_u32() {
+        let se = web.ScrollEvent.parse(payload)
+        s.scroll_y = se.top.to_f32()
+        s.jump.on_scroll(se, mut cmds)
+        return false
+    }
+    if kind == web.HOST_WINDOW_RESIZE.to_u32() || kind == web.HOST_FONTS_READY.to_u32() {
+        s.jump.on_resize(mut cmds)
+        hero_measure_all(mut cmds)
+        s.spot.request_measure(HERO_REQ_TABS, "#top .bs-tabs", mut cmds)
+        return false
+    }
+    if kind == web.HOST_RESIZE.to_u32() {
+        let r = web.ResizeEvent.parse(payload)
+        let raw_dpr = r.dpr.to_f32()
+        let nd = std.f32.min(2.0, if raw_dpr > 0.0 { raw_dpr } else { 1.0 })
+        if req_id == HERO_REQ_STAR_RESIZE {
+            hero_star_set_gem(mut s.star, r.width.to_f32())
+            s.dpr = nd
+            let star_reduced = s.reduced
+            if s.visible { hero_star_paint(mut s.star, nd, star_reduced, mut cmds) }
+            return false
+        }
+        let nw = std.f32.max(100.0, r.width.to_f32())
+        let nh = std.f32.max(80.0, r.height.to_f32())
+        let widened = nw != s.w
+        s.w = nw
+        s.h = nh
+        s.dpr = nd
+        hero_measure_all(mut cmds)
+        s.spot.request_measure(HERO_REQ_TABS, "#top .bs-tabs", mut cmds)
+        if s.visible { hero_paint(mut s, mut cmds) }
+        return widened
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let v = web.VisibleEvent.parse(payload)
+        s.visible = v.visible
+        if s.visible {
+            let hidden = s.hidden
+            hero_star_refresh(mut s.star, hidden, false, mut cmds)
+            hero_paint(mut s, mut cmds)
+            hero_wake(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        s.reduced = payload.trim() == "1"
+        let reduced = s.reduced
+        s.jump.on_reduced_motion(reduced, mut cmds)
+        let dirty = false
+        if reduced {
+            s.time = 40.0
+            s.stir = 0.0
+            hero_ink_leave(mut s.ink)
+            let tab = s.tab
+            let was_spot = s.spot.left.moving || s.spot.right.moving
+            let _ = s.spot.select(tab, true)
+            if was_spot { dirty = true }
+            if s.star.count_roll.is_moving() {
+                let sn = s.star.stars.to_f64()
+                let _ = s.star.count_roll.set(sn, 0u64, true)
+                dirty = true
+            }
+            if s.pages.is_moving() {
+                let _ = s.pages.set(tab, true)
+                dirty = true
+                hero_wake(mut s, mut cmds)
+            }
+            if s.visible { hero_paint(mut s, mut cmds) }
+        } else {
+            hero_wake(mut s, mut cmds)
+        }
+        return dirty
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        let hidden = s.hidden
+        hero_star_on_visibility(mut s.star, hidden, mut cmds)
+        if !hidden {
+            if s.visible { hero_paint(mut s, mut cmds) }
+            hero_wake(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_STORAGE.to_u32() {
+        if req_id == 31u32 && payload.trim() == "1" && !s.muted {
+            s.muted = true
+            let a = web.AudioBuf.new()
+            a.set_muted(true)
+            let ab = a.to_vec()
+            cmds.audio_bytes(ab.view_of())
+            cmds.broadcast_sticky("mute", "1")
+            return true
+        }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" {
+            let next = bm.data == "1"
+            if next != s.muted {
+                s.muted = next
+                if next { hero_groove_clear(mut s, mut cmds) }
+                return true
+            }
+            return false
+        }
+        if bm.topic == "kawaii" {
+            let on = bm.data == "1"
+            if on != s.kawaii {
+                s.kawaii = on
+                s.spot.request_measure(HERO_REQ_TABS, "#top .bs-tabs", mut cmds)
+                return true
+            }
+            return false
+        }
+        if bm.topic == "tab_step" {
+            let p = bm.data.split(",")
+            if p.len() >= 2u64 && (p[0] == "hero" || p[0] == "top") {
+                let dir = p[1].trim()
+                if dir == "1" || dir == "-1" {
+                    let next = if s.tab == 0u32 { 1u32 } else { 0u32 }
+                    return hero_select_tab(mut s, next, mut cmds)
+                }
+            }
+            return false
+        }
+        if bm.topic == "groove" {
+            hero_groove_apply(mut s, bm.data, mut cmds)
+            return false
+        }
+        if bm.topic == "groove_done" {
+            s.dance.on_groove("0")
+            hero_groove_clear(mut s, mut cmds)
+            return false
+        }
+        if bm.topic == "ink_pulse" {
+            if !s.reduced && s.visible && s.w > 0.0 {
+                let p = bm.data.split(",")
+                if p.len() >= 3u64 {
+                    let cx = std.num.parse_f32(p[0]) ?? 0.0
+                    let cy = std.num.parse_f32(p[1]) ?? 0.0
+                    let strength = std.num.parse_f32(p[2]) ?? 0.0
+                    if strength > 0.0 {
+                        let px = cx - s.ink_left
+                        let py = cy - (s.ink_top - s.scroll_y)
+                        let clk = s.time
+                        hero_ink_emit(mut s.ink, px, py, strength, HERO_INK_DROP_KICK * std.f32.min(strength, 1.4), clk)
+                        hero_wake(mut s, mut cmds)
+                    }
+                }
+            }
+            return false
+        }
+        return false
+    }
+    if kind == web.HOST_GPU_CONTEXT_LOST.to_u32() {
+        let lost = payload.trim() != "0"
+        s.gpu_init = false
+        hero_star_context_lost(mut s.star, lost, mut cmds)
+        if !lost && s.visible { hero_paint(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEASURE.to_u32() {
+        if req_id == JUMP_REQ_WIN {
+            let reduced = s.reduced
+            if s.jump.on_measure_win(payload, reduced, mut cmds) {
+                hero_wake(mut s, mut cmds)
+            }
+            return false
+        }
+        if req_id == HERO_REQ_INK_RECT {
+            let r = web.Rect.parse(payload)
+            if r.width > 0.0 {
+                s.ink_left = r.left.to_f32()
+                s.ink_top = r.top.to_f32() + s.scroll_y
+            }
+            return false
+        }
+        hero_measure_apply(mut s, req_id, payload)
+        if s.visible { hero_paint(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEASURE_ALL.to_u32() {
+        if req_id == JUMP_REQ_STOPS {
+            let reduced = s.reduced
+            if s.jump.on_measure_stops(payload, reduced, mut cmds) {
+                hero_wake(mut s, mut cmds)
+            }
+            return false
+        }
+        if req_id == HERO_REQ_TABS {
+            let tab = s.tab
+            let redraw = s.spot.apply_measure(payload, tab)
+            if s.spot.left.moving || s.spot.right.moving {
+                hero_wake(mut s, mut cmds)
+            }
+            return redraw
+        }
+        if req_id == HERO_REQ_COPY_RECT {
+            if !s.reduced {
+                let rects = mot_rects(payload)
+                if rects.len() >= 2u64 {
+                    let box_r: MotRect = rects[0]
+                    let cp_r: MotRect = rects[1]
+                    if box_r.width > 0.0 && cp_r.width > 0.0 {
+                        let px = (cp_r.left + cp_r.width * 0.5) - box_r.left
+                        let py = (cp_r.top + cp_r.height * 0.5) - box_r.top
+                        if py >= -40.0 && py <= s.h + 80.0 {
+                            let clk = s.time
+                            hero_ink_emit(mut s.ink, px, py, 1.45, HERO_INK_DROP_KICK * 1.4, clk)
+                            s.stir = 1.0
+                            hero_wake(mut s, mut cmds)
+                        }
+                    }
+                }
+            }
+            return false
+        }
+        return false
+    }
+    if kind == web.HOST_FETCH_OK.to_u32() {
+        if req_id == HERO_STAR_FETCH_REQ {
+            let fr = web.FetchReply.parse(payload)
+            let hidden = s.hidden
+            let visible = s.visible
+            let reduced = s.reduced
+            if hero_star_on_fetch_ok(mut s.star, fr.status, fr.body, hidden, visible, reduced, mut cmds) {
+                hero_wake(mut s, mut cmds)
+                return true
+            }
+        }
+        return false
+    }
+    if kind == web.HOST_FETCH_ERR.to_u32() {
+        if req_id == HERO_STAR_FETCH_REQ {
+            let hidden = s.hidden
+            hero_star_on_fetch_err(mut s.star, hidden, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false
+        let fe = web.FrameEvent.parse(payload)
+        let raw_dt = std.f32.max(0.0, fe.dt_ms.to_f32()) / 1000.0
+        let dt = std.f32.min(0.05, raw_dt)
+        let mdt = mot_dt(fe.dt_ms)
+        let reduced = s.reduced
+        let dirty = false
+        if s.jump.is_active() {
+            let _ = s.jump.step(std.f32.min(0.25, raw_dt), reduced, mut cmds)
+        }
+        if s.visible {
+            let spot_was = s.spot.left.moving || s.spot.right.moving
+            let pages_was = s.pages.is_moving()
+            let roll_was = s.star.count_roll.is_moving()
+            if spot_was {
+                let _ = s.spot.step(mdt, reduced)
+                dirty = true
+            }
+            if pages_was {
+                let _ = s.pages.step(mdt, reduced)
+                dirty = true
+            }
+            if roll_was {
+                let _ = s.star.count_roll.step(mdt)
+                dirty = true
+            }
+            if !reduced {
+                s.time += dt
+                s.stir = std.f32.max(0.0, s.stir - dt * 2.2)
+                let vw = s.w
+                let vh = s.h
+                let clk = s.time
+                hero_ink_stir(mut s.ink, dt, vw, vh, clk)
+                hero_star_tick(mut s.star, dt, reduced)
+                hero_paint(mut s, mut cmds)
+            }
+        }
+        hero_wake(mut s, mut cmds)
+        return dirty
+    }
+    false
+}
+
+pub fn hero_draw(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.header { v =>
+        v.id("top")
+        v.class("bs-hero")
+        v.on_pointer_move(.Hover)
+        v.on_pointer_down(.Down)
+        v.on_pointer_leave(.Leave)
+        hero_ink_field(mut v)
+        hero_corner(s, mut v)
+        hero_lockup(s, mut v)
+        v.h1 { v =>
+            v.class("bs-sr-only")
+            v.text("Blood: a stupidly fast language for building anything")
+        }
+        v.div { v =>
+            v.class("bs-hero-sub")
+            hero_lead(mut v)
+            hero_warning(mut v)
+            hero_install(s, mut v)
+        }
+    }
+}
+
+priv fn hero_ink_field(mut v: web.View<HeroMsg>) {
+    v.div { v =>
+        v.class("ink-field")
+        v.attr("aria-hidden", "true")
+        v.canvas { v =>
+            v.id("cv-hero-gl")
+            v.attr("data-shown", "")
+        }
+    }
+}
+
+priv fn hero_corner(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.div { v =>
+        v.class("bs-corner")
+        v.a("./changelog.html") { v =>
+            v.class("bs-corner-btn bs-corner-link")
+            v.text("changelog")
+        }
+        v.span { v =>
+            v.class("bs-corner-rule")
+            v.attr("aria-hidden", "true")
+        }
+        v.button { v =>
+            v.type_attr("button")
+            v.class("bs-corner-btn")
+            if s.muted { v.attr("data-muted", "") }
+            v.attr("aria-label", if s.muted { "Unmute sound effects" } else { "Mute sound effects" })
+            v.attr("aria-pressed", if s.muted { "false" } else { "true" })
+            v.attr("title", if s.muted { "Sound off (click to enable)" } else { "Sound on (click to mute)" })
+            v.on_click(.ToggleMute)
+            v.svg_el("svg", { v =>
+                v.attr("viewBox", "0 0 16 16")
+                v.attr("width", "15")
+                v.attr("height", "15")
+                v.attr("fill", "none")
+                v.attr("stroke", "currentColor")
+                v.attr("stroke-width", "1.35")
+                v.attr("stroke-linecap", "round")
+                v.attr("stroke-linejoin", "round")
+                v.attr("aria-hidden", "true")
+                v.svg_path("M2.5 6.2h2.6L8.5 3.4v9.2L5.1 9.8H2.5z")
+                if s.muted {
+                    v.svg_path("M11 6.2l3 3.6M14 6.2l-3 3.6")
+                } else {
+                    v.svg_path("M10.8 5.9a2.8 2.8 0 0 1 0 4.2")
+                    v.svg_path("M12.7 4.2a5.2 5.2 0 0 1 0 7.6")
+                }
+            })
+        }
+        v.span { v =>
+            v.class("bs-corner-groove")
+            v.attr("aria-hidden", "true")
+            v.text(HERO_GROOVE_BPM_TEXT)
+        }
+    }
+}
+
+priv fn hero_lockup(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.div { v =>
+        v.class("bs-lockup")
+        v.id("bs-hero-wordmark")
+        if s.kawaii { v.attr("data-hemo-hidden", "1") }
+        let lstyle: str = if s.kawaii { "--bs-lockup-caps:3.695;visibility:hidden" } else { "--bs-lockup-caps:3.695" }
+        v.style_attr(lstyle)
+        v.svg_el("svg", { v =>
+            v.class("bs-lockup-drop")
+            v.attr("viewBox", "354 297.48 316 450.54")
+            v.attr("fill", "currentColor")
+            v.attr("aria-hidden", "true")
+            v.svg_path("M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z")
+        })
+        v.span { v =>
+            v.class("bs-lockup-mark")
+            v.attr("role", "img")
+            v.attr("aria-label", "Blood")
+            v.svg_el("svg", { v =>
+                v.class("bs-lockup-word")
+                v.attr("viewBox", "16.266951347123424 0 969.9711443942965 347.19")
+                v.style_attr("aspect-ratio:969.9711443942965 / 347.19")
+                v.attr("preserveAspectRatio", "none")
+                v.attr("aria-hidden", "true")
+                v.svg_el("text", { v =>
+                    v.attr("x", "0")
+                    v.attr("y", "347.19")
+                    v.attr("textLength", "1000")
+                    v.attr("lengthAdjust", "spacingAndGlyphs")
+                    v.attr("font-size", "404")
+                    v.attr("fill", "currentColor")
+                    v.text("BLOOD")
+                })
+            })
+        }
+    }
+}
+
+priv fn hero_lead(mut v: web.View<HeroMsg>) {
+    v.p { v =>
+        v.class("bs-hero-lead")
+        v.text("a ")
+        v.a("#bench") { v => v.class("bs-stamp"); v.text("stupidly fast") }
+        v.text(" language for building anything.")
+        v.br()
+        v.a("#borrowing") { v => v.class("bs-stamp"); v.text("memory-safe") }
+        v.text(" with ")
+        v.a("#effects") { v => v.class("bs-stamp"); v.text("typed effects") }
+        v.text(" and ")
+        v.a("#verify") { v => v.class("bs-stamp"); v.text("built-in verification") }
+        v.text(".")
+        v.br()
+        v.text("no garbage collector. includes a ")
+        v.a("#ui") { v => v.class("bs-stamp"); v.text("native UI") }
+        v.text(" library.")
+    }
+}
+
+priv fn hero_warning(mut v: web.View<HeroMsg>) {
+    v.p { v =>
+        v.class("hero-warning")
+        v.strong { v => v.text("early pre-alpha.") }
+        v.text(" cryptography and TLS are unaudited. do not use them in production.")
+    }
+}
+
+priv fn hero_install(s: HeroState, mut v: web.View<HeroMsg>) {
+    let agent_on = s.tab == 0u32
+    v.div { v =>
+        v.class("bs-install-inline")
+        v.div { v =>
+            v.class("bs-install-bar")
+            v.div { v =>
+                v.class("bs-tabs")
+                v.attr("role", "tablist")
+                v.attr("aria-label", "Start with an agent or a terminal")
+                s.spot.list_attrs(mut v)
+                v.button { v =>
+                    v.attr("role", "tab")
+                    v.attr("tabindex", if agent_on { "0" } else { "-1" })
+                    v.attr("aria-selected", if agent_on { "true" } else { "false" })
+                    if agent_on { v.attr("data-current", "") }
+                    v.style_attr(s.spot.tab_style(0u32, s.tab))
+                    v.on_click(.Tab(0u32))
+                    v.text("agent")
+                }
+                v.button { v =>
+                    v.attr("role", "tab")
+                    v.attr("tabindex", if agent_on { "-1" } else { "0" })
+                    v.attr("aria-selected", if agent_on { "false" } else { "true" })
+                    if !agent_on { v.attr("data-current", "") }
+                    v.style_attr(s.spot.tab_style(1u32, s.tab))
+                    v.on_click(.Tab(1u32))
+                    v.text("terminal")
+                }
+                s.spot.draw_anchor(mut v)
+            }
+        }
+        v.div { v =>
+            v.class("start-stack")
+            v.div { v =>
+                v.class("ink-pages start-pages")
+                hero_scene(s, 0u32, mut v)
+                hero_scene(s, 1u32, mut v)
+            }
+            hero_actions(s, mut v)
+        }
+    }
+}
+
+priv fn hero_scene(s: HeroState, idx: u32, mut v: web.View<HeroMsg>) {
+    v.div { v =>
+        v.class("ink-scene")
+        s.pages.pane_attrs(idx.to_u64(), mut v)
+        v.div { v =>
+            hero_command(s, idx, mut v)
+        }
+    }
+}
+
+priv fn hero_command(s: HeroState, idx: u32, mut v: web.View<HeroMsg>) {
+    let is_agent = idx == 0u32
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bs-command start-command")
+        v.attr("aria-label", if is_agent { "Copy the setup prompt for a coding agent" } else { "Copy the terminal commands" })
+        v.on_pointer_down(.CopyDown)
+        v.on_click(.CopyCmd)
+        v.span { v =>
+            v.class("start-lines")
+            v.text("\n")
+            if is_agent {
+                hero_agent_line(mut v)
+            } else {
+                hero_terminal_lines(mut v)
+            }
+        }
+        if is_agent {
+            s.copy_agent.draw(mut v)
+        } else {
+            s.copy_term.draw(mut v)
+        }
+    }
+}
+
+priv fn hero_agent_url(mut v: web.View<HeroMsg>) {
+    v.span { v =>
+        v.class("start-url")
+        v.text("https://github.com/")
+        v.wbr()
+        v.text("anomalyco/")
+        v.wbr()
+        v.text("blood")
+    }
+}
+
+priv fn hero_agent_line(mut v: web.View<HeroMsg>) {
+    v.span { v =>
+        v.class("start-line")
+        v.text("Set up Blood from ")
+        hero_agent_url(mut v)
+        v.text(" and read its skill.")
+    }
+}
+
+priv fn hero_install_url(mut v: web.View<HeroMsg>) {
+    v.span { v =>
+        v.class("start-url")
+        v.text("https://blood-lang.org/")
+        v.wbr()
+        v.text("install.sh")
+    }
+}
+
+priv fn hero_terminal_lines(mut v: web.View<HeroMsg>) {
+    v.span { v =>
+        v.class("start-line")
+        v.text("curl -fsSL ")
+        hero_install_url(mut v)
+        v.text(" | sh")
+    }
+    v.text("\n")
+    v.span { v =>
+        v.class("start-line")
+        v.text("export PATH=\"$$HOME/.blood/bin:$$PATH\"")
+    }
+    v.text("\n")
+    v.span { v => v.class("start-line"); v.text("blood new hello && cd hello && blood test && blood run") }
+}
+
+priv fn hero_actions(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.div { v =>
+        v.class("start-actions")
+        hero_star_link(s, mut v)
+        v.a("https://discord.gg/blood-lang") { v =>
+            v.class("start-discord")
+            v.text("Discord ")
+            hero_out_arrow(mut v)
+        }
+    }
+}
+
+priv fn hero_cmd_text(tab: u32) -> str {
+    if tab == 0u32 {
+        "Set up Blood from https://github.com/anomalyco/blood and read its skill."
+    } else {
+        "curl -fsSL https://blood-lang.org/install.sh | sh\nexport PATH=\"$$HOME/.blood/bin:$$PATH\"\nblood new hello && cd hello && blood test && blood run"
+    }
+}
+
+priv fn hero_pointer(s: HeroState, value: str) -> (f32, f32, f32, f32) {
+    let pe = web.PointerEvent.parse(value)
+    let vw = if s.w > 1.0 { s.w } else { 1280.0 }
+    let hw = if pe.width > 1.0 { pe.width.to_f32() } else { vw }
+    let head_left = (vw - hw) * 0.5
+    let lx = head_left + pe.x.to_f32()
+    let ly = pe.y.to_f32() + 160.0
+    (lx, ly, pe.client_x.to_f32(), pe.client_y.to_f32())
+}
+
+pub fn hero_drop_pos(s: HeroState) -> (f32, f32) {
+    let w = s.w
+    let g = std.f32.min(48.0, std.f32.max(16.0, w * 0.04))
+    let content_w = std.f32.min(w - 2.0 * g, 1200.0)
+    let content_x = (w - content_w) * 0.5
+    let cap = std.f32.min(48.0, content_w / 3.695)
+    let drop_w = cap * 316.0 / 450.54
+    let dx = content_x + drop_w * 0.5
+    let pad_top = std.f32.min(120.0, std.f32.max(56.0, w * 0.07))
+    let dy = 160.0 + pad_top + cap * 0.62
+    (dx, dy)
+}
+
+priv fn hero_motion_busy(s: HeroState) -> bool {
+    s.spot.left.moving || s.spot.right.moving || s.pages.is_moving() || s.star.count_roll.is_moving()
+}
+
+priv fn hero_wake(mut s: HeroState, mut cmds: web.Cmds<HeroMsg>) {
+    if s.hidden || s.raf_on { return }
+    let ambient = s.visible && !s.reduced && (s.animating || s.groove_on)
+    let ui_motion = s.visible && hero_motion_busy(s)
+    if ambient || ui_motion || s.jump.is_active() {
+        cmds.raf(10u32)
+        s.raf_on = true
+    }
+}
+
+priv fn hero_paint(mut s: HeroState, mut cmds: web.Cmds<HeroMsg>) {
+    let g = web.GpuBuf.new()
+    hero_draw_gpu(mut s, mut g)
+    let gb = g.to_vec()
+    cmds.gpu_bytes("#cv-hero-gl", gb.view_of())
+    let star_dpr = s.dpr
+    let star_reduced = s.reduced
+    hero_star_paint(mut s.star, star_dpr, star_reduced, mut cmds)
+}
+
+pub fn hero_emerge(t: f32) -> f32 {
+    let x = std.f32.min(1.0, std.f32.max(0.0, (t - 0.4) / 14.0))
+    let q = 1.0 - x
+    1.0 - std.f32.pow(q, 2.4)
+}

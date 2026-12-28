@@ -1,0 +1,759 @@
+/// Kawaii mode: the wordmark lockup and its letter spelling, star bursts, moon taps, cloud rims,
+/// and `rm_hemo_*`, the few calls the island makes to run Hemo-chan and her captives.
+namespace bl_req
+
+const HK_STYLE_ID: str = "hemo-kawaii-style"
+
+pub const HK_REQ_WORDMARK: u32 = 920u32
+pub const HK_REQ_TITLE: u32 = 921u32
+const HK_REQ_BAND: u32 = 922u32
+const HK_REQ_BAND2: u32 = 923u32
+const HK_REQ_COMMAND: u32 = 924u32
+const HK_REQ_PARTS: u32 = 925u32
+const HK_REQ_KEYS: u32 = 926u32
+
+pub const HK_SAMPLE_TAP_BASE: u32 = 901u32
+pub const HK_SAMPLE_NEATO: u32 = 908u32
+
+const HK_COMMAND_SEL: str = ".ink-scene:not([aria-hidden=\"true\"]) .start-command"
+
+/// Everything a visitor can do to Hemo-chan, her letters, the moon and her captives.
+@derive(Copy, Eq, Show)
+pub enum HemoMsg {
+    Letter(u32)
+    Tap
+    SlotKey
+    Move
+    Leave
+    Yes
+    No
+    NoHover
+    ChoiceKey
+    Captive(u32)
+    CaptiveKey(u32)
+    Moon
+}
+
+/// A box on the page, in document pixels.
+@derive(Copy, Eq)
+pub struct HkBox { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// One pop of stars at a client point. `kind` 0 is a letter, 1 the jackpot, 2 a moon ripple.
+@derive(Copy)
+pub struct HkBurst {
+    pub x: f32, pub y: f32, pub seed: u32, pub count: u32, pub kind: u8, pub seq: u32, pub until_s: f32,
+}
+
+pub struct HemoKawaii {
+    pub active: bool
+    pub prefetched: bool
+    pub boing_idx: i32
+    pub boing_seq: u32
+    pub boing_until_s: f32
+    pub wave_until_s: f32
+    pub burst_seed: u32
+    pub bursts: Vec<HkBurst>
+    pub spelled: u32
+    pub moon_taps: u32
+    pub css_href: str
+    pub hero_x: f32
+    pub hero_y: f32
+    pub hero_w: f32
+    pub hero_h: f32
+    pub band: HkBox
+    pub band2: HkBox
+    pub command: HkBox
+    /// Centres of the kana, the word and each letter: x, y pairs in document pixels.
+    pub parts: Vec<f32>
+    pub measure_due_s: f32
+    pub reduced: bool
+}
+
+priv fn hk_no_box() -> HkBox { HkBox { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+pub fn HemoKawaii.new(css_href: str) -> HemoKawaii {
+    HemoKawaii {
+        active: false,
+        prefetched: false,
+        boing_idx: -1i32,
+        boing_seq: 0u32,
+        boing_until_s: 0.0,
+        wave_until_s: 0.0,
+        burst_seed: 0u32,
+        bursts: [],
+        spelled: 0u32,
+        moon_taps: 0u32,
+        css_href: css_href.clone(),
+        hero_x: 0.0,
+        hero_y: 0.0,
+        hero_w: 0.0,
+        hero_h: 0.0,
+        band: hk_no_box(),
+        band2: hk_no_box(),
+        command: hk_no_box(),
+        parts: [],
+        measure_due_s: 0.0,
+        reduced: false,
+    }
+}
+
+pub fn HemoKawaii.prefetch<M>(mut k: HemoKawaii, mut cmds: web.Cmds<M>) {
+    if k.prefetched { return }
+    k.prefetched = true
+    cmds.load_style(HK_STYLE_ID, k.css_href)
+    let a = web.AudioBuf.new()
+    for i in 0..7u64 {
+        a.load_url(HK_SAMPLE_TAP_BASE + i.to_u32(), "./audio/hemo/tap-0${i + 1u64}.mp3")
+    }
+    a.load_url(HK_SAMPLE_NEATO, "./audio/blood-is-neato.mp3")
+    let ab = a.to_vec()
+    cmds.audio_bytes(ab.view_of())
+}
+
+/// The sheet's ground fades with the sky, 420 ms each way. A transition rather than keyframes, so
+/// it still runs on the way out, after this mode's stylesheet has gone.
+priv fn hk_fade_sheet<M>(reduced: bool, mut cmds: web.Cmds<M>) {
+    cmds.set_style_sel(".blood-sheet", "transition", if reduced { "" } else { "background-color .42s cubic-bezier(.333,0,.667,1)" })
+}
+
+pub fn HemoKawaii.activate<M>(mut k: HemoKawaii, mut cmds: web.Cmds<M>) {
+    if !k.prefetched { k.prefetch(mut cmds) }
+    k.active = true
+    k.measure_due_s = 0.0
+    hk_fade_sheet(k.reduced, mut cmds)
+    cmds.set_doc_attr("data-hemo-mode", "1")
+    cmds.broadcast_sticky("kawaii", "1")
+    cmds.measure(HK_REQ_WORDMARK, "#bs-hero-wordmark")
+    cmds.measure(HK_REQ_TITLE, ".bs-title")
+}
+
+pub fn HemoKawaii.deactivate<M>(mut k: HemoKawaii, mut cmds: web.Cmds<M>) {
+    k.active = false
+    k.prefetched = false
+    k.boing_idx = -1i32
+    k.wave_until_s = 0.0
+    k.bursts.clear()
+    k.spelled = 0u32
+    k.moon_taps = 0u32
+    k.band = hk_no_box()
+    k.band2 = hk_no_box()
+    k.command = hk_no_box()
+    cmds.set_style_sel(".blood-sheet", "transition", "")
+    cmds.remove_attr_sel("all:[data-hm-rimmed]", "data-hm-rimmed")
+    cmds.remove_doc_attr("data-hemo-mode")
+    cmds.unload_style(HK_STYLE_ID)
+    cmds.broadcast_sticky("kawaii", "0")
+}
+
+/// Applies a `Rect.parse` payload from `HK_REQ_WORDMARK` / `HK_REQ_TITLE`.
+pub fn HemoKawaii.apply_rect(mut k: HemoKawaii, req_id: u32, payload: str) -> bool {
+    if req_id != HK_REQ_WORDMARK && req_id != HK_REQ_TITLE { return false }
+    if req_id == HK_REQ_TITLE && k.hero_w > 0.0 { return false }
+    let r = web.Rect.parse(payload)
+    k.hero_x = r.left.to_f32()
+    k.hero_y = r.top.to_f32()
+    k.hero_w = r.width.to_f32()
+    k.hero_h = r.height.to_f32()
+    true
+}
+
+/// Re-measures what the rims, bursts and captives hang from: these boxes grow as the page
+/// streams in and as panes change, so twice a second stands in for a resize observer.
+pub fn HemoKawaii.measure<M>(mut k: HemoKawaii, now_s: f32, mut cmds: web.Cmds<M>) {
+    if now_s < k.measure_due_s { return }
+    k.measure_due_s = now_s + 0.5
+    cmds.measure(HK_REQ_BAND, ".bs-band-first")
+    cmds.measure(HK_REQ_BAND2, ".bs-band:not(.bs-band-first)")
+    cmds.measure(HK_REQ_COMMAND, HK_COMMAND_SEL)
+    cmds.measure_all(HK_REQ_PARTS, "doc:.hm-kana-slot, .hm-letters, .hm-ch")
+}
+
+priv fn hk_set_box(mut b: HkBox, payload: str, scroll_y: f32) -> bool {
+    let r = web.Rect.parse(payload)
+    let next = HkBox { x: r.left.to_f32(), y: r.top.to_f32() + scroll_y, w: r.width.to_f32(), h: r.height.to_f32() }
+    if std.f32.abs(next.x - b.x) < 0.5 && std.f32.abs(next.y - b.y) < 0.5
+        && std.f32.abs(next.w - b.w) < 0.5 && std.f32.abs(next.h - b.h) < 0.5 { return false }
+    b = next
+    true
+}
+
+/// Applies a reply to `HemoKawaii.measure`. Returns true when something drawn has moved.
+priv fn hk_on_host(mut k: HemoKawaii, req_id: u32, payload: str, scroll_y: f32) -> bool {
+    if req_id == HK_REQ_BAND { return hk_set_box(mut k.band, payload, scroll_y) }
+    if req_id == HK_REQ_BAND2 { return hk_set_box(mut k.band2, payload, scroll_y) }
+    if req_id == HK_REQ_COMMAND { return hk_set_box(mut k.command, payload, scroll_y) }
+    k.parts.clear()
+    for line in payload.split("\n") {
+        let r = web.Rect.parse(line)
+        k.parts.push(r.left.to_f32() + r.width.to_f32() * 0.5)
+        k.parts.push(r.top.to_f32() + scroll_y + r.height.to_f32() * 0.42)
+    }
+    false
+}
+
+/// Forgets the oldest burst.
+priv fn hk_drop_burst(mut k: HemoKawaii) {
+    let rest: Vec<HkBurst> = []
+    for i in 1u64..k.bursts.len() { rest.push(k.bursts[i]) }
+    k.bursts = rest
+}
+
+@overflow(wrap)
+priv fn hk_pop(mut k: HemoKawaii, x: f32, y: f32, seed: u32, kind: u8, now_s: f32) {
+    k.boing_seq += 1u32
+    let mixed = seed * 2654435761u32 + k.boing_seq
+    let count: u32 = if kind == 1u8 { 28u32 } else if kind == 2u8 { 0u32 } else { 8u32 + hk_mix(mixed, 3u32) % 5u32 }
+    let life: f32 = if kind == 1u8 { 1.4 } else if kind == 2u8 { 0.44 } else { 1.22 }
+    if k.bursts.len() >= 4u64 { hk_drop_burst(mut k) }
+    k.burst_seed = mixed
+    k.bursts.push(HkBurst { x: x, y: y, seed: mixed, count: count, kind: kind, seq: k.boing_seq, until_s: now_s + life })
+}
+
+/// The client point a burst leaves from. Part 0 is the kana, 1 the whole word, 2.. the letters.
+priv fn hk_origin(k: HemoKawaii, part: u64, scroll_y: f32) -> (f32, f32) {
+    if part * 2u64 + 1u64 < k.parts.len() {
+        (k.parts[part * 2u64], k.parts[part * 2u64 + 1u64] - scroll_y)
+    } else {
+        (k.hero_x + 150.0, k.hero_y + 40.0 - scroll_y)
+    }
+}
+
+/// A sticker was tapped (0 is the kana, 1..5 the letters): it boings and pops. Returns true when
+/// this tap finished spelling her name.
+pub fn HemoKawaii.click_letter(mut k: HemoKawaii, idx: u32, now_s: f32, scroll_y: f32, quiet: bool) -> bool {
+    k.boing_idx = idx.to_i32()
+    k.boing_until_s = now_s + 0.48
+    let (x, y) = hk_origin(k, if idx == 0u32 { 0u64 } else { idx.to_u64() + 1u64 }, scroll_y)
+    hk_pop(mut k, x, y, idx, 0u8, now_s)
+    if idx == 0u32 || !quiet { return false }
+    let at = idx - 1u32
+    k.spelled = if at == k.spelled { k.spelled + 1u32 } else if at == 0u32 { 1u32 } else { 0u32 }
+    if k.spelled != 5u32 { return false }
+    k.spelled = 0u32
+    k.wave_until_s = now_s + 1.12
+    let (wx, wy) = hk_origin(k, 1u64, scroll_y)
+    hk_pop(mut k, wx, wy, 5u32, 1u8, now_s)
+    true
+}
+
+/// A tap on the moon ripples; the third in a row returns true.
+pub fn HemoKawaii.tap_moon(mut k: HemoKawaii, x: f32, y: f32, now_s: f32) -> bool {
+    k.moon_taps += 1u32
+    if k.moon_taps >= 3u32 {
+        k.moon_taps = 0u32
+        return true
+    }
+    hk_pop(mut k, x, y, 0u32, 2u8, now_s)
+    false
+}
+
+pub fn HemoKawaii.tick(mut k: HemoKawaii, now_s: f32) -> bool {
+    let changed = false
+    if k.boing_idx >= 0i32 && now_s >= k.boing_until_s {
+        k.boing_idx = -1i32
+        changed = true
+    }
+    if k.wave_until_s > 0.0 && now_s >= k.wave_until_s {
+        k.wave_until_s = 0.0
+        changed = true
+    }
+    while k.bursts.len() > 0u64 && now_s >= k.bursts[0u64].until_s {
+        hk_drop_burst(mut k)
+        changed = true
+    }
+    changed
+}
+@overflow(wrap)
+priv fn hk_mix(a: u32, b: u32) -> u32 {
+    let x = a + 0x9e3779b9u32 + (b * 2654435761u32)
+    let y = x ^ (x >> 15u32)
+    (y * 1664525u32) + 1013904223u32
+}
+
+priv fn hk_rand01(seed: u32, salt: u32) -> f32 {
+    (hk_mix(seed, salt) & 0x00ffffffu32).to_f32() / 16777216.0
+}
+
+priv fn hk_freq(idx: u32) -> f32 {
+    let i = idx % 7u32
+    if i == 0u32 { 523.25 }
+    else if i == 1u32 { 587.33 }
+    else if i == 2u32 { 659.25 }
+    else if i == 3u32 { 783.99 }
+    else if i == 4u32 { 880.0 }
+    else if i == 5u32 { 1046.5 }
+    else { 1174.66 }
+}
+
+/// The cheerful pentatonic triangle-wave boing chime from `playCuteBoing`:
+/// 0.26 s at 48 kHz, pitch glide 0.88 -> 1.05 -> 1.0, linear attack then exponential decay.
+pub fn HemoKawaii.boing_pcm(idx: u32) -> Vec<f32> {
+    let n: u64 = 12480u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    let f = hk_freq(idx)
+    let sr: f32 = 48000.0
+    let phase: f32 = 0.0
+    for i in 0..n {
+        let t: f32 = i.to_f32() / sr
+        let freq: f32 = if t < 0.055 {
+            (f * 0.88) * std.f32.pow((f * 1.05) / (f * 0.88), t / 0.055)
+        } else if t < 0.14 {
+            (f * 1.05) * std.f32.pow(f / (f * 1.05), (t - 0.055) / 0.085)
+        } else { f }
+        phase += freq / sr
+        let x = phase - std.f32.floor(phase + 0.5)
+        let tri = 4.0 * std.f32.abs(x) - 1.0
+        let gain: f32 = if t < 0.014 {
+            0.0001 + (0.11 - 0.0001) * (t / 0.014)
+        } else if t < 0.24 {
+            0.11 * std.f32.pow(0.0001 / 0.11, (t - 0.014) / (0.24 - 0.014))
+        } else { 0.0001 }
+        let s = tri * gain
+        let c = if s > 1.0 { 1.0 } else if s < -1.0 { -1.0 } else { s }
+        out.push(c)
+    }
+    out
+}
+
+// ── Lockup art ───────────────────────────────────────────────────────────────
+
+priv const HK_PATH_TWINKLE: str = "M12 .5Q13.6 10.4 23.5 12Q13.6 13.6 12 23.5Q10.4 13.6 .5 12Q10.4 10.4 12 .5Z"
+priv const HK_PATH_STAR: str = "M12 1.6Q13 1.6 14.1 4.6L15.8 8.6L20.2 9Q23.4 9.3 22.3 11.4L19 14.5L20 18.8Q20.4 22 17.6 20.9L12 17.8L6.4 20.9Q3.6 22 4 18.8L5 14.5L1.7 11.4Q.6 9.3 3.8 9L8.2 8.6L9.9 4.6Q11 1.6 12 1.6Z"
+priv const HK_PATH_HEART: str = "M12 21.4C5.4 16.6 1.6 12.8 1.6 8.2 1.6 5.1 4 2.8 7 2.8c2.1 0 4 1.2 5 3.1 1-1.9 2.9-3.1 5-3.1 3 0 5.4 2.3 5.4 5.4 0 4.6-3.8 8.4-10.4 13.2Z"
+
+priv fn hk_shape_code(si: u32) -> u32 {
+    let i = si % 12u32
+    if i == 0u32 { 0u32 }
+    else if i == 1u32 { 1u32 }
+    else if i == 2u32 { 0u32 }
+    else if i == 3u32 { 2u32 }
+    else if i == 4u32 { 1u32 }
+    else if i == 5u32 { 0u32 }
+    else if i == 6u32 { 1u32 }
+    else if i == 7u32 { 2u32 }
+    else if i == 8u32 { 0u32 }
+    else if i == 9u32 { 1u32 }
+    else if i == 10u32 { 0u32 }
+    else { 1u32 }
+}
+
+priv fn hk_shape_path(shape: u32) -> str {
+    if shape == 2u32 { HK_PATH_HEART }
+    else if shape == 1u32 { HK_PATH_STAR }
+    else { HK_PATH_TWINKLE }
+}
+
+priv fn hk_fill_for(ink: u32) -> str {
+    if ink == 0u32 { "#ffe08a" } else if ink == 1u32 { "#ff8fb1" } else { "#a8e0ff" }
+}
+
+priv fn hk_gleam_for(ink: u32) -> str {
+    if ink == 0u32 { "#fff7d6" } else if ink == 1u32 { "#ffdbe6" } else { "#e8f7ff" }
+}
+
+priv fn hk_fmt_px(x: f32) -> str {
+    std.text.fmt_f32_fixed(x, 2u64)
+}
+
+priv struct HemoKawaiiLetterSpec {
+    id: str
+    idx: u32
+    del: str
+    bob: str
+    rot: str
+    ty: str
+    ml: str
+    zi: u32
+    wob: str
+}
+
+priv fn hk_letter_spec(i: u64) -> HemoKawaiiLetterSpec {
+    if i == 0u64 {
+        HemoKawaiiLetterSpec { id: "b", idx: 1u32, del: "70ms", bob: "0.7s", rot: "-5deg", ty: "1px", ml: "0px", zi: 5u32, wob: "-2.2deg" }
+    } else if i == 1u64 {
+        HemoKawaiiLetterSpec { id: "l", idx: 2u32, del: "130ms", bob: "1.05s", rot: "3deg", ty: "3px", ml: "-7px", zi: 6u32, wob: "2.4deg" }
+    } else if i == 2u64 {
+        HemoKawaiiLetterSpec { id: "o1", idx: 3u32, del: "190ms", bob: "1.4s", rot: "-4deg", ty: "0px", ml: "-8px", zi: 7u32, wob: "-2.5deg" }
+    } else if i == 3u64 {
+        HemoKawaiiLetterSpec { id: "o2", idx: 4u32, del: "250ms", bob: "1.75s", rot: "4deg", ty: "2px", ml: "-8px", zi: 6u32, wob: "2.4deg" }
+    } else {
+        HemoKawaiiLetterSpec { id: "d", idx: 5u32, del: "310ms", bob: "2.1s", rot: "-3deg", ty: "0px", ml: "-7px", zi: 5u32, wob: "-2.2deg" }
+    }
+}
+
+/// Where a piece is after `u` of its flight: thrown upward, dragged to a stop, then falling.
+priv fn hk_piece_at(vx: f32, vy: f32, t: f32) -> (f32, f32) {
+    let fall = (1.0 - std.f32.exp(0.0 - 3.1 * t)) / 3.1
+    (vx * fall, vy * fall + 0.5 * 820.0 * t * t * 0.55)
+}
+
+/// One sticker piece. Its arc is solved here and handed to `hm-burst-fly` as seven way-points.
+@overflow(wrap)
+priv fn hk_draw_piece(b: HkBurst, idx: u32, still: bool, mut v: web.View<ReqMsg>) {
+    let jackpot = b.kind == 1u8
+    let shape = hk_shape_code(idx + b.seed % 12u32)
+    let ink = (idx + b.seed % 3u32) % 3u32
+    let r0 = hk_rand01(b.seed, idx * 5u32 + 1u32)
+    let r1 = hk_rand01(b.seed, idx * 5u32 + 2u32)
+    let r2 = hk_rand01(b.seed, idx * 5u32 + 3u32)
+    let r3 = hk_rand01(b.seed, idx * 5u32 + 4u32)
+    let r4 = hk_rand01(b.seed, idx * 5u32 + 5u32)
+    let base: f32 = if shape == 2u32 { 13.0 } else if shape == 1u32 { 16.0 } else { 18.0 }
+    let sz = (base + r0 * 6.0) * (if jackpot { 1.45 } else { 1.0 })
+    // Fan upward, never straight down into the page.
+    let ang = -1.5707963 + ((idx.to_f32() + 0.5) / b.count.to_f32() - 0.5) * 4.5553093 + (r1 - 0.5) * 0.3
+    let speed = (300.0 + r2 * 260.0) * (if jackpot { 1.55 } else { 1.0 })
+    let dur = 0.76 + r3 * 0.34
+    let stops: [f32; 7] = [0.07, 0.14, 0.26, 0.42, 0.6, 0.8, 1.0]
+    let arc = ""
+    for i in 0..7u64 {
+        let (x, y) = if still {
+            (std.f32.cos(ang) * 26.0, std.f32.sin(ang) * 26.0)
+        } else {
+            hk_piece_at(std.f32.cos(ang) * speed, std.f32.sin(ang) * speed, stops[i] * dur)
+        }
+        arc = "${arc};--p${i + 1u64}:${hc_px(x)}px ${hc_px(y)}px"
+    }
+    let spin = (r4 - 0.5) * 760.0 * dur
+    v.span { v =>
+        v.class("hm-burst-piece")
+        v.style_attr("left:${hc_px(0.0 - sz * 0.5)}px;top:${hc_px(0.0 - sz * 0.5)}px;width:${hc_px(sz)}px;height:${hc_px(sz)}px;filter:drop-shadow(0 0 4px ${hk_fill_for(ink)}99);--sp:${hc_px(spin)}deg;animation-duration:${hc_px(dur * 1000.0)}ms;animation-delay:${idx * 9u32}ms${arc}")
+        hk_draw_sticker(shape, hk_fill_for(ink), hk_gleam_for(ink), mut v)
+    }
+}
+
+priv fn hk_draw_sticker(shape: u32, fill: str, gleam: str, mut v: web.View<ReqMsg>) {
+    v.svg("0 0 24 24", { v =>
+        v.aria_hidden()
+        v.svg_path_with(hk_shape_path(shape), { v =>
+            v.attr("fill", fill)
+            v.attr("stroke", "#4a2236")
+            v.attr("stroke-width", "1.6")
+            v.attr("stroke-linejoin", "round")
+        })
+        if shape == 2u32 {
+            v.svg_path_with("M6.6 6.2c-1.3.2-2.3 1.2-2.4 2.5", { v =>
+                v.attr("fill", "none")
+                v.attr("stroke", gleam)
+                v.attr("stroke-width", "1.8")
+                v.attr("stroke-linecap", "round")
+            })
+        } else {
+            v.svg_circle({ v => v.attr("cx", "9.6"); v.attr("cy", "9.4"); v.attr("r", "1.5"); v.attr("fill", gleam) })
+        }
+    })
+}
+
+/// The burst layers. They sit outside the lockup, whose drop shadow would capture `position: fixed`.
+priv fn hk_draw_bursts(k: HemoKawaii, mut v: web.View<ReqMsg>) {
+    for i in 0..k.bursts.len() {
+        let b = k.bursts[i]
+        v.div { v =>
+            v.key("burst-${b.seq}")
+            v.aria_hidden()
+            if b.kind == 2u8 {
+                v.class("hm-burst hm-moon-ripple")
+                v.style_attr("left:${hc_px(b.x)}px;top:${hc_px(b.y)}px")
+                hk_draw_sticker(0u32, "#ffe477", "#fff", mut v)
+            } else {
+                v.class("hm-burst")
+                v.style_attr("transform:translate(${hc_px(b.x)}px,${hc_px(b.y)}px)")
+                v.span { v => v.class("hm-burst-ring") }
+                for n in 0..b.count { hk_draw_piece(b, n, k.reduced, mut v) }
+            }
+        }
+    }
+}
+
+/// A living cloud rim behind a card: zero-length round dashes on a rounded outline, `pathLength`
+/// puffs long, so rolling the dash offset by one advances the ring one puff with no seam.
+priv fn hk_draw_rim(key: str, b: HkBox, out: f32, puff: f32, gap: f32, corner: f32, weight: f32, fill: str, drop: f32, drop_ink: str, loop_s: f32, mut v: web.View<ReqMsg>) {
+    if b.w < 2.0 || b.h < 2.0 { return }
+    let reach = puff + weight
+    let w = b.w + 2.0 * out
+    let h = b.h + 2.0 * out
+    let x1 = w - reach
+    let y1 = h - reach
+    let r = std.f32.max(0.0, std.f32.min(corner, std.f32.min(x1 - reach, y1 - reach) * 0.5))
+    let (a, rr) = (hk_fmt_px(reach), hk_fmt_px(r))
+    let (ax, bx, ay, by) = (hk_fmt_px(reach + r), hk_fmt_px(x1 - r), hk_fmt_px(reach + r), hk_fmt_px(y1 - r))
+    let (xe, ye) = (hk_fmt_px(x1), hk_fmt_px(y1))
+    let d = "M${ax} ${a}H${bx}A${rr} ${rr} 0 0 1 ${xe} ${ay}V${by}A${rr} ${rr} 0 0 1 ${bx} ${ye}H${ax}A${rr} ${rr} 0 0 1 ${a} ${by}V${ay}A${rr} ${rr} 0 0 1 ${ax} ${a}Z"
+    let length = 2.0 * (x1 - reach - 2.0 * r) + 2.0 * (y1 - reach - 2.0 * r) + 6.2831853 * r
+    let count = std.f32.max(6.0, std.f32.round(length / gap)).to_i32()
+    v.div { v =>
+        v.key(key)
+        v.class("hm-rim-host")
+        v.aria_hidden()
+        v.style_attr("left:${hk_fmt_px(b.x)}px;top:${hk_fmt_px(b.y)}px;width:${hk_fmt_px(b.w)}px;height:${hk_fmt_px(b.h)}px;--rim-out:${hk_fmt_px(out)};--rim-loop:${hk_fmt_px(loop_s)}s")
+        v.svg("0 0 ${hk_fmt_px(w)} ${hk_fmt_px(h)}", { v =>
+            v.class("hm-cloud-rim")
+            for layer in 0..3u32 {
+                let ink = if layer == 0u32 { drop_ink } else if layer == 1u32 { "#ffe6ee" } else { fill }
+                let grow: f32 = if layer == 2u32 { 0.0 } else { weight }
+                v.svg_g({ v =>
+                    if layer == 0u32 { v.attr("transform", "translate(0 ${hk_fmt_px(drop)})") }
+                    v.svg_path_with(d, { v =>
+                        v.attr("fill", ink)
+                        v.attr("stroke", ink)
+                        v.attr("stroke-width", hk_fmt_px(2.0 * grow + 0.01))
+                    })
+                    v.svg_path_with(d, { v =>
+                        v.class("hm-rim-puffs")
+                        v.attr("fill", "none")
+                        v.attr("stroke", ink)
+                        v.attr("stroke-width", hk_fmt_px(2.0 * (puff + grow)))
+                        v.attr("pathLength", "${count}")
+                    })
+                })
+            }
+        })
+    }
+}
+
+/// Rims for the hero card and the install command. The command is a pill until it wraps to
+/// several lines, where a stadium's ends would cut into the text.
+priv fn hk_draw_rims(k: HemoKawaii, vw: f32, mut v: web.View<ReqMsg>) {
+    if vw <= 640.0 {
+        hk_draw_rim("rim-band", k.band, 7.0, 14.0, 24.0, 18.0, 2.5, "#1d1730", 5.0, "#0c0917", 3.0, mut v)
+    } else {
+        hk_draw_rim("rim-band", k.band, 10.0, 19.0, 33.0, 26.0, 2.7, "#1d1730", 6.0, "#0c0917", 3.6, mut v)
+    }
+    let corner = std.f32.min(34.0, (k.command.h + 12.0) * 0.5)
+    hk_draw_rim("rim-command", k.command, 6.0, 8.5, 14.5, corner, 2.2, "#221b38", 4.0, "#130b1c", 2.2, mut v)
+}
+
+/// Renders `.hemo-logo-wrap`: Hemo-chan with her card, the kana and the five wordmark letters.
+priv fn hk_draw_lockup(k: HemoKawaii, c: HemoChar, mut v: web.View<ReqMsg>) {
+    v.span { v =>
+        v.key("lockup")
+        v.class("hemo-logo-wrap")
+        v.role("group")
+        v.aria_label("Hemo-chan · Blood kawaii logo")
+        if k.hero_w > 0.0 && k.hero_h > 0.0 {
+            v.style_attr("position:absolute;left:${hk_fmt_px(k.hero_x)}px;top:${hk_fmt_px(k.hero_y - 10.0)}px;z-index:8")
+        }
+        v.on_pointer_move(rm_hemo_msg(HemoMsg.Move))
+        v.on_pointer_leave(rm_hemo_msg(HemoMsg.Leave))
+        v.span { v =>
+            v.class("hm-char-slot")
+            v.title_attr("Hemo-chan!")
+            v.role("button")
+            v.aria_label("Talk to Hemo-chan")
+            v.tabindex("0")
+            v.on_click(rm_hemo_msg(HemoMsg.Tap))
+            v.on_keydown(rm_hemo_msg(HemoMsg.SlotKey))
+            v.canvas { v =>
+                v.id("hemo-rig-cv")
+                v.aria_hidden()
+            }
+            hc_draw_card(c, mut v)
+        }
+        v.span { v =>
+            v.class("hm-word-col")
+            v.span { v =>
+                v.class(if k.boing_idx == 0i32 { "hm-kana-slot hm-boing" } else { "hm-kana-slot" })
+                v.attr("data-beat", "${k.boing_seq % 2u32}")
+                v.on_click(rm_hemo_msg(HemoMsg.Letter(0u32)))
+                v.img("./stickers/hemo/kana.webp", "", { v =>
+                    v.class("hm-kana-img")
+                    v.attr("draggable", "false")
+                    v.attr("decoding", "sync")
+                })
+            }
+            v.span { v =>
+                v.class("hm-letters")
+                if k.wave_until_s > 0.0 { v.attr("data-wave", "") }
+                for i in 0..5u64 {
+                    let spec = hk_letter_spec(i)
+                    v.span { v =>
+                        v.class(if k.boing_idx == spec.idx.to_i32() { "hm-ch hm-boing" } else { "hm-ch" })
+                        v.attr("data-beat", "${k.boing_seq % 2u32}")
+                        v.style_attr("--del:${spec.del};--bob:${spec.bob};--rot:${spec.rot};--ty:${spec.ty};--ml:${spec.ml};--zi:${spec.zi};--wob:${spec.wob};--wv:${i * 85u64}ms;--hue:${i * 72u64}deg")
+                        v.on_click(rm_hemo_msg(HemoMsg.Letter(spec.idx)))
+                        v.img("./stickers/hemo/${spec.id}.webp", "", { v =>
+                            v.class("hm-ch-img")
+                            v.attr("draggable", "false")
+                            v.attr("decoding", "sync")
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Island glue ──────────────────────────────────────────────────────────────
+
+priv fn rm_hemo_msg(m: HemoMsg) -> ReqMsg { ReqMsg.Hemo(m) }
+
+/// Whether a run owns the stage: ambient chatter stays quiet and secrets don't count.
+priv fn rm_hemo_music(s: ReqState) -> bool { s.running || s.fx.active }
+
+priv fn rm_hemo_init(s: ReqState, mut cmds: web.Cmds<ReqMsg>) {
+    s.ch.start(mut cmds)
+    cmds.subscribe(HK_REQ_KEYS, "keydown")
+}
+
+/// Sends queued sounds and secrets, and passes her happy hops to the rig.
+priv fn rm_hemo_flush(mut s: ReqState, mut cmds: web.Cmds<ReqMsg>) {
+    if s.ch.hop {
+        s.ch.hop = false
+        if !s.reduced { let _ = s.rig.tap(s.now_s) }
+    }
+    s.ch.flush(mut cmds)
+}
+
+priv fn rm_hemo_activates(ev: web.Event, mut cmds: web.Cmds<ReqMsg>) -> bool {
+    let k = web.KeyEvent.parse(ev.value)
+    if k.key != "Enter" && k.key != " " { return false }
+    cmds.prevent_default()
+    !k.repeat
+}
+
+priv fn rm_hemo_boing(mut s: ReqState, idx: u32, mut cmds: web.Cmds<ReqMsg>) {
+    if s.muted || s.reduced || rm_hemo_music(s) { return }
+    let a = web.AudioBuf.new()
+    a.unlock()
+    if !s.boing_loaded {
+        s.boing_loaded = true
+        for k in 0..7u32 {
+            let pcm = HemoKawaii.boing_pcm(k)
+            a.load_pcm_f32(RM_SAMPLE_BOING_BASE + k, 48000u32, 1u16, pcm.view_of())
+        }
+    }
+    a.play(RM_SAMPLE_BOING_BASE + idx % 7u32, RM_VOICE_BOING, 0.9, 1.0, 0.0, false, 0.0)
+    let ab = a.to_vec()
+    cmds.audio_bytes(ab.view_of())
+    let glock: [f32; 4] = [1.0, 1.1892, 1.4983, 1.7818]
+    hc_cue_blip(mut s.ch, HC_PCM_POP, 1.0, glock[(idx % 4u32).to_u64()], 0.0)
+}
+
+priv fn rm_hemo_tap(mut s: ReqState) {
+    let _ = s.ch.tap(s.now_s)
+    if !s.reduced { let _ = s.rig.tap(s.now_s) }
+}
+
+priv fn rm_hemo_captive(mut s: ReqState, which: u32, mut cmds: web.Cmds<ReqMsg>) {
+    if rm_hemo_music(s) { return }
+    let pcm = s.captive.tap(which, s.now_s)
+    if s.muted || s.reduced || pcm.len() == 0u64 { return }
+    let a = web.AudioBuf.new()
+    a.unlock()
+    a.load_pcm_f32(RM_SAMPLE_CAPTIVE, 48000u32, 1u16, pcm.view_of())
+    a.play(RM_SAMPLE_CAPTIVE, RM_VOICE_CAPTIVE, 1.0, 1.0, 0.0, false, 0.0)
+    let ab = a.to_vec()
+    cmds.audio_bytes(ab.view_of())
+}
+
+/// Handles one `HemoMsg`. Returns true when the island must redraw.
+priv fn rm_hemo_event(mut s: ReqState, m: HemoMsg, ev: web.Event, mut cmds: web.Cmds<ReqMsg>) -> bool {
+    let quiet = !rm_hemo_music(s)
+    let dirty = true
+    match m {
+        .Letter(idx) => {
+            let spelled = s.kawaii.click_letter(idx, s.now_s, s.scroll_y, quiet)
+            rm_hemo_boing(mut s, idx, mut cmds)
+            if spelled { let _ = s.ch.on_true_name(s.now_s) }
+        }
+        .Tap => { rm_hemo_tap(mut s) }
+        .SlotKey => { if rm_hemo_activates(ev, mut cmds) { rm_hemo_tap(mut s) } }
+        .Move => {
+            let pe = web.PointerEvent.parse(ev.value)
+            dirty = s.ch.pointer_at(pe.client_x.to_f32(), pe.client_y.to_f32(), s.now_s)
+        }
+        .Leave => { s.ch.pointer_leave(); dirty = false }
+        // The card sits inside her tap target, so its buttons keep their clicks and keys to themselves.
+        .Yes => { cmds.stop_propagation(); dirty = s.ch.answer_yes(s.now_s) }
+        .No => { cmds.stop_propagation(); dirty = s.ch.answer_no(s.now_s) }
+        .NoHover => { dirty = s.ch.hover_no(s.now_s) }
+        .ChoiceKey => { cmds.stop_propagation(); dirty = false }
+        .Captive(which) => { rm_hemo_captive(mut s, which, mut cmds) }
+        .CaptiveKey(which) => { if rm_hemo_activates(ev, mut cmds) { rm_hemo_captive(mut s, which, mut cmds) } }
+        .Moon => {
+            if !quiet { return false }
+            let pe = web.PointerEvent.parse(ev.value)
+            if s.kawaii.tap_moon(pe.client_x.to_f32(), pe.client_y.to_f32(), s.now_s) {
+                s.sky.peek_moon()
+                let _ = s.ch.on_moon(s.now_s)
+            } else {
+                hc_cue_blip(mut s.ch, HC_PCM_POP, 1.0, 1.0, 0.0)
+            }
+        }
+    }
+    rm_hemo_flush(mut s, mut cmds)
+    rm_arm_raf(mut s, mut cmds)
+    dirty
+}
+
+/// Offers a host message to Hemo-chan first. Returns (handled, redraw).
+priv fn rm_hemo_notify(mut s: ReqState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<ReqMsg>) -> (bool, bool) {
+    if HemoChar.owns(req_id) { return (true, s.ch.on_host(req_id, payload)) }
+    if req_id >= HK_REQ_BAND && req_id <= HK_REQ_PARTS {
+        if !s.kawaii.active { return (true, false) }
+        let moved = hk_on_host(mut s.kawaii, req_id, payload, s.scroll_y)
+        if moved && req_id == HK_REQ_BAND { cmds.set_attr_sel("all:.bs-band-first", "data-hm-rimmed", "") }
+        if moved && req_id == HK_REQ_COMMAND { cmds.set_attr_sel("all:.start-command", "data-hm-rimmed", "") }
+        return (true, moved)
+    }
+    if req_id == HK_REQ_KEYS {
+        if !s.kawaii.active { return (true, false) }
+        let k = web.KeyEvent.parse(payload)
+        let held = k.composing || k.repeat || k.in_editable || (k.mods & 14u32) != 0u32
+        let dirty = s.ch.on_key(k.key, s.now_s, held)
+        rm_hemo_flush(mut s, mut cmds)
+        return (true, dirty)
+    }
+    if kind == web.HOST_CUSTOM.to_u32() && s.kawaii.active {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "hero_copy" {
+            let dirty = s.ch.on_copy(s.now_s)
+            rm_hemo_flush(mut s, mut cmds)
+            return (true, dirty)
+        }
+    }
+    (false, false)
+}
+
+/// One animation frame of the lockup, her speech and the captives.
+priv fn rm_hemo_frame(mut s: ReqState, dt: f32, mut cmds: web.Cmds<ReqMsg>) -> bool {
+    let music = rm_hemo_music(s)
+    let dirty = false
+    s.kawaii.reduced = s.reduced
+    if music {
+        s.kawaii.spelled = 0u32
+        s.kawaii.moon_taps = 0u32
+        if s.captive.hush() { dirty = true }
+    }
+    if s.ch.sync(s.now_s, s.vw, s.vh, s.scroll_y, music, s.muted, s.reduced) { dirty = true }
+    if s.kawaii.tick(s.now_s) { dirty = true }
+    if s.ch.tick(s.now_s, dt) { dirty = true }
+    if s.captive.tick(s.now_s) { dirty = true }
+    if s.captive.caught_now(s.now_s) {
+        if s.ch.on_captive("mochi", s.now_s) { dirty = true } else { s.captive.unheard(s.now_s) }
+    }
+    s.kawaii.measure(s.now_s, mut cmds)
+    s.ch.measure(s.now_s, mut cmds)
+    rm_hemo_flush(mut s, mut cmds)
+    dirty
+}
+
+/// Everything of hers on the page, over the sky canvas.
+priv fn rm_hemo_draw(s: ReqState, mut v: web.View<ReqMsg>) {
+    hk_draw_rims(s.kawaii, s.vw, mut v)
+    // The moon hangs behind the page, so its tap target floats above. It scrolls away with the top
+    // of the page, where the moon has clear sky, and so never covers anything further down.
+    let (x, y, r) = s.sky.moon_point(s.vw)
+    let scale = hc_clamp(s.vw / 1280.0, 1.0, 1.25)
+    let reach = std.f32.min(r * 1.08 + 4.0, (if s.vw / scale < 770.0 { 34.0 } else { 46.0 }) * scale)
+    v.div { v =>
+        v.key("moon")
+        v.class("hm-moon-hit")
+        v.aria_hidden()
+        v.style_attr("left:${hc_px(x - reach)}px;top:${hc_px(y - reach)}px;width:${hc_px(reach * 2.0)}px;height:${hc_px(reach * 2.0)}px")
+        v.on_pointer_down(rm_hemo_msg(HemoMsg.Moon))
+    }
+    hk_draw_lockup(s.kawaii, s.ch, mut v)
+    hp_draw_captives(s.captive, s.kawaii.band, s.kawaii.band2, s.vw, mut v)
+    hk_draw_bursts(s.kawaii, mut v)
+}

@@ -133,6 +133,7 @@ priv fn emit_receipt_publish_built_glue(
     objs_dir: str,
     host_pub_dir: str,
     move built: Vec<DirectBuiltShard>,
+    move presealed: Option<SealedBuiltGlue>,
     move verified_glue: Map<blood.Hash, str>,
     workers: u64,
 ) -> (Vec<Option<blood.Hash>>, Set<blood.Hash>, Set<blood.Hash>) needs { std.os.Libc } {
@@ -143,10 +144,69 @@ priv fn emit_receipt_publish_built_glue(
         .None
     }
     let written_glue = Set.new<blood.Hash>()
-    let (glue_keys, host_written_glue) = emit_receipt_publish_glue(
-        receipts, mut built, mut written_glue, mut verified_glue, workers, host_rcpts,
-    )
+    let (glue_keys, host_written_glue) = match move presealed {
+        .Some(sb) => emit_receipt_publish_sealed_glue(
+            receipts, move sb, mut written_glue, mut verified_glue, host_rcpts,
+        )
+        .None => emit_receipt_publish_glue(
+            receipts, mut built, mut written_glue, mut verified_glue, workers, host_rcpts,
+        )
+    }
     (glue_keys, written_glue, host_written_glue)
+}
+
+/// Whether every cold-built shard's glue refs are in step and match `cold_refs` by digest. Cold
+/// pooling accepts distinct digests that render to identical text (keeping the first), whereas
+/// partial merging treats that as a conflict, so skip saving a `.glueset` on any disagreement.
+priv fn emit_cold_glue_refs_agree(built: [DirectBuiltShard], cold_refs: Map<str, blood.Hash>) -> bool {
+    for shard in built {
+        if !obj_shard_glue_in_step(shard.glue_refs.view_of(), shard.glue_defs.view_of()) {
+            return false
+        }
+        for r in shard.glue_refs {
+            let prev = cold_refs.get_view(r.sym) ?? return false
+            if !prev.eq(r.def) { return false }
+        }
+    }
+    true
+}
+
+/// Build the workspace-local `.glueset` memo for a cold build once every function shard's `.k2g`
+/// key is confirmed in `written_glue`.
+priv fn emit_cold_glue_set_pending(
+    folded: ShardPlan,
+    spec_of: [Option<blood.Hash>],
+    built_at: Map<ShardBucket, u64>,
+    glue_keys: [Option<blood.Hash>],
+    written_glue: Set<blood.Hash>,
+    emitter: compiler.UnitEmitterId,
+    locate: compiler.LocateMode,
+) -> Option<PendingGlueSet> {
+    if spec_of.len() != folded.shards.len() { return .None }
+    if !emit_receipt_all_glue_landed(glue_keys, written_glue) { return .None }
+    let slots: Vec<Option<blood.Hash>> = Vec.filled(EMIT_GLUE_SHARD_COUNT.to_u64(), .None)
+    let blobs: Vec<blood.Hash> = []
+    for i in 0..folded.shards.len() {
+        match folded.shards[i].kind {
+            .FnShard { bucket } => {
+                let at = built_at.lookup(bucket) ?? return .None
+                if at >= glue_keys.len() { return .None }
+                if glue_keys[at] is .Some(key) {
+                    if !written_glue.contains(key) { return .None }
+                    blobs.push(key)
+                }
+            }
+            .GlueShard { bucket } => {
+                let digest = spec_of[i] ?? return .None
+                if !emit_receipt_glue_set_put_slot(mut slots, bucket, digest) { return .None }
+            }
+            _ => ()
+        }
+    }
+    if blobs.len() == 0 { return .None }
+    let buckets = emit_receipt_glue_set_from_slots(slots.view_of()) ?? return .None
+    let key = emit_receipt_glue_set_key_for(folded.target, emitter, locate, blobs.view_of())
+    .Some(PendingGlueSet { key, buckets })
 }
 
 priv fn emit_receipt_finish_partial(
@@ -162,7 +222,7 @@ priv fn emit_receipt_finish_partial(
         target, objs_dir, cc, cfg, keep_ir, workers, n, hits_count, renders,
         missed_units, missed_idx, missed_kinds, missed_digests, answered, built, built_at, verified_glue,
         host_pub_cache, host_fence_dir, seed_fence_dir, host_corrupt,
-        backing_objs, hit_pgo_notes,
+        backing_objs, hit_pgo_notes, presealed_glue, pending_glue_set, touch_host,
     } = move work
     let n_missed = missed_units.len()
     let pid: i32 = std.os.current_pid().to_i32()
@@ -184,8 +244,11 @@ priv fn emit_receipt_finish_partial(
         }
     } else { "" }
     let (glue_keys, written_glue, host_written_glue) = emit_receipt_publish_built_glue(
-        receipts, objs_dir, host_pub_dir, move built, move verified_glue, workers,
+        receipts, objs_dir, host_pub_dir, move built, move presealed_glue, move verified_glue, workers,
     )
+    let save_glue_set: Option<PendingGlueSet> = if emit_receipt_all_glue_landed(glue_keys.view_of(), written_glue) {
+        move pending_glue_set
+    } else { .None }
     let partial = EmitPlan { target: target.clone(), units: move missed_units, hits: hits_count, renders }
     if emit_trim_before_compile(n_missed, cfg, plain_cc, sanitized) { let _ = std.rt.trim_heap() }
     let host_publish: HostPublish = if host_pub_dir != "" {
@@ -213,6 +276,9 @@ priv fn emit_receipt_finish_partial(
         ReceiptPublishGlue { built_at, glue_keys, written_glue, host_written_glue },
         host_pub_dir != "",
     )?
+    if save_glue_set is .Some(memo) {
+        let _ = obj_receipt_publish_glue_set(receipts, memo.key, memo.buckets.view_of())
+    }
     let t_fence = std.rt.monotonic_ns()
     // The publish interval holds writing the IR, the native compile and the object and receipt
     // writes; the compile itself stays charged to `Clang` / `LibLlvm`.
@@ -230,6 +296,7 @@ priv fn emit_receipt_finish_partial(
     // instead of linking against a half-published set.
     emit_receipt_fence_or_fail(objs_dir, all_receipts, objects, host_fence_dir, seed_fence_dir)?
     bd.fence_ns += blood.drive_core.profile_since_ns(t_fence, std.rt.monotonic_ns())
+    emit_receipt_touch_host_objs(host_fence_dir, all_receipts, objects, touch_host)
     if host_pub_dir != "" && host_pending.len() > 0u64 {
         let t_host = std.rt.monotonic_ns()
         emit_receipt_publish_host(
@@ -325,6 +392,9 @@ priv fn emit_receipt_cold(folded: ShardPlan, mut inp: DirectEmitInput, receipts:
     }
     let kinds: Vec<ShardKind> = [s.kind for s in folded.shards]
     let workers = inp.workers
+    let cold_memo_ok = keep_evidence && !remarks && !cc_is_profile(cc) && receipts.dir != ""
+        && emit_shards_have_glue(folded.shards)
+        && emit_cold_glue_refs_agree(built.view_of(), cold_glue.refs)
     let spec_of = emit_receipt_cold_specs(folded, move cold_glue, emitter, locate)
     let built_at = Map.with_capacity<ShardBucket, u64>(n_built)
     for i in 0..n_built { built_at.insert(built[i].bucket, i) }
@@ -336,7 +406,7 @@ priv fn emit_receipt_cold(folded: ShardPlan, mut inp: DirectEmitInput, receipts:
     }
     let (glue_keys, written_glue, host_written_glue) = if keep_evidence {
         emit_receipt_publish_built_glue(
-            receipts, objs_dir, host_pub_dir, move built, Map.new(), workers,
+            receipts, objs_dir, host_pub_dir, move built, .None, Map.new(), workers,
         )
     } else {
         let _dead = move built
@@ -346,6 +416,11 @@ priv fn emit_receipt_cold(folded: ShardPlan, mut inp: DirectEmitInput, receipts:
             Set.new<blood.Hash>(),
         )
     }
+    let cold_glue_set: Option<PendingGlueSet> = if cold_memo_ok {
+        emit_cold_glue_set_pending(
+            folded, spec_of.view_of(), built_at, glue_keys.view_of(), written_glue, emitter, locate,
+        )
+    } else { .None }
     if emit_trim_before_compile(n, cfg, rt_cc, sanitized) { let _ = std.rt.trim_heap() }
     let host_publish: HostPublish = if host_pub_dir != "" {
         let replace: HostReplace = if host_corrupt { .ForceReplace } else { .KeepIdentical }
@@ -369,6 +444,9 @@ priv fn emit_receipt_cold(folded: ShardPlan, mut inp: DirectEmitInput, receipts:
         ReceiptPublishGlue { built_at, glue_keys, written_glue, host_written_glue },
         host_pub_dir != "",
     )?
+    if cold_glue_set is .Some(memo) {
+        let _ = obj_receipt_publish_glue_set(receipts, memo.key, memo.buckets.view_of())
+    }
     let t_fence = std.rt.monotonic_ns()
     let publish_ns = blood.drive_core.profile_since_ns(run.cc_ns, blood.drive_core.profile_since_ns(t_publish, t_fence))
     emit_receipt_fence_or_fail(objs_dir, fence_receipts, objects, cold_host_fence, .None)?

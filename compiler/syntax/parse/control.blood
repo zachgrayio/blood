@@ -239,6 +239,22 @@ pub fn parse_arm_sep(mut c: ParseCursor, tree: Surface, body: SurfaceExprId) fai
 /// each field owned by the caller instead of a tuple destructure (b2 access ownership@26).
 priv struct ParseArms { priv arms: Vec<SurfaceArm>, priv pass_on: bool }
 
+priv const ARM_WHEN_GUARD_MSG: str =
+    "match guards use `if`, not `when`: write `pat if cond => ...`"
+
+/// Parse an optional `if cond` arm guard, refusing a same-line `when` guard with the `if` form.
+priv fn parse_arm_guard(
+    mut c: ParseCursor,
+    mut tree: Surface,
+) -> Option<SurfaceExprId> fails { Rejected } {
+    if eat_kw(mut c, .If) { return .Some(parse_expr(mut c, mut tree)?) }
+    if !peek_newline(c) && c.angle_tail is .None && c.pos < c.tokens.len()
+        && c.tokens[c.pos].kind is .Word && c.tokens[c.pos].text == "when" {
+        fail parse_gap_span(peek_span(c), .Syntax, ARM_WHEN_GUARD_MSG)
+    }
+    .None
+}
+
 priv fn parse_arms(mut c: ParseCursor, mut tree: Surface, catching: bool) -> ParseArms fails { Rejected } {
     expect_punct(mut c, Punct.LBrace)?;
     let arms: Vec<SurfaceArm> = Vec.new()
@@ -247,7 +263,7 @@ priv fn parse_arms(mut c: ParseCursor, mut tree: Surface, catching: bool) -> Par
         if at_punct(c, Punct.RBrace) && arms.len() == 0 { fail parse_gap(peek_lo(c),"expected a match arm") }
         if eat_punct(mut c, Punct.RBrace) { break }
         let pat = parse_pat(mut c,mut tree)?
-        let guard: Option<SurfaceExprId> = if eat_kw(mut c, Keyword.If) { Option.Some(parse_expr(mut c,mut tree)?) } else { Option.None }
+        let guard = parse_arm_guard(mut c, mut tree)?
         expect_punct(mut c, Punct.FatArrow)?;
         if catching && at_punct(c, Punct.Question) && !(next_kind(c) is Tok.Number) {
             skip_token(mut c)
@@ -262,9 +278,9 @@ priv fn parse_arms(mut c: ParseCursor, mut tree: Surface, catching: bool) -> Par
     ParseArms { arms, pass_on }
 }
 
-/// The value after `break` or `return`, absent at the end of its statement.
+/// The value after `break` or `return`, absent before a closer, separator, newline, or end of input.
 priv fn control_value(mut c: ParseCursor, mut tree: Surface, constructors: bool) -> Option<SurfaceExprId> fails { Rejected } {
-    if at_punct(c, Punct.RBrace) || at_punct(c, Punct.Semi) || at_punct(c, Punct.Comma) || at_punct(c, Punct.RParen) || peek_newline(c) { Option.None }
+    if expr_operand_missing(c) || peek_newline(c) { Option.None }
     else { Option.Some(parse_expr_range_in_cond(mut c, mut tree, constructors, RangeAllow.Allow)?) }
 }
 
@@ -335,6 +351,8 @@ pub fn parse_braces(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprId fail
 pub fn empty_body(c: ParseCursor) -> bool { at_punct(c, Punct.LBrace) && next_kind(c) is Tok.Punct { p: Punct.RBrace } }
 
 priv const STMT_SEP_MSG: str = "expected a newline or ';'"
+priv const LET_MISSING_VALUE_MSG: str =
+    "a `let` binding needs an initial value (Blood has no uninitialized `let`): add `= value`"
 priv const TIGHT_MINUS_STMT_MSG: str = "a line-leading `-` with no space starts a new statement whose value is dropped; add a space after `-` (e.g. `- x`) to subtract from the previous line, or write `let _ = ...` to discard it"
 priv const CATCH_MINUS_STMT_MSG: str = "a line-leading `-` after postfix `catch { ... }` starts a new statement whose value is dropped; parenthesize the `catch` expression (e.g. `(...) - x`) to subtract, or write `let _ = ...` to discard it"
 
@@ -372,7 +390,7 @@ priv fn block_prev_stmt(c: ParseCursor, tree: Surface, id: SurfaceExprId) -> Blo
 }
 
 /// A block's statements after its `{` (or after a trailing block's `x, y =>`), through `}`.
-/// An empty block spans the braces and synthesizes a zero-width `()` tail at `end.lo`.
+/// An empty block spans the braces and synthesizes a `()` tail with the same brace span.
 /// Non-tail statements starting with a newline-leading tight `-` (or any newline-leading `-` after
 /// an unparenthesized postfix `catch { ... }`) are refused after a semicolon-less `let` or
 /// expression; tail expressions stay allowed (including after diverging statements).
@@ -385,6 +403,12 @@ pub fn parse_brace_rest(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surfa
     loop {
         if peek_kind(c) is Tok.Punct { p: Punct.RBrace } { break }
         let at = peek_lo(c)
+        if at_kw(c, .Wild) && next_kind(c) is .Punct { p: .Assign } {
+            fail parse_gap(
+                at,
+                "Blood has no `_ = ..` assignment: write `let _ = ..` to discard a value",
+            )
+        }
         if quote_list_splice_follows(c) {
             let id = parse_quote_list_splice(mut c, mut tree)?
             if !eat_punct(mut c, Punct.Semi) && !peek_newline(c) { fail parse_gap(peek_lo(c), STMT_SEP_MSG) };
@@ -415,6 +439,10 @@ pub fn parse_brace_rest(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surfa
             let pat: Option<SurfacePatId> = if is_assert || at_kw(c, Keyword.Wild) || at_punct(c, Punct.LParen) || at_punct(c, Punct.LBracket) || let_path_pattern(c) || let_literal_pattern(c) { Option.Some(parse_pat(mut c,mut tree)?) } else { Option.None }
             let name: str = if pat is Option.Some { "" } else { parse_ident(mut c)? }
             let ty: Option<SurfaceTyId> = if eat_punct(mut c, Punct.Colon) { Option.Some(parse_type_in(mut c, mut tree, .Local)?) } else { Option.None }
+            if !at_punct(c, .Assign) && !(peek_kind(c) is .End)
+                && (peek_newline(c) || at_punct(c, .Semi) || at_punct(c, .RBrace)) {
+                fail parse_gap_span(parsed_span(c, at), .Syntax, LET_MISSING_VALUE_MSG)
+            }
             expect_punct(mut c, Punct.Assign)?;
             let view_pos = c.pos
             let view_kw = at_kw(c, Keyword.View)
@@ -480,7 +508,8 @@ pub fn parse_brace_rest(mut c: ParseCursor, mut tree: Surface, lo: u32) -> Surfa
     };
     let end = peek_span(c); skip_token(mut c)
     if c.binds.len() == bind_base && stmts.len() == 0 && tail is Option.None {
-        tail = Option.Some { value: emit_expr(mut tree, TextSpan { lo: end.lo, hi: end.lo }, move SurfaceExprKind.Lit { spelling: "()" }) }
+        let unit = emit_expr(mut tree, TextSpan { lo, hi: end.hi }, move .Lit { spelling: "()" })
+        tail = .Some(unit)
     }
     while c.binds.len() > bind_base {
         let b = c.binds.pop() ?? break
@@ -585,7 +614,8 @@ priv fn if_cond_reads_constructors(c: ParseCursor) -> bool {
         if i >= c.tokens.len() { break false }
         let kind = c.tokens[i].kind
         if kind is Tok.End || (kind is Tok.Punct { p } && p is Punct.Semi && depth == 0) { break false }
-        else if kind is Tok.Context { k } && depth == 0 && k is ContextWord.Is { break false }
+        else if kind is Tok.Context { k: ContextWord.Is } && depth == 0
+            && !(i > c.pos && c.tokens[i - 1].kind is Tok.Punct { p: Punct.Dot }) { break false }
         else if kind is Tok.Punct { p: Punct.LBrace } && depth == 0 {
             if i == c.pos { break false }
             let after_dot = i >= 2 && c.tokens[i - 2].kind is Tok.Punct { p: Punct.Dot }
@@ -722,7 +752,8 @@ priv fn let_path_pattern(c: ParseCursor) -> bool {
     if at_punct(c, .Dot) { return true }
     if c.angle_tail is .Some || c.pos >= c.tokens.len() { return false }
     let next = next_kind(c)
-    if !(next is Tok.Punct { p: .Dot | .LBrace | .LParen | .Pipe }) { return false }
+    let alias = !next_newline(c) && (next is .Punct { p: .At } || next is .Context { k: .As })
+    if !alias && !(next is Tok.Punct { p: .Dot | .LBrace | .LParen | .Pipe }) { return false }
     at_kw(c, .SelfType) || is_name_word(c.tokens[c.pos], .Name, next)
 }
 

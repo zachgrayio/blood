@@ -1,0 +1,290 @@
+namespace bl_app
+
+priv fn pt_near(a: f32, b: f32, tol: f32) -> bool { std.f32.abs(a - b) <= tol }
+
+priv fn pt_has_timeout<M>(cmds: web.Cmds<M>, req_id: u32, ms: str) -> bool {
+    for i in 0u64..cmds.host.len() {
+        if cmds.host[i].kind == web.CMD_TIMEOUT && cmds.host[i].req_id == req_id {
+            let n = cmds.host[i].payload.len()
+            if n == ms.len() {
+                let ok = true
+                for j in 0u64..n {
+                    if cmds.host[i].payload[j] != ms.byte(j) { ok = false }
+                }
+                if ok { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn pt_count_cmd<M>(cmds: web.Cmds<M>, kind: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..cmds.host.len() {
+        if cmds.host[i].kind == kind { n += 1u64 }
+    }
+    n
+}
+
+priv fn pt_safety_run_autoplay(mut s: SafetyState, mut cmds: web.Cmds<SafetyMsg>) {
+    let now: u64 = 0u64
+    let frames: u64 = 0u64
+    while s.phase != 5u32 && frames < 200u64 {
+        now += 50u64
+        let _ = safety_notify(mut s, web.HOST_RAF.to_u32(), 0u32, "${now},50,1,1280,800,0", mut cmds)
+        frames += 1u64
+    }
+}
+
+// ── Safety ───────────────────────────────────────────────────────────────────
+
+test "safety finishes with all reads in bounds on desktop and narrow" {
+    let want = "found 2. all reads stayed in bounds."
+    let cmds = web.Cmds.new<SafetyMsg>()
+
+    let rm = safety_new("")
+    let _ = safety_notify(mut rm, web.HOST_MEDIA.to_u32(), 3u32, "1", mut cmds)
+    let _ = safety_notify(mut rm, web.HOST_VISIBLE.to_u32(), 2u32, "1,1", mut cmds)
+    assert !rm.narrow && safety_len(rm.narrow) == 70u64
+    assert safety_message(rm, safety_trapped(rm)) == want
+
+    let _ = safety_notify(mut rm, web.HOST_RESIZE.to_u32(), 1u32, "360,184,2", mut cmds)
+    assert rm.narrow && safety_len(rm.narrow) == 38u64
+    assert safety_message(rm, safety_trapped(rm)) == want
+
+    let live = safety_new("")
+    let _ = safety_notify(mut live, web.HOST_VISIBLE.to_u32(), 2u32, "1,1", mut cmds)
+    pt_safety_run_autoplay(mut live, mut cmds)
+    assert !live.narrow && safety_len(live.narrow) == 70u64
+    assert live.phase == 5u32 && !live.animating
+    assert safety_message(live, safety_trapped(live)) == want
+
+    let _ = safety_notify(mut live, web.HOST_RESIZE.to_u32(), 1u32, "360,184,2", mut cmds)
+    pt_safety_run_autoplay(mut live, mut cmds)
+    assert live.narrow && safety_len(live.narrow) == 38u64
+    assert live.phase == 5u32 && !live.animating
+    assert safety_message(live, safety_trapped(live)) == want
+}
+
+// ── Effects clock ────────────────────────────────────────────────────────────
+
+test "effects syncs wall clock from HOST_CLOCK" {
+    let s = effects_new("")
+    let cmds = web.Cmds.new<EffectsMsg>()
+    assert pt_near(s.wall, 1648.0, 0.001)
+    let _ = effects_notify(mut s, web.HOST_CLOCK.to_u32(), 17u32, "1798440000000,480,5,47,12,250", mut cmds)
+    let want: f32 = 5.0 * 3600.0 + 47.0 * 60.0 + 12.25
+    assert s.clock_synced
+    assert pt_near(s.wall, want, 0.001)
+    assert !pt_near(s.wall, 1648.0, 1.0)
+}
+
+// ── Bench hold & bar restart ─────────────────────────────────────────────────
+
+test "bench summons at most one show per held arrow key" {
+    let s = bench_new("")
+    let cmds = web.Cmds.new<BenchMsg>()
+    let rep = "ArrowRight\tArrowRight\t0\t1\t0\t0\t0"
+    let rel = "ArrowRight\tArrowRight\t0\t0\t0\t0\t0"
+
+    let _ = bench_notify(mut s, web.HOST_WINDOW_KEY.to_u32(), BENCH_REQ_KEYDOWN, rep, mut cmds)
+    assert s.summoned && s.hold_spent
+    assert pt_count_cmd(cmds, web.CMD_BOOT_ISLAND) == 1u64
+
+    s.groove_active = true
+    cmds.clear()
+    let _ = bench_notify(mut s, web.HOST_CUSTOM.to_u32(), 0u32, "groove_done\n1", mut cmds)
+    assert !s.summoned && !s.groove_active && s.hold_spent
+
+    cmds.clear()
+    let _ = bench_notify(mut s, web.HOST_WINDOW_KEY.to_u32(), BENCH_REQ_KEYDOWN, rep, mut cmds)
+    assert !s.summoned && s.hold_spent
+    assert pt_count_cmd(cmds, web.CMD_BOOT_ISLAND) == 0u64
+
+    cmds.clear()
+    let _ = bench_notify(mut s, web.HOST_WINDOW_KEY.to_u32(), BENCH_REQ_KEYUP, rel, mut cmds)
+    assert !s.hold_spent && !s.summoned
+
+    cmds.clear()
+    let _ = bench_notify(mut s, web.HOST_WINDOW_KEY.to_u32(), BENCH_REQ_KEYDOWN, rep, mut cmds)
+    assert s.summoned && s.hold_spent
+    assert pt_count_cmd(cmds, web.CMD_BOOT_ISLAND) == 1u64
+}
+
+test "bench_gpu_restart clamps only newly appearing rows" {
+    let s = bench_new("")
+    let t0 = bench_target(s.tab, 0u64)
+    let t1 = bench_target(s.tab, 1u64)
+    assert t0 > 0.0 && t1 > 0.0
+
+    s.alphas[0] = 0.05
+    s.fracs[0] = t0
+    s.vels[0] = 1.25
+
+    s.alphas[1] = 0.04
+    s.fracs[1] = t1
+    s.vels[1] = 1.25
+
+    bench_gpu_restart(mut s)
+    assert pt_near(s.fracs[0], t0, 0.00001)
+    assert pt_near(s.vels[0], 1.25, 0.00001)
+    assert pt_near(s.fracs[1], t1 * 0.55, 0.00001)
+    assert s.vels[1] == 0.0
+}
+
+// ── Hero star polling ────────────────────────────────────────────────────────
+
+test "hero star polling parses readings, rejects regressions and schedules rechecks" {
+    assert (hero_star_parse_iso_ms("1970-01-01T00:00:00.000Z") ?? -1i64) == 0i64
+    let t_old = hero_star_parse_iso_ms("2026-12-28T06:00:00.000Z") ?? -1i64
+    let t_new = hero_star_parse_iso_ms("2026-12-28T07:00:00.500Z") ?? -1i64
+    assert t_new - t_old == 3600500i64
+    assert (hero_star_parse_iso_ms("not-a-date") ?? -1i64) == -1i64
+
+    let parsed = hero_star_parse_reading("{\"stars\":18000,\"updatedAt\":\"2026-12-28T07:00:00.000Z\",\"stale\":true}")
+    let parsed_ok = false
+    if parsed is .Some(r) {
+        parsed_ok = r.stars == 18000u64 && r.updated_at == "2026-12-28T07:00:00.000Z" && r.stale
+    }
+    assert parsed_ok
+
+    let st = hero_star_new()
+    let seed = st.stars
+    let cmds = web.Cmds.new<HeroMsg>()
+
+    st.in_flight = true
+    st.is_recheck = false
+    let older = "{\"stars\":99999,\"updatedAt\":\"2026-12-28T06:00:00.000Z\",\"stale\":false}"
+    assert !hero_star_on_fetch_ok(mut st, 200u32, older, false, true, false, mut cmds)
+    assert st.stars == seed
+    assert st.timer_mode == 1u8 && pt_has_timeout(cmds, HERO_STAR_TIMER_REQ, "30000")
+
+    cmds.clear()
+    st.in_flight = true
+    st.is_recheck = false
+    let stale_low = "{\"stars\":100,\"updatedAt\":\"2026-12-28T07:00:00.000Z\",\"stale\":true}"
+    assert !hero_star_on_fetch_ok(mut st, 200u32, stale_low, false, true, false, mut cmds)
+    assert st.stars == seed
+    assert st.timer_mode == 2u8 && pt_has_timeout(cmds, HERO_STAR_RECHECK_REQ, "3500")
+
+    cmds.clear()
+    st.in_flight = true
+    st.is_recheck = false
+    let higher = seed + 42u64
+    let fresh_hi = "{\"stars\":${higher},\"updatedAt\":\"2026-12-28T07:05:00.000Z\",\"stale\":false}"
+    assert hero_star_on_fetch_ok(mut st, 200u32, fresh_hi, false, true, false, mut cmds)
+    assert st.stars == higher
+    assert st.timer_mode == 1u8 && pt_has_timeout(cmds, HERO_STAR_TIMER_REQ, "30000")
+}
+
+// ── Refinements slider underline ─────────────────────────────────────────────
+
+test "refinements keeps pointer flag across PtrUp until Blur or handled Key" {
+    let s = refine_new("")
+    let cmds = web.Cmds.new<RefineMsg>()
+    let down = web.Event { kind: web.EVENT_POINTER_DOWN, value: "140,20,140,20,280,40,7,1,0" }
+    let up = web.Event { kind: web.EVENT_POINTER_UP, value: "140,20,140,20,280,40,7,0,0" }
+    let other = web.Event { kind: web.EVENT_KEYDOWN, value: "a\tKeyA\t0\t0\t0" }
+    let right = web.Event { kind: web.EVENT_KEYDOWN, value: "ArrowRight\tArrowRight\t0\t0\t0" }
+    let blur = web.Event { kind: web.EVENT_BLUR, value: "" }
+
+    assert !s.pointer
+    assert refine_on(mut s, .PtrDown, down, mut cmds)
+    assert s.pointer && s.ptr_down
+    assert refine_on(mut s, .PtrUp, up, mut cmds)
+    assert s.pointer && !s.ptr_down
+
+    assert !refine_on(mut s, .Key, other, mut cmds)
+    assert s.pointer
+    assert refine_on(mut s, .Key, right, mut cmds)
+    assert !s.pointer
+
+    assert refine_on(mut s, .PtrDown, down, mut cmds)
+    assert refine_on(mut s, .PtrUp, up, mut cmds)
+    assert s.pointer
+    assert refine_on(mut s, .Blur, blur, mut cmds)
+    assert !s.pointer
+}
+
+// ── Drum machine ─────────────────────────────────────────────────────────────
+
+test "drum machine bass uses C-major pentatonic in kawaii and D-minor in dark" {
+    assert pt_near(beat_voice_rate(3u32, 0u32, true), 1.0, 0.0001)
+    assert pt_near(beat_voice_rate(3u32, 2u32, true), 146.83 / 130.81, 0.0001)
+    assert pt_near(beat_voice_rate(3u32, 3u32, true), 164.81 / 130.81, 0.0001)
+    assert pt_near(beat_voice_rate(3u32, 4u32, true), 196.0 / 130.81, 0.0001)
+    assert pt_near(beat_voice_rate(3u32, 5u32, true), 220.0 / 130.81, 0.0001)
+
+    assert pt_near(beat_voice_rate(3u32, 0u32, false), 1.0, 0.0001)
+    assert pt_near(beat_voice_rate(3u32, 2u32, false), 87.31 / 73.42, 0.0001)
+    assert pt_near(beat_voice_rate(3u32, 4u32, false), 98.0 / 73.42, 0.0001)
+    assert pt_near(beat_voice_rate(3u32, 5u32, false), 110.0 / 73.42, 0.0001)
+
+    assert !pt_near(beat_voice_rate(3u32, 2u32, true), beat_voice_rate(3u32, 2u32, false), 0.01)
+    assert !pt_near(beat_voice_rate(3u32, 0u32, true), beat_voice_rate(3u32, 4u32, true), 0.01)
+    assert !pt_near(beat_voice_rate(3u32, 0u32, false), beat_voice_rate(3u32, 4u32, false), 0.01)
+    assert beat_voice_rate(0u32, 4u32, true) == 1.0
+
+    let s = beat_new("")
+    let cmds = web.Cmds.new<BeatMsg>()
+    let bi = s.beat.to_u64()
+    let bit: u8 = 1u8 << 2u8
+    let before = (s.rows[bi][3u64] & bit) != 0u8
+    beat_toggle_pad(mut s, 3u64, 2u64, mut cmds)
+    assert ((s.rows[bi][3u64] & bit) != 0u8) == !before
+    assert s.tapped == 26u32
+}
+
+// ── Derives URL ──────────────────────────────────────────────────────────────
+
+test "derives selects SoA tab from HOST_POPSTATE query" {
+    let cmds = web.Cmds.new<DerivesMsg>()
+    let s = derives_new("")
+    assert s.tab == 0u32
+    assert derives_notify(mut s, web.HOST_POPSTATE.to_u32(), DERIVES_REQ_HISTORY, "/?derive=soa", mut cmds)
+    assert s.tab == 2u32
+
+    let first = derives_new("")
+    assert derives_notify(mut first, web.HOST_POPSTATE.to_u32(), DERIVES_REQ_URL, "/?derive=soa", mut cmds)
+    assert first.tab == 2u32 && first.pages.shown == 2u32
+}
+
+// ── Incremental status sweep ─────────────────────────────────────────────────
+
+test "incremental status snaps when either line wraps and sweeps on one line" {
+    let cmds = web.Cmds.new<IncrMsg>()
+    let s = incr_new("sig")
+    // 12 reference lines (sel * 2 + mode): only (sel=0, mode=1) at index 1 wraps to 2 lines.
+    let one = "0,0,706,24.75,"
+    let two = "0,0,706,49.5,"
+    let b = std.text.Builder.with_capacity(256u64)
+    for i in 0..12u64 {
+        if i > 0u64 { b.push_str("\n") }
+        b.push_str(if i == 1u64 { two } else { one })
+    }
+    let _ = incr_notify(mut s, web.HOST_MEASURE_ALL.to_u32(), INCR_REQ_STAT, b.to_str(), mut cmds)
+    assert s.stat_wraps[1u64] && !s.stat_wraps[0u64] && !s.stat_wraps[3u64]
+
+    // One-line -> one-line (subtotal -> with_tax) still sweeps.
+    incr_pick(mut s, 3u32, false, mut cmds)
+    assert s.stat.live
+
+    // One-line -> wrapped (with_tax -> price in signature mode) snaps immediately.
+    incr_pick(mut s, 0u32, false, mut cmds)
+    assert !s.stat.live
+
+    // Wrapped -> one-line (price -> shipping) also snaps so the outgoing line cannot overflow.
+    incr_pick(mut s, 4u32, false, mut cmds)
+    assert !s.stat.live
+
+    // An in-flight sweep snaps when a resize wraps its target (or all 12 lines).
+    incr_pick(mut s, 3u32, false, mut cmds)
+    assert s.stat.live
+    let all_two = std.text.Builder.with_capacity(256u64)
+    for i in 0..12u64 {
+        if i > 0u64 { all_two.push_str("\n") }
+        all_two.push_str(two)
+    }
+    assert incr_notify(mut s, web.HOST_MEASURE_ALL.to_u32(), INCR_REQ_STAT, all_two.to_str(), mut cmds)
+    assert !s.stat.live && s.stat_wraps[0u64] && s.stat_wraps[11u64]
+}

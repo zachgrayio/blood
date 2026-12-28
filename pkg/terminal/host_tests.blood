@@ -222,7 +222,7 @@ test "r4 Host.from_fds isolates mismatched ExitCleanup slot and normalizes Host 
         let rcw: i32 = provide { HostSys, std.os.Libc, std.os.ExitCleanup } { Host.close(move hw) }
         assert rcw == std.os.ENOSYS
     } else {
-        let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+        let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.sys.Env.Empty, std.mem.Arena } {
             let pa: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
             let pb: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
             let p_ok: bool = (try { let _ = std.sys.ProcSys.pipe(mut pa)?; true } catch { std.os.Errno { .. } => false })
@@ -505,7 +505,7 @@ test "r6 Host.size and host_size_report_code normalize partial cell dimensions i
 
     // Screen starting at 80x24 applies the normalized 120x24 report, and a direct zero-size
     // resume report (`CSI =49;0;0;0;0t`) still forces a redraw without resizing away.
-    let u: Screen = Screen.new(Look { theme: ui.tokens.Theme.Dark, depth: ColorDepth.C256 }, 80u16, 24u16)
+    let u: Screen = Screen.new(Look { theme: ui.tokens.Theme.Dark, depth: std.sys.ColorDepth.C256 }, 80u16, 24u16)
     let _ = put_str(mut u.grid, 0u64, 0u64, "hi", default_style())
     assert u.present(1u64) > 0u64 && u.present(1u64) == 0u64
     u.keys_from_start()
@@ -753,7 +753,7 @@ test "Host.read_from and Host.write propagate real errno into host_stop" {
 
 test "r10 host_inline_reserve records real errno and rolls back via bounded abort_enter" {
     if std.os.target_os() >= 2u8 { return }
-    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+    let ok: bool = provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.sys.Env.Empty } {
         // 1. Closed pipe read end -> set_prop_for fails with EPIPE (not EIO).
         let pc = std.sys.PipePair { read: -1i32, write: -1i32 }
         let made_c: bool = (try std.sys.ProcSys.pipe(mut pc)).is_ok()
@@ -867,4 +867,202 @@ test "r11 note_host_resize syncs synthetic pixel geometry, clamps tall rows, and
     let _ = note_host_resize(mut s3, ws_no_col_zero)
     let _ = note_host_resize(mut s3, ws_no_row_zero)
     assert s3.cursor.form.w == 10u32 && s3.cursor.form.h == 20u32 && s3.cursor.pixels_source == 1u8
+}
+
+priv struct ScreenProbeCase {
+    priv term_name: str,
+    priv sty: Option<str> = .None,
+    priv tmux: Option<str> = .None,
+    priv zellij: Option<str> = .None,
+    priv program: Option<str> = .None,
+    priv remote: bool = false,
+    priv force_truecolor: bool = false,
+    priv options: HostOptions = HostOptions {},
+    priv expect_dcs: bool,
+}
+
+test "host_ask omits XTGETTCAP RGB DCS probe inside GNU screen and keeps it elsewhere" {
+    if std.os.target_os() >= 2 { return }
+    let cases: [ScreenProbeCase; 16] = [
+        ScreenProbeCase { term_name: "screen", expect_dcs: false },
+        ScreenProbeCase { term_name: "screen-256color", expect_dcs: false },
+        ScreenProbeCase { term_name: "screen.xterm-256color", expect_dcs: false },
+        ScreenProbeCase { term_name: "screen", remote: true, expect_dcs: false },
+        ScreenProbeCase { term_name: "xterm-256color", sty: .Some("1234.pts-0.host"), expect_dcs: false },
+        ScreenProbeCase { term_name: "xterm-256color", sty: .Some(""), expect_dcs: false },
+        ScreenProbeCase { term_name: "screen-256color", sty: .Some("1234.pts-0.host"), force_truecolor: true, expect_dcs: false },
+        ScreenProbeCase { term_name: "screen-256color", sty: .Some("1234.pts-0.host"), tmux: .Some("/tmp/tmux-1/default,1,0"), expect_dcs: false },
+        ScreenProbeCase { term_name: "xterm-256color", program: .Some("screen"), expect_dcs: false },
+        ScreenProbeCase { term_name: "screen", options: HostOptions { mouse: false, kitty: false, probes: true }, expect_dcs: false },
+        ScreenProbeCase { term_name: "screen", options: HostOptions { mouse: true, kitty: true, probes: false }, expect_dcs: false },
+        ScreenProbeCase { term_name: "xterm-256color", expect_dcs: true },
+        ScreenProbeCase { term_name: "screen-256color", tmux: .Some("/tmp/tmux-1/default,1,0"), expect_dcs: true },
+        ScreenProbeCase { term_name: "screen-256color", zellij: .Some("0"), expect_dcs: true },
+        ScreenProbeCase { term_name: "tmux-256color", program: .Some("screen"), expect_dcs: true },
+        ScreenProbeCase { term_name: "xterm-256color", program: .Some("screen"), remote: true, expect_dcs: true },
+    ]
+    let tail_full = "\u{1b}[>q\u{1b}]11;?\u{1b}\\\u{1b}[?2031$$p\u{1b}[?2027$$p\u{1b}[?1016$$p\u{1b}[?2026$$p\u{1b}[?u\u{1b}[c"
+    let tail_plain = "\u{1b}[>q\u{1b}]11;?\u{1b}\\\u{1b}[?2031$$p\u{1b}[?2027$$p\u{1b}[?2026$$p\u{1b}[c"
+    let with_dcs = "\u{1b}P+q524742\u{1b}\\$tail_full"
+    provide { HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys, std.mem.Arena } {
+        let pipe = std.sys.PipePair { read: -1, write: -1 }
+        assert (try std.sys.ProcSys.pipe(mut pipe)).is_ok()
+        defer {
+            ht_close_fd(pipe.read)
+            ht_close_fd(pipe.write)
+        }
+        for row in cases {
+            let (still_active, rc, got) = provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("TERM", row.term_name)
+                if row.sty is .Some(v) { std.sys.Env.Test.set("STY", v) }
+                if row.tmux is .Some(v) { std.sys.Env.Test.set("TMUX", v) }
+                if row.zellij is .Some(v) { std.sys.Env.Test.set("ZELLIJ", v) }
+                if row.program is .Some(v) { std.sys.Env.Test.set("TERM_PROGRAM", v) }
+                if row.remote { std.sys.Env.Test.set("SSH_CONNECTION", "1") }
+                if row.force_truecolor { std.sys.Env.Test.set("BLOOD_TERM_TRUECOLOR", "1") }
+                let h = Host { guard: HostGuard {}, in_fd: -1, out_fd: pipe.write, active: true, status: 0, opts: row.options }
+                host_ask(mut h)
+                let active = h.is_tty()
+                let code = Host.close(move h)
+                (active, code, ot_read_avail(pipe.read))
+            }
+            assert still_active
+            assert rc == 0
+            assert got.contains("\u{1b}P+q") == row.expect_dcs
+            if !row.options.probes {
+                assert got == "\u{1b}[?u\u{1b}[c"
+            } else if !row.options.mouse {
+                assert got == tail_plain
+            } else if row.expect_dcs {
+                assert got == with_dcs
+            } else {
+                assert got == tail_full
+            }
+        }
+    }
+}
+
+test "resolve_winsize picks first non-zero axis across out, in, and cached" {
+    let cached = Winsize { ws_row: 43, ws_col: 132, ws_xpixel: 1056, ws_ypixel: 688 }
+    let out_dims: [(u16, u16); 4] = [(0, 0), (100, 0), (0, 30), (100, 30)]
+    let in_dims: [(u16, u16); 4] = [(0, 0), (120, 0), (0, 40), (120, 40)]
+    for oi in 0u64..5u64 {
+        let (oc, or_) = if oi == 0 { (0u16, 0u16) } else { out_dims[oi - 1] }
+        let out_ws: Option<std.sys.Winsize> = if oi == 0 { .None } else {
+            .Some(std.sys.Winsize { cols: oc, rows: or_, x_pixels: 800, y_pixels: 480 })
+        }
+        for ii in 0u64..5u64 {
+            let (ic, ir) = if ii == 0 { (0u16, 0u16) } else { in_dims[ii - 1] }
+            let in_ws: Option<std.sys.Winsize> = if ii == 0 { .None } else {
+                .Some(std.sys.Winsize { cols: ic, rows: ir, x_pixels: 960, y_pixels: 640 })
+            }
+            let got = resolve_winsize(out_ws, in_ws, cached)
+            if oc == 0 && or_ == 0 && ic == 0 && ir == 0 {
+                assert got.is_none()
+            } else {
+                let (ws_xpixel, ws_ypixel) = if oc > 0 || or_ > 0 {
+                    (800u16, 480u16)
+                } else { (960u16, 640u16) }
+                let ws_col = if oc > 0 { oc } else if ic > 0 { ic } else { cached.ws_col }
+                let ws_row = if or_ > 0 { or_ } else if ir > 0 { ir } else { cached.ws_row }
+                assert got == .Some(Winsize { ws_row, ws_col, ws_xpixel, ws_ypixel })
+            }
+        }
+    }
+}
+
+priv fn configure_pty_cells(fd: i32, cols: u16, rows: u16)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let ws = std.os.SockValue { bytes: [0; 128] }
+    std.os.SockValue.put_u32_le(mut ws, 0, (cols.to_u32() << 16) | rows.to_u32())
+    let _ = std.os.Libc.ioctl(fd, tty_tiocswinsz(), mut ws)?
+}
+
+priv fn check_host_size_fallback_pty()
+    needs { HostSys, TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys }
+    fails { std.os.Errno }
+{
+    let (master_in, peer_in) = tty_open_pty_master_and_path()?
+    let in_open: bool = true
+    defer { if in_open { tty_test_close(master_in) } }
+    let slave_in: i32 = std.os.Libc.open(peer_in, std.os.O_RDWR | tty_o_noctty(), 0)?
+    defer { tty_test_close(slave_in) }
+    let (master, peer) = tty_open_pty_master_and_path()?
+    let m_open: bool = true
+    defer { if m_open { tty_test_close(master) } }
+    let slave: i32 = std.os.Libc.open(peer, std.os.O_RDWR | tty_o_noctty(), 0)?
+    defer { tty_test_close(slave) }
+    configure_pty_cells(master_in, 120, 40)?
+    configure_pty_cells(master, 0, 0)?
+    let split = Host.from_fds(slave_in, slave)
+    let zero_sz = split.size()
+    host_disarm(mut split)
+    let _ = Host.close(move split)
+    assert zero_sz == winsize_cells(120, 40)
+
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe(mut pipe)?
+    defer { ht_close_fd(pipe.read) }
+    defer { ht_close_fd(pipe.write) }
+    let borrowed = Host.from_fds(slave_in, pipe.write)
+    let piped_sz = borrowed.size()
+    let wch = WakeChannel.open()
+    let bor_wait: i32 = wch.wait_host(mut borrowed, -1, 0)
+    WakeChannel.close(move wch)
+    tty_test_close(master_in)
+    in_open = false
+    let bor_hup_sz = borrowed.size()
+    host_disarm(mut borrowed)
+    let _ = Host.close(move borrowed)
+    assert piped_sz == winsize_cells(120, 40)
+    assert bor_wait >= 0
+    if std.os.linux() { assert query_winsize(slave_in).is_none() }
+    assert bor_hup_sz == winsize_cells(120, 40)
+
+    configure_pty_cells(master, 100, 32)?
+    let pid: i32 = std.os.current_pid().to_i32()
+    let h = provide { std.sys.Env.Empty } {
+        host_open_fds(slave, slave, HostOptions { kitty: false, probes: false })
+    }
+    let init_cached = h.last_size
+    let r1_ok: bool = (try configure_pty_cells(master, 132, 43)).is_ok()
+    let s1_ok: bool = std.sys.ProcSys.kill(pid, std.os.SIGWINCH) == 0
+    let buf: [u8; 64] = [0; 64]
+    let rn: i64 = h.read(h.now() + 2_000_000_000, mut buf)
+    let cached_read = h.last_size
+    let r2_ok: bool = (try configure_pty_cells(master, 140, 45)).is_ok()
+    let s2_ok: bool = std.sys.ProcSys.kill(pid, std.os.SIGWINCH) == 0
+    let wch2 = WakeChannel.open()
+    let wbits: i32 = wch2.wait_host(mut h, -1, 2_000_000_000)
+    WakeChannel.close(move wch2)
+    let stopped = Host.from_fds(slave, slave)
+    host_disarm(mut stopped)
+    refresh_posix_size(mut stopped)
+    let stopped_probed: bool = stopped.size_probed
+    let _ = Host.close(move stopped)
+    tty_test_close(master)
+    m_open = false
+    let hup_sz = h.size()
+    let _ = Host.close(move h)
+    assert init_cached == winsize_cells(100, 32)
+    assert r1_ok
+    assert s1_ok
+    assert rn > 0
+    assert std.bytes.eq(buf[0..rn.to_u64()], b"\x1b[=48;43;132;0;0t")
+    assert cached_read == winsize_cells(132, 43)
+    assert r2_ok
+    assert s2_ok
+    assert wbits >= 0
+    assert (wbits & WAIT_RESIZE) != 0
+    assert !stopped_probed
+    if std.os.linux() { assert query_winsize(slave).is_none() }
+    assert hup_sz == winsize_cells(140, 45)
+}
+
+test "Host.size falls back from out_fd to in_fd and keeps cached size after PTY hangup" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { HostSys, TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.ProcSys } {
+        assert (try check_host_size_fallback_pty()).is_ok()
+    }
 }

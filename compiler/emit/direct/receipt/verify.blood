@@ -82,7 +82,7 @@ priv struct ReceiptVerifyMismatch {
 }
 
 priv fn verify_display_text(text: str) -> str {
-    blood.diag.sanitize_terminal_text(text, false, 0)
+    blood.drive_core.sanitize_terminal_text(text, false, 0)
 }
 
 priv fn verify_shard_kind_label(kind: ShardKind) -> str {
@@ -612,5 +612,60 @@ priv fn emit_receipt_verify_hits(
         unit: first.fault_detail(bundle_label),
         held_len: first.held.obj_len,
         offered_len: first.fresh_ir_len,
+    }
+}
+
+priv fn emit_receipt_verify_glue_set_one(
+    tier: str,
+    receipts: ObjectReceipts,
+    key: blood.Hash,
+    glue_specs: Map<u8, (blood.Hash, Vec<ParGlueRef>)>,
+    mut checked: u64,
+) needs { std.os.Libc } fails { EmitFault } {
+    let .Some(buckets) = obj_receipt_read_glue_set(receipts, key) else { return }
+    let first_unit = ""
+    let bad: u64 = 0
+    let fresh_entries: Vec<ObjGlueSetEntry> = Vec.with_capacity(buckets.len())
+    let khex = key.hex()
+    for entry in buckets {
+        if glue_specs.get_view(entry.bucket) is .Some(fresh) {
+            fresh_entries.push(ObjGlueSetEntry { bucket: entry.bucket, spec: fresh.0 })
+            if entry.spec.eq(fresh.0) {
+                checked += 1
+            } else {
+                bad += 1
+                if first_unit == "" { first_unit = "glueset:$tier:$khex:bucket=${entry.bucket}" }
+                std.os.write_stderr(
+                    "blood: verify-incremental mismatch glueset:$tier key=$khex bucket=${entry.bucket} held=${entry.spec.hex()} fresh=${fresh.0.hex()}\n",
+                )
+            }
+        }
+    }
+    if bad > 0 {
+        let (_, held_frame) = obj_receipt_glue_set_frame(key, buckets.view_of())
+        let (_, fresh_frame) = obj_receipt_glue_set_frame(key, fresh_entries.view_of())
+        std.os.write_stderr("blood: verify-incremental verified=$checked mismatched=$bad quarantine=none\n")
+        fail .ReuseConflict {
+            unit: first_unit,
+            held_len: held_frame.len(),
+            offered_len: fresh_frame.len(),
+        }
+    }
+}
+
+/// Under `BLOOD_VERIFY_INCREMENTAL=1`, confirm any existing local or seed `.glueset` memo for `key`
+/// agrees with the freshly merged `glue_specs`, emitting the `verify-incremental` mismatch and
+/// summary lines and failing with `EmitFault.ReuseConflict` (using the sealed `.glueset` frame byte
+/// lengths for `held_len` and `offered_len`) on disagreement.
+priv fn emit_receipt_verify_glue_set(
+    receipts: ObjectReceipts,
+    seed_rcpts: Option<ObjectReceipts>,
+    key: blood.Hash,
+    glue_specs: Map<u8, (blood.Hash, Vec<ParGlueRef>)>,
+) needs { std.os.Libc } fails { EmitFault } {
+    let checked: u64 = 0
+    emit_receipt_verify_glue_set_one("local", receipts, key, glue_specs, mut checked)?
+    if seed_rcpts is .Some(sr) {
+        emit_receipt_verify_glue_set_one("seed", sr, key, glue_specs, mut checked)?
     }
 }

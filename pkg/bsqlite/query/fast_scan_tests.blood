@@ -98,10 +98,14 @@ test "typed COUNT(*) counts borrowed leaves on empty, one-leaf and multi-level t
         let _ = db.exec("BEGIN; DELETE FROM t WHERE id > 1500")?
         assert fs_prepared(mut db, "SELECT COUNT(*) FROM t", [])? == "1500\n"
         let _ = db.exec("ROLLBACK")?
+        let wr = db.query("SELECT COUNT(*) FROM w")?
+        assert wr.outcome.plan is .CountStar
+        assert integer_cell(wr.rows[0].vals[0])? == 2
+        assert fs_prepared(mut db, "SELECT COUNT(*) FROM w", [])? == "2\n"
         // Each excluded shape still counts exactly, through the general executor.
         for (sql, want) in [("SELECT COUNT(*) FROM t WHERE id > 1990", "10\n"), ("SELECT COUNT(*) FROM t HAVING COUNT(*) > 5000", ""),
                             ("SELECT COUNT(*) + 1 FROM t", "2001\n"), ("SELECT COUNT(*) FROM t LIMIT 1 OFFSET 1", ""),
-                            ("SELECT COUNT(*) FILTER (WHERE id < 3) FROM t", "2\n"), ("SELECT COUNT(*) FROM w", "2\n")] {
+                            ("SELECT COUNT(*) FILTER (WHERE id < 3) FROM t", "2\n")] {
             assert fs_prepared(mut db, sql, [])? == want
             assert !(db.query(sql)?.outcome.plan is .CountStar)
         }
@@ -285,17 +289,14 @@ test "borrowed pull serves local, overflow, index, generated and clock-default r
         assert fs_prepared(mut db, "SELECT id, v FROM loc WHERE k = 2", [])? == "2\t20\n3\t30\n"
         assert db.session.frame.len() == 1 && db.session.frame[0].buf.page.len() == 0
         // Mid-scan window reset and pool eviction fall back cleanly to page_into.
-        let st = db.prepare("SELECT id, v FROM loc ORDER BY id")?
-        let run = try {
+        with_prepared(mut db, "SELECT id, v FROM loc ORDER BY id") { mut st, mut db =>
             assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 1
             db.session.pager.io.proof_run = .None
             assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 2
             assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 3
             assert st.step(mut db)? == .Row && integer_cell(st.column(0)?)? == 4
             assert st.step(mut db)? == .Done
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         // Overflow row mixed with local rows in .Ordered (forward, reverse, range) and .Index, plus virtual generated col.
         assert fs_prepared(mut db, "SELECT id, length(s), g FROM p ORDER BY id", [])? == "1\t5\t21\n2\t1600\t21\n3\t4\t31\n4\t3\t21\n"
         assert fs_prepared(mut db, "SELECT id, length(s), g FROM p ORDER BY id DESC", [])? == "4\t3\t21\n3\t4\t31\n2\t1600\t21\n1\t5\t21\n"
@@ -351,10 +352,9 @@ test "proven range scan reuses LocalFields, skips out-of-range cells, and surviv
         assert fs_prepared(mut db, "SELECT id, a FROM t WHERE id BETWEEN 10 AND 100 LIMIT 3", [])? == "11\t33\n12\t36\n13\t39\n"
         assert fs_prepared(mut db, "SELECT id, a FROM t WHERE id BETWEEN 13 AND 16 ORDER BY id DESC", [])? == "16\t48\n15\t\n14\t42\n13\t39\n"
         // Mid-leaf pooled eviction falls back cleanly to Owned without losing or repeating rows.
-        let st = db.prepare("SELECT id, a FROM t WHERE id BETWEEN 40 AND 52")?
         let got: Vec<i64> = []
         let evicted = false
-        let run = try {
+        with_prepared(mut db, "SELECT id, a FROM t WHERE id BETWEEN 40 AND 52") { mut st, mut db =>
             while st.step(mut db)? == .Row {
                 let id = integer_cell(st.column(0)?)?
                 assert integer_cell(st.column(1)?)? == id * 3
@@ -367,9 +367,7 @@ test "proven range scan reuses LocalFields, skips out-of-range cells, and surviv
                     }
                 }
             }
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         assert evicted
         let want: Vec<i64> = [41, 42, 43, 44, 46, 47, 48, 49, 51, 52]
         assert got.len() == want.len()
@@ -731,8 +729,7 @@ test "fast_agg unary length, octet_length and abs route cleanly and match generi
             let w = Database.open_writer("/db", "")?
             defer Database.close(move w)
             let _ = w.exec("BEGIN")?
-            let ins = w.prepare("INSERT INTO lens VALUES(?1, ?2)")?
-            let run = try {
+            with_prepared(mut w, "INSERT INTO lens VALUES(?1, ?2)") { mut ins, mut w =>
                 for n in 0u64..=65u64 {
                     let s: Vec<u8> = Vec.with_capacity(n)
                     for i in 0u64..n { s.push(if i % 2 == 0 { 1u8 } else { 127u8 }) }
@@ -741,9 +738,7 @@ test "fast_agg unary length, octet_length and abs route cleanly and match generi
                     assert ins.step(mut w)? == .Done
                     ins.reset(mut w)?
                 }
-            }
-            checked_finish(move ins, mut w)?
-            if run is .Err(e) { fail e }
+            }?
             let _ = w.exec("COMMIT")?
         }
         // Embedded NUL, multi-byte UTF-8, invalid UTF-8, BLOB with NULs, mixed classes.
@@ -859,8 +854,7 @@ test "fast_agg declines sampled grouped unary MIN/MAX and matches retention limi
             let _ = w.exec("CREATE TABLE t(g INT, k INT, b BLOB)")?
             let _ = w.exec("CREATE TABLE abov(id INTEGER PRIMARY KEY, g INT, v INT, b BLOB)")?
             let _ = w.exec("BEGIN")?
-            let ins = w.prepare("INSERT INTO t VALUES(?1, ?2, ?3)")?
-            let run = try {
+            with_prepared(mut w, "INSERT INTO t VALUES(?1, ?2, ?3)") { mut ins, mut w =>
                 for g in 0i64..2048i64 {
                     let big: Vec<u8> = Vec.filled(65_200, 0u8)
                     ins.bind(1, .Int(g))?
@@ -874,9 +868,7 @@ test "fast_agg declines sampled grouped unary MIN/MAX and matches retention limi
                     assert ins.step(mut w)? == .Done
                     ins.reset(mut w)?
                 }
-            }
-            checked_finish(move ins, mut w)?
-            if run is .Err(e) { fail e }
+            }?
             let _ = w.exec("INSERT INTO abov VALUES(1, 0, -9223372036854775808, X''), (2, 1, 1, zeroblob(65520))")?
             let _ = w.exec("COMMIT")?
         }
@@ -933,8 +925,7 @@ test "fast_agg declines sampled grouped unary MIN/MAX and matches retention limi
             let _ = w.exec("PRAGMA page_size=65536")?
             let _ = w.exec("CREATE TABLE tinv(g INT, k INT, b BLOB, kn INT)")?
             let _ = w.exec("BEGIN")?
-            let ins = w.prepare("INSERT INTO tinv VALUES(?1, ?2, ?3, NULL)")?
-            let run = try {
+            with_prepared(mut w, "INSERT INTO tinv VALUES(?1, ?2, ?3, NULL)") { mut ins, mut w =>
                 for g in 0i64..2048i64 {
                     ins.bind(1, .Int(g))?
                     ins.bind(2, .Int(0))?
@@ -948,9 +939,7 @@ test "fast_agg declines sampled grouped unary MIN/MAX and matches retention limi
                     assert ins.step(mut w)? == .Done
                     ins.reset(mut w)?
                 }
-            }
-            checked_finish(move ins, mut w)?
-            if run is .Err(e) { fail e }
+            }?
             let _ = w.exec("INSERT INTO tinv VALUES(2048, -9223372036854775808, X'', NULL)")?
             let _ = w.exec("COMMIT")?
         }
@@ -1169,10 +1158,8 @@ test "WITHOUT ROWID FastPoint matches full scan across ASC, DESC, interior pages
         defer Database.close(move db)
         let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE w(k TEXT PRIMARY KEY, v INT, pad TEXT) WITHOUT ROWID; CREATE TABLE wd(k TEXT, v INT, PRIMARY KEY(k DESC)) WITHOUT ROWID; CREATE TABLE wn(a INT, k TEXT, b TEXT, PRIMARY KEY(k)) WITHOUT ROWID; CREATE TABLE wnc(k TEXT COLLATE NOCASE, v INT, PRIMARY KEY(k COLLATE BINARY)) WITHOUT ROWID;")?
         let _ = db.exec("BEGIN;")?
-        let ins = db.prepare("INSERT INTO w VALUES(?1, ?2, ?3)")?
-        let seed_r: Result<(), Error> = try {
-            let insd = db.prepare("INSERT INTO wd VALUES(?1, ?2)")?
-            let inner: Result<(), Error> = try {
+        with_prepared(mut db, "INSERT INTO w VALUES(?1, ?2, ?3)") { mut ins, mut db =>
+            with_prepared(mut db, "INSERT INTO wd VALUES(?1, ?2)") { mut insd, mut db =>
                 for i in 0i64..220i64 {
                     let k = own_bytes(b"key_")
                     k.push((48 + (i / 100) % 10).to_u8())
@@ -1186,12 +1173,8 @@ test "WITHOUT ROWID FastPoint matches full scan across ASC, DESC, interior pages
                         assert insd.step(mut db)? == .Done; insd.reset(mut db)?
                     }
                 }
-            }
-            checked_finish(move insd, mut db)?
-            if inner is .Err(e) { fail e }
-        }
-        checked_finish(move ins, mut db)?
-        if seed_r is .Err(e) { fail e }
+            }?
+        }?
         let _ = db.exec("INSERT INTO w VALUES('123', 999, 'num'); INSERT INTO wn VALUES(7, 'mid', 'ok'); INSERT INTO wnc VALUES('AbC', 42); COMMIT;")?
 
         assert fs_is_point(mut db, "SELECT v FROM w WHERE k = ?1")?
@@ -1260,8 +1243,7 @@ test "WITHOUT ROWID FastPoint runs plan_rules when promoting non-text ClusterTex
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE w(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; CREATE TABLE wd(k TEXT, v INT, PRIMARY KEY(k DESC)) WITHOUT ROWID; INSERT INTO w VALUES('123', 10),('1.5', 20); INSERT INTO wd VALUES('123', 30);")?
 
-        let st_asc = db.prepare("SELECT k, v FROM w WHERE k = ?1")?
-        let r_asc: Result<(), Error> = try {
+        with_prepared(mut db, "SELECT k, v FROM w WHERE k = ?1") { mut st_asc, mut db =>
             assert st_asc.plan.body is .Point(pt) && pt.view().key is .ClusterTextBin(false)
             let _ = db.exec("PRAGMA defer_foreign_keys = ON;")?
             assert db.session.rules.defer_all
@@ -1272,12 +1254,9 @@ test "WITHOUT ROWID FastPoint runs plan_rules when promoting non-text ClusterTex
             assert db.session.rules.schema_used
             assert st_asc.column(1)? is .Int(10i64)
             assert st_asc.step(mut db)? == .Done
-        }
-        checked_finish(move st_asc, mut db)?
-        if r_asc is .Err(e) { fail e }
+        }?
 
-        let st_desc = db.prepare("SELECT k, v FROM wd WHERE k = ?1")?
-        let r_desc: Result<(), Error> = try {
+        with_prepared(mut db, "SELECT k, v FROM wd WHERE k = ?1") { mut st_desc, mut db =>
             assert st_desc.plan.body is .Point(pt) && pt.view().key is .ClusterTextBin(true)
             let _ = db.exec("PRAGMA defer_foreign_keys = ON;")?
             assert db.session.rules.defer_all
@@ -1286,12 +1265,9 @@ test "WITHOUT ROWID FastPoint runs plan_rules when promoting non-text ClusterTex
             assert st_desc.step(mut db)? == .Done
             assert !db.session.rules.defer_all
             assert db.session.rules.schema_used
-        }
-        checked_finish(move st_desc, mut db)?
-        if r_desc is .Err(e) { fail e }
+        }?
 
-        let st_real = db.prepare("SELECT v FROM w WHERE k = ?1")?
-        let r_real: Result<(), Error> = try {
+        with_prepared(mut db, "SELECT v FROM w WHERE k = ?1") { mut st_real, mut db =>
             assert st_real.plan.body is .Point(pt) && pt.view().key is .ClusterTextBin(false)
             let _ = db.exec("PRAGMA defer_foreign_keys = ON;")?
             assert db.session.rules.defer_all
@@ -1300,9 +1276,7 @@ test "WITHOUT ROWID FastPoint runs plan_rules when promoting non-text ClusterTex
             assert !db.session.rules.defer_all
             assert st_real.column(0)? is .Int(20i64)
             assert st_real.step(mut db)? == .Done
-        }
-        checked_finish(move st_real, mut db)?
-        if r_real is .Err(e) { fail e }
+        }?
 
         assert !db.session.rules.defer_all
     }
@@ -1481,8 +1455,7 @@ test "pull_next_clocked caches cloned Query across rows, refreshes on clock chan
         let t2: i64 = t1 + 3600i64 * 1_000_000_000i64
         db.set_clock_wall_ns(t1)
         let _ = db.exec("CREATE TABLE clk(id INTEGER PRIMARY KEY); ALTER TABLE clk ADD ts TEXT DEFAULT CURRENT_TIMESTAMP; INSERT INTO clk(id) VALUES(1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12);")?
-        let st = db.prepare("SELECT id, ts FROM clk")?
-        let run = try {
+        with_prepared(mut db, "SELECT id, ts FROM clk") { mut st, mut db =>
             assert st.step(mut db)? == .Row
             assert integer_cell(st.column(0)?)? == 1
             assert st.column(1)? is .Text(a) && a.view_of().eq(b"2024-01-02 03:04:05")
@@ -1528,15 +1501,25 @@ test "pull_next_clocked caches cloned Query across rows, refreshes on clock chan
             assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 1
             assert db.session.frame[0].clocked_query[0].sql.now_ns == t2
             assert clocked_default_eq(db.session.frame[0].clocked_query[0], 1u32, b"2024-01-02 04:04:05")
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 0
-        // A scalar-only projection still enters pull_next_clocked, then reuses the one clone with no per-row allocation.
-        let ids = db.prepare("SELECT id FROM clk")?
-        let ids_run = try {
-            assert ids.step(mut db)? == .Row && integer_cell(ids.column(0)?)? == 1
-            assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 1
+        // Unreferenced clock-default column skips pull_next_clocked, including non-bare exprs.
+        for sql in ["SELECT id FROM clk", "SELECT id + 0 FROM clk"] {
+            with_prepared(mut db, sql) { mut plain_ids, mut db =>
+                for i in 1i64..13 {
+                    assert plain_ids.step(mut db)? == .Row
+                    assert integer_cell(plain_ids.column(0)?)? == i
+                    assert db.session.frame[0].clocked_query.len() == 0
+                }
+                assert plain_ids.step(mut db)? == .Done
+            }?
+        }
+        // A scalar-only projection referencing ts enters pull_next_clocked and reuses one clone.
+        with_prepared(mut db, "SELECT id FROM clk WHERE ts IS NOT NULL") { mut ids, mut db =>
+            assert ids.step(mut db)? == .Row
+            assert integer_cell(ids.column(0)?)? == 1
+            assert db.session.frame.len() == 1
+            assert db.session.frame[0].clocked_query.len() == 1
             let a1 = std.perf.heap_allocs()
             for i in 2i64..13 {
                 assert ids.step(mut db)? == .Row
@@ -1546,9 +1529,7 @@ test "pull_next_clocked caches cloned Query across rows, refreshes on clock chan
             assert std.perf.heap_allocs() == a1
             assert ids.step(mut db)? == .Done
             assert db.session.frame[0].clocked_query.len() == 0
-        }
-        checked_finish(move ids, mut db)?
-        if ids_run is .Err(e) { fail e }
+        }?
         // A second table prepared at a later clock never reuses the first table's cached Query.
         db.set_clock_wall_ns(t2)
         let _ = db.exec("CREATE TABLE clk2(id INTEGER PRIMARY KEY); ALTER TABLE clk2 ADD ts TEXT DEFAULT CURRENT_TIMESTAMP; INSERT INTO clk2(id) VALUES(1),(2);")?

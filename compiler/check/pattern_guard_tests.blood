@@ -119,6 +119,7 @@ namespace app
 struct Boom {}
 enum Outcome<T, E> { Good(T), Bad(E) }
 service Clock { fn opt() -> Option<u64> }
+layer FixedClock: Clock { fn opt() -> Option<u64> { .None } }
 trait BadOp { fn get(x: Self) -> u64 fails { Boom } }
 impl BadOp for u64 { fn get(_x: Self) -> u64 fails { Boom } { fail Boom {} } }
 struct Boxed { pub v: u64 }
@@ -140,7 +141,6 @@ fn eff() -> u64 needs { Clock } { Clock.opt() ?? 0 }
         ("(b: Boxed) -> u64", "$m (b.fail_get() ?? 0) > 0 => 1, _ => 0 }"),
         ("(mut b: Boxed) -> u64", "$m (b.bump_opt() ?? 0) > 0 => 1, _ => 0 }"),
         ("() -> u64", "$m (BadOp.get(1u64) ?? 0) > 0 => 1, _ => 0 }"),
-        ("() -> u64 needs { Clock }", "$m (Clock.opt() ?? 0) > 0 => 1, _ => 0 }"),
         ("(mut n: u64) -> u64", "$m (take_opt(mut n) ?? 0) > 0 => 1, _ => 0 }"),
         ("() -> u64 fails { Boom }", "$m (pure_opt(boom_u64()?) ?? 0) > 0 => 1, _ => 0 }"),
         ("(x: Option<u64>) -> u64", "$m (x ?? return 9) > 0 => 1, _ => 0 }"),
@@ -153,7 +153,6 @@ fn eff() -> u64 needs { Clock } { Clock.opt() ?? 0 }
         ("(x: Option<u64>) -> u64", "loop { $m (x ?? continue) > 0 => break 1, _ => break 0 } }"),
         ("(x: Option<u64>) -> u64", "$m (x ?? loop { break 0 }) > 0 => 1, _ => 0 }"),
         ("(x: Option<u64>, mut n: u64) -> u64", "$m (x ?? bump(mut n)) > 0 => 1, _ => 0 }"),
-        ("(x: Option<u64>) -> u64 needs { Clock }", "$m (x ?? eff()) > 0 => 1, _ => 0 }"),
         ("(x: Option<u64>) -> u64", "let n: u64 = 0; $m (x ?? { n = 1; 0 }) > 0 => 1, _ => 0 }"),
         ("(x: Option<u64>) -> u64", "$m (x ?? { defer { () }; 0 }) > 0 => 1, _ => 0 }"),
         ("(x: Option<u64>) -> u64", "$m (x ?? { errdefer { () }; 0 }) > 0 => 1, _ => 0 }"),
@@ -165,6 +164,19 @@ fn eff() -> u64 needs { Clock } { Clock.opt() ?? 0 }
         let (sig, body) = cases[i]
         let code = guard_coalesce_reject_code("${hdr}pub fn probe${sig} { ${body} }")?
         assert "${i}:${code}" == "${i}:invalid_pattern_guard"
+    }
+    let clock_cases = [
+        ("", "", "$m (Clock.opt() ?? 0) > 0 => 1, _ => 0 }"),
+        ("x: Option<u64>", "x", "$m (x ?? eff()) > 0 => 1, _ => 0 }"),
+    ]
+    for i in 0..clock_cases.len() {
+        let (params, args, body) = clock_cases[i]
+        let src = """
+${hdr}fn inner(${params}) -> u64 needs { Clock } { ${body} }
+pub fn probe(${params}) -> u64 { provide { FixedClock } { inner(${args}) } }
+"""
+        let code = guard_coalesce_reject_code(src)?
+        assert "clock:${i}:${code}" == "clock:${i}:invalid_pattern_guard"
     }
     let mv_body = "$m std.str_len(x ?? move s) > 0 => 1, _ => 0 }"
     let mv = "${hdr}pub fn probe(x: Option<str>, move s: str) -> u64 { $mv_body }"
@@ -185,13 +197,20 @@ test "match and catch guards reject assert and let assert in unwired and wired f
         ("(x: Option<u64>) -> u64", "match true { true if (x ?? assert false) > 0 => 1, _ => 0 }"),
         ("(x: Option<u64>) -> u64", "match true { true if { let assert .Some(_) = x; true } => 1, _ => 0 }"),
         ("() -> u64", "try { boom()? } catch { Boom if { assert false } => 1, Boom => 0 }"),
-        ("() -> u64 needs { std.test.Asserts }", "match true { true if { assert false } => 1, _ => 0 }"),
     ]
     for i in 0..bad.len() {
         let (sig, body) = bad[i]
         let got = bool_condition_run("${hdr}pub fn probe${sig} { ${body} }", "app.probe")?
         assert "${i}:${got}" == "${i}:rej:invalid_pattern_guard@app.probe"
     }
+    let wired = """
+${hdr}layer NoopAsserts: std.test.Asserts { fn check(_site: u64, _ok: bool) {} }
+pub fn probe() -> u64 needs { std.test.Asserts } {
+    match true { true if { assert false } => 1, _ => 0 }
+}
+pub fn entry() -> u64 { provide { NoopAsserts } { probe() } }
+"""
+    assert bool_condition_run(wired, "app.entry")? == "rej:invalid_pattern_guard@app.probe"
     let ok = """
 namespace app
 fn pick(n: u64, xs: [u64], hi: u64, flag: bool) -> u64 {

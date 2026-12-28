@@ -123,8 +123,7 @@ priv fn fs_line_before(src: str, at: u64) -> str {
 /// `>=` splits, `view` modifiers, pipe closures, trailing closures, and defaults cannot diverge
 /// from `item_param_list`.
 priv fn fs_at_fn_param_name(src: str, lparen_lo: u32, at: u64) -> bool {
-    let scratch = parse_scratch_new()
-    let tree = parse_scratch_take_surface(mut scratch, src.len)
+    let tree = new_surface()
     let tokens: Vec<LexToken> = try { lex_for_parse_docs(src, mut tree.docs)? } catch { Rejected { .. } => return false }
     let start = tokens.len()
     for i in 0..tokens.len() {
@@ -482,9 +481,10 @@ priv fn foreign_syntax_tokens(src: str, at: u64, tokens: [LexToken]) -> str {
         "func" | "function" | "def" | "lambda" => return "a closure is written `{ x => x + 1 }`, and a named function starts with `fn`"
         _ => ()
     }
-    if b == '{' && line.starts_with("impl ") && !line.contains(" for ") {
-        let ty = if prior != "" { prior } else { "Type" }
-        return "`impl` is only for traits (`impl std.Show for $ty { .. }`): write a method on its own, `fn $ty.name(p: $ty) { .. }`"
+    if b == '{' && (line.starts_with("impl ") || line.starts_with("impl<")
+        || line.starts_with("impl\t")) {
+        let hint = foreign_impl_hint(line, prior)
+        if hint != "" { return hint }
     }
     if (b == '+' || b == '-') && at > 0u64 && src.byte(at - 1u64) == b && at - 1u64 > 0u64 && fs_wordy(src.byte(at - 2u64)) {
         let name = fs_word_before(src, at - 1u64)
@@ -509,6 +509,28 @@ priv fn foreign_syntax_tokens(src: str, at: u64, tokens: [LexToken]) -> str {
     if b == '?' && prior != "" && back == at && (before_prior == ':' || before_prior == '>' || before_prior == '<' || (before_prior == ',' && fs_in_angles(line))) {
         return "an optional `$prior` is `Option<$prior>`"
     }
+    let elvis = (b == ':' && next != ':' && at > 0 && src.byte(at - 1) == '?')
+        || (b == '?' && next == ':' && fs_byte(src, at + 2) != ':')
+    if elvis && !in_type_decl {
+        let q_at = if b == ':' { at - 1 } else { at }
+        if q_at == 0 || src.byte(q_at - 1) != '?' {
+            let lhs_end = fs_back(src, q_at)
+            let raw_lhs = fs_word_before(src, q_at)
+            let lhs_lo = if raw_lhs == "" { q_at } else {
+                let lo = lhs_end - raw_lhs.len()
+                if lo >= 2 && src.byte(lo - 2) == 'r' && src.byte(lo - 1) == '#'
+                    && (lo == 2 || !fs_wordy(src.byte(lo - 3))) { lo - 2 } else { lo }
+            }
+            let is_param = match param_open {
+                .Some(lparen_lo) => fs_at_fn_param_name(src, lparen_lo, lhs_lo)
+                .None => false
+            }
+            if !is_param {
+                let lhs = if raw_lhs != "" { src[lhs_lo..lhs_end].clone() } else { "opt" }
+                return "`?:` is `??`: write `$lhs ?? fallback`"
+            }
+        }
+    }
     if before == '?' && back > 1 && src.byte(back - 2) == ' ' && fs_line_has(src, at, ':') { return "Blood has no `? :`: write `if cond { a } else { b }`" }
     if b == '[' && next == ']' && prior != "" { return "a slice of `$prior` is `[$prior]`, and a list that grows is `Vec<$prior>`" }
     if b == '=' && next == '>' && prior != "" {
@@ -521,19 +543,142 @@ priv fn foreign_syntax_tokens(src: str, at: u64, tokens: [LexToken]) -> str {
         let opener = fs_word(line, 0)
         let after = fs_byte(line, fs_skip_ws(line, opener.len()))
         if (opener == "use" || opener == "using") && (after == 0 || fs_ident_start(after)) { return foreign_item(opener) }
-        if fs_byte(src, at + 2u64) == '<' {
-            let head = if prior != "" { prior } else { "f" }
-            return "type arguments follow the name directly: `$head<u64>()`"
-        }
+        if fs_byte(src, at + 2) == '<' { return foreign_turbofish(src, at) }
         if line.ends_with(">") && !line.ends_with("->") && !line.ends_with("=>") {
             return "a path uses dots, and type arguments come last: `Vec.new<u64>()`"
         }
         let path = foreign_path(src, at)
+        let rel = foreign_rel_prefix(path)
+        if rel != "" { return rel }
         let answer = foreign_name(path)
         return if answer != "" { answer } else { "a path uses dots: `$path`" }
     }
     if b == ':' && (next == '\n' || next == '\r' || next == 0u8) { return "a block takes braces: `{ .. }`" }
     ""
+}
+
+/// Byte offset just past the matching `close` for `open` at `open_at` on one line, or `.None`.
+priv fn fs_balanced_end(src: str, open_at: u64, open: u8, close: u8) -> Option<u64> {
+    if fs_byte(src, open_at) != open { return .None }
+    let depth = 0u64
+    let group = 0u64
+    let i = open_at
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' { return .None }
+        if b == 'r' && (i == 0 || !fs_wordy(src.byte(i - 1)))
+            && fs_byte(src, i + 1) == '#' && fs_ident_start(fs_byte(src, i + 2)) {
+            i += 3
+            while fs_wordy(fs_byte(src, i)) { i += 1 }
+            continue
+        }
+        if b == '"' || b == '\'' || b == 'r' || b == 'b' || b == 'c' {
+            let lit: Option<u64> = try { literal_scan_end(src, i)? } catch {
+                Rejected => return .None
+            }
+            if lit is .Some(end) {
+                if end <= i || end > src.len() { return .None }
+                for k in i..end {
+                    let cb = src.byte(k)
+                    if cb == '\n' || cb == '\r' { return .None }
+                }
+                i = end; continue
+            }
+        }
+        if b == '/' && fs_byte(src, i + 1) == '/' { return .None }
+        else if open == '<' && (b == '(' || b == '[') { group += 1 }
+        else if open == '<' && (b == ')' || b == ']') {
+            if group == 0 { return .None }
+            group -= 1
+        } else if open == '<' && (b == '{' || b == '}' || (b == ';' && group == 0)) { return .None }
+        else if group == 0 && b == open { depth += 1 }
+        else if group == 0 && b == close && !(close == '>' && i > open_at
+            && (src.byte(i - 1) == '-' || src.byte(i - 1) == '=')) {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Hint for Rust's `head::<T>(args)` turbofish, preserving written type and call arguments.
+priv fn foreign_turbofish(src: str, at: u64) -> str {
+    let start = at
+    while start > 0 && (fs_wordy(src.byte(start - 1))
+        || (start < at && start >= 2 && src.byte(start - 1) == '.'
+            && fs_wordy(src.byte(start - 2)))) { start -= 1 }
+    let head = if start < at { src[start..at].clone() } else { "f" }
+    let open = at + 2
+    let .Some(end) = fs_balanced_end(src, open, '<', '>') else {
+        return "type arguments follow the name directly: `$head<T>`"
+    }
+    let targs = if fs_skip_ws(src, open + 1) + 1 < end { src[open..end].clone() } else { "<T>" }
+    let after = fs_skip_ws(src, end)
+    let args = if fs_byte(src, after) != '(' { "" } else {
+        match fs_balanced_end(src, after, '(', ')') {
+            .Some(pend) => src[after..pend].clone()
+            .None => "(..)"
+        }
+    }
+    "type arguments follow the name directly: `$head$targs$args`"
+}
+
+/// Whether `line[from..]` contains the standalone word `for`.
+priv fn fs_has_word_for(line: str, from: u64) -> bool {
+    let i = from
+    while i + 3 <= line.len() {
+        if fs_at(line, i, "for") && (i == 0 || !fs_wordy(line.byte(i - 1)))
+            && !fs_wordy(fs_byte(line, i + 3)) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Hint for an inherent `impl Type {` or `impl<T> Type<T> {` header, or `""` for a trait `impl`.
+priv fn foreign_impl_hint(line: str, prior: str) -> str {
+    let pos = fs_skip_ws(line, 4)
+    let (gen, ty, ty_args) = if fs_byte(line, pos) != '<' {
+        if fs_has_word_for(line, pos) { return "" }
+        ("", if prior != "" { prior.clone() } else { "Type" }, "")
+    } else {
+        let .Some(gend) = fs_balanced_end(line, pos, '<', '>') else { return "" }
+        let at_ty = fs_skip_ws(line, gend)
+        if fs_has_word_for(line, at_ty) { return "" }
+        let g = if fs_skip_ws(line, pos + 1) + 1 < gend { line[pos..gend].clone() } else { "" }
+        let nend = at_ty
+        while fs_wordy(fs_byte(line, nend)) || (nend > at_ty && fs_byte(line, nend) == '.'
+            && fs_ident_start(fs_byte(line, nend + 1))) { nend += 1 }
+        if nend == at_ty || !fs_ident_start(line.byte(at_ty)) { ("<T>", "Type", "<T>") } else {
+            let tpos = fs_skip_ws(line, nend)
+            let ta = if fs_byte(line, tpos) != '<' { "" } else {
+                let .Some(tend) = fs_balanced_end(line, tpos, '<', '>') else { return "" }
+                line[tpos..tend].clone()
+            }
+            (g, line[at_ty..nend].clone(), ta)
+        }
+    }
+    let lead = "`impl` is only for traits (`impl$gen std.Show for $ty$ty_args { .. }`): "
+    "${lead}write a method on its own, `fn $ty.name$gen(p: $ty$ty_args) { .. }`"
+}
+
+/// Hint for Rust's relative module prefixes (`super`, `crate`, `self`), or `""`.
+priv fn foreign_rel_prefix(name: str) -> str {
+    let prefix = if name.starts_with("super.") { "super" }
+        else if name.starts_with("crate.") { "crate" }
+        else if name.starts_with("self.") { "self" }
+        else { return "" }
+    let off = prefix.len() + 1
+    loop {
+        if fs_at(name, off, "self.") { off += 5 }
+        else if fs_at(name, off, "super.") || fs_at(name, off, "crate.") { off += 6 }
+        else { break }
+    }
+    let rest = name[off..name.len()].clone()
+    if rest == "" || rest == "super" || rest == "crate" || rest == "self" {
+        return "Blood has no relative `$prefix` module prefix: write the full namespace path"
+    }
+    "Blood has no relative `$prefix` module prefix: write `$rest` or its full namespace path"
 }
 
 /// The path whose first `::` is at `at`, with dots; `mod.name` stands in for a part that is no word.
@@ -551,25 +696,45 @@ priv fn foreign_path(src: str, at: u64) -> str {
     if end > at { path } else if path == "" { "mod.name" } else { "$path.name" }
 }
 
+/// Blood's answer for a type-only foreign spelling (primitive/scalar types and omitted return
+/// types), or "" when `name` is not one. Kept separate so expression and callee positions do not
+/// suggest replacing `number("12")` or `number + 1` with `f64`.
+pub fn foreign_type_name(name: str) -> str {
+    match name {
+        "usize" | "uint" | "size_t" | "uint64" | "uint64_t" => "`$name` is `u64`"
+        "isize" | "int" | "Int" | "long" | "int64" | "int64_t" =>
+            "`$name` is `i64` (or `u64` for a count)"
+        "float" | "double" | "number" | "float64" | "Float" => "`$name` is `f64`"
+        "float32" => "`$name` is `f32`"
+        "byte" | "uint8" =>
+            "`$name` is `u8` for a byte; walk characters with `for c in std.text.chars(s) { .. }`"
+        "char" | "rune" =>
+            "`$name` is `u32` (a Unicode scalar); walk with `for c in std.text.chars(s) { .. }`"
+        "string" | "String" | "std.string.String" =>
+            "`$name` is `str`, the type of a literal such as `\"abc\"`"
+        "boolean" | "Bool" => "`$name` is `bool`"
+        "void" | "Void" | "unit" => "a function that returns nothing leaves the return type out"
+        _ => ""
+    }
+}
+
 /// What the unbound foreign name `name` is in Blood, or "" when nothing here matches.
 pub fn foreign_name(name: str) -> str {
     // Blood has neither module, so every name in one gets the same answer.
     if name.starts_with("std.fs.") { return foreign_name("std.fs") }
     if name.starts_with("std.random.") { return foreign_name("std.random") }
+    let ty = foreign_type_name(name)
+    if ty != "" { return ty }
     match name {
+        "usize.MAX" => return "`usize.MAX` is `std.u64.MAX`"
+        "usize.MIN" => return "`usize.MIN` is `std.u64.MIN`"
+        "isize.MAX" => return "`isize.MAX` is `std.i64.MAX`"
+        "isize.MIN" => return "`isize.MIN` is `std.i64.MIN`"
         "None" | "nil" | "null" | "NULL" | "nullptr" | "undefined" | "Nothing" => return "`$name` is `.None`, and the type of a value that may be missing is `Option<T>`"
         "Some" | "Just" => return "`$name(x)` is `.Some(x)`"
         "Ok" | "Err" => return "`$name(x)` is `.$name(x)`; a function that can fail usually says `fails { E }` and returns the plain value"
-        "usize" | "uint" | "size_t" | "uint64" | "uint64_t" => return "`$name` is `u64`"
-        "isize" | "int" | "Int" | "long" | "int64" | "int64_t" => return "`$name` is `i64` (or `u64` for a count)"
-        "float" | "double" | "number" | "float64" | "Float" => return "`$name` is `f64`"
-        "float32" => return "`$name` is `f32`"
-        "byte" | "uint8" | "char" | "rune" => return "`$name` is `u8` for a byte; walk characters with `for c in std.text.chars(s) { .. }`"
-        "string" | "String" | "std.string.String" => return "`$name` is `str`, the type of a literal such as `\"abc\"`"
-        "boolean" | "Bool" => return "`$name` is `bool`"
         "True" => return "`True` is `true`"
         "False" => return "`False` is `false`"
-        "void" | "Void" | "unit" => return "a function that returns nothing leaves the return type out"
         "print" | "println" | "printf" | "puts" | "echo" | "console.log" | "fmt.Println" | "fmt.Printf" | "std.print" | "std.println" | "std.io.print" | "std.io.println" | "std.io.print_line" | "std.io.eprintln" | "std.os.println" | "std.sys.print" | "std.sys.println" =>
             return "print with `std.sys.Stdio.write_out(\"hi\\n\")?`, or `std.sys.Stdio.eprintln(\"hi\")` for stderr"
         "console" => return "if you meant `console.log`, print with `std.sys.Stdio.write_out(\"hi\\n\")?`, or `std.sys.Stdio.eprintln(\"hi\")` for stderr"

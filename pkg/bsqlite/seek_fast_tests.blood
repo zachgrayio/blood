@@ -1,5 +1,21 @@
 namespace bsqlite
 
+priv fn seek_borrowed_rowid(mut p: Pager, root: u32, target: i64) -> Option<BorrowedRow> needs { std.sys.Fs } fails { Error } {
+    let (ticket, found, _) = seek_landing(mut p, root, target)?
+    let .Some(cell) = found else { return .None }
+    .Some(BorrowedRow { ticket, cell })
+}
+
+/// None means overflow. Copy out the landing page before calling load_row,
+/// which may evict it while walking the chain.
+priv fn local_record(p: Pager, hit: BorrowedRow) -> Option<[u8]> from { p } fails { Error } {
+    let page = page_view(p, hit.ticket)?
+    let c = hit.cell
+    if c.local != c.total { return .None }
+    if !span_ok(page, c.payload_off, c.total) { fail Error.Corrupt }
+    .Some(page[c.payload_off..(c.payload_off + c.total)])
+}
+
 priv fn seek_image() -> Vec<u8> fails { Error } {
     let db = numbered_pages(8)?
     // Two adjacent table cells with rowids 1,2 and integer constants 1,0.
@@ -184,13 +200,10 @@ priv fn ix_rows(mut db: Database, sql: str, params: [OwnedVal]) -> str needs { s
 }
 
 priv fn ix_exec_param(mut db: Database, sql: str, params: [OwnedVal]) needs { std.sys.Fs } fails { Error } {
-    let st = db.prepare(sql)?
-    let run = try {
+    with_prepared(mut db, sql) { mut st, mut db =>
         for i in 0..params.len { st.bind((i + 1).to_u32(), params[i].clone())? }
         if st.step(mut db)? != .Done { fail Error.Corrupt }
-    }
-    checked_finish(move st, mut db)?
-    if run is .Err(e) { fail e }
+    }?
 }
 
 test "index: WITHOUT ROWID clustered seek, composite PK, hints, overflow and tiny pool" {
@@ -226,8 +239,7 @@ test "index: WITHOUT ROWID clustered seek, composite PK, hints, overflow and tin
             assert st_sel.plan.body is .Select
             checked_finish(move st_sel, mut db)?
             db.session.pager.fast_paths = true
-            let st = db.prepare("SELECT v FROM wr1 WHERE k = ?1")?
-            let run = try {
+            with_prepared(mut db, "SELECT v FROM wr1 WHERE k = ?1") { mut st, mut db =>
                 assert st.plan.body is .Point
                 st.bind(1, .Text(own_bytes(b"k002")))?
                 assert st.step(mut db)? == .Row && test_integer(st, 0)? == 20 && st.step(mut db)? == .Done
@@ -243,9 +255,7 @@ test "index: WITHOUT ROWID clustered seek, composite PK, hints, overflow and tin
                 st.reset(mut db)?
                 st.bind(1, .Text(std.bytes.of_str(big)))?
                 assert st.step(mut db)? == .Row && test_integer(st, 0)? == 99 && st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
 
             // Residual filter after clustered full-PK equality still filters non-matching row.
             assert ix_rows(mut db, "SELECT v FROM wr1 WHERE k = 'k002' AND v = 999", [])? == ""
@@ -818,8 +828,7 @@ test "index: exhausted LIMIT cursor returns Done after same-connection index mut
             let sql = if use_param { "SELECT id FROM t WHERE x = ?1 LIMIT 1" } else { "SELECT id FROM t WHERE x = 'ab' LIMIT 1" }
             for mode in 0..3i64 {
                 let _ = db.exec("DELETE FROM t; INSERT INTO t VALUES(1,'ab'),(2,'ab'),(3,'ab'),(4,'ac');")?
-                let st = db.prepare(sql)?
-                let run = try {
+                with_prepared(mut db, sql) { mut st, mut db =>
                     if use_param { st.bind(1, .Text(own_bytes(b"ab")))? }
                     assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1
                     if mode == 0 {
@@ -830,36 +839,28 @@ test "index: exhausted LIMIT cursor returns Done after same-connection index mut
                         let _ = db.exec("UPDATE t SET x = 'zz' WHERE id = 1")?
                     }
                     assert st.step(mut db)? == .Done
-                }
-                checked_finish(move st, mut db)?
-                if run is .Err(e) { fail e }
+                }?
             }
         }
 
         // LIMIT 2 mutating after both row 1 (reposition) and row 2 (exhausted -> Done).
         let _ = db.exec("DELETE FROM t; INSERT INTO t VALUES(1,'ab'),(2,'ab'),(3,'ab'),(4,'ac');")?
-        let st2 = db.prepare("SELECT id FROM t WHERE x = ?1 LIMIT 2")?
-        let run2 = try {
+        with_prepared(mut db, "SELECT id FROM t WHERE x = ?1 LIMIT 2") { mut st2, mut db =>
             st2.bind(1, .Text(own_bytes(b"ab")))?
             assert st2.step(mut db)? == .Row && test_integer(st2, 0)? == 1
             let _ = db.exec("DELETE FROM t WHERE id = 1")?
             assert st2.step(mut db)? == .Row && test_integer(st2, 0)? == 2
             let _ = db.exec("DELETE FROM t WHERE id = 2")?
             assert st2.step(mut db)? == .Done
-        }
-        checked_finish(move st2, mut db)?
-        if run2 is .Err(e) { fail e }
+        }?
 
         // LIMIT 0 returns Done cleanly on both parameterized and literal index plans.
         for use_param in [false, true] {
             let sql = if use_param { "SELECT id FROM t WHERE x = ?1 LIMIT 0" } else { "SELECT id FROM t WHERE x = 'ab' LIMIT 0" }
-            let st0 = db.prepare(sql)?
-            let run0 = try {
+            with_prepared(mut db, sql) { mut st0, mut db =>
                 if use_param { st0.bind(1, .Text(own_bytes(b"ab")))? }
                 assert st0.step(mut db)? == .Done
-            }
-            checked_finish(move st0, mut db)?
-            if run0 is .Err(e) { fail e }
+            }?
         }
     }
 }
@@ -908,14 +909,11 @@ test "schema formats 1-3 normalize WITHOUT ROWID and secondary index directions"
                 let rx = db.query("SELECT k FROM w WHERE x = ${want * 100}")?
                 assert rx.rows.len() == 1 && rx.rows[0].vals[0] is .Int(v) && v == want
             }
-            let st = db.prepare("SELECT k FROM w WHERE k = ?1")?
-            let run = try {
+            with_prepared(mut db, "SELECT k FROM w WHERE k = ?1") { mut st, mut db =>
                 st.bind(1, .Int(3))?
                 assert st.step(mut db)? == .Row && test_integer(st, 0)? == 3
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
 
             let uimg: Vec<u8> = uasc_base.clone()
             uimg[47] = fmt
@@ -923,14 +921,11 @@ test "schema formats 1-3 normalize WITHOUT ROWID and secondary index directions"
             defer Database.close(move udb)
             let uv = udb.query("SELECT k FROM w WHERE v = 30")?
             assert uv.rows.len() == 1 && uv.rows[0].vals[0] is .Int(v) && v == 3
-            let ust = udb.prepare("SELECT k FROM w WHERE v = ?1")?
-            let urun = try {
+            with_prepared(mut udb, "SELECT k FROM w WHERE v = ?1") { mut ust, mut udb =>
                 ust.bind(1, .Int(30))?
                 assert ust.step(mut udb)? == .Row && test_integer(ust, 0)? == 3
                 assert ust.step(mut udb)? == .Done
-            }
-            checked_finish(move ust, mut udb)?
-            if urun is .Err(e) { fail e }
+            }?
         }
     }
 }
@@ -951,8 +946,7 @@ test "index cursor budget resets across same-extent page reuse" {
         let _ = db.exec("COMMIT;")?
 
         let _ = db.exec("BEGIN IMMEDIATE;")?
-        let st = db.prepare("SELECT k FROM w WHERE k >= 0")?
-        let run = try {
+        with_prepared(mut db, "SELECT k FROM w WHERE k >= 0") { mut st, mut db =>
             let seen: i64 = 0
             let last: i64 = -1
             let mutated: bool = false
@@ -1003,9 +997,7 @@ test "index cursor budget resets across same-extent page reuse" {
             // and the remaining scan consumed strictly more descents than rem_before.
             assert mutated && seen == total + added
             assert rem_after - last_rem > rem_before
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT;")?
 
         let p = test_pager("/wr_reuse.db", 8)?
@@ -1029,8 +1021,7 @@ test "clustered prefix assembly separates comparison demand from resume key and 
         assert ix_rows(mut db, "SELECT k FROM w WHERE k = 3", [])? == "3\n"
         assert ix_rows(mut db, "SELECT k FROM w WHERE k = ?1", [.Int(3)])? == "3\n"
         // Reposition a clustered cursor across overflowing rows using the saved key prefix.
-        let st = db.prepare("SELECT k FROM w WHERE k >= ?1")?
-        let run = try {
+        with_prepared(mut db, "SELECT k FROM w WHERE k >= ?1") { mut st, mut db =>
             st.bind(1, .Int(1))?
             assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1
             let _ = db.exec("DELETE FROM w WHERE k = 2")?
@@ -1039,9 +1030,7 @@ test "clustered prefix assembly separates comparison demand from resume key and 
             assert st.step(mut db)? == .Row && test_integer(st, 0)? == 4
             assert st.step(mut db)? == .Row && test_integer(st, 0)? == 5
             assert st.step(mut db)? == .Done
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
 
         // Composite PK with overflowing unconstrained suffix: comparison reads only k;
         // resume key is saved only when the full PK prefix fits inside cap.
@@ -1050,17 +1039,14 @@ test "clustered prefix assembly separates comparison demand from resume key and 
         assert db.query("SELECT k FROM c WHERE k = 3 LIMIT 1")?.outcome.plan is .IndexEq
         assert ix_rows(mut db, "SELECT k FROM c WHERE k = 3 LIMIT 1", [])? == "3\n"
         assert ix_rows(mut db, "SELECT k FROM c WHERE k = ?1 LIMIT 1", [.Int(3)])? == "3\n"
-        let cs = db.prepare("SELECT k FROM c WHERE k = 3")?
-        let crun = try {
+        with_prepared(mut db, "SELECT k FROM c WHERE k = 3") { mut cs, mut db =>
             assert cs.step(mut db)? == .Row && test_integer(cs, 0)? == 3
             db.session.frame[0].cap = 64
             assert cs.step(mut db)? == .Row && test_integer(cs, 0)? == 3
             assert db.session.frame[0].idx_key.len() == 0
             assert cs.step(mut db)? == .Row && test_integer(cs, 0)? == 3
             assert cs.step(mut db)? == .Done
-        }
-        checked_finish(move cs, mut db)?
-        if crun is .Err(e) { fail e }
+        }?
 
         // Invalidating the parked page after skipping an over-cap resume key yields Busy.
         let cb = db.prepare("SELECT k FROM c WHERE k = 3")?
@@ -1122,8 +1108,7 @@ test "clustered prefix assembly separates comparison demand from resume key and 
         // when the leading key resolves order, an over-cap trailing key blob is not assembled.
         let _ = db.exec("CREATE TABLE cp(k INT, v BLOB, PRIMARY KEY(k, v)) WITHOUT ROWID;")?
         let _ = db.exec("INSERT INTO cp VALUES(1, x'01'),(3, zeroblob(4000));")?
-        let cps = db.prepare("SELECT k FROM cp WHERE k >= 1 LIMIT 2")?
-        let cprun = try {
+        with_prepared(mut db, "SELECT k FROM cp WHERE k >= 1 LIMIT 2") { mut cps, mut db =>
             assert cps.step(mut db)? == .Row && test_integer(cps, 0)? == 1
             assert cps.reading.len() == 1 && cps.reading[0].cursor.ordered[0].frames.len() > 0
             cps.reading[0].cursor.cap = 64
@@ -1133,15 +1118,13 @@ test "clustered prefix assembly separates comparison demand from resume key and 
             assert cps.step(mut db)? == .Row && test_integer(cps, 0)? == 3
             assert cps.reading[0].cursor.tmp.len() == 0
             assert cps.step(mut db)? == .Done
-        }
-        checked_finish(move cps, mut db)?
-        if cprun is .Err(e) { fail e }
+        }?
 
         // Overflowing leading PK column resolves order without assembling an over-cap suffix.
         let _ = db.exec("CREATE TABLE co(k TEXT, v BLOB, PRIMARY KEY(k, v)) WITHOUT ROWID;")?
         let _ = db.exec("INSERT INTO co VALUES('1'||hex(zeroblob(100)), x'01'),('3'||hex(zeroblob(100)), zeroblob(4000));")?
-        let cos = db.prepare("SELECT length(k) FROM co WHERE k >= '1' LIMIT 2")?
-        let corun = try {
+        with_prepared(mut db,
+            "SELECT length(k) FROM co WHERE k >= '1' LIMIT 2") { mut cos, mut db =>
             assert cos.step(mut db)? == .Row && test_integer(cos, 0)? == 201
             assert cos.reading.len() == 1 && cos.reading[0].cursor.ordered[0].frames.len() > 0
             cos.reading[0].cursor.cap = 512
@@ -1151,9 +1134,7 @@ test "clustered prefix assembly separates comparison demand from resume key and 
             assert cos.step(mut db)? == .Row && test_integer(cos, 0)? == 201
             assert cos.reading[0].cursor.tmp.len() < 512
             assert cos.step(mut db)? == .Done
-        }
-        checked_finish(move cos, mut db)?
-        if corun is .Err(e) { fail e }
+        }?
 
         // Leading-key tie against an over-cap trailing key suffix during repositioning yields Busy.
         let _ = db.exec("CREATE TABLE ct(k INT, v BLOB, PRIMARY KEY(k, v)) WITHOUT ROWID;")?
@@ -1354,8 +1335,8 @@ test "index: cursor park and reopen recycle owned buffer and preserve LIKE phase
         let _ = db.exec("INSERT INTO t VALUES(200, NULL, 'n'),(201, '', 'e'),(202, X'4131', 'b1'),(203, X'7a31', 'b2'); COMMIT;")?
 
         // Reuse one prepared statement across 4-column composite PK hits and misses (park + reopen).
-        let st = db.prepare("SELECT e FROM twr WHERE a = ?1 AND b = ?2 AND c = ?3 AND d = ?4")?
-        let run = try {
+        with_prepared(mut db,
+            "SELECT e FROM twr WHERE a = ?1 AND b = ?2 AND c = ?3 AND d = ?4") { mut st, mut db =>
             for i in 0..40i64 {
                 let m = i % 5
                 let b1 = "k_$m"
@@ -1374,9 +1355,7 @@ test "index: cursor park and reopen recycle owned buffer and preserve LIKE phase
             st.bind(4, .Text(own_bytes(b"missing")))?
             assert st.step(mut db)? == .Done
             st.reset(mut db)?
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
 
         // Direct IndexCursor.park / reopen cycle on owned and borrowed cursors plus double-park.
         let p = test_pager("/cur_park.db", 16)?
@@ -1423,7 +1402,7 @@ priv fn ix_insert_raw(path: str, table: str, move row: WriteRow) needs { std.sys
         let set = IndexSet.Selected(cat.tables[ti.raw].secondaries.view_of())
         let edit = RowChange.Insert(move row)
         assert check_change(mut s.pager, cat, ti, set, s.facts, edit, .Abort, mut s.work)? is .Apply
-        apply_change(mut s.pager, cat, ti, set, mut s.facts, move edit, mut s.work, mut s.tree)?
+        apply_checked(mut s.pager, cat, ti, set, mut s.facts, edit, mut s.work, mut s.tree)?
         reset_work(mut s.pager.work, mut s.work)
     }
     commit_session(mut s)?
@@ -1803,8 +1782,7 @@ test "index fast seek: unique mutation rewind preserves replacement row" {
         for use_param in [false, true] {
             let _ = db.exec("DELETE FROM ut; INSERT INTO ut VALUES(2, 'alpha', 20);")?
             let sql = if use_param { "SELECT id, v FROM ut WHERE k = ?1" } else { "SELECT id, v FROM ut WHERE k = 'alpha'" }
-            let st = db.prepare(sql)?
-            let run = try {
+            with_prepared(mut db, sql) { mut st, mut db =>
                 if use_param { st.bind(1, .Text(own_bytes(b"alpha")))? }
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 2 && test_integer(st, 1)? == 20
@@ -1812,82 +1790,65 @@ test "index fast seek: unique mutation rewind preserves replacement row" {
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
 
         // TEXT UNIQUE without interleaved mutation still terminates cleanly after 1 row.
         {
-            let st = db.prepare("SELECT id, v FROM ut WHERE k = 'alpha'")?
-            let run = try {
+            with_prepared(mut db, "SELECT id, v FROM ut WHERE k = 'alpha'") { mut st, mut db =>
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
 
         // INT UNIQUE with greater adjacent integer key (triggers peek_next_int_gt exhaust).
         {
             let _ = db.exec("INSERT INTO ui VALUES(2, 10, 20), (3, 20, 30);")?
-            let st = db.prepare("SELECT id, v FROM ui WHERE k = 10")?
-            let run = try {
+            with_prepared(mut db, "SELECT id, v FROM ui WHERE k = 10") { mut st, mut db =>
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 2 && test_integer(st, 1)? == 20
                 let _ = db.exec("DELETE FROM ui WHERE id = 2; INSERT INTO ui VALUES(99, 10, 999);")?
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
 
         // NONE/BLOB affinity INT UNIQUE (exhaust without adjacent integer key).
         {
             let _ = db.exec("INSERT INTO ub VALUES(2, 10, 20);")?
-            let st = db.prepare("SELECT id, v FROM ub WHERE k = 10")?
-            let run = try {
+            with_prepared(mut db, "SELECT id, v FROM ub WHERE k = 10") { mut st, mut db =>
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 2 && test_integer(st, 1)? == 20
                 let _ = db.exec("DELETE FROM ub WHERE id = 2; INSERT INTO ub VALUES(99, 10, 999);")?
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
 
         // NOCASE UNIQUE interleaved replacement with higher rowid.
         {
             let _ = db.exec("INSERT INTO unc VALUES(2, 'Alpha', 20);")?
-            let st = db.prepare("SELECT id, v FROM unc WHERE k = 'alpha'")?
-            let run = try {
+            with_prepared(mut db, "SELECT id, v FROM unc WHERE k = 'alpha'") { mut st, mut db =>
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 2 && test_integer(st, 1)? == 20
                 let _ = db.exec("DELETE FROM unc WHERE id = 2; INSERT INTO unc VALUES(99, 'ALPHA', 999);")?
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 99 && test_integer(st, 1)? == 999
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
 
         // WITHOUT ROWID: identical primary key ('alpha') is not strictly greater, so step 2 is Done.
         {
             let _ = db.exec("INSERT INTO wr VALUES('alpha', 20);")?
-            let st = db.prepare("SELECT v FROM wr WHERE k = 'alpha'")?
-            let run = try {
+            with_prepared(mut db, "SELECT v FROM wr WHERE k = 'alpha'") { mut st, mut db =>
                 assert st.step(mut db)? == .Row && test_integer(st, 0)? == 20
                 let _ = db.exec("DELETE FROM wr WHERE k = 'alpha'; INSERT INTO wr VALUES('alpha', 999);")?
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
 
         // Add a valid successor so 'alpha' is not at end-of-leaf and enables unique exhaustion.
@@ -2391,8 +2352,7 @@ test "index fast seek: unforced parameterized queries and rebuild_seek_plan colu
 
         // Unforced SELECT (no INDEXED BY) exercises plan_param_index + bind_index_plan 1-param fast path.
         {
-            let st = db.prepare("SELECT id FROM ti WHERE k = ?1")?
-            let run = try {
+            with_prepared(mut db, "SELECT id FROM ti WHERE k = ?1") { mut st, mut db =>
                 ix_check_param_reuse(mut db, mut st, .Null, "")?
                 ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
                 ix_check_param_reuse(mut db, mut st, .Real(-0.0), "1\n")?
@@ -2402,26 +2362,20 @@ test "index fast seek: unforced parameterized queries and rebuild_seek_plan colu
                 ix_check_param_reuse(mut db, mut st, .Int(99), "")?
                 ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"12")), "2\n")?
                 ix_check_param_reuse(mut db, mut st, .Blob(own_bytes(b"\x01")), "")?
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
         {
-            let st = db.prepare("SELECT id FROM tr WHERE k = ?1")?
-            let run = try {
+            with_prepared(mut db, "SELECT id FROM tr WHERE k = ?1") { mut st, mut db =>
                 ix_check_param_reuse(mut db, mut st, .Null, "")?
                 ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
                 let want_z = ix_rows(mut db, "SELECT id FROM tr NOT INDEXED WHERE k = ?1 ORDER BY id", [.Real(-0.0)])?
                 ix_check_param_reuse(mut db, mut st, .Real(-0.0), want_z)?
                 ix_check_param_reuse(mut db, mut st, .Int(0), want_z)?
                 ix_check_param_reuse(mut db, mut st, .Real(1.5), "3\n")?
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
         {
-            let st = db.prepare("SELECT id FROM tt WHERE k = ?1")?
-            let run = try {
+            with_prepared(mut db, "SELECT id FROM tt WHERE k = ?1") { mut st, mut db =>
                 ix_check_param_reuse(mut db, mut st, .Null, "")?
                 ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
                 ix_check_param_reuse(mut db, mut st, .Int(12), "1\n")?
@@ -2429,32 +2383,24 @@ test "index fast seek: unforced parameterized queries and rebuild_seek_plan colu
                 ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"12     ")), "1\n")?
                 ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"abc   ")), "2\n")?
                 ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"14")), "")?
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
         {
-            let st = db.prepare("SELECT id FROM ttd WHERE k = ?1")?
-            let run = try {
+            with_prepared(mut db, "SELECT id FROM ttd WHERE k = ?1") { mut st, mut db =>
                 ix_check_param_reuse(mut db, mut st, .Null, "")?
                 ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
                 ix_check_param_reuse(mut db, mut st, .Int(12), "1\n")?
                 ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"12  ")), "1\n")?
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
         {
-            let st = db.prepare("SELECT id FROM tb WHERE k = ?1")?
-            let run = try {
+            with_prepared(mut db, "SELECT id FROM tb WHERE k = ?1") { mut st, mut db =>
                 ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"alpha")), "1\n")?
                 ix_check_param_reuse(mut db, mut st, .Null, "")?
                 ix_check_param_reuse(mut db, mut st, .Real(std.f64.NAN), "")?
                 ix_check_param_reuse(mut db, mut st, .Text(own_bytes(b"beta")), "2\n")?
                 ix_check_param_reuse(mut db, mut st, .Int(1), "")?
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
 
         // Verify store_seek_plan + rebuild_seek_plan preserve original column IDs across modes 1..=5.

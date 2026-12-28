@@ -350,3 +350,78 @@ test "unbalanced delimiters report unclosed_delimiter instead of keyword/item no
     assert pc_code(tab_space_mismatch) is .Some(.UnclosedDelimiter)
     assert pc_offset(tab_space_mismatch) == 32 && pc_word(tab_space_mismatch).contains("missing `}`")
 }
+
+test "namespace header errors explain syntax and do not swallow a next-line item" {
+    let end_msg =
+        "write `namespace a.b`: dot-separated identifiers (no `{`), ending at a newline or `;`"
+    for (src, at) in [
+        ("namespace app {\n", 14u32),
+        ("namespace my-app\n", 12u32),
+        ("namespace app/util\n", 13u32),
+    ] {
+        assert parse_refused_saying(src, at, end_msg)?
+    }
+    let name_msg = "missing namespace name: write `namespace a.b` with dot-separated identifiers"
+    for src in [
+        "namespace",
+        "namespace;",
+        "namespace\npub fn f() {}\n",
+        "namespace\npriv fn f() {}",
+    ] {
+        assert parse_refused_saying(src, 9, name_msg)?
+    }
+    let seg_msg =
+        "missing identifier after `.`: write `namespace a.b` with dot-separated identifiers"
+    for src in [
+        "namespace app.",
+        "namespace app.;",
+        "namespace app.\npub fn f() {}\n",
+        "namespace app.\n@inline priv fn f() {}\n",
+    ] {
+        assert parse_refused_saying(src, 14, seg_msg)?
+    }
+    assert parse("namespace a.b\n")?.ns == "a.b"
+    assert parse("namespace a.b;")?.ns == "a.b"
+    assert parse("namespace r#foo.bar\n")?.ns == "foo.bar"
+    assert parse("namespace\nnl;\n")?.ns == "nl"
+    assert parse("namespace a.\n  b;\n")?.ns == "a.b"
+    assert parse("namespace\ntype;\n")?.ns == "type"
+}
+
+test "fails and needs rows reject generic types with an explicit message" {
+    assert parse_refused_saying(
+        "priv fn f() fails { std.sync.SendError<u64> } {}",
+        38,
+        "a `fails` row cannot name a generic type; use a non-generic type instead",
+    )?
+    assert parse_refused_saying(
+        "priv fn f() needs { Store<u64> } {}",
+        25,
+        "a `needs` row cannot name a generic type; use a non-generic type instead",
+    )?
+    let _ = parse("priv fn f() needs { Store } fails { std.sync.ChannelClosed } {}")?
+}
+
+test "let without an initial value reports on the let binding itself" {
+    let msg =
+        "a `let` binding needs an initial value (Blood has no uninitialized `let`): add `= value`"
+    let cases: Vec<(str, u32, u32)> = [
+        ("priv fn f() {\n    let grid: [[i32; 3]; 3]\n    let y = 1\n}", 18, 41),
+        ("priv fn f() {\n    let x: u64\n    return\n}", 18, 28),
+        ("priv fn f() { let x: u64; }", 14, 24),
+        ("priv fn f() { let x: u64 }", 14, 24),
+        ("priv fn f() { let x; }", 14, 19),
+    ]
+    for (src, lo, hi) in cases {
+        let diags = pc_refuses(src)
+        assert diags.len() == 1
+        assert diags[0].code is .Syntax
+        assert refusal_span(diags[0]) == (lo, hi)
+        assert pc_word(src) == msg
+    }
+    let _ = parse("priv fn f() -> u64 {\n    let x: u64\n        = 1\n    x\n}")?
+    for open in ["priv fn f() { let x: u64", "priv fn f() { let x: u64\n"] {
+        assert pc_code(open) is .Some(.UnclosedDelimiter)
+        assert pc_offset(open) == 12
+    }
+}

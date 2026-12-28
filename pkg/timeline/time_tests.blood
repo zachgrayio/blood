@@ -153,8 +153,8 @@ test "timeline: shutter_weight normalization and symmetry" {
                 sum32 += w
                 sum64 += w.to_f64()
             }
-            assert (sum32 - 1.0).abs() <= 2.0e-7
-            assert (sum64 - 1.0).abs() <= 2.0e-7
+            assert (sum32 - 1.0).abs() <= std.f32.EPSILON
+            assert (sum64 - 1.0).abs() <= std.f32.EPSILON.to_f64()
             // Out-of-range tap returns 0.0.
             assert shutter_weight(kernel, n, sn) == 0.0
         }
@@ -1209,9 +1209,11 @@ priv fn budget_edit_clock(c: EditClock) -> bool {
     let exp_unit = c.exposure(1)
     let exp_ramp = c.exposure(11)
     let exp_after = c.exposure(999)
+    let when_mid = c.when(15)
     ratio_ok && at_before == 0.0 && at_early > 0.0 && at_late > at_early
         && at_last > at_late && at_after > at_last
         && exp_unit > 0 && exp_ramp > exp_unit && exp_after == 29
+        && when_mid > 10.0 && when_mid < 20.0
 }
 
 /// Exercises the shot window helpers over prebuilt cut timestamps.
@@ -1255,10 +1257,13 @@ priv fn budget_time_ramp(r: TimeRamp, s: SecondsRamp) -> bool {
     let sat_before = s.at(0.0)
     let sat_mid = s.at(1.0)
     let sexp = s.exposure(1.0, Fps(60), 180.0)
+    let cross = r.first_crossing(1.0) ?? -1.0
+    let scross = s.first_crossing(1.0) ?? -1.0
     at_before == 0.0 && at_mid == 1.0 && at_after == 2.0 && seg == 1.0
         && exp.open < exp.center && exp.center < exp.close && exp.center == 1.0
         && sat_before == 0.0 && sat_mid == 1.0
         && sexp.open < sexp.center && sexp.center < sexp.close && sexp.center == 1.0
+        && cross == 1.0 && scross == 1.0
 }
 
 test "timeline: core, edit clock, shot window, and time ramp helpers allocate no heap memory" {
@@ -1273,4 +1278,105 @@ test "timeline: core, edit clock, shot window, and time ramp helpers allocate no
     assert budget_edit_clock(clock)
     assert budget_shot_window(cuts)
     assert budget_time_ramp(ramp, seconds)
+}
+
+test "timeline: inverse lookups bisect to 1 ULP across long spans and falling plateaus" {
+    let big_u = 1u64 << 60
+    let big = big_u.to_f64()
+    let tiny = std.f64.from_bits(1)
+
+    for end_u in [big_u, std.u64.MAX] {
+        let c = EditClock.capture(Fps(60), Fps(60), 0)?
+        c.play(end_u)?
+        assert c.when(1) == 1.0
+    }
+    let ramped = EditClock.capture(Fps(60), Fps(60), 0)?
+    ramped.ramp(big_u, 2.0)?
+    let rt = ramped.when(1)
+    assert (rt - 1.0).abs() < 1.0e-12 && (ramped.at(rt) - 1.0).abs() < 1.0e-12
+
+    let cases: [(TimePin, TimePin, f64, f64, f64)] = [
+        (time_pin(0.0, 0.0, 1.0), time_pin(big, big, 1.0), 1.0, 1.0, 0.0),
+        (time_pin(0.0, 0.0, 1.0), time_pin(1.0e300, 1.0e300, 1.0), 1.0, 1.0, 1.0e-15),
+        (time_pin(0.0, 0.0, 1.0), time_pin(1.0, 1.0, 1.0), 1.0e-300, 1.0e-300, 0.0),
+        (time_pin(0.0, 0.0, 1.0), time_pin(1.0, 1.0, 1.0), tiny, tiny, 0.0),
+        (time_pin(0.0, 0.0, -1.0), time_pin(big, -big, -1.0), -1.0, 1.0, 0.0),
+    ]
+    for (a, b, target, want, tol) in cases {
+        let r = TimeRamp.compile([a, b])?
+        let got = r.first_crossing(target) ?? std.f64.NAN
+        assert (got - want).abs() <= tol
+    }
+    let sec_r = SecondsRamp.compile([time_pin(0.0, 0.0, 1.0), time_pin(big, big, 1.0)])?
+    assert (sec_r.first_crossing(1.0) ?? -1.0) == 1.0
+
+    // Contiguous finite f64 order keys collapse -0.0/+0.0 without a gap above -from_bits(1).
+    let z_key = f64_order_key(0.0)
+    assert f64_order_key(-0.0) == z_key && z_key - f64_order_key(-tiny) == 1
+    assert f64_from_order_key(f64_order_key(-std.f64.MAX)) == -std.f64.MAX
+    assert bisect_first_f64(-std.f64.MAX, std.f64.MAX, { t => t < 1.0 }) == 1.0
+    assert bisect_first_f64(-big, big, { t => t < 0.0 }).to_bits() == 0
+    let sym = TimeRamp.compile([time_pin(-big, -big, 1.0), time_pin(big, big, 1.0)])?
+    for target in [0.0f64, 1.0] {
+        let t = sym.first_crossing(target) ?? std.f64.NAN
+        let prev = f64_from_order_key(f64_order_key(t) - 1)
+        assert sym.at(t) >= target && sym.at(prev) < target
+    }
+    let z_ramp = TimeRamp.compile([time_pin(-tiny, -tiny, 1.0), time_pin(1.0, 1.0, 1.0)])?
+    let zt = z_ramp.first_crossing(0.0) ?? -1.0
+    assert zt.to_bits() == 0 && z_ramp.at(f64_from_order_key(f64_order_key(zt) - 1)) < 0.0
+
+    // Falling cubic inflection plateau picks the earliest f64 at or below target.
+    let fall = TimeRamp.compile([time_pin(0.0, 1.0, -3.0), time_pin(1.0, 0.0, -3.0)])?
+    let ft = fall.first_crossing(0.5) ?? std.f64.NAN
+    let fprev = f64_from_order_key(f64_order_key(ft) - 1)
+    assert ft < 0.5 && fall.at(ft) <= 0.5 && fall.at(fprev) > 0.5
+
+    // Nonlinear cubic S-curve (zero endpoint rates) over [0, 2^60].
+    let sc = TimeRamp.compile([time_pin(0.0, 0.0, 0.0), time_pin(big, big, 0.0)])?
+    let st = sc.first_crossing(1.0) ?? std.f64.NAN
+    let sprev = f64_from_order_key(f64_order_key(st) - 1)
+    assert sc.at(st) >= 1.0 && sc.at(sprev) < 1.0
+}
+
+test "timeline: sec preserves exact whole nanoseconds above 2^52 and saturates at u64.MAX" {
+    assert sec(0.0) == 0
+    assert sec(-0.0) == 0
+    assert sec(std.f64.NEG_INFINITY) == 0
+    assert sec(std.f64.NAN) == 0
+    assert sec(1.0e-9) == 1
+    assert sec(0.123_456_789) == 123_456_789
+    assert sec(1.000_000_001) == 1_000_000_001
+    // Just below a half-nanosecond must not double-round up; exact half-ties round up.
+    assert sec(4.999_999_999_999_999e-10) == 0
+    assert sec(1.449_999_999_999_999_9e-8) == 14
+    assert sec(1.0 / 1024.0) == 976_563
+    assert sec(std.f64.from_bits(0x3fef_ffff_ffff_ffff)) == NS_PER_S
+    // Odd whole nanoseconds in [2^52, 2^53) must not round half-to-even up by 1 ns.
+    assert sec(4_503_600.0 + 1.0 / 512.0) == 4_503_600_001_953_125
+    assert sec(4_503_599.627_370_497) == 4_503_599_627_370_497
+    assert sec(18_446_744_073.0) == 18_446_744_073_000_000_000
+    assert sec(18_446_744_073.709_55) == 18_446_744_073_709_548_950
+    assert sec(18_446_744_073.709_553) == std.u64.MAX
+    assert sec(18_446_744_074.0) == std.u64.MAX
+    assert sec(std.f64.INFINITY) == std.u64.MAX
+}
+
+test "timeline: smoother and ease_window stay in [0, 1] and monotone near the endpoint" {
+    assert smoother(-0.0) == 0.0
+    assert smoother(std.f32.NEG_INFINITY) == 0.0
+    assert smoother(std.f32.INFINITY) == 1.0
+    assert smoother(std.f32.NAN) == 0.0
+    assert smoother(0.5) == 0.5
+    let prev: f32 = 0.0
+    for bits in 0x3f7f_0000u32..0x3f80_0001u32 {
+        let v = smoother(std.f32.from_bits(bits))
+        assert v >= prev
+        assert v <= 1.0
+        prev = v
+    }
+    let near_end = ease_window(995_375_200, 0, NS_PER_S)
+    let at_end = ease_window(NS_PER_S, 0, NS_PER_S)
+    assert near_end <= at_end
+    assert at_end == 1.0
 }

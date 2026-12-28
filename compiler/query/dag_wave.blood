@@ -104,6 +104,7 @@ struct DagPacket {
     retire_gen: u64 = 0
     fence: blood_core.PublishFence
     width: u64
+    profile: bool = false
     tasks: Vec<Claim> = []
     groups: Vec<QueryGroup> = []
     order: Vec<u64> = []
@@ -148,6 +149,7 @@ struct DagFront {
 /// Thread 0's bookkeeping for one DAG wave.
 struct DagSched {
     width: u64
+    profile: bool = false
     // The newest epoch, the raw box of the view that publishes it (0 before the first), and how
     // many running packets still read each older or current epoch.
     epoch: u64 = 0
@@ -222,15 +224,12 @@ linear struct DagState {
     digests: EbrMap<blood_core.OutputKey, blood_core.ContentDigest>
     admitted: EbrMap<blood_core.InputKey, AdmittedInput>
     params: EbrMap<blood_core.InputKey, DagParam>
-    signatures: EbrMap<blood_core.DefId, (blood_core.Read, SigShellRow)>
-    fields: EbrMap<blood_core.DefId, (blood_core.Read, FrontSigRow)>
+    signatures: EbrMap<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>>
+    fields: EbrMap<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>>
     loans: EbrMap<blood_core.DefId, (blood_core.Read, Option<blood.FactsSig>)>
     buckets: EbrMap<CandidateBucket, HotCandidates>
     bindings: EbrMap<blood_core.DefId, HotBinding>
     programs: EbrMap<blood_core.DefId, DagProgram>
-    // Where each shared `signatures` and `fields` row's signature lies in `sig_chunks`.
-    sig_pool: EbrMap<blood_core.DefId, DagSigRef>
-    field_pool: EbrMap<blood_core.DefId, DagSigRef>
     // Sealed signature chunks workers borrow in place (`dag_shared_row`, `Sigs.push_shared_row`).
     // Never retired: each lives until `DagState.close`, after every packet ended.
     sig_chunks: DagBag<Vec<blood.Sig>>
@@ -257,14 +256,12 @@ fn DagState.new() -> DagState {
         digests: EbrMap.new<blood_core.OutputKey, blood_core.ContentDigest>()
         admitted: EbrMap.new<blood_core.InputKey, AdmittedInput>()
         params: EbrMap.new<blood_core.InputKey, DagParam>()
-        signatures: EbrMap.new<blood_core.DefId, (blood_core.Read, SigShellRow)>()
-        fields: EbrMap.new<blood_core.DefId, (blood_core.Read, FrontSigRow)>()
+        signatures: EbrMap.new<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>>()
+        fields: EbrMap.new<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>>()
         loans: EbrMap.new<blood_core.DefId, (blood_core.Read, Option<blood.FactsSig>)>()
         buckets: EbrMap.new<CandidateBucket, HotCandidates>()
         bindings: EbrMap.new<blood_core.DefId, HotBinding>()
         programs: EbrMap.new<blood_core.DefId, DagProgram>()
-        sig_pool: EbrMap.new<blood_core.DefId, DagSigRef>()
-        field_pool: EbrMap.new<blood_core.DefId, DagSigRef>()
         sig_chunks: DagBag.new<Vec<blood.Sig>>()
         sig_buf: []
         sig_pending: Map.new()
@@ -281,20 +278,18 @@ fn DagState.new() -> DagState {
 
 /// Release every box. The owner's image is back already unless the wave failed mid-lend.
 fn DagState.close_par(move s: DagState, workers: u64) {
-    let DagState { computed, digests, admitted, params, signatures, fields, loans, buckets, bindings, programs, sig_pool, field_pool, sig_chunks, progs, obs, obs_outs, obs_ins, obs_buckets, views, store, .. } = move s
+    let DagState { computed, digests, admitted, params, signatures, fields, loans, buckets, bindings, programs, sig_chunks, progs, obs, obs_outs, obs_ins, obs_buckets, views, store, .. } = move s
     let budget = std.num.min(workers, dag_pool_width())
     EbrMap.close_par<blood_core.Product, Vec<blood_core.Output>>(move computed, budget)
     EbrMap.close_par<blood_core.OutputKey, blood_core.ContentDigest>(move digests, budget)
     EbrMap.close_par<blood_core.InputKey, AdmittedInput>(move admitted, budget)
     EbrMap.close_par<blood_core.InputKey, DagParam>(move params, budget)
-    EbrMap.close_par<blood_core.DefId, (blood_core.Read, SigShellRow)>(move signatures, budget)
-    EbrMap.close_par<blood_core.DefId, (blood_core.Read, FrontSigRow)>(move fields, budget)
+    EbrMap.close_par<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>>(move signatures, budget)
+    EbrMap.close_par<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>>(move fields, budget)
     EbrMap.close_par<blood_core.DefId, (blood_core.Read, Option<blood.FactsSig>)>(move loans, budget)
     EbrMap.close_par<CandidateBucket, HotCandidates>(move buckets, budget)
     EbrMap.close_par<blood_core.DefId, HotBinding>(move bindings, budget)
     EbrMap.close_par<blood_core.DefId, DagProgram>(move programs, budget)
-    EbrMap.close_par<blood_core.DefId, DagSigRef>(move sig_pool, budget)
-    EbrMap.close_par<blood_core.DefId, DagSigRef>(move field_pool, budget)
     DagBag.close_par<Vec<blood.Sig>>(move sig_chunks, budget)
     DagBag.close<DecodedProgram>(move progs)
     DagBag.close<ObsTables>(move obs)
@@ -324,7 +319,7 @@ fn dag_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(stage: S, jobs: std.
 fn dag_run<S: blood_core.Stage<WaveRecorder> + std.Copy>(stage: S, domains: StageDomains, mut pkt: DagPacket) {
     let next = std.sync.Atomic.new<u32>(1u32)
     let job = FrontierJob<S> {
-        lane: 0, lane_count: pkt.width, width: pkt.width, reconcile: true, stage, next: std.rt.atomic_addr(next)
+        lane: 0, lane_count: pkt.width, width: pkt.width, reconcile: true, profile: pkt.profile, stage, next: std.rt.atomic_addr(next)
         order: pkt.order.view_of(), horizon: 0, dag: pkt.view, tasks: pkt.tasks.view_of(), groups: pkt.groups.view_of(), domains, fence: pkt.fence
     }
     frontier_worker(job, mut pkt.lane)
@@ -343,7 +338,7 @@ fn run_frontier_dag<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     if wave.dag_workspace || wave.pending.len() + f.todo.len() >= DAG_ADMIT_IMAGE_MIN_ROOTS || !owner.can_sidecar() {
         dag_admit_wave_image(mut owner, mut wave, mut cache)
     }
-    let sched = DagSched { width }
+    let sched = DagSched { width, profile: wave.profile }
     let state = DagState.new()
     let domains = wave.domains
     // Thread 0 records what it tables for the epochs' observation deltas (`dag_obs_publish`).
@@ -384,8 +379,8 @@ fn run_frontier_dag<S: blood_core.Stage<WaveRecorder> + std.Copy>(
                 if n < 0i64 { break }
                 for _ in 0..n.to_u64() {
                     let t = fork { dag_worker(stage, jobs, done, domains, rack_addr) }
-                    // Every fork of one scope shares its live word, which its id names.
-                    if live_addr == 0u64 { live_addr = std.tasks.Task.id<(), std.tasks.NoError>(t) }
+                    // Every fork of one scope shares its live word.
+                    if live_addr == 0 { live_addr = std.rt.task_live_addr(t) }
                     let reaped = std.rt.pool_task_try_reap(move t)
                     match move reaped {
                         .Some(running) => handles.push(move running)
@@ -927,7 +922,7 @@ fn dag_lane_programs(mut lane: Lane, shared: Map<blood_core.DefId, DagProgram>) 
 /// A fresh packet for `fence`, on a lane a finished packet handed back when one is free.
 fn dag_packet(mut sched: DagSched, fence: blood_core.PublishFence) -> DagPacket {
     let lane = sched.lanes.pop() ?? Lane {}
-    DagPacket { retire_gen: sched.retire_gen, fence, width: sched.width, lane: move lane }
+    DagPacket { retire_gen: sched.retire_gen, fence, width: sched.width, profile: sched.profile, lane: move lane }
 }
 
 /// Deal `claims` round-robin, largest input first (`claim_costs`), into at most `free` packets
@@ -1116,12 +1111,12 @@ fn dag_evict(mut sched: DagSched, mut state: DagState, facets: [blood_core.Facet
             let _ = sched.evicted.insert(id)
             if sched.front.signatures.remove(id) {
                 state.signatures.remove(id)
-                // A staged signature never reaches `sig_pool`; a sealed one leaves it.
-                if state.sig_pending.remove(id) is .None { state.sig_pool.remove(id) }
+                // A staged signature is dropped before sealing; a sealed slot retires with its row.
+                let _ = state.sig_pending.remove(id)
             }
             if sched.front.fields.remove(id) {
                 state.fields.remove(id)
-                if state.field_pending.remove(id) is .None { state.field_pool.remove(id) }
+                let _ = state.field_pending.remove(id)
             }
         }
         .Access => {
@@ -1182,12 +1177,12 @@ fn dag_promote_front(mut sched: DagSched, mut state: DagState, mut memo: FrontMe
     promote_dag_def_map(mut front.signatures, evicted, mut memo.signatures, SHARED_SIG_LIMIT,
         { hit => hit.verified == ep }) { id, move hit =>
         dag_sig_stage(mut sched, mut state, false, id, hit.row.row.sig)
-        state.signatures.put(id, (hit.read, move hit.row))
+        state.signatures.put(id, dag_pooled_new((hit.read, move hit.row)))
     }
     promote_dag_def_map(mut front.fields, evicted, mut memo.fields, SHARED_FIELDS_LIMIT,
         { hit => hit.verified == ep }) { id, move hit =>
         dag_sig_stage(mut sched, mut state, true, id, hit.row.sig)
-        state.fields.put(id, (hit.read, move hit.row))
+        state.fields.put(id, dag_pooled_new((hit.read, move hit.row)))
     }
     promote_dag_def_map(mut front.loans, evicted, mut memo.loans, SHARED_LOANS_LIMIT,
         { hit => hit.verified == ep }) { id, move hit =>
@@ -1222,28 +1217,29 @@ priv fn dag_sig_stage(mut sched: DagSched, mut state: DagState, is_field: bool, 
     if is_field { state.field_pending.insert(id, at) } else { state.sig_pending.insert(id, at) }
 }
 
-/// Seal the staged signatures into one `sig_chunks` chunk and stage where each still-shared row's
-/// signature lies in it, so `dag_publish` lends the chunk and the `sig_pool` and `field_pool` rows
-/// naming it from the same epoch. It waits for `DAG_SIG_POOL_BATCH` signatures, except on a
-/// forced epoch while fewer than `DAG_SIG_POOL_SMALL` chunks are sealed.
-priv fn dag_sig_seal(mut sched: DagSched, mut state: DagState, force: bool) {
+/// Whether staged signatures should seal on this `dag_publish`, dropping `sig_buf` when every
+/// staged row was settled again since (`dag_evict`). Waits for `DAG_SIG_POOL_BATCH` signatures,
+/// except on a forced epoch while fewer than `DAG_SIG_POOL_SMALL` chunks are sealed.
+priv fn dag_sig_ready(sched: DagSched, mut state: DagState, force: bool) -> bool {
     let n = state.sig_buf.len()
-    if n == 0 || sched.sig_chunk_count >= DAG_SIG_POOL_MAX_CHUNKS { return }
-    // Every staged row was settled again since (`dag_evict`): nothing would borrow the chunk.
+    if n == 0 || sched.sig_chunk_count >= DAG_SIG_POOL_MAX_CHUNKS { return false }
     if state.sig_pending.len() == 0 && state.field_pending.len() == 0 {
         state.sig_buf.clear()
-        return
+        return false
     }
-    if n < DAG_SIG_POOL_BATCH && !(force && sched.sig_chunk_count < DAG_SIG_POOL_SMALL) { return }
+    n >= DAG_SIG_POOL_BATCH || (force && sched.sig_chunk_count < DAG_SIG_POOL_SMALL)
+}
+
+/// Seal the staged signatures into one `sig_chunks` chunk and stamp each still-shared row's slot
+/// onto its already-published `signatures` or `fields` entry (`dag_stamp_pool`).
+priv fn dag_sig_seal(mut sched: DagSched, mut state: DagState) {
     let buf = std.mem.replace<Vec<blood.Sig>>(mut state.sig_buf, [])
     let chunk = state.sig_chunks.add(move buf)
     sched.sig_chunk_count += 1
     let sigs = std.mem.replace<Map<blood_core.DefId, u32>>(mut state.sig_pending, Map.new())
-    let sk = sigs.keys_view(); let sv = sigs.values_view()
-    for i in 0..sk.len() { state.sig_pool.put(sk[i], DagSigRef { chunk, idx: sv[i] }) }
+    dag_stamp_pool<(blood_core.Read, SigShellRow)>(state.signatures.view(), sigs, chunk)
     let fields = std.mem.replace<Map<blood_core.DefId, u32>>(mut state.field_pending, Map.new())
-    let fk = fields.keys_view(); let fv = fields.values_view()
-    for i in 0..fk.len() { state.field_pool.put(fk[i], DagSigRef { chunk, idx: fv[i] }) }
+    dag_stamp_pool<(blood_core.Read, FrontSigRow)>(state.fields.view(), fields, chunk)
 }
 
 /// Move the front rows Thread 0 pooled while the image was home (`frontier_batch` on a stall)
@@ -1254,14 +1250,14 @@ fn dag_front_seed(mut sched: DagSched, mut state: DagState, mut wave: Wave) {
         let (id, row) = move e
         if sched.front.signatures.insert(id) {
             dag_sig_stage(mut sched, mut state, false, id, row.1.row.sig)
-            state.signatures.put(id, move row)
+            state.signatures.put(id, dag_pooled_new(move row))
         }
     }
     for e in move fields.into_entries() {
         let (id, row) = move e
         if sched.front.fields.insert(id) {
             dag_sig_stage(mut sched, mut state, true, id, row.1.sig)
-            state.fields.put(id, move row)
+            state.fields.put(id, dag_pooled_new(move row))
         }
     }
     for e in move loans.into_entries() {
@@ -1288,8 +1284,8 @@ fn dag_front_back(sched: DagSched, mut state: DagState, mut wave: Wave) {
     let _ = state.fields.publish(sched.epoch)
     wave.shared_front.signatures.reserve(sched.front.signatures.len())
     wave.shared_front.fields.reserve(sched.front.fields.len())
-    ebr_drain_live<blood_core.DefId, (blood_core.Read, SigShellRow)>(mut state.signatures, mut wave.shared_front.signatures, |k: blood_core.DefId| -> blood_core.DefId { k }, |r: (blood_core.Read, SigShellRow)| -> (blood_core.Read, SigShellRow) { r.clone() })
-    ebr_drain_live<blood_core.DefId, (blood_core.Read, FrontSigRow)>(mut state.fields, mut wave.shared_front.fields, |k: blood_core.DefId| -> blood_core.DefId { k }, |r: (blood_core.Read, FrontSigRow)| -> (blood_core.Read, FrontSigRow) { r.clone() })
+    ebr_drain_pooled<(blood_core.Read, SigShellRow)>(mut state.signatures, mut wave.shared_front.signatures, |p: DagPooled<(blood_core.Read, SigShellRow)>| -> (blood_core.Read, SigShellRow) { p.entry.clone() })
+    ebr_drain_pooled<(blood_core.Read, FrontSigRow)>(mut state.fields, mut wave.shared_front.fields, |p: DagPooled<(blood_core.Read, FrontSigRow)>| -> (blood_core.Read, FrontSigRow) { p.entry.clone() })
 }
 
 /// Move every live output row `state.computed` owns back into `wave.computed` once no packet runs.
@@ -1326,9 +1322,10 @@ fn dag_program_digest(wave: Wave, head: blood_core.SnapshotId, key: blood_core.O
     if wave_computed_with(wave, key.provider, |rows: [blood_core.Output]| {
         found = rows_digest(rows, digest, key)
     }) { return found }
+    if wave.front_raw != 0u64 { return genesis_digest(wave.front_raw, [], head, key) }
     if wave.dag_store == 0 { return .None }
     std.rt.shared_with_at<blood.store_v2.Store, Option<blood_core.ContentDigest>>(wave.dag_store, |s: blood.store_v2.Store| -> Option<blood_core.ContentDigest> {
-        genesis_digest(s.genesis_table(head), key)
+        genesis_digest(0u64, s.genesis_table(head), head, key)
     })
 }
 
@@ -1341,9 +1338,16 @@ fn dag_program_decode(wave: Wave, head: blood_core.SnapshotId, key: blood_core.O
     let hit = wave_computed_with(wave, key.provider, |rows: [blood_core.Output]| {
         dec = rows_decode(rows, digest, key, |b: [u8]| -> Option<DeriverProgram> { decode_deriver(b) })
     })
-    if !hit && wave.dag_store != 0 {
+    if !hit && wave.front_raw != 0u64 {
+        dec = genesis_decode(wave.front_raw, [], head, key, |b: [u8]| -> Option<DeriverProgram> {
+            decode_deriver(b)
+        })
+    } else if !hit && wave.dag_store != 0 {
         dec = std.rt.shared_with_at<blood.store_v2.Store, HorizonDecode<DeriverProgram>>(wave.dag_store, |s: blood.store_v2.Store| -> HorizonDecode<DeriverProgram> {
-            genesis_decode(s.genesis_table(head), key, |b: [u8]| -> Option<DeriverProgram> { decode_deriver(b) })
+            genesis_decode(
+                0u64, s.genesis_table(head), head, key,
+                |b: [u8]| -> Option<DeriverProgram> { decode_deriver(b) },
+            )
         })
     }
     move dec.value
@@ -1396,12 +1400,14 @@ fn dag_publish(mut sched: DagSched, mut state: DagState, store: u64, mut wave: W
     if state.digests.publish(last) { changed = true }
     if state.admitted.publish(last) { changed = true }
     if state.params.publish(last) { changed = true }
-    if (force || state.signatures.staged() >= DAG_FRONT_BATCH) && state.signatures.publish(last) { changed = true }
-    if (force || state.fields.staged() >= DAG_FRONT_BATCH) && state.fields.publish(last) { changed = true }
-    // A chunk sealed here and the pool rows naming it reach workers in the same epoch.
-    dag_sig_seal(mut sched, mut state, force)
-    if (force || state.sig_pool.staged() >= DAG_FRONT_BATCH) && state.sig_pool.publish(last) { changed = true }
-    if (force || state.field_pool.staged() >= DAG_FRONT_BATCH) && state.field_pool.publish(last) { changed = true }
+    let seal = dag_sig_ready(sched, mut state, force)
+    if (force || seal || state.signatures.staged() >= DAG_FRONT_BATCH) && state.signatures.publish(last) { changed = true }
+    if (force || seal || state.fields.staged() >= DAG_FRONT_BATCH) && state.fields.publish(last) { changed = true }
+    // Publish pending rows before stamping so every live pending entry is in the current view.
+    if seal {
+        dag_sig_seal(mut sched, mut state)
+        changed = true
+    }
     if (force || state.loans.staged() >= DAG_FRONT_BATCH) && state.loans.publish(last) { changed = true }
     if (force || state.buckets.staged() >= DAG_FRONT_BATCH) && state.buckets.publish(last) { changed = true }
     if (force || state.bindings.staged() >= DAG_FRONT_BATCH) && state.bindings.publish(last) { changed = true }
@@ -1414,6 +1420,7 @@ fn dag_publish(mut sched: DagSched, mut state: DagState, store: u64, mut wave: W
     let share = sched.share
     let view = DagView {
         store
+        front_raw: wave.front_raw
         obs: sched.obs_raw
         obs_delta: ObsDelta { outs: state.obs_outs.view(), ins: state.obs_ins.view(), buckets: state.obs_buckets.view() }
         computed: state.computed.view(), digests: state.digests.view(), admitted: state.admitted.view(), params: state.params.view()
@@ -1423,8 +1430,7 @@ fn dag_publish(mut sched: DagSched, mut state: DagState, store: u64, mut wave: W
         buckets: if share { state.buckets.view() } else { none }
         bindings: if share { state.bindings.view() } else { none }
         programs: if share { state.programs.view() } else { none }
-        sig_pool: if share { state.sig_pool.view() } else { none }
-        field_pool: if share { state.field_pool.view() } else { none }
+        has_sig_pool: share && state.sig_chunks.raws.len() != 0
     }
     let raw = state.views.add(move view)
     state.views.retire(sched.view, last)
@@ -1513,8 +1519,6 @@ fn dag_reclaim(sched: DagSched, mut state: DagState) {
     state.buckets.reclaim(oldest)
     state.bindings.reclaim(oldest)
     state.programs.reclaim(oldest)
-    state.sig_pool.reclaim(oldest)
-    state.field_pool.reclaim(oldest)
     state.progs.reclaim(oldest)
     state.obs.reclaim(oldest)
     state.obs_outs.reclaim(oldest)

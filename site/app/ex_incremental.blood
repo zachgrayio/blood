@@ -1,0 +1,867 @@
+/// Incremental compilation exhibit: 9-node online-order DAG with halftone comet pulses (BWC2).
+namespace bl_app
+
+priv const INCR_REQ_RESIZE: u32 = 1u32
+priv const INCR_REQ_VIS: u32 = 2u32
+priv const INCR_REQ_REDUCED: u32 = 3u32
+priv const INCR_REQ_VISIBILITY: u32 = 4u32
+priv const INCR_REQ_NARROW: u32 = 5u32
+priv const INCR_REQ_SPOT: u32 = 6u32
+priv const INCR_REQ_FONTS: u32 = 7u32
+priv const INCR_REQ_WIN_RESIZE: u32 = 8u32
+priv const INCR_REQ_STAT: u32 = 9u32
+priv const INCR_REQ_RAF: u32 = 10u32
+priv const INCR_TABS_SEL: str = "#store .bs-chart-tabs"
+priv const INCR_STAT_SEL: str = "#store .ic-stat[aria-hidden=\"true\"]"
+
+pub struct IncrState {
+    pub w: f32, pub h: f32, pub dpr: f32,
+    pub mode: u32, pub sel: u32, pub narrow: bool,
+    pub visible: bool, pub hidden: bool, pub reduced: bool, pub muted: bool,
+    pub animating: bool, pub raf_on: bool,
+    pub track_w: f32, pub track_h: f32, pub track_dpr: f32, pub track_narrow: bool, pub track_kawaii: bool, pub track_ready: bool,
+    pub kawaii: bool, pub dancing: bool, pub dance: DanceClock, pub df: DanceFrame,
+    pub pulse: f32, pub beat_seen: i32,
+    pub t: f32, pub armed: bool, pub sfx_loaded: bool, pub last_tick_t: f32,
+    pub spot: TabSpot, pub stat: SweepText, pub stat_wraps: [bool; 12], pub stat_from: u32,
+    pub rail_pages: LayerSet, pub diff_pages: LayerSet,
+    pub chant: u8, pub chant_bar: i32,
+    pub curves: IncrCurves, pub noise: Vec<f32>,
+    pub wires: [IncrWire; 9], pub nodes: [IncrNode; 9],
+    pub pulses: [IncrPulse; 32], pub pulse_count: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum IncrMsg {
+    Mode(u32),
+    Pick(u32),
+    NodeKey(u32),
+    TabScroll,
+}
+
+pub fn incr_new(init: str) -> IncrState {
+    let raw = init.trim()
+    let sig: bool = raw == "sig" || raw == "signature edit" || raw == "signature"
+    let mode: u32 = if sig { 1u32 } else { 0u32 }
+    let n: u64 = if sig { 1u64 } else { std.num.parse_u64(raw) ?? 1u64 }
+    let sel: u32 = if n > 5u64 { 5u32 } else { n.to_u32() }
+    let s = IncrState {
+        w: 880.0, h: 232.0, dpr: 2.0, mode: mode, sel: sel, narrow: false,
+        visible: true, hidden: false, reduced: false, muted: false,
+        animating: false, raf_on: false,
+        track_w: 0.0, track_h: 0.0, track_dpr: 0.0, track_narrow: false, track_kawaii: false, track_ready: false,
+        kawaii: false, dancing: false, dance: DanceClock.new(), df: kw_rest_frame(),
+        pulse: 0.0, beat_seen: -1i32,
+        t: 0.0, armed: false, sfx_loaded: false, last_tick_t: -1000.0,
+        spot: TabSpot.new(mode),
+        stat: SweepText.new(incr_stat_text(sel, mode), false),
+        stat_wraps: [false; 12],
+        stat_from: sel * 2u32 + mode,
+        rail_pages: LayerSet.new(.Page, 2u64, mode),
+        diff_pages: LayerSet.new(.Page, 12u64, sel * 2u32 + mode),
+        chant: 0u8, chant_bar: 0i32,
+        curves: incr_curves_empty(), noise: Vec.new<f32>(),
+        wires: [incr_wire_zero(); 9], nodes: [incr_node_zero(); 9],
+        pulses: [incr_pulse_zero(); 32], pulse_count: 0u32,
+    }
+    incr_snap(mut s)
+    s
+}
+
+pub fn incr_init(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
+    cmds.observe_resize(INCR_REQ_RESIZE, "#cv-incr")
+    cmds.observe_visible(INCR_REQ_VIS, "")
+    cmds.match_media(INCR_REQ_REDUCED, "(prefers-reduced-motion: reduce)")
+    cmds.match_media(INCR_REQ_NARROW, "(max-width: 640px)")
+    cmds.subscribe(INCR_REQ_VISIBILITY, "visibility")
+    cmds.subscribe(INCR_REQ_WIN_RESIZE, "resize")
+    cmds.fonts_ready(INCR_REQ_FONTS)
+    s.spot.request_measure(INCR_REQ_SPOT, INCR_TABS_SEL, mut cmds)
+    cmds.measure_all(INCR_REQ_STAT, INCR_STAT_SEL)
+    incr_refresh(mut s, mut cmds)
+    incr_wake(mut s, mut cmds)
+}
+
+pub fn incr_on(mut s: IncrState, move msg: IncrMsg, ev: web.Event, mut cmds: web.Cmds<IncrMsg>) -> bool {
+    let changed: bool = false
+    match msg {
+        .Mode(next) => {
+            let target: u32 = if next == 1u32 { 1u32 } else { 0u32 }
+            let dir: i32 = mot_dir(s.mode, target)
+            cmds.broadcast_sticky("section_active", "store")
+            incr_set_mode(mut s, target, dir, true, mut cmds)
+            changed = true
+        }
+        .Pick(next) => {
+            let target: u32 = if next > 5u32 { 5u32 } else { next }
+            incr_pick(mut s, target, true, mut cmds)
+            changed = true
+        }
+        .NodeKey(i) => {
+            let ke = web.KeyEvent.parse(ev.value)
+            let cur: u32 = if i > 5u32 { 5u32 } else { i }
+            if ke.key == "Enter" || ke.key == " " {
+                cmds.prevent_default()
+                incr_pick(mut s, cur, false, mut cmds)
+                changed = true
+            } else {
+                let next: i32 = incr_nav(s.narrow, cur, ke.key)
+                if next >= 0i32 {
+                    cmds.prevent_default()
+                    cmds.stop_propagation()
+                    let target: u32 = next.to_u32()
+                    incr_pick(mut s, target, false, mut cmds)
+                    cmds.focus_sel_no_scroll("#ic-node-${target}")
+                    changed = true
+                }
+            }
+        }
+        .TabScroll => {
+            changed = s.spot.on_scroll(web.ScrollEvent.parse(ev.value))
+        }
+    }
+    changed
+}
+
+pub fn incr_notify(mut s: IncrState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<IncrMsg>) -> bool {
+    if kind == web.HOST_RESIZE.to_u32() {
+        let r = web.ResizeEvent.parse(payload)
+        s.w = std.f32.max(100.0, r.width.to_f32())
+        s.h = std.f32.max(80.0, r.height.to_f32())
+        s.dpr = std.f32.min(3.0, std.f32.max(1.0, r.dpr.to_f32()))
+        s.spot.request_measure(INCR_REQ_SPOT, INCR_TABS_SEL, mut cmds)
+        cmds.measure_all(INCR_REQ_STAT, INCR_STAT_SEL)
+        incr_refresh(mut s, mut cmds)
+        return false
+    }
+    if kind == web.HOST_WINDOW_RESIZE.to_u32() || kind == web.HOST_FONTS_READY.to_u32() {
+        s.spot.request_measure(INCR_REQ_SPOT, INCR_TABS_SEL, mut cmds)
+        cmds.measure_all(INCR_REQ_STAT, INCR_STAT_SEL)
+        return false
+    }
+    if kind == web.HOST_MEASURE_ALL.to_u32() {
+        if req_id == INCR_REQ_SPOT {
+            let redraw = s.spot.apply_measure(payload, s.mode)
+            if s.spot.left.moving || s.spot.right.moving { incr_wake(mut s, mut cmds) }
+            return redraw
+        }
+        if req_id == INCR_REQ_STAT {
+            return incr_apply_stat_measure(mut s, payload)
+        }
+        return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let ve = web.VisibleEvent.parse(payload)
+        s.visible = ve.visible
+        if !s.visible { s.armed = false }
+        if s.visible { incr_refresh(mut s, mut cmds); incr_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        let on = payload.trim() == "1"
+        if req_id == INCR_REQ_NARROW {
+            if on != s.narrow {
+                s.narrow = on
+                incr_snap(mut s)
+                s.animating = false
+                if s.narrow { let _ = s.stat.set(incr_stat_text(s.sel, s.mode), 1i32, true) }
+                s.spot.request_measure(INCR_REQ_SPOT, INCR_TABS_SEL, mut cmds)
+                cmds.measure_all(INCR_REQ_STAT, INCR_STAT_SEL)
+                incr_refresh(mut s, mut cmds)
+                incr_wake(mut s, mut cmds)
+                return true
+            }
+            return false
+        }
+        s.reduced = on
+        if s.reduced {
+            s.df = kw_rest_frame()
+            s.animating = false
+            let _ = s.spot.select(s.mode, true)
+            let _ = s.stat.set(incr_stat_text(s.sel, s.mode), 1i32, true)
+            let _ = s.rail_pages.set(s.mode, true)
+            let _ = s.diff_pages.set(s.sel * 2u32 + s.mode, true)
+            incr_snap(mut s)
+            if s.dancing { s.dancing = false; incr_sync_node_transforms(s, mut cmds) }
+            incr_refresh(mut s, mut cmds)
+            incr_wake(mut s, mut cmds)
+            return true
+        }
+        incr_refresh(mut s, mut cmds)
+        incr_wake(mut s, mut cmds)
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        if s.hidden { s.armed = false }
+        if !s.hidden { incr_refresh(mut s, mut cmds); incr_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" {
+            s.muted = bm.data == "1"
+            return false
+        }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            s.kawaii = on
+            s.dance.on_kawaii(on)
+            s.spot.request_measure(INCR_REQ_SPOT, INCR_TABS_SEL, mut cmds)
+            cmds.measure_all(INCR_REQ_STAT, INCR_STAT_SEL)
+            cmds.fonts_ready(INCR_REQ_FONTS)
+            incr_refresh(mut s, mut cmds)
+            incr_wake(mut s, mut cmds)
+            return true
+        }
+        if bm.topic == "chant" {
+            let p = bm.data.split(",")
+            let n = p.len()
+            let nc_raw: u64 = if n > 0u64 { std.num.parse_u64(p[0]) ?? 0u64 } else { 0u64 }
+            let nc: u8 = if nc_raw == 1u64 { 1u8 } else if nc_raw == 2u64 { 2u8 } else if nc_raw == 3u64 { 3u8 } else { 0u8 }
+            let nb: i32 = if n > 1u64 { std.num.parse_i32(p[1]) ?? 0i32 } else { 0i32 }
+            let was_odd = s.chant_bar % 2i32 != 0i32
+            let next_odd = nb % 2i32 != 0i32
+            let changed = nc != s.chant || (nc == 2u8 && next_odd != was_odd)
+            s.chant = nc
+            s.chant_bar = nb
+            if changed {
+                s.spot.request_measure(INCR_REQ_SPOT, INCR_TABS_SEL, mut cmds)
+                return true
+            }
+            return false
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active || s.dancing { incr_wake(mut s, mut cmds) }
+            return false
+        }
+        if bm.topic == "tab_step" {
+            let p = bm.data.split(",")
+            if p.len() >= 2u64 && p[0] == "store" {
+                let dir: i32 = std.num.parse_i32(p[1]) ?? 0i32
+                if dir == 1i32 || dir == -1i32 {
+                    let next: u32 = ((s.mode.to_i32() + dir + 2i32) % 2i32).to_u32()
+                    incr_set_mode(mut s, next, dir, !s.dance.playing, mut cmds)
+                    return true
+                }
+            }
+            return false
+        }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false
+        let fe = web.FrameEvent.parse(payload)
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        s.df = df
+        s.pulse = if df.active { df.kick + df.snare * 0.5 + df.bounce * 0.3 } else { 0.0 }
+        if df.active { s.beat_seen = df.beat }
+        let dirty: bool = false
+        let mdt: f32 = mot_dt(fe.dt_ms)
+        let spot_was: bool = s.spot.left.moving || s.spot.right.moving
+        let stat_was: bool = s.stat.live
+        let rail_was: bool = s.rail_pages.is_moving()
+        let diff_was: bool = s.diff_pages.is_moving()
+        if spot_was { let _ = s.spot.step(mdt, s.reduced); dirty = true }
+        if stat_was { let _ = s.stat.step(mdt); dirty = true }
+        if rail_was { let _ = s.rail_pages.step(mdt, s.reduced); dirty = true }
+        if diff_was { let _ = s.diff_pages.step(mdt, s.reduced); dirty = true }
+        let paint_needed: bool = s.animating || df.active || s.dancing
+        if !s.reduced && s.visible && !s.hidden && s.animating {
+            let dt: f32 = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32())) / 1000.0
+            s.t += dt
+            if incr_step(mut s, dt, mut cmds) { dirty = true }
+        }
+        if !s.reduced && df.active && s.visible && !s.hidden {
+            s.dancing = true
+            incr_sync_node_transforms(s, mut cmds)
+        } else if s.dancing {
+            s.dancing = false
+            incr_sync_node_transforms(s, mut cmds)
+        }
+        if paint_needed { incr_refresh(mut s, mut cmds) }
+        incr_wake(mut s, mut cmds)
+        return dirty
+    }
+    false
+}
+
+pub fn incr_draw(s: IncrState, mut v: web.View<IncrMsg>) {
+    let live_mode: u32 = s.mode
+    v.section { v =>
+        v.id("store")
+        v.class("bs-band")
+        v.aria_label("Incremental compilation")
+        v.div { v =>
+            v.class("bs-rail")
+            v.h2 { v => v.text("incremental compilation") }
+            v.div { v =>
+                v.class("ink-pages")
+                incr_scene_page(s.rail_pages, 0u64, "when only the body changes, Blood reuses type checks for callers. affected tests rerun.", mut v)
+                incr_scene_page(s.rail_pages, 1u64, "when the signature changes, Blood rechecks direct callers. affected tests rerun.", mut v)
+            }
+        }
+        v.div { v =>
+            v.class("bs-body bs-explain")
+            v.div { v =>
+                v.class("bs-charts-head bs-charts-head-only")
+                v.div { v =>
+                    v.class("bs-chart-tabs")
+                    v.role("tablist")
+                    v.aria_label("Edit kind")
+                    s.spot.list_attrs(mut v)
+                    v.on_scroll(.TabScroll)
+                    v.button { v =>
+                        v.type_attr("button"); v.role("tab")
+                        v.tabindex(if live_mode == 0u32 { "0" } else { "-1" })
+                        v.aria("selected", if live_mode == 0u32 { "true" } else { "false" })
+                        if live_mode == 0u32 { v.attr("data-current", "") }
+                        v.style_attr(s.spot.tab_style(0u32, live_mode))
+                        v.on_click(.Mode(0u32))
+                        v.text(bench_chant_word(s.chant, s.chant_bar, 0u32, 2u32, "edit body"))
+                    }
+                    v.button { v =>
+                        v.type_attr("button"); v.role("tab")
+                        v.tabindex(if live_mode == 1u32 { "0" } else { "-1" })
+                        v.aria("selected", if live_mode == 1u32 { "true" } else { "false" })
+                        if live_mode == 1u32 { v.attr("data-current", "") }
+                        v.style_attr(s.spot.tab_style(1u32, live_mode))
+                        v.on_click(.Mode(1u32))
+                        v.text(bench_chant_word(s.chant, s.chant_bar, 1u32, 2u32, "change signature"))
+                    }
+                    s.spot.draw_anchor(mut v)
+                }
+            }
+            v.p { v =>
+                v.class("try")
+                v.text("an online order. ")
+                v.span { v => v.class("try-act"); v.text("click a function to edit it.") }
+            }
+            v.div { v =>
+                v.class("ic-stat-box")
+                v.p { v =>
+                    v.class("bs-store-stat ic-stat")
+                    v.aria("live", "polite")
+                    s.stat.draw(mut v)
+                }
+                for fi in 0..6u64 {
+                    for mi in 0..2u64 {
+                        let text: str = incr_stat_text(fi.to_u32(), mi.to_u32())
+                        v.p { v =>
+                            v.class("bs-store-stat ic-stat")
+                            v.aria_hidden()
+                            v.text(text.clone())
+                        }
+                    }
+                }
+            }
+            incr_view_stage(s, mut v)
+            incr_view_diff(s, mut v)
+        }
+    }
+}
+
+priv fn incr_scene_page(pages: LayerSet, idx: u64, text: str, mut v: web.View<IncrMsg>) {
+    v.div { v =>
+        v.class("ink-scene")
+        pages.pane_attrs(idx, mut v)
+        v.p { v => v.text(text.clone()) }
+    }
+}
+
+priv fn incr_view_stage(s: IncrState, mut v: web.View<IncrMsg>) {
+    let narrow: bool = s.narrow
+    let stat: str = incr_stat_text(s.sel, s.mode)
+    v.div { v =>
+        v.class("ic-stage")
+        if narrow { v.attr("data-narrow", "") }
+        v.canvas { v =>
+            v.id("cv-incr")
+            v.class("ic-canvas")
+            v.width_attr(if narrow { "680" } else { "1760" })
+            v.height_attr(if narrow { "880" } else { "464" })
+            v.aria_hidden()
+        }
+        let vb: str = if narrow { "0 0 340 440" } else { "0 0 880 232" }
+        v.svg(vb) { v =>
+            v.class("ic-svg")
+            v.aria_label(stat.clone())
+            if narrow { v.attr("data-narrow", "") }
+            v.svg_el("g") { v =>
+                v.role("group")
+                v.aria_label("Functions")
+                for i in 0..9u64 {
+                    incr_view_node(s, i.to_u32(), mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn incr_view_node(s: IncrState, i: u32, mut v: web.View<IncrMsg>) {
+    let st: u32 = incr_node_state(s.sel, s.mode, i)
+    let disp: u32 = s.nodes[i.to_u64()].state
+    let tr: str = incr_node_transform(s, i)
+    let isfn: bool = i < 6u32
+    if isfn {
+        let lbl: str = incr_aria_label(i, st)
+        v.svg_el("g") { v =>
+            v.attr("id", "ic-node-${i}")
+            v.class("ic-node")
+            v.role("button")
+            v.attr("tabindex", if i == s.sel { "0" } else { "-1" })
+            v.attr("aria-pressed", if i == s.sel { "true" } else { "false" })
+            v.aria_label(lbl.clone())
+            v.attr("data-state", incr_state_word(disp))
+            if tr.len() > 0u64 { v.attr("transform", tr.clone()) }
+            v.on_click(.Pick(i))
+            v.on_keydown(.NodeKey(i))
+            incr_view_node_inner(i, s.narrow, true, mut v)
+        }
+    } else {
+        v.svg_el("g") { v =>
+            v.attr("id", "ic-node-${i}")
+            v.class("ic-node ic-test")
+            v.attr("data-state", incr_state_word(disp))
+            if tr.len() > 0u64 { v.attr("transform", tr.clone()) }
+            incr_view_node_inner(i, s.narrow, false, mut v)
+        }
+    }
+}
+
+priv fn incr_view_node_inner(i: u32, narrow: bool, isfn: bool, mut v: web.View<IncrMsg>) {
+    let lbl: str = incr_label(i)
+    let len: i32 = lbl.len().to_i32()
+    let xh: i32 = incr_xh(i, narrow)
+    let yh: i32 = incr_yh(i, narrow)
+    let wh: i32 = len * incr_ch_h(narrow)
+    let is_start: bool = i >= 6u32 && !narrow
+    let left: i32 = if is_start { xh } else { xh - wh / 2i32 }
+    let anchor: str = if is_start { "start" } else { "middle" }
+    if isfn {
+        let raw_hw: i32 = wh + 2800i32
+        let min_hw: i32 = incr_min_hw(narrow)
+        let hw: i32 = if raw_hw > min_hw { raw_hw } else { min_hw }
+        v.svg_rect { v =>
+            v.class("ic-hit")
+            v.attr("x", incr_dec(xh - hw / 2i32))
+            v.attr("y", incr_dec(yh - 2400i32))
+            v.attr("width", incr_dec(hw))
+            v.attr("height", "52")
+        }
+    }
+    v.svg_rect { v =>
+        v.class("ic-pill")
+        v.attr("x", incr_dec(left - 1000i32))
+        v.attr("y", incr_dec(yh - 1150i32))
+        v.attr("width", incr_dec(wh + 2000i32))
+        v.attr("height", "23")
+        v.attr("rx", "11.5")
+    }
+    v.svg_rect { v =>
+        v.class("ic-stamp")
+        v.attr("x", incr_dec(left - 700i32))
+        v.attr("y", incr_dec(yh - 1250i32))
+        v.attr("width", incr_dec(wh + 1400i32))
+        v.attr("height", "25")
+        v.attr("rx", "1.5")
+    }
+    v.svg_el("text") { v =>
+        v.class("ic-name")
+        v.attr("x", incr_dec(xh))
+        v.attr("y", incr_dec(yh))
+        v.attr("text-anchor", anchor.clone())
+        v.attr("dominant-baseline", "central")
+        v.text(lbl.clone())
+    }
+    let kinds: [str; 3] = ["may", "recheck", "rerun"]
+    let words: [str; 3] = ["maybe", "recheck", "rerun"]
+    for k in 0..3u64 {
+        v.svg_el("text") { v =>
+            v.class("ic-tag")
+            v.data("tag", kinds[k].clone())
+            v.attr("x", incr_dec(xh))
+            v.attr("y", incr_dec(yh + 1850i32))
+            v.attr("text-anchor", anchor.clone())
+            v.aria_hidden()
+            v.text(words[k].clone())
+        }
+    }
+}
+
+priv fn incr_view_diff(s: IncrState, mut v: web.View<IncrMsg>) {
+    let label: str = incr_label(s.sel)
+    let aria: str = "edit to $label"
+    v.div { v =>
+        v.class("ic-diff")
+        v.aria_label(aria)
+        v.div { v =>
+            v.class("home-source")
+            v.div { v =>
+                v.class("ink-pages")
+                for fi in 0..6u64 {
+                    for mi in 0..2u64 {
+                        let idx: u64 = fi * 2u64 + mi
+                        v.div { v =>
+                            v.class("ink-scene")
+                            s.diff_pages.pane_attrs(idx, mut v)
+                            v.div { v =>
+                                let fn64: u32 = fi.to_u32()
+                                if mi == 0u64 {
+                                    incr_view_line(" ", incr_line_body(fn64, 0u32), mut v)
+                                    incr_view_line("-", incr_line_body(fn64, 1u32), mut v)
+                                    incr_view_line("+", incr_line_body(fn64, 2u32), mut v)
+                                    incr_view_line(" ", incr_L30.clone(), mut v)
+                                } else {
+                                    incr_view_line("-", incr_line_body(fn64, 0u32), mut v)
+                                    incr_view_line("-", incr_line_body(fn64, 1u32), mut v)
+                                    incr_view_line("+", incr_line_body(fn64, 3u32), mut v)
+                                    incr_view_line("+", incr_line_body(fn64, 4u32), mut v)
+                                    incr_view_line(" ", incr_L30.clone(), mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn incr_view_line(mark: str, html: str, mut v: web.View<IncrMsg>) {
+    v.span { v =>
+        v.class("ic-line")
+        v.data("mark", mark.clone())
+        v.span { v => v.class("ic-mark"); v.aria_hidden(); v.text(mark.clone()) }
+        v.text("\n")
+        v.span { v =>
+            v.class("source-row")
+            v.code { v =>
+                v.class("source-text")
+                v.raw_html(web.SafeHtml.raw_trusted(html.clone()))
+            }
+        }
+    }
+}
+
+priv fn incr_label(i: u32) -> str {
+    if i == 0u32 { "price" }
+    else if i == 1u32 { "subtotal" }
+    else if i == 2u32 { "price_tag" }
+    else if i == 3u32 { "with_tax" }
+    else if i == 4u32 { "shipping" }
+    else if i == 5u32 { "receipt" }
+    else if i == 6u32 { "test_receipt" }
+    else if i == 7u32 { "test_shipping" }
+    else { "test_price_tag" }
+}
+
+priv fn incr_state_word(st: u32) -> str {
+    if st == 1u32 { "edited" }
+    else if st == 2u32 { "cached" }
+    else if st == 3u32 { "may" }
+    else if st == 4u32 { "recheck" }
+    else if st == 5u32 { "rerun" }
+    else { "idle" }
+}
+priv fn incr_aria_name(st: u32) -> str {
+    if st == 1u32 { "edited" }
+    else if st == 2u32 { "check reused" }
+    else if st == 3u32 { "may recheck" }
+    else if st == 4u32 { "recheck" }
+    else if st == 5u32 { "rerun" }
+    else { "unchanged" }
+}
+priv fn incr_aria_label(i: u32, st: u32) -> str {
+    let b = std.text.Builder.with_capacity(40u64)
+    b.push_str(incr_label(i))
+    b.push_str(", ")
+    b.push_str(incr_aria_name(st))
+    b.to_str()
+}
+
+priv fn incr_ch_h(narrow: bool) -> i32 { if narrow { 910i32 } else { 960i32 } }
+priv fn incr_min_hw(narrow: bool) -> i32 { if narrow { 10800i32 } else { 8400i32 } }
+priv fn incr_xh(i: u32, narrow: bool) -> i32 {
+    let idx: u64 = i.to_u64()
+    if narrow { incr_NX[idx] } else { incr_WX[idx] }
+}
+priv fn incr_yh(i: u32, narrow: bool) -> i32 {
+    let idx: u64 = i.to_u64()
+    if narrow { incr_NY[idx] } else { incr_WY[idx] }
+}
+priv fn incr_dec(t: i32) -> str {
+    let b = std.text.Builder.with_capacity(16u64)
+    let neg: bool = t < 0i32
+    if neg { b.push_str("-") }
+    let a: i32 = if neg { 0i32 - t } else { t }
+    let whole: i32 = a / 100i32
+    let frac: i32 = a - whole * 100i32
+    b.push_u64(whole.to_u64())
+    if frac != 0i32 {
+        b.push_str(".")
+        if frac < 10i32 { b.push_str("0") }
+        if frac % 10i32 == 0i32 {
+            b.push_u64((frac / 10i32).to_u64())
+        } else {
+            b.push_u64(frac.to_u64())
+        }
+    }
+    b.to_str()
+}
+
+priv fn incr_dist(sel: u32, target: u32) -> u32 {
+    let d: [u32; 9] = [99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32]
+    d[sel.to_u64()] = 0u32
+    for _ in 0..9u64 {
+        for e in 0..9u64 {
+            let a: u64 = incr_EDGE_A[e].to_u64()
+            let b: u64 = incr_EDGE_B[e].to_u64()
+            let da: u32 = d[a]
+            if da < 98u32 && d[b] > da + 1u32 { d[b] = da + 1u32 }
+        }
+    }
+    d[target.to_u64()]
+}
+
+priv fn incr_node_state(sel: u32, mode: u32, i: u32) -> u32 {
+    let dist: u32 = incr_dist(sel, i)
+    if i == sel { 1u32 }
+    else if dist >= 99u32 { 0u32 }
+    else if i >= 6u32 { 5u32 }
+    else if mode == 0u32 { 2u32 }
+    else if dist == 1u32 { 4u32 }
+    else { 3u32 }
+}
+priv fn incr_edge_kind(sel: u32, mode: u32, e: u64) -> u32 {
+    let a: u32 = incr_EDGE_A[e]
+    let b: u32 = incr_EDGE_B[e]
+    if incr_dist(sel, a) >= 99u32 { return 0u32 }
+    let to: u32 = incr_node_state(sel, mode, b)
+    if to == 0u32 || to == 1u32 { 0u32 } else { to }
+}
+
+priv fn incr_reused(sel: u32, mode: u32) -> u32 {
+    let n: u32 = 0u32
+    for i in 0..6u64 {
+        if incr_node_state(sel, mode, i.to_u32()) == 2u32 { n += 1u32 }
+    }
+    n
+}
+priv fn incr_any_rechecked(sel: u32) -> bool {
+    let found: bool = false
+    for i in 0..6u64 {
+        if incr_node_state(sel, 1u32, i.to_u32()) == 4u32 { found = true }
+    }
+    found
+}
+priv fn incr_recheck_list(sel: u32) -> str {
+    let b = std.text.Builder.with_capacity(48u64)
+    let any: bool = false
+    for i in 0..6u64 {
+        if incr_node_state(sel, 1u32, i.to_u32()) == 4u32 {
+            if any { b.push_str(", ") }
+            b.push_str(incr_label(i.to_u32()))
+            any = true
+        }
+    }
+    b.to_str()
+}
+priv fn incr_tests_list(sel: u32, mode: u32) -> str {
+    let b = std.text.Builder.with_capacity(48u64)
+    let any: bool = false
+    for i in 6..9u64 {
+        if incr_node_state(sel, mode, i.to_u32()) == 5u32 {
+            if any { b.push_str(", ") }
+            b.push_str(incr_label(i.to_u32()))
+            any = true
+        }
+    }
+    if !any { return "no tests" }
+    b.to_str()
+}
+priv fn incr_stat_text(sel: u32, mode: u32) -> str {
+    let b = std.text.Builder.with_capacity(96u64)
+    b.push_str(incr_label(sel))
+    b.push_str(" · ")
+    if mode == 0u32 {
+        if incr_reused(sel, mode) > 0u32 { b.push_str("type checks reused") } else { b.push_str("no other functions") }
+    } else {
+        if incr_any_rechecked(sel) {
+            b.push_str("recheck ")
+            b.push_str(incr_recheck_list(sel))
+        } else {
+            b.push_str("no other functions")
+        }
+    }
+    b.push_str(" · rerun ")
+    b.push_str(incr_tests_list(sel, mode))
+    b.to_str()
+}
+
+priv fn incr_nav(narrow: bool, i: u32, key: str) -> i32 {
+    if key == "Home" { return 0i32 }
+    if key == "End" { return 5i32 }
+    if narrow {
+        if i == 0u32 {
+            if key == "ArrowDown" { 1i32 } else if key == "ArrowRight" { 2i32 } else { -1i32 }
+        } else if i == 1u32 {
+            if key == "ArrowUp" { 0i32 } else if key == "ArrowDown" { 3i32 } else if key == "ArrowRight" { 2i32 } else { -1i32 }
+        } else if i == 2u32 {
+            if key == "ArrowLeft" { 1i32 } else if key == "ArrowUp" { 0i32 } else if key == "ArrowDown" { 4i32 } else { -1i32 }
+        } else if i == 3u32 {
+            if key == "ArrowUp" { 1i32 } else if key == "ArrowDown" { 5i32 } else if key == "ArrowRight" { 4i32 } else { -1i32 }
+        } else if i == 4u32 {
+            if key == "ArrowLeft" { 5i32 } else if key == "ArrowUp" { 2i32 } else { -1i32 }
+        } else {
+            if key == "ArrowUp" { 3i32 } else if key == "ArrowRight" { 4i32 } else { -1i32 }
+        }
+    } else {
+        if i == 0u32 {
+            if key == "ArrowRight" { 1i32 } else if key == "ArrowDown" { 2i32 } else if key == "ArrowUp" { 3i32 } else { -1i32 }
+        } else if i == 1u32 {
+            if key == "ArrowLeft" { 0i32 } else if key == "ArrowRight" { 4i32 } else if key == "ArrowUp" { 3i32 } else if key == "ArrowDown" { 2i32 } else { -1i32 }
+        } else if i == 2u32 {
+            if key == "ArrowLeft" { 0i32 } else if key == "ArrowUp" { 1i32 } else if key == "ArrowRight" { 4i32 } else { -1i32 }
+        } else if i == 3u32 {
+            if key == "ArrowLeft" { 1i32 } else if key == "ArrowRight" { 5i32 } else if key == "ArrowDown" { 4i32 } else { -1i32 }
+        } else if i == 4u32 {
+            if key == "ArrowLeft" { 1i32 } else if key == "ArrowUp" { 3i32 } else if key == "ArrowRight" { 5i32 } else if key == "ArrowDown" { 2i32 } else { -1i32 }
+        } else {
+            if key == "ArrowLeft" { 3i32 } else if key == "ArrowDown" { 4i32 } else { -1i32 }
+        }
+    }
+}
+
+priv fn incr_apply_stat_measure(mut s: IncrState, payload: str) -> bool {
+    let rects = mot_rects(payload)
+    if rects.len() < 12u64 { return false }
+    let min_h: f32 = 0.0
+    for i in 0..12u64 {
+        let h = rects[i].height
+        if h > 0.0 && (min_h == 0.0 || h < min_h) { min_h = h }
+    }
+    if min_h <= 0.0 { return false }
+    // Cap the one-line baseline so a width where all 12 lines wrap still marks every line wrapped.
+    let limit: f32 = std.f32.min(min_h, 28.0) * 1.4
+    for i in 0..12u64 {
+        s.stat_wraps[i] = rects[i].height > limit
+    }
+    let cur: u64 = (s.sel * 2u32 + s.mode).to_u64()
+    let from: u64 = s.stat_from.to_u64()
+    if s.stat.live && (s.stat_wraps[cur] || (from < 12u64 && s.stat_wraps[from])) {
+        let _ = s.stat.set(incr_stat_text(s.sel, s.mode), 1i32, true)
+        s.stat_from = cur.to_u32()
+        return true
+    }
+    false
+}
+
+priv fn incr_set_mode(mut s: IncrState, target: u32, dir: i32, play_sfx: bool, mut cmds: web.Cmds<IncrMsg>) {
+    let prev_idx: u32 = s.sel * 2u32 + s.mode
+    s.mode = target
+    let _ = s.spot.select(target, s.reduced)
+    let _ = s.rail_pages.set(target, s.reduced)
+    if play_sfx && !s.reduced { sfx_tab(1.0, s.kawaii, s.muted, mut cmds) }
+    incr_begin_change(mut s, prev_idx, dir, mut cmds)
+}
+
+priv fn incr_pick(mut s: IncrState, target: u32, click_sfx: bool, mut cmds: web.Cmds<IncrMsg>) {
+    let prev_idx: u32 = s.sel * 2u32 + s.mode
+    let dir: i32 = mot_dir(s.sel, target)
+    s.sel = target
+    if click_sfx && !s.reduced { sfx_ui(SFX_TICK, s.kawaii, s.muted, mut cmds) }
+    incr_begin_change(mut s, prev_idx, dir, mut cmds)
+}
+
+priv fn incr_begin_change(mut s: IncrState, prev_idx: u32, dir: i32, mut cmds: web.Cmds<IncrMsg>) {
+    let next_idx: u32 = s.sel * 2u32 + s.mode
+    let from_wraps: bool = s.stat.live && s.stat_from < 12u32 && s.stat_wraps[s.stat_from.to_u64()]
+    let wraps: bool = s.stat_wraps[prev_idx.to_u64()] || s.stat_wraps[next_idx.to_u64()] || from_wraps
+    if !s.stat.live { s.stat_from = prev_idx }
+    let _ = s.stat.set(incr_stat_text(s.sel, s.mode), dir, s.reduced || s.narrow || wraps)
+    if !s.stat.live { s.stat_from = next_idx }
+    let _ = s.diff_pages.set(s.sel * 2u32 + s.mode, s.reduced)
+    if s.reduced {
+        incr_snap(mut s)
+        s.animating = false
+    } else {
+        incr_arm_sfx(mut s, mut cmds)
+        s.armed = true
+        incr_begin_wave(mut s)
+        s.animating = true
+    }
+    incr_refresh(mut s, mut cmds)
+    incr_wake(mut s, mut cmds)
+}
+priv fn incr_refresh(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
+    incr_paint(mut s, mut cmds)
+}
+priv fn incr_wake(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
+    let ui_moving: bool = s.spot.left.moving || s.spot.right.moving || s.stat.live || s.rail_pages.is_moving() || s.diff_pages.is_moving()
+    let moving: bool = ui_moving || (!s.reduced && (s.animating || s.dance.active || s.dancing))
+    if s.visible && !s.hidden && moving && !s.raf_on {
+        s.raf_on = true
+        cmds.raf(INCR_REQ_RAF)
+    }
+}
+
+priv fn incr_sync_node_transforms(s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
+    for i in 0..9u64 {
+        let iu: u32 = i.to_u32()
+        let tr: str = incr_node_transform(s, iu)
+        let sel: str = "#ic-node-${iu}"
+        if tr.is_empty() { cmds.remove_attr_sel(sel, "transform") }
+        else { cmds.set_attr_sel(sel, "transform", tr) }
+    }
+}
+
+priv fn incr_fmt(v: f32) -> str { std.text.fmt_f32_fixed(v, 2u64) }
+
+priv fn incr_node_transform(s: IncrState, i: u32) -> str {
+    let n = s.nodes[i.to_u64()]
+    let tx: f32 = n.dir_x * n.bump
+    let ty: f32 = n.dir_y * n.bump
+    let rot: f32 = 0.0
+    let d = s.df
+    if !s.reduced && d.active {
+        let dg: f32 = d.gain
+        let hop: f32 = if n.state == 1u32 { 0.0 } else if n.state == 0u32 { 2.5 } else { n.hop }
+        let amp: f32 = if n.state == 1u32 { 1.15 }
+            else if n.state == 4u32 || n.state == 5u32 { 0.95 }
+            else if n.state == 2u32 { 0.55 }
+            else if n.state == 3u32 { 0.65 }
+            else { 0.28 }
+        let wave: f32 = std.f32.sin(d.beat_pos * std.f32.PI - hop * 0.62)
+        ty -= std.f32.abs(wave) * (2.6 + 10.5 * dg) * amp
+        if n.state == 1u32 { ty -= d.kick * (2.2 + 6.0 * dg) }
+        rot = wave * (1.8 + 5.8 * dg) * amp
+    }
+    if std.f32.abs(tx) <= 0.04 && std.f32.abs(ty) <= 0.04 && std.f32.abs(rot) <= 0.05 { return "" }
+    let px: f32 = incr_xh(i, s.narrow).to_f32() / 100.0
+    let py: f32 = incr_yh(i, s.narrow).to_f32() / 100.0
+    let is_start: bool = i >= 6u32 && !s.narrow
+    let ch: f32 = if s.narrow { 9.1 } else { 9.6 }
+    let cx: f32 = if is_start { px + incr_label(i).len().to_f32() * ch * 0.5 } else { px }
+    let b = std.text.Builder.with_capacity(64u64)
+    b.push_str("translate(")
+    b.push_str(incr_fmt(tx))
+    b.push_str(" ")
+    b.push_str(incr_fmt(ty))
+    b.push_str(") rotate(")
+    b.push_str(incr_fmt(rot))
+    b.push_str(" ")
+    b.push_str(std.text.fmt_f32_fixed(cx, 1u64))
+    b.push_str(" ")
+    b.push_str(std.text.fmt_f32_fixed(py, 1u64))
+    b.push_str(")")
+    b.to_str()
+}
+
+priv const incr_EDGE_A: [u32; 9] = [0u32, 0u32, 1u32, 1u32, 3u32, 4u32, 5u32, 4u32, 2u32]
+priv const incr_EDGE_B: [u32; 9] = [1u32, 2u32, 3u32, 4u32, 5u32, 5u32, 6u32, 7u32, 8u32]
+priv const incr_WX: [i32; 9] = [4200i32, 21200i32, 21200i32, 39200i32, 39200i32, 57000i32, 72800i32, 72800i32, 72800i32]
+priv const incr_WY: [i32; 9] = [11600i32, 11600i32, 19000i32, 4200i32, 11600i32, 4200i32, 4200i32, 11600i32, 19000i32]
+priv const incr_NX: [i32; 9] = [8000i32, 8000i32, 25400i32, 8000i32, 25400i32, 8000i32, 8000i32, 25400i32, 25400i32]
+priv const incr_NY: [i32; 9] = [3200i32, 12400i32, 12400i32, 21600i32, 30800i32, 30800i32, 40000i32, 40000i32, 21600i32]

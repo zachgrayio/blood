@@ -1,0 +1,364 @@
+/// Page-wide keyboard section stepping (ArrowUp / ArrowDown) and active-section tracking,
+/// ported from blood-lang.org site/Jump.ts and BenchCharts.tsx defaultSection/sectionAt.
+namespace bl_app
+
+pub const JUMP_REQ_KEY: u32 = 50u32
+pub const JUMP_REQ_WHEEL: u32 = 51u32
+pub const JUMP_REQ_POINTER: u32 = 52u32
+pub const JUMP_REQ_TOUCH: u32 = 53u32
+pub const JUMP_REQ_SCROLL: u32 = 54u32
+pub const JUMP_REQ_RESIZE: u32 = 55u32
+pub const JUMP_REQ_FONTS: u32 = 56u32
+pub const JUMP_REQ_WIN: u32 = 57u32
+pub const JUMP_REQ_STOPS: u32 = 58u32
+pub const JUMP_REQ_COOLDOWN: u32 = 59u32
+
+priv const JMP_RATE: f32 = 13.0
+priv const JMP_GAP: f32 = 70.0
+priv const JMP_REPEAT_MS: u32 = 260u32
+priv const JMP_SELECTOR: str = "doc:main > [data-bw-island] > .bs-hero, main > [data-bw-island] > section"
+
+pub struct JumpSection {
+    pub id: str,
+    pub dom_id: str,
+    pub top: f32,
+    pub height: f32,
+}
+
+pub struct JumpState {
+    pub active: bool,
+    pub y: f32,
+    pub v: f32,
+    pub goal: f32,
+    pub tabbed: bool,
+    pub place: i32,
+    pub jumped: bool,
+    pub pending_dir: i32,
+    pub cooldown_count: u32,
+    pub scroll_y: f32,
+    pub inner_h: f32,
+    pub scroll_h: f32,
+    pub has_win: bool,
+    pub wait_win: bool,
+    pub wait_stops: bool,
+    pub active_id: str,
+    pub sections: Vec<JumpSection>,
+    pub raw_sections: Vec<JumpSection>,
+}
+
+pub fn JumpState.new() -> JumpState {
+    JumpState {
+        active: false,
+        y: 0.0,
+        v: 0.0,
+        goal: 0.0,
+        tabbed: false,
+        place: -1i32,
+        jumped: false,
+        pending_dir: 0i32,
+        cooldown_count: 0u32,
+        scroll_y: 0.0,
+        inner_h: 0.0,
+        scroll_h: 0.0,
+        has_win: false,
+        wait_win: false,
+        wait_stops: false,
+        active_id: "",
+        sections: Vec.with_capacity<JumpSection>(16u64),
+        raw_sections: Vec.with_capacity<JumpSection>(16u64),
+    }
+}
+
+pub fn JumpState.is_active(j: JumpState) -> bool {
+    j.active
+}
+
+pub fn JumpState.init<M>(mut j: JumpState, mut cmds: web.Cmds<M>) {
+    cmds.subscribe(JUMP_REQ_KEY, "keydown-capture")
+    cmds.subscribe(JUMP_REQ_WHEEL, "wheel")
+    cmds.subscribe(JUMP_REQ_POINTER, "pointerdown")
+    cmds.subscribe(JUMP_REQ_TOUCH, "touchstart")
+    cmds.subscribe(JUMP_REQ_SCROLL, "scroll")
+    cmds.subscribe(JUMP_REQ_RESIZE, "resize")
+    cmds.fonts_ready(JUMP_REQ_FONTS)
+    jmp_request_measure(mut j, mut cmds)
+}
+
+pub fn JumpState.on_resize<M>(mut j: JumpState, mut cmds: web.Cmds<M>) {
+    jmp_request_measure(mut j, mut cmds)
+}
+
+pub fn JumpState.on_timeout(mut j: JumpState, req_id: u32) -> bool {
+    if req_id != JUMP_REQ_COOLDOWN { return false }
+    if j.cooldown_count > 0u32 { j.cooldown_count -= 1u32 }
+    true
+}
+
+pub fn JumpState.on_reduced_motion<M>(mut j: JumpState, reduced: bool, mut cmds: web.Cmds<M>) {
+    if reduced && j.active {
+        jmp_stop(mut j)
+        cmds.scroll_to_y(std.f32.round(j.goal).to_i32())
+    }
+}
+
+pub fn JumpState.on_interact(mut j: JumpState, kind: str) {
+    if kind.trim() == "pointerdown" { j.tabbed = false }
+    j.place = -1i32
+    j.jumped = false
+    j.pending_dir = 0i32
+    jmp_stop(mut j)
+}
+
+pub fn JumpState.on_key<M>(mut j: JumpState, ke: web.KeyEvent, groove_playing: bool, mut cmds: web.Cmds<M>) -> bool {
+    if ke.key == "Tab" {
+        j.tabbed = true
+        return false
+    }
+    let down = ke.key == "ArrowDown"
+    let up = ke.key == "ArrowUp"
+    if (!down && !up) || ke.mods != 0u32 { return false }
+    if ke.in_editable { return false }
+    // Someone who tabbed to a control is steering it, except while the song is playing.
+    if j.tabbed && !groove_playing && ke.in_control { return false }
+    cmds.prevent_default()
+    cmds.stop_propagation()
+    if ke.repeat && j.cooldown_count > 0u32 { return true }
+    j.pending_dir = if down { 1i32 } else { -1i32 }
+    if !j.wait_win && !j.wait_stops {
+        jmp_request_measure(mut j, mut cmds)
+    }
+    true
+}
+
+pub fn JumpState.on_measure_win<M>(mut j: JumpState, payload: str, reduced: bool, mut cmds: web.Cmds<M>) -> bool {
+    let r = web.Rect.parse(payload)
+    j.scroll_y = r.top.to_f32()
+    j.inner_h = r.height.to_f32()
+    j.scroll_h = r.dpr.to_f32()
+    j.has_win = true
+    j.wait_win = false
+    if !j.wait_stops {
+        return jmp_finish_measure(mut j, reduced, mut cmds)
+    }
+    j.active
+}
+
+pub fn JumpState.on_measure_stops<M>(mut j: JumpState, payload: str, reduced: bool, mut cmds: web.Cmds<M>) -> bool {
+    jmp_parse_raw(mut j, payload)
+    j.wait_stops = false
+    if !j.wait_win && j.has_win {
+        return jmp_finish_measure(mut j, reduced, mut cmds)
+    }
+    j.active
+}
+
+pub fn JumpState.on_scroll<M>(mut j: JumpState, se: web.ScrollEvent, mut cmds: web.Cmds<M>) {
+    j.scroll_y = se.top.to_f32()
+    if se.scroll_h > 0.0 { j.scroll_h = se.scroll_h.to_f32() }
+    if se.client_h > 0.0 { j.inner_h = se.client_h.to_f32() }
+    if j.active { return }
+    if j.jumped {
+        if std.f32.abs(j.scroll_y - j.goal) <= 4.0 { return }
+        j.jumped = false
+        j.place = -1i32
+    }
+    jmp_sync_active(mut j, mut cmds)
+}
+
+pub fn JumpState.step<M>(mut j: JumpState, dt: f32, reduced: bool, mut cmds: web.Cmds<M>) -> bool {
+    if !j.active { return false }
+    if reduced {
+        jmp_stop(mut j)
+        cmds.scroll_to_y(std.f32.round(j.goal).to_i32())
+        return false
+    }
+    // Closed-form critically damped spring: allow up to 0.25s so slow frames track wall time.
+    let cdt = std.f32.min(0.25, std.f32.max(0.0, dt))
+    let d = j.y - j.goal
+    let k = j.v + JMP_RATE * d
+    let decay = std.f32.exp(0.0 - JMP_RATE * cdt)
+    j.y = j.goal + (d + k * cdt) * decay
+    j.v = (j.v - JMP_RATE * k * cdt) * decay
+    let done = std.f32.abs(j.y - j.goal) < 0.4 && std.f32.abs(j.v) < 8.0
+    let target_y = if done { j.goal } else { j.y }
+    cmds.scroll_to_y(std.f32.round(target_y).to_i32())
+    if done {
+        jmp_stop(mut j)
+        return false
+    }
+    true
+}
+
+priv fn jmp_stop(mut j: JumpState) {
+    j.active = false
+    j.v = 0.0
+}
+
+priv fn jmp_request_measure<M>(mut j: JumpState, mut cmds: web.Cmds<M>) {
+    j.wait_win = true
+    j.wait_stops = true
+    cmds.measure(JUMP_REQ_WIN, "window")
+    cmds.measure_all(JUMP_REQ_STOPS, JMP_SELECTOR)
+}
+
+priv fn jmp_parse_raw(mut j: JumpState, payload: str) {
+    j.raw_sections.clear()
+    if payload.len() == 0u64 { return }
+    let lines = payload.split("\n")
+    let count = lines.len()
+    for i in 0u64..count {
+        let line = lines[i].trim()
+        if line.len() == 0u64 { continue }
+        let p = line.split(",")
+        let pn = p.len()
+        if pn < 4u64 { continue }
+        let top = std.num.parse_f32(p[1]) ?? 0.0
+        let height = std.num.parse_f32(p[3]) ?? 0.0
+        let dom_id = if pn >= 5u64 { p[4].trim().clone() } else { "" }
+        let idx = j.raw_sections.len()
+        let id = if idx == 0u64 { "hero" } else { dom_id.clone() }
+        j.raw_sections.push(JumpSection { id: id, dom_id: dom_id, top: top, height: height })
+    }
+}
+
+priv fn jmp_finish_measure<M>(mut j: JumpState, reduced: bool, mut cmds: web.Cmds<M>) -> bool {
+    let sy = j.scroll_y
+    let rn = j.raw_sections.len()
+    if rn > 0u64 {
+        j.sections.clear()
+        for i in 0u64..rn {
+            let id = j.raw_sections[i].id.clone()
+            let dom_id = j.raw_sections[i].dom_id.clone()
+            let top = j.raw_sections[i].top + sy
+            let height = j.raw_sections[i].height
+            j.sections.push(JumpSection { id: id, dom_id: dom_id, top: top, height: height })
+        }
+    }
+    let dir = j.pending_dir
+    if dir != 0i32 {
+        j.pending_dir = 0i32
+        jmp_execute(mut j, dir > 0i32, reduced, mut cmds)
+    } else if !j.active && !j.jumped {
+        jmp_sync_active(mut j, mut cmds)
+    }
+    j.active
+}
+
+priv fn jmp_execute<M>(mut j: JumpState, down: bool, reduced: bool, mut cmds: web.Cmds<M>) {
+    let sn = j.sections.len()
+    if sn == 0u64 { return }
+    let from = if j.active { j.goal } else { j.scroll_y }
+    let end = std.f32.max(0.0, j.scroll_h - j.inner_h)
+    let stop_y: Vec<f32> = Vec.with_capacity<f32>(sn + 1u64)
+    let stop_sec: Vec<u64> = Vec.with_capacity<u64>(sn + 1u64)
+    for i in 0u64..sn {
+        let y: f32 = if i == 0u64 {
+            0.0
+        } else {
+            std.f32.max(0.0, std.f32.min(end, std.f32.round(j.sections[i].top - JMP_GAP)))
+        }
+        stop_y.push(y)
+        stop_sec.push(i)
+    }
+    let last_y = stop_y[sn - 1u64]
+    if end > last_y + 4.0 {
+        stop_y.push(end)
+        stop_sec.push(sn - 1u64)
+    }
+    let total = stop_y.len()
+    let total_i = total.to_i32()
+    // On a tall screen the last sections share one scroll position, so count from the last stop.
+    let use_known = if j.place >= 0i32 && j.place < total_i {
+        let ky = stop_y[j.place.to_u64()]
+        j.active || std.f32.abs(ky - from) < 4.0
+    } else {
+        false
+    }
+    let next: i32 = if use_known {
+        j.place + (if down { 1i32 } else { -1i32 })
+    } else if down {
+        let found: i32 = -1i32
+        for i in 0u64..total {
+            if stop_y[i] > from + 4.0 {
+                found = i.to_i32()
+                break
+            }
+        }
+        found
+    } else {
+        let below: i32 = 0i32
+        for i in 0u64..total {
+            if stop_y[i] < from - 4.0 { below += 1i32 }
+        }
+        below - 1i32
+    }
+    if next < 0i32 || next >= total_i { return }
+    let nu = next.to_u64()
+    let sec_idx = stop_sec[nu]
+    let to_y = stop_y[nu]
+    j.place = next
+    j.jumped = true
+    j.cooldown_count += 1u32
+    cmds.timeout(JUMP_REQ_COOLDOWN, JMP_REPEAT_MS)
+    let id = j.sections[sec_idx].id.clone()
+    let dom_id = j.sections[sec_idx].dom_id.clone()
+    jmp_take(mut j, id, dom_id, mut cmds)
+    jmp_glide(mut j, to_y, reduced, mut cmds)
+}
+
+priv fn jmp_take<M>(mut j: JumpState, id: str, dom_id: str, mut cmds: web.Cmds<M>) {
+    if id.len() > 0u64 {
+        j.active_id = id.clone()
+        cmds.broadcast_sticky("section_active", id)
+        cmds.broadcast("blood_section", id)
+    }
+    if j.tabbed {
+        let sel = if dom_id.len() > 0u64 { "#${dom_id}" } else { "main > [data-bw-island] > .bs-hero" }
+        cmds.focus_sel_section(sel)
+        cmds.focus_sel_no_scroll("${sel} [role=tab][aria-selected=true]")
+    }
+}
+
+priv fn jmp_glide<M>(mut j: JumpState, to: f32, reduced: bool, mut cmds: web.Cmds<M>) {
+    j.goal = to
+    if reduced {
+        jmp_stop(mut j)
+        cmds.scroll_to_y(std.f32.round(j.goal).to_i32())
+        return
+    }
+    if j.active { return }
+    j.y = j.scroll_y
+    j.v = 0.0
+    j.active = true
+}
+
+priv fn jmp_sync_active<M>(mut j: JumpState, mut cmds: web.Cmds<M>) {
+    let sn = j.sections.len()
+    if sn == 0u64 || j.inner_h <= 0.0 { return }
+    let sy = j.scroll_y
+    let vh = j.inner_h
+    let picked: u64 = 0u64
+    let found_bench = false
+    for i in 0u64..sn {
+        if j.sections[i].id == "bench" {
+            let rt = j.sections[i].top - sy
+            let rb = rt + j.sections[i].height
+            if rt < vh * 0.9 && rb > 40.0 {
+                picked = i
+                found_bench = true
+            }
+            break
+        }
+    }
+    if !found_bench {
+        let line = std.f32.min(vh * 0.35, 280.0)
+        for i in 0u64..sn {
+            if j.sections[i].top - sy <= line { picked = i }
+        }
+    }
+    let id = j.sections[picked].id.clone()
+    if id.len() > 0u64 && id != j.active_id {
+        j.active_id = id.clone()
+        cmds.broadcast_sticky("section_active", id)
+    }
+}

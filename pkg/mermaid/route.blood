@@ -38,31 +38,31 @@ priv enum EdgeLoopKind {
 }
 
 priv struct RtePlannedEdge {
-    priv valid: bool
-    priv invisible: bool
-    priv self_loop: bool
-    priv waypoints: Vec<Pt>
-    priv label_rect: Option<Rect>
+    priv valid: bool = false
+    priv invisible: bool = false
+    priv self_loop: bool = false
+    priv waypoints: Vec<Pt> = []
+    priv label_rect: Option<Rect> = .None
     priv label_from_rect: Option<Rect> = .None
     priv label_to_rect: Option<Rect> = .None
-    priv src_rect: Rect
-    priv src_shape: NodeShape
+    priv src_rect: Rect = Rect {}
+    priv src_shape: NodeShape = .Rect
 }
 
 priv const RTE_GRID_EMPTY: u32 = 0xffff_ffffu32
 
 priv struct RteGrid {
-    priv active: bool
-    priv gw: u64
-    priv gh: u64
-    priv min_x: f64
-    priv min_y: f64
-    priv inv_cx: f64
-    priv inv_cy: f64
-    priv head: Vec<u32>
-    priv next: Vec<u32>
-    priv item: Vec<u32>
-    priv overflow: Vec<u32>
+    priv active: bool = false
+    priv gw: u64 = 0
+    priv gh: u64 = 0
+    priv min_x: f64 = 0.0
+    priv min_y: f64 = 0.0
+    priv inv_cx: f64 = 0.0
+    priv inv_cy: f64 = 0.0
+    priv head: Vec<u32> = []
+    priv next: Vec<u32> = []
+    priv item: Vec<u32> = []
+    priv overflow: Vec<u32> = []
 }
 
 priv struct RteCutCtx {
@@ -73,13 +73,13 @@ priv struct RteCutCtx {
 
 @derive(Copy)
 priv struct RteNodeFilter {
-    priv include_nodes: bool
-    priv skip0: u64
-    priv skip1: u64
-    priv has_src_sub: bool
-    priv has_dst_sub: bool
-    priv src_sub: Rect
-    priv dst_sub: Rect
+    priv include_nodes: bool = false
+    priv skip0: u64 = 0
+    priv skip1: u64 = 0
+    priv has_src_sub: bool = false
+    priv has_dst_sub: bool = false
+    priv src_sub: Rect = Rect {}
+    priv dst_sub: Rect = Rect {}
 }
 
 priv fn node_group_id(subgraph_count: u64, node_index: u64) -> u32 {
@@ -89,32 +89,16 @@ priv fn node_group_id(subgraph_count: u64, node_index: u64) -> u32 {
 priv fn endpoint_neighbor(waypoints: Vec<Pt>, side: EndpointSide) -> Option<(Pt, Pt, f32)> {
     let count = waypoints.len()
     if count < 2 { return .None }
-    match side {
-        .From => {
-            let tip = waypoints[0]
-            for index in 1..count {
-                let other = waypoints[index]
-                let dist = std.f32.hypot(tip.x - other.x, tip.y - other.y)
-                if std.f32.is_finite(dist) && dist > 1e-4 {
-                    return .Some((tip, other, dist))
-                }
-            }
-            .None
-        },
-        .To => {
-            let tip = waypoints[count - 1]
-            let index = count - 1
-            while index > 0 {
-                index -= 1
-                let other = waypoints[index]
-                let dist = std.f32.hypot(tip.x - other.x, tip.y - other.y)
-                if std.f32.is_finite(dist) && dist > 1e-4 {
-                    return .Some((tip, other, dist))
-                }
-            }
-            .None
-        },
+    let is_from = side is .From
+    let tip = waypoints[if is_from { 0 } else { count - 1 }]
+    for step in 1..count {
+        let other = waypoints[if is_from { step } else { count - 1 - step }]
+        let dist = std.f32.hypot(tip.x - other.x, tip.y - other.y)
+        if std.f32.is_finite(dist) && dist > 1e-4 {
+            return .Some((tip, other, dist))
+        }
     }
+    .None
 }
 
 priv fn endpoint_tangent(waypoints: Vec<Pt>, side: EndpointSide) -> Option<(Pt, f32, f32)> {
@@ -122,15 +106,16 @@ priv fn endpoint_tangent(waypoints: Vec<Pt>, side: EndpointSide) -> Option<(Pt, 
     .Some((tip, (tip.x - other.x) / dist, (tip.y - other.y) / dist))
 }
 
-priv fn endpoint_label_clear(
-    candidate: Rect,
-    placed_labels: Vec<Rect>,
-    label_grid: RteGrid,
-    nodes: Vec<PlacedNode>,
-    node_grid: RteGrid,
-) -> bool {
-    !rte_hits_any_rect(candidate, placed_labels, label_grid, -ENDPOINT_LABEL_MARGIN)
-        && !rte_hits_any_node(candidate, nodes, node_grid, -ENDPOINT_LABEL_MARGIN)
+priv fn record_placed_label(
+    chosen: Rect,
+    mut lbl_grid: RteGrid,
+    mut placed_lbls: Vec<Rect>,
+    mut all_label_cuts: Vec<Rect>,
+) {
+    let cut_rect = Rect.expand(chosen, RTE_LABEL_CUT_PAD_X, RTE_LABEL_CUT_PAD_Y)
+    rte_grid_insert(mut lbl_grid, placed_lbls.len().to_u32(), cut_rect)
+    placed_lbls.push(chosen)
+    all_label_cuts.push(cut_rect)
 }
 
 priv fn endpoint_label_candidate(
@@ -202,9 +187,10 @@ priv fn place_endpoint_label(
     let preferred_sign: f32 = if loop_kind is .SelfLoop && side is .To { -1.0 } else { 1.0 }
     let signs: [f32; 2] = [preferred_sign, -preferred_sign]
 
+    let eps = -ENDPOINT_LABEL_MARGIN
     for sign in signs {
         let candidate = endpoint_label_candidate(tip, dir_x, dir_y, along, side_base * sign, measured.w, measured.h)
-        if endpoint_label_clear(candidate, placed_labels, label_grid, nodes, node_grid) {
+        if rte_label_clear(candidate, placed_labels, label_grid, nodes, node_grid, eps, eps) {
             return candidate
         }
     }
@@ -214,7 +200,7 @@ priv fn place_endpoint_label(
         let clear_side = std.f32.max(side_base, own_half + side_span * 0.5 + ENDPOINT_LABEL_MARGIN + 1.0)
         for sign in signs {
             let candidate = endpoint_label_candidate(tip, dir_x, dir_y, along, clear_side * sign, measured.w, measured.h)
-            if endpoint_label_clear(candidate, placed_labels, label_grid, nodes, node_grid) {
+            if rte_label_clear(candidate, placed_labels, label_grid, nodes, node_grid, eps, eps) {
                 return candidate
             }
         }
@@ -225,7 +211,7 @@ priv fn place_endpoint_label(
         let offset = side_base + step * step_index.to_f32()
         for sign in signs {
             let candidate = endpoint_label_candidate(tip, dir_x, dir_y, along, offset * sign, measured.w, measured.h)
-            if endpoint_label_clear(candidate, placed_labels, label_grid, nodes, node_grid) {
+            if rte_label_clear(candidate, placed_labels, label_grid, nodes, node_grid, eps, eps) {
                 return candidate
             }
         }
@@ -240,6 +226,34 @@ priv fn place_endpoint_label(
     }
 }
 
+priv fn trim_polyline_end(waypoints: Vec<Pt>, pull: f32, side: EndpointSide) -> (u64, f32, Pt) {
+    let count = waypoints.len()
+    let is_from = side is .From
+    let index: u64 = if is_from { 0 } else { count - 1 }
+    let remaining = std.f32.max(0.0, pull)
+    let point = waypoints[index]
+    while remaining > 0.0 && (if is_from { index + 1 < count } else { index > 0 }) {
+        let next_index = if is_from { index + 1 } else { index - 1 }
+        let cur = waypoints[index]
+        let next = waypoints[next_index]
+        let (dx, dy) = if is_from {
+            (next.x - cur.x, next.y - cur.y)
+        } else {
+            (cur.x - next.x, cur.y - next.y)
+        }
+        let segment_len = std.f32.hypot(dx, dy)
+        if segment_len <= remaining + SHAFT_TRIM_EPSILON {
+            remaining = if segment_len <= remaining { remaining - segment_len } else { 0.0 }
+            index = next_index
+            point = next
+        } else {
+            point = rte_shift_toward(cur, next, remaining)
+            break
+        }
+    }
+    (index, remaining, point)
+}
+
 priv fn trim_polyline_into(waypoints: Vec<Pt>, pull_from: f32, pull_to: f32, mut out: Vec<Pt>) {
     out.clear()
     let count = waypoints.len()
@@ -250,56 +264,13 @@ priv fn trim_polyline_into(waypoints: Vec<Pt>, pull_from: f32, pull_to: f32, mut
     }
     if total_len <= pull_from + pull_to + SHAFT_TRIM_EPSILON { return }
 
-    let start_index: u64 = 0
-    let remaining_from = std.f32.max(0.0, pull_from)
-    let start_point = waypoints[0]
-    while start_index + 1 < count && remaining_from > 0.0 {
-        let first = waypoints[start_index]
-        let second = waypoints[start_index + 1]
-        let segment_len = std.f32.hypot(second.x - first.x, second.y - first.y)
-        if segment_len <= remaining_from {
-            remaining_from -= segment_len
-            start_index += 1
-            start_point = second
-        } else if segment_len <= remaining_from + SHAFT_TRIM_EPSILON {
-            remaining_from = 0.0
-            start_index += 1
-            start_point = second
-        } else {
-            start_point = rte_shift_toward(first, second, remaining_from)
-            break
-        }
-    }
-
-    let end_index = count - 1
-    let remaining_to = std.f32.max(0.0, pull_to)
-    let end_point = waypoints[end_index]
-    while end_index > 0 && remaining_to > 0.0 {
-        let last = waypoints[end_index]
-        let previous = waypoints[end_index - 1]
-        let segment_len = std.f32.hypot(last.x - previous.x, last.y - previous.y)
-        if segment_len <= remaining_to {
-            remaining_to -= segment_len
-            end_index -= 1
-            end_point = previous
-        } else if segment_len <= remaining_to + SHAFT_TRIM_EPSILON {
-            remaining_to = 0.0
-            end_index -= 1
-            end_point = previous
-        } else {
-            end_point = rte_shift_toward(last, previous, remaining_to)
-            break
-        }
-    }
-
+    let (start_index, remaining_from, start_point) = trim_polyline_end(waypoints, pull_from, .From)
+    let (end_index, remaining_to, end_point) = trim_polyline_end(waypoints, pull_to, .To)
     if start_index >= end_index { return }
     if start_index + 1 == end_index {
         let segment_len = std.f32.hypot(waypoints[end_index].x - waypoints[start_index].x, waypoints[end_index].y - waypoints[start_index].y)
         if segment_len <= remaining_from + remaining_to + SHAFT_TRIM_EPSILON { return }
         if std.f32.hypot(end_point.x - start_point.x, end_point.y - start_point.y) <= SHAFT_TRIM_EPSILON { return }
-        out.push(start_point)
-        out.push(end_point)
-        return
     }
 
     out.push(start_point)
@@ -325,6 +296,7 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
     let tris: Vec<SceneTri> = Vec.with_capacity(n_e0 + n_n0)
     let strokes: Vec<Stroke> = Vec.with_capacity(n_s0 * 8u64 + n_n0 * 6u64 + n_e0 * 2u64)
     let labels: Vec<Label> = Vec.with_capacity(n_s0 + n_n0)
+    let markers: Vec<Scene.Marker> = Vec.with_capacity(n_e0)
     let out_subs: Vec<LayoutSubgraph> = Vec.with_capacity(placed.subgraphs.len())
     let out_nodes: Vec<LayoutNode> = Vec.with_capacity(placed.nodes.len())
     let out_edges: Vec<LayoutEdge> = Vec.with_capacity(placed.edges.len())
@@ -427,18 +399,14 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
         let src_opt = rte_endpoint_rect(placed, pe.from, pe.from_subgraph)
         let dst_opt = rte_endpoint_rect(placed, pe.to, pe.to_subgraph)
         if src_opt is .None || dst_opt is .None {
-            planned.push(RtePlannedEdge {
-                valid: false, invisible: false, self_loop: false, waypoints: [], label_rect: .None,
-                src_rect: Rect {}, src_shape: .Rect,
-            })
+            planned.push(RtePlannedEdge {})
             continue
         }
         let (sr, ss) = src_opt ?? (Rect {}, NodeShape.Rect)
         let (dr, ds) = dst_opt ?? (Rect {}, NodeShape.Rect)
         if pe.line is .Invisible {
             planned.push(RtePlannedEdge {
-                valid: true, invisible: true, self_loop: pe.self_loop, waypoints: [], label_rect: .None,
-                src_rect: sr, src_shape: ss,
+                valid: true, invisible: true, self_loop: pe.self_loop, src_rect: sr, src_shape: ss,
             })
             continue
         }
@@ -488,9 +456,8 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
                 .None
             }
             planned.push(RtePlannedEdge {
-                valid: true, invisible: false, self_loop: true,
-                waypoints: move loop_wps, label_rect: lr_opt,
-                src_rect: sr, src_shape: ss,
+                valid: true, self_loop: true, waypoints: move loop_wps,
+                label_rect: lr_opt, src_rect: sr, src_shape: ss,
             })
             continue
         }
@@ -553,9 +520,7 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
         } else { .None }
 
         planned.push(RtePlannedEdge {
-            valid: true, invisible: false, self_loop: false,
-            waypoints: move waypoints, label_rect: lr_opt,
-            src_rect: sr, src_shape: ss,
+            valid: true, waypoints: move waypoints, label_rect: lr_opt, src_rect: sr, src_shape: ss,
         })
     }
 
@@ -584,31 +549,20 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
     let placed_lbls: Vec<Rect> = Vec.with_capacity(total_lbl_cap)
     let all_label_cuts: Vec<Rect> = Vec.with_capacity(total_lbl_cap)
     if n_lbl_edges > 0u64 {
-        for ei in 0..n_edges {
-            if planned[ei].valid && planned[ei].self_loop {
-                if planned[ei].label_rect is .Some(orig) {
-                    let chosen = rte_relocate_label(orig, planned[ei].waypoints, horiz, true, placed_lbls, lbl_grid, placed.nodes, node_grid, has_right, cur_right)
-                    planned[ei].label_rect = .Some(chosen)
-                    let rr = chosen.right() + 12.0
-                    if !has_right || rr > cur_right { cur_right = rr; has_right = true }
-                    let lcut = Rect.expand(chosen, RTE_LABEL_CUT_PAD_X, RTE_LABEL_CUT_PAD_Y)
-                    rte_grid_insert(mut lbl_grid, placed_lbls.len().to_u32(), lcut)
-                    placed_lbls.push(chosen)
-                    all_label_cuts.push(lcut)
-                }
+        for pass_self in [true, false] {
+            for ei in 0..n_edges {
+                if !planned[ei].valid || planned[ei].self_loop != pass_self { continue }
+                if !pass_self && planned[ei].invisible { continue }
+                let .Some(orig) = planned[ei].label_rect else { continue }
+                let chosen = rte_relocate_label(
+                    orig, planned[ei].waypoints, horiz, pass_self,
+                    placed_lbls, lbl_grid, placed.nodes, node_grid, has_right, cur_right,
+                )
+                planned[ei].label_rect = .Some(chosen)
+                let rr = chosen.right() + 12.0
+                if !has_right || rr > cur_right { cur_right = rr; has_right = true }
+                record_placed_label(chosen, mut lbl_grid, mut placed_lbls, mut all_label_cuts)
             }
-        }
-        for ei in 0..n_edges {
-            if !planned[ei].valid || planned[ei].invisible || planned[ei].self_loop { continue }
-            let .Some(orig) = planned[ei].label_rect else { continue }
-            let chosen = rte_relocate_label(orig, planned[ei].waypoints, horiz, false, placed_lbls, lbl_grid, placed.nodes, node_grid, has_right, cur_right)
-            planned[ei].label_rect = .Some(chosen)
-            let c_rr = chosen.right() + 12.0
-            if !has_right || c_rr > cur_right { cur_right = c_rr; has_right = true }
-            let lcut = Rect.expand(chosen, RTE_LABEL_CUT_PAD_X, RTE_LABEL_CUT_PAD_Y)
-            rte_grid_insert(mut lbl_grid, placed_lbls.len().to_u32(), lcut)
-            placed_lbls.push(chosen)
-            all_label_cuts.push(lcut)
         }
     }
     if n_end_lbls > 0 {
@@ -628,35 +582,30 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
             let pe = placed.edges[ei]
             let sw = if pe.line is .Thick { thick_sw } else { base_sw }
             let loop_kind: EdgeLoopKind = if planned[ei].self_loop { .SelfLoop } else { .Regular }
-            if pe.label_from is .Some(measured_from) {
-                if endpoint_tangent(planned[ei].waypoints, .From) is .Some((tip, dir_x, dir_y)) {
-                    let outer: Option<(Pt, Pt)> = if has_outer { .Some((Pt.new(out_x0, out_y0), Pt.new(out_x1, out_y1))) } else { .None }
-                    let chosen = place_endpoint_label(
-                        tip, dir_x, dir_y, pe.marker_from, sw, measured_from, .From, loop_kind,
-                        planned[ei].label_rect, placed_lbls, lbl_grid, placed.nodes, node_grid, outer,
-                    )
+            for side in [EndpointSide.From, EndpointSide.To] {
+                let is_from = side is .From
+                let .Some(measured) = (if is_from { pe.label_from } else { pe.label_to }) else {
+                    continue
+                }
+                let .Some((tip, dir_x, dir_y)) = endpoint_tangent(planned[ei].waypoints, side)
+                    else { continue }
+                let marker = if is_from { pe.marker_from } else { pe.marker_to }
+                let outer: Option<(Pt, Pt)> = if has_outer {
+                    .Some((Pt.new(out_x0, out_y0), Pt.new(out_x1, out_y1)))
+                } else { .None }
+                let chosen = place_endpoint_label(
+                    tip, dir_x, dir_y, marker, sw, measured, side, loop_kind,
+                    planned[ei].label_rect, placed_lbls, lbl_grid, placed.nodes, node_grid, outer,
+                )
+                if is_from {
                     planned[ei].label_from_rect = .Some(chosen)
-                    let cut_rect = Rect.expand(chosen, RTE_LABEL_CUT_PAD_X, RTE_LABEL_CUT_PAD_Y)
-                    rte_grid_insert(mut lbl_grid, placed_lbls.len().to_u32(), cut_rect)
-                    placed_lbls.push(chosen)
-                    all_label_cuts.push(cut_rect)
-                    expand_finite_bounds(chosen, mut has_outer, mut out_x0, mut out_y0, mut out_x1, mut out_y1)
-                }
-            }
-            if pe.label_to is .Some(measured_to) {
-                if endpoint_tangent(planned[ei].waypoints, .To) is .Some((tip, dir_x, dir_y)) {
-                    let outer: Option<(Pt, Pt)> = if has_outer { .Some((Pt.new(out_x0, out_y0), Pt.new(out_x1, out_y1))) } else { .None }
-                    let chosen = place_endpoint_label(
-                        tip, dir_x, dir_y, pe.marker_to, sw, measured_to, .To, loop_kind,
-                        planned[ei].label_rect, placed_lbls, lbl_grid, placed.nodes, node_grid, outer,
-                    )
+                } else {
                     planned[ei].label_to_rect = .Some(chosen)
-                    let cut_rect = Rect.expand(chosen, RTE_LABEL_CUT_PAD_X, RTE_LABEL_CUT_PAD_Y)
-                    rte_grid_insert(mut lbl_grid, placed_lbls.len().to_u32(), cut_rect)
-                    placed_lbls.push(chosen)
-                    all_label_cuts.push(cut_rect)
-                    expand_finite_bounds(chosen, mut has_outer, mut out_x0, mut out_y0, mut out_x1, mut out_y1)
                 }
+                record_placed_label(chosen, mut lbl_grid, mut placed_lbls, mut all_label_cuts)
+                expand_finite_bounds(
+                    chosen, mut has_outer, mut out_x0, mut out_y0, mut out_x1, mut out_y1,
+                )
             }
         }
     }
@@ -665,7 +614,7 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
     let group_base_edge = group_base_node + n_nodes.to_u32()
     let stamp_len = if node_grid.active || lbl_grid.active { n_nodes + all_label_cuts.len() } else { 0u64 }
     let cut_ctx = RteCutCtx { holes: [], stamp: Vec.filled(stamp_len, 0u32), tick: 0u32 }
-    let no_node_flt = RteNodeFilter { include_nodes: false, skip0: n_nodes, skip1: n_nodes, has_src_sub: false, has_dst_sub: false, src_sub: Rect {}, dst_sub: Rect {} }
+    let no_node_flt = RteNodeFilter { skip0: n_nodes, skip1: n_nodes }
     let draw_pts: Vec<Pt> = []
     for ei in 0..n_edges {
         let pe = placed.edges[ei]
@@ -711,8 +660,8 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
                 strokes.push(rte_arc_stroke(rx_out - rad, p3.y - rad, rad, 0.0, hp, sw, dash_p, style.line, 1, grp))
             }
             rte_emit_cut_line(s3, Pt.new(rx_out - rad, p3.y), all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
-            emit_edge_end_marker(pe.head_from, pe.marker_from, p0, p1, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes)
-            emit_edge_end_marker(pe.head_to, pe.marker_to, p3, p2, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes)
+            emit_edge_end_marker(pe.head_from, pe.marker_from, p0, p1, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
+            emit_edge_end_marker(pe.head_to, pe.marker_to, p3, p2, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
         } else if pl.self_loop && n_wp == 8 {
             let pull_s = edge_end_pullback(pe.head_from, pe.marker_from, sw, style.line)
             let pull_e = edge_end_pullback(pe.head_to, pe.marker_to, sw, style.line)
@@ -725,8 +674,8 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
             rte_emit_cut_line(wps[5], wps[4], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
             rte_emit_cut_line(wps[5], wps[6], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
             rte_emit_cut_line(s7, wps[6], all_label_cuts, lbl_grid, exp_nodes, placed.nodes, node_grid, no_node_flt, mut cut_ctx, sw, dash_p, style.line, grp, mut strokes)
-            emit_edge_end_marker(pe.head_from, pe.marker_from, wps[0], wps[1], sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes)
-            emit_edge_end_marker(pe.head_to, pe.marker_to, wps[7], wps[6], sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes)
+            emit_edge_end_marker(pe.head_from, pe.marker_from, wps[0], wps[1], sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
+            emit_edge_end_marker(pe.head_to, pe.marker_to, wps[7], wps[6], sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
         } else if n_wp >= 2 {
             let flt = RteNodeFilter {
                 include_nodes: true,
@@ -774,10 +723,10 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
                 }
             }
             if endpoint_neighbor(wps, .From) is .Some((tip, other, _)) {
-                emit_edge_end_marker(pe.head_from, pe.marker_from, tip, other, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes)
+                emit_edge_end_marker(pe.head_from, pe.marker_from, tip, other, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
             }
             if endpoint_neighbor(wps, .To) is .Some((tip, other, _)) {
-                emit_edge_end_marker(pe.head_to, pe.marker_to, tip, other, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes)
+                emit_edge_end_marker(pe.head_to, pe.marker_to, tip, other, sw, style.line, style.surface, grp, mut fills, mut tris, mut strokes, mut markers)
             }
         }
 
@@ -892,25 +841,29 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
             tri.c.x += dx; tri.c.y += dy
         }
         for stroke in mut strokes {
-            let s = stroke
-            match s.kind {
+            let kind = stroke.kind
+            stroke.p0.x += dx; stroke.p0.y += dy
+            match kind {
                 .Line => {
-                    stroke.p0.x += dx; stroke.p0.y += dy
-                    stroke.p1.x += dx; stroke.p1.y += dy
-                },
+                    stroke.p1.x += dx
+                    stroke.p1.y += dy
+                }
                 .QuadBezier => {
-                    stroke.p0.x += dx; stroke.p0.y += dy
-                    stroke.ctrl.x += dx; stroke.ctrl.y += dy
-                    stroke.p1.x += dx; stroke.p1.y += dy
-                },
-                .Arc => {
-                    stroke.p0.x += dx; stroke.p0.y += dy
-                },
+                    stroke.ctrl.x += dx
+                    stroke.ctrl.y += dy
+                    stroke.p1.x += dx
+                    stroke.p1.y += dy
+                }
+                .Arc => {}
             }
         }
         for label in mut labels {
             label.x += dx
             label.y += dy
+        }
+        for marker in mut markers {
+            marker.at.x += dx
+            marker.at.y += dy
         }
     }
 
@@ -952,5 +905,6 @@ priv fn rte_build_scene(placed: PlacedGraph, style: Style) -> Scene fails { Erro
         tris: move tris,
         strokes: move strokes,
         labels: move labels,
+        markers: move markers,
     }
 }

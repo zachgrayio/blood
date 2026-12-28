@@ -2281,20 +2281,20 @@ test "P1-7: --files prints an explicit non-regular operand (/dev/null and a FIFO
     }
 }
 
-test "P1-7: walk.RawWalk yields an explicit /dev/null operand instead of skipping it" {
+test "P1-7: walk.Walk.next_raw yields an explicit /dev/null operand instead of skipping it" {
     if std.os.windows() { return }
     provide { walk.DarwinBulkSys, std.sys.SystemFs, std.os.Libc } {
         let present: bool = std.sys.Fs.exists("/dev/null")?
         assert present
-        let w: walk.RawWalk = walk.RawWalk.new(walk.RawOptions.from_strs(["/dev/null"]))
-        match w.next() {
+        let w: walk.Walk = walk.Walk.new(walk.Options.from_strs(["/dev/null"]))
+        match w.next_raw() {
             Option.Some(e) => {
                 assert e.rel.len() == 0u64 && std.bytes.eq(e.name.view_of(), b"null")
                 assert !(e.kind is std.sys.FileKind.Dir)
             },
             Option.None => assert false,
         }
-        assert w.next() is Option.None
+        assert w.next_raw() is Option.None
     }
 }
 
@@ -3568,11 +3568,12 @@ test "parallel pread does not rewind or over-commit past a long line spanning a 
     }
 }
 
-priv fn write_wave_nul_fixture(path: str, prefix_hits: bool, hit_at: u64, cross_line: bool, nul_at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_wave_nul_fixture(path: str, prefix_hits: bool, hit_at: u64, cross_line: bool, nul_at: u64, split_at: Option<u64> = .None) needs { std.sys.Fs } fails { std.sys.IoError } {
     let total: u64 = PAR_HUGE_MIN + 4096
     let v: Vec<u8> = Vec.filled<u8>(total, 'y')
     let i: u64 = 63
     while i < total { v[i] = '\n'; i += 64 }
+    if split_at is .Some(at) { v[at] = 'y' }
     if prefix_hits {
         v[0] = 'H'; v[1] = 'I'; v[2] = 'T'
         // Inside window 3 (196_608..262_144), still strictly before the 262_144 block boundary.
@@ -3616,5 +3617,58 @@ test "parallel pread checks remainder of 64 KiB block at unaligned wave end" {
         let (d1, do1) = t_search(p_json, ["-j1", "--no-mmap", "--json", "HIT"], .Walked)?
         let (d3, do3) = t_search(p_json, ["-j3", "--no-mmap", "--json", "HIT"], .Walked)?
         assert !d1.matched && !d3.matched && d1.matched_lines == 0 && d3.matched_lines == 0 && do1.len() == 0 && do3.len() == 0
+    }
+}
+
+test "serial and sorted-walk CHUNK reads stay READ_BLOCK-aligned after a partial line" {
+    provide { walk.DarwinBulkSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc, std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "bgrep_chunk_align_nul")?
+        defer t_cleanup(root)
+        let total: u64 = PAR_HUGE_MIN + 4096
+        // v[65_535] = 'y' leaves a 64-byte partial line after the first 64 KiB read; without alignment,
+        // the next CHUNK read stops at 327_616 and emits HIT at 262_144 before seeing NUL at 327_679.
+        let p_drift: str = std.path.join(root, "drift.bin")
+        write_wave_nul_fixture(p_drift, false, 262_144, false, 327_679, .Some(65_535))?
+        let (s1, so1) = t_search(p_drift, ["-j1", "--no-mmap", "-n", "-o", "HIT"], .Walked)?
+        let (s4, so4) = t_search(p_drift, ["-j4", "--no-mmap", "-n", "-o", "HIT"], .Walked)?
+        assert !s1.matched && !s4.matched && s1.matched_lines == 0 && so1.len() == 0 && so4.len() == 0
+        let (sa, _) = t_search(p_drift, ["-j1", "--no-mmap", "-a", "-n", "-o", "HIT"], .Walked)?
+        assert sa.matched && sa.matched_lines == 1
+        // Positive control: NUL at 327_680 (next 64 KiB block) keeps the hit at 262_144.
+        let p_next: str = std.path.join(root, "next.bin")
+        write_wave_nul_fixture(p_next, false, 262_144, false, 327_680, .Some(65_535))?
+        let (n1, no1) = t_search(p_next, ["-j1", "--no-mmap", "-n", "-o", "HIT"], .Walked)?
+        let (n4, no4) = t_search(p_next, ["-j4", "--no-mmap", "-n", "-o", "HIT"], .Walked)?
+        assert n1.matched && n4.matched && n1.matched_lines == 1 && no1 == no4
+        // Unaligned pre-filled carry (simulating a short read ending at 327_616) holds back [262_144, 327_616).
+        let o_ser: Options = argv_opts(["-j1", "--no-mmap", "-n", "-o", "HIT"])?
+        let sh_ser: Shape = file_shape(o_ser)
+        for (fp, want) in [(p_drift, 0u64), (p_next, 1u64)] {
+            let fd: std.os.Fd = open_read_bytes(fp)?
+            defer std.os.close_quiet(move fd)
+            let carry: std.bytes.Bytes = std.bytes.Bytes.with_capacity(327_616)
+            while carry.len() < 327_616 {
+                let g: u64 = carry.read_from_fd_upto(fd, 327_616 - carry.len())?
+                assert g > 0
+            }
+            let init_st: StreamState = StreamState {
+                base: 0, line_no: 1, remaining: file_limit(o_ser), matched_lines: 0, matches: 0,
+                started: false, stopped: .None, stop_line: 0, done: false, binary_offset: .None,
+                bytes_printed: 0, start_ns: 0,
+            }
+            let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ctx: Ctx = Ctx.new(0, 0)
+            let h: FileHit = huge_search_serial_from(fp, o_ser, Engine.new(o_ser)?, init_st, mut carry, mut sink, mut ctx, make_paint(fp, o_ser, false, sh_ser), sh_ser, fd, total, .Walked, CHUNK, .Buffer)?
+            assert h.matched_lines == want && h.matched == (want > 0)
+        }
+        // Sorted parallel walk (`stream_walked_huge_sorted`) doubles 256 KiB -> 512 KiB on the 64-byte
+        // carry, so without alignment its second read stops at 589_760 before NUL at 589_823.
+        let wdir: str = std.path.join(root, "w")
+        std.sys.Fs.make_dir_all(wdir)?
+        write_wave_nul_fixture(std.path.join(wdir, "a_drop.bin"), false, 524_288, false, 589_823, .Some(65_535))?
+        write_wave_nul_fixture(std.path.join(wdir, "b_keep.bin"), false, 524_288, false, 589_824, .Some(65_535))?
+        let wo: Options = argv_opts(["--sort", "path", "--no-mmap", "-n", "-o", "HIT"])?
+        let (wm, _, _, wout) = run_par_dir(wdir, wo, false, 2)?
+        assert wm && !wout.contains("a_drop.bin") && wout.contains("b_keep.bin")
     }
 }

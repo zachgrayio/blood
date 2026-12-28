@@ -104,7 +104,14 @@ test "raw buffer copy null guard and WinWidePath UTF-16 packing" {
 test "target arch: triple wins, and empty triple checks PROCESSOR_ARCHITECTURE on Windows and host_cpu on POSIX" {
     assert libllvm_arch_name(libllvm_arch("aarch64-unknown-linux-gnu")) == "AArch64" && libllvm_arch_name(libllvm_arch("arm64-apple-macosx15.0")) == "AArch64"
     assert libllvm_arch_name(libllvm_arch("x86_64-unknown-linux-gnu")) == "X86" && libllvm_arch_name(libllvm_arch("x86_64-apple-darwin27.0.0")) == "X86"
-    assert libllvm_arch_name(libllvm_arch("i686-pc-linux-gnu")) == "X86"
+    // Unsupported triples (such as i686) fall back to the host CPU instead of prefix guessing.
+    let i686_arch = libllvm_arch_for("i686-pc-linux-gnu", .Linux, "", .Aarch64)
+    assert libllvm_arch_name(i686_arch) == "AArch64"
+    // Validated macOS 14.4..14.x deployment overrides keep their own arch on opposite hosts.
+    let mac_x64_14 = libllvm_arch_for("x86_64-apple-macosx14.4", .MacOs, "", .Aarch64)
+    assert libllvm_arch_name(mac_x64_14) == "X86"
+    let mac_arm_14 = libllvm_arch_for("arm64-apple-macosx14.5.1", .MacOs, "", .X86_64)
+    assert libllvm_arch_name(mac_arm_14) == "AArch64"
     assert libllvm_arch_name(libllvm_arch("wasm32-unknown-unknown")) == "WebAssembly" && libllvm_arch_name(libllvm_arch("wasm32-wasip1")) == "WebAssembly"
     // Windows host arch detection (target_os = std.os.Os.Windows): ARM64 -> AArch64, AMD64/empty -> X86.
     assert libllvm_arch_name(libllvm_arch_for("", std.os.Os.Windows, "ARM64", std.os.CpuArch.X86_64)) == "AArch64"
@@ -465,9 +472,9 @@ test "compile skips per-symbol section for non-UTF-8 ELF names and rejects out-o
 /// `libllvm_ensure_target` publishes each initialized backend's bit in `RtRoot[ROOT_LIBLLVM_TARGETS]`
 /// after all five `LLVMInitialize<Arch>*` calls succeed, with `LIBLLVM_ARCH_LOCK` cleared.
 test "libllvm_ensure_target tracks initialized arch bitmask in RtRoot and stays idempotent" {
-    let bx = libllvm_arch_bit(LlvmArch.X86)
-    let ba = libllvm_arch_bit(LlvmArch.AArch64)
-    let bw = libllvm_arch_bit(LlvmArch.WebAssembly)
+    let bx = libllvm_arch_bit(.X86_64)
+    let ba = libllvm_arch_bit(.Aarch64)
+    let bw = libllvm_arch_bit(.Wasm32)
     assert bx != 0u32 && ba != 0u32 && bw != 0u32
     assert (bx & ba) == 0u32 && (bx & bw) == 0u32 && (ba & bw) == 0u32
     assert ((bx | ba | bw) & LIBLLVM_ARCH_LOCK) == 0u32
@@ -923,9 +930,9 @@ test "a tiered libLLVM batch answers out-of-order units in order and matches fre
 }
 /// `Llvm.place` must keep explicit `section "..."` attributes on ELF functions and globals (including
 /// mutable, TLS, and non-`unnamed_addr` constants) while still splitting definitions without one.
+@target(os: "linux")
 test "ELF section splitting preserves explicit sections on functions and globals" {
     provide { std.os.Libc } {
-        if !std.os.linux() { return }
         let Option.Some(l) = libllvm_loaded() else { assert false; return }
         let host = libllvm_host()
         let ir = "source_filename = \"blood\"\ntarget triple = \"${host.triple}\"\n"
@@ -1051,7 +1058,11 @@ test "libllvm identity matching and dotless relative Windows PATH guard" {
         assert (LIBLLVM_LOAD_POISONED & LIBLLVM_LOAD_LOCK) == 0u32 && (LIBLLVM_LOAD_POISONED & LIBLLVM_LOAD_READY) == 0u32 && (LIBLLVM_LOAD_POISONED & LIBLLVM_ARCH_LOCK) == 0u32
         assert (LIBLLVM_LOAD_LOCK & LIBLLVM_LOAD_READY) == 0u32 && (LIBLLVM_LOAD_LOCK & LIBLLVM_ARCH_LOCK) == 0u32 && (LIBLLVM_LOAD_READY & LIBLLVM_ARCH_LOCK) == 0u32
         assert (LIBLLVM_LOAD_UNLOCK_MASK & LIBLLVM_LOAD_POISONED) == LIBLLVM_LOAD_POISONED && (LIBLLVM_ARCH_UNLOCK_MASK & LIBLLVM_LOAD_POISONED) == LIBLLVM_LOAD_POISONED
-        assert ((LIBLLVM_LOAD_POISONED | LIBLLVM_LOAD_LOCK | LIBLLVM_LOAD_READY | LIBLLVM_ARCH_LOCK) & (libllvm_arch_bit(LlvmArch.X86) | libllvm_arch_bit(LlvmArch.AArch64) | libllvm_arch_bit(LlvmArch.WebAssembly))) == 0u32
+        let state_bits = LIBLLVM_LOAD_POISONED | LIBLLVM_LOAD_LOCK
+            | LIBLLVM_LOAD_READY | LIBLLVM_ARCH_LOCK
+        let arch_bits = libllvm_arch_bit(.X86_64)
+            | libllvm_arch_bit(.Aarch64) | libllvm_arch_bit(.Wasm32)
+        assert (state_bits & arch_bits) == 0u32
 
         // `libllvm_win_path_dirs` drops dotless relative entries upstream before the search loop runs.
         assert libllvm_win_path_dirs("bin;llvm\\bin;\"bin\"").len() == 0u64
@@ -1064,8 +1075,8 @@ test "libllvm identity matching and dotless relative Windows PATH guard" {
 /// Retargeting a symlink (or replacing the file behind the path passed to the first `libllvm_load`)
 /// must fail closed on the second load rather than re-statting `dladdr`'s filename and matching
 /// the replacement against itself.
+@target(os: "linux", os: "macos")
 test "libllvm_load rejects a symlink retargeted after initial load" {
-    if std.os.target_os() >= 2u8 { return }
     provide { std.os.Libc } {
         let Option.Some(loc) = libllvm_locate() else { assert !std.os.linux(); return }
         let dir = std.os.temp_dir("/tmp", "blood_libllvm_retarget")?
@@ -1100,8 +1111,8 @@ test "libllvm_load rejects a symlink retargeted after initial load" {
 
 /// A repeated `libllvm_load` on POSIX must bind symbols through the recorded module-specific handle
 /// rather than the process-global `RTLD_DEFAULT` pseudo-handle (`0` on Linux, `-2` on macOS).
+@target(os: "linux", os: "macos")
 test "libllvm_load reuses a module-specific handle instead of RTLD_DEFAULT" {
-    if std.os.target_os() >= 2u8 { return }
     provide { std.os.Libc } {
         let Option.Some(first) = libllvm_loaded() else { assert !std.os.linux(); return }
         let second = libllvm_load()?
@@ -1114,8 +1125,8 @@ test "libllvm_load reuses a module-specific handle instead of RTLD_DEFAULT" {
 /// On Linux, glibc can match a cached `/proc/self/fd/N` pathname in a loaded `link_map` before
 /// checking the inode. Pre-loading libLLVM through `/proc/self/fd/N`, closing `N`, and pointing
 /// `BLOOD_LIBLLVM` at a distinct file that reuses descriptor `N` must still fail closed.
+@target(os: "linux")
 test "libllvm_load ignores stale glibc proc-fd link_map cache on external preload" {
-    if !std.os.linux() { return }
     provide { std.os.Libc } {
         let Option.Some(loc) = libllvm_locate() else { assert false; return }
         let dir = std.os.temp_dir("/tmp", "blood_libllvm_fdcache")?
@@ -1153,8 +1164,8 @@ test "libllvm_load ignores stale glibc proc-fd link_map cache on external preloa
 
 /// If `libllvm_load` fails before opening any new module (such as an invalid ELF rejected by
 /// `dlopen`), it must not poison process state: a subsequent load of the real libLLVM succeeds.
+@target(os: "linux", os: "macos")
 test "libllvm_load retries cleanly after a pre-open load refusal" {
-    if std.os.target_os() >= 2u8 { return }
     provide { std.os.Libc } {
         let Option.Some(loc) = libllvm_locate() else { assert !std.os.linux(); return }
         let dir = std.os.temp_dir("/tmp", "blood_libllvm_retry")?
@@ -1182,8 +1193,8 @@ test "libllvm_load retries cleanly after a pre-open load refusal" {
 /// Once a new `dlopen` succeeds and symbol binding fails (e.g. a real shared library that does not
 /// export `LLVMGetVersion`), `libllvm_load` must poison the process load latch so subsequent calls
 /// fail closed instead of leaving an unrecorded loaded module behind.
+@target(os: "linux")
 test "libllvm_load poisons process state after opening a non-LLVM shared library" {
-    if !std.os.linux() { return }
     provide { std.os.Libc } {
         let Option.Some(loc) = libllvm_locate() else { assert false; return }
         let non_llvm = ""
@@ -1230,8 +1241,8 @@ test "libllvm_load poisons process state after opening a non-LLVM shared library
 /// On Linux, `dlsym(h, "LLVMGetVersion")` searches transitive `DT_NEEDED` dependencies. An
 /// externally loaded wrapper `.so` that depends on `libLLVM` without defining `LLVMGetVersion`
 /// itself must be rejected rather than accepted and recorded under the wrapper's file identity.
+@target(os: "linux")
 test "libllvm_load rejects an externally loaded wrapper whose libLLVM is transitive" {
-    if !std.os.linux() { return }
     provide { std.os.Libc, std.sys.SystemProcess } {
         let Option.Some(loc) = libllvm_locate() else { assert false; return }
         let cc = ""
@@ -1288,8 +1299,8 @@ test "libllvm_load rejects an externally loaded wrapper whose libLLVM is transit
 /// `libllvm_bind_handle` must not publish host target-init bits into `ROOT_LIBLLVM_TARGETS` before
 /// `libllvm_load` allocates the process-global state record; otherwise an allocation failure on an
 /// external preload would leave stale target-init bits behind after releasing the module handle.
+@target(os: "linux", os: "macos")
 test "libllvm_bind_handle leaves host target-init bit clear until libllvm_load publishes state" {
-    if std.os.target_os() >= 2u8 { return }
     provide { std.os.Libc } {
         let Option.Some(loc) = libllvm_locate() else { assert !std.os.linux(); return }
         let flags: i32 = if std.os.linux() { 1i32 | 256i32 } else { 1i32 | 8i32 }
@@ -1309,8 +1320,8 @@ test "libllvm_bind_handle leaves host target-init bit clear until libllvm_load p
 /// slot that `libllvm_linux_dlopen_fd` will reserve, closes `slot0`, confirms glibc still resolves
 /// the closed path to `cached`, and verifies `libllvm_linux_dlopen_fd` skips `slot0` cleanly for both
 /// an unrelated file and the loaded library without leaking `slot0`.
+@target(os: "linux")
 test "libllvm_linux_dlopen_fd skips a cached link_map entry on the exact first candidate slot" {
-    if !std.os.linux() { return }
     provide { std.os.Libc } {
         let Option.Some(loc) = libllvm_locate() else { assert false; return }
         let dir = std.os.temp_dir("/tmp", "blood_libllvm_slot0")?
@@ -1382,8 +1393,8 @@ priv fn libllvm_test_run_cc(argv: Vec<str>) -> bool needs { std.sys.Process } {
 /// so glibc expands `DT_RUNPATH` `$ORIGIN/../lib` to the bundled dependency directory instead of
 /// `/proc/self/fd/../lib` (beating a competing system `libzstd.so.1` when not already loaded).
 /// The post-open `RTLD_NOW | RTLD_NOLOAD` fd-verification probe must also release its extra ref.
+@target(os: "linux")
 test "libllvm_load fresh Linux load resolves DT_RUNPATH ORIGIN deps via canonical path and drops probe ref" {
-    if !std.os.linux() { return }
     provide { std.os.Libc, std.sys.SystemProcess } {
         let cc = libllvm_test_find_cc()
         if cc == "" { return }
@@ -1455,8 +1466,8 @@ test "libllvm_load fresh Linux load resolves DT_RUNPATH ORIGIN deps via canonica
 /// On Linux, a fresh load of a wrapper `.so` that links `libLLVM` transitively without defining
 /// `LLVMGetVersion` itself must fail the defining-image check and latch `LIBLLVM_LOAD_POISONED`
 /// instead of binding or recording the wrapper's file identity.
+@target(os: "linux")
 test "libllvm_load rejects and poisons a fresh Linux wrapper whose libLLVM is transitive" {
-    if !std.os.linux() { return }
     assert !libllvm_linux_owns_fbase(0u64, 0u64) && !libllvm_linux_owns_fbase(0u64, 0x1000u64)
     provide { std.os.Libc, std.sys.SystemProcess } {
         let Option.Some(loc) = libllvm_locate() else { assert false; return }
@@ -1505,8 +1516,8 @@ test "libllvm_load rejects and poisons a fresh Linux wrapper whose libLLVM is tr
 /// descriptor (for example, glibc matching a stale `RTLD_LOCAL` `link_map` pathname after the file
 /// was replaced on disk), `libllvm_posix_open_first` must return `FailedPoisoned`, leave the opened
 /// handle unclosed, and release any extra `RTLD_NOLOAD` reference returned for the pinned fd.
+@target(os: "linux")
 test "libllvm_posix_open_first poisons on Linux fd mismatch and releases probe ref" {
-    if !std.os.linux() { return }
     provide { std.os.Libc, std.sys.SystemProcess } {
         let cc = libllvm_test_find_cc()
         if cc == "" { return }
@@ -1675,8 +1686,8 @@ test "libllvm discard_value_names policy and byte-identical -O3 object output" {
 /// `libllvm_stat_file` stats symlinks with a metadata-only call (never opening the file), and
 /// `libllvm_probe_file` accepts only nonempty regular files: regular files, symlinks, dangling
 /// symlinks, empty files, directories, missing paths, empty strings, and embedded NUL bytes.
+@target(os: "linux", os: "macos")
 test "libllvm_stat_file and libllvm_probe_file probe metadata without opening paths" {
-    if std.os.target_os() >= 2u8 { return }
     provide { std.os.Libc } {
         let dir = std.os.temp_dir("/tmp", "blood_libllvm_stat")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
@@ -1785,7 +1796,20 @@ test "libllvm_wait_for_slot donates first slot to worker 0 and wakes on drain al
         std.sync.WaitFlag.close(move dc)
         let _ = std.sync.Atomic.into_inner(move nc)
 
-        if std.os.cpu_count() < 2u64 { return }
+        // Needed self_slot with 2 free slots: deterministic single-threaded donation of the first
+        // acquired fd into self_slot, returning the second distinct fd to the caller.
+        let nd = std.sync.Atomic.new(0u64)
+        let dd = std.sync.WaitFlag.new()
+        let sd = std.sync.Atomic.new(LIBLLVM_SLOT_NEEDED)
+        let .Acquired { fd: dfd } = libllvm_wait_for_slot(pool, nd, 2u64, dd, sd, 1u64, .Immediate) else { return assert false }
+        let donated_fd = std.sync.Atomic.load(sd, .Acquire)
+        assert donated_fd >= 0i32 && dfd >= 0i32 && donated_fd != dfd
+        blood.drive_core.jobserver_release_fd(donated_fd)
+        blood.drive_core.jobserver_release_fd(dfd)
+        let _ = std.sync.Atomic.into_inner(move sd)
+        std.sync.WaitFlag.close(move dd)
+        let _ = std.sync.Atomic.into_inner(move nd)
+
         let carriers = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.carrier_limit() }
         if carriers < 2u64 { return }
         let owner_tid = std.perf.thread_id()
@@ -2080,8 +2104,8 @@ test "libllvm rejects stack frame size overflow diagnostics via diagnostic handl
     assert libllvm_fault(l, err_ir, "bad_asm").contains("LLVM error:")
 }
 
+@target(os: "linux")
 test "libllvm places DSO-local offset-only ELF constants in .rodata and keeps .data.rel.ro writable" {
-    if !std.os.linux() { return }
     let shf_write: u64 = 1
     provide { std.os.Libc } {
         let .Some(llvm) = libllvm_loaded() else { assert false; return }

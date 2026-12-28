@@ -35,50 +35,53 @@ priv fn object_get(v: Value, key: str) -> Value {
     }
 }
 
-/// jq formats operands in arithmetic errors into a 15-byte C buffer including
-/// the terminator. The resulting sentence is also the value a catch receives.
+/// jq 1.8.2 formats value previews in errors into a 30-byte C buffer (29 bytes plus NUL).
+priv const PREVIEW_LIMIT: u64 = 29
+
+/// Formats `type (preview)` using [[PREVIEW_LIMIT]]; also the value a `catch` receives.
 priv fn describe(v: Value) -> str {
-    "${type_name(v)} (${preview_json(v, 14)})"
+    "${type_name(v)} (${preview_json(v)})"
 }
 
-/// Leave room for an ellipsis and the closing delimiter. `limit` excludes
-/// the NUL in jq's buffer. Don't split the last UTF-8 code point.
-priv fn clip_preview(move text: str, close: str, limit: u64) -> str {
-    if text.len <= limit { return move text }
-    let n = limit - 3 - close.len
+/// Leave room for an ellipsis and the closing delimiter within [[PREVIEW_LIMIT]] bytes without
+/// splitting the last UTF-8 code point.
+priv fn clip_preview(move text: str, close: str) -> str {
+    if text.len <= PREVIEW_LIMIT { return move text }
+    let n = PREVIEW_LIMIT - 3 - close.len
     while n > 0 && (text.byte(n) & 192) == 128 { n -= 1 }
     "${text[0..n]}...${close}"
 }
 
-priv fn push_json_str_bounded(mut out: std.bytes.Bytes, value: str, limit: u64) {
-    let n = std.num.min(value.len, limit + 1)
+priv fn push_json_str_bounded(mut out: std.bytes.Bytes, value: str) {
+    let n = std.num.min(value.len, PREVIEW_LIMIT + 1)
     while n < value.len && (value.byte(n) & 192) == 128 { n += 1 }
     push_json_str(mut out, value[0..n])
 }
 
-/// Compact JSON prefix writer bounded by `limit + 1` bytes so error previews on deep or huge
-/// values finish in `O(limit)` time and stack while matching `to_json_text` byte-for-byte.
-priv fn render_preview(v: Value, limit: u64, mut out: std.bytes.Bytes) {
-    if out.len() > limit { return }
+/// Compact JSON prefix writer stopping once `out` exceeds [[PREVIEW_LIMIT]] bytes, matching
+/// `to_json_text` byte-for-byte in `O(PREVIEW_LIMIT)` stack and time (except `.Number`, which
+/// scans `value.text` via `needs_dec_reformat` and `push_number_text`).
+priv fn render_preview(v: Value, mut out: std.bytes.Bytes) {
+    if out.len() > PREVIEW_LIMIT { return }
     match v {
         .Null => out.push_str("null"),
         .Bool { value } => out.push_str(if value { "true" } else { "false" }),
         .Number { value } => {
             let t = value.text
-            if t.len > limit + 1 && t.byte(0) != '+' && t != "NaN" && !needs_dec_reformat(t, 0, t.len) {
-                out.push_str(t[0..limit + 1])
+            if t.len > PREVIEW_LIMIT + 1 && t.byte(0) != '+' && t != "NaN" && !needs_dec_reformat(t, 0, t.len) {
+                out.push_str(t[0..PREVIEW_LIMIT + 1])
             } else {
                 push_number_text(mut out, t)
             }
         },
-        .Str { value } => push_json_str_bounded(mut out, value, limit),
+        .Str { value } => push_json_str_bounded(mut out, value),
         .List { items } => {
             if items.len() == 0 { out.push_str("[]"); return }
             out.push_byte('[')
             for i in 0..items.len() {
-                if out.len() > limit { return }
+                if out.len() > PREVIEW_LIMIT { return }
                 if i > 0 { out.push_byte(',') }
-                render_preview(items.get(i), limit, mut out)
+                render_preview(items.get(i), mut out)
             }
             out.push_byte(']')
         },
@@ -86,29 +89,29 @@ priv fn render_preview(v: Value, limit: u64, mut out: std.bytes.Bytes) {
             if keys.len() == 0 { out.push_str("{}"); return }
             out.push_byte('{')
             for i in 0..keys.len() {
-                if out.len() > limit { return }
+                if out.len() > PREVIEW_LIMIT { return }
                 if i > 0 { out.push_byte(',') }
-                push_json_str_bounded(mut out, keys.get(i), limit)
+                push_json_str_bounded(mut out, keys.get(i))
                 out.push_byte(':')
-                render_preview(values.get(i), limit, mut out)
+                render_preview(values.get(i), mut out)
             }
             out.push_byte('}')
         },
     }
 }
 
-priv fn preview_string(value: str, limit: u64) -> str {
+priv fn preview_string(value: str) -> str {
     let out = std.bytes.Bytes.with_capacity(64)
-    push_json_str_bounded(mut out, value, limit)
-    clip_preview(out.to_str() ?? "", "\"", limit)
+    push_json_str_bounded(mut out, value)
+    clip_preview(out.to_str() ?? "", "\"")
 }
 
-priv fn preview_json(v: Value, limit: u64) -> str {
-    if v is .Str(value) { return preview_string(value, limit) }
+priv fn preview_json(v: Value) -> str {
+    if v is .Str(value) { return preview_string(value) }
     let close = if v is .List { "]" } else if v is .Object { "}" } else { "" }
     let out = std.bytes.Bytes.with_capacity(64)
-    render_preview(v, limit, mut out)
-    clip_preview(out.to_str() ?? "", close, limit)
+    render_preview(v, mut out)
+    clip_preview(out.to_str() ?? "", close)
 }
 
 priv fn arithmetic_fault(a: Value, b: Value, how: str) -> Fault {
@@ -116,7 +119,7 @@ priv fn arithmetic_fault(a: Value, b: Value, how: str) -> Fault {
 }
 
 priv fn bad_index_type_fault(owner_kind: str, key: Value) -> Fault {
-    runtime("Cannot index ${owner_kind} with ${type_name(key)} (${preview_json(key, 29)})")
+    runtime("Cannot index ${owner_kind} with ${describe(key)}")
 }
 
 priv fn bad_index_fault(owner: Value, key: Value) -> Fault {
@@ -124,7 +127,7 @@ priv fn bad_index_fault(owner: Value, key: Value) -> Fault {
 }
 
 priv fn fail_field_type(kind: str, name: str) fails { Fault } {
-    let key = preview_string(name, 29)
+    let key = preview_string(name)
     fail runtime("Cannot index ${kind} with string ($key)")
 }
 

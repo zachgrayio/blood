@@ -6,6 +6,32 @@ priv fn send<T: bind.Pack>(fd: i32, data: T) needs { std.os.Libc } fails { blood
     send_packet_timed(fd, data, PRECOMMIT_SEND_MS)?
 }
 
+/// Create a close-on-exec pipe (shared across `dev_arm64` tests). Linux uses atomic
+/// `pipe2(O_CLOEXEC)`; Darwin holds `std.sys.WatchedSpawn` across `pipe()` and both `FD_CLOEXEC`
+/// calls so no concurrent spawn observes either end while still inheritable.
+priv fn open_cloexec_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { blood.dev.Fallback } {
+    if std.os.target_os() > 1u8 { fail blood.dev.Fallback { reason: "POSIX pipe required" } }
+    let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
+    if std.os.target_os() == 0u8 {
+        try { let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?; () } catch {
+            std.os.Errno { code } => fail blood.dev.Fallback { reason: "pipe2(O_CLOEXEC) failed (errno $code)" }
+        }
+        return pair
+    }
+    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    try { let _ = std.sys.ProcSys.pipe(mut pair)?; () } catch {
+        std.os.Errno { code } => fail blood.dev.Fallback { reason: "pipe() failed (errno $code)" }
+    }
+    if (try std.sys.close_on_exec(pair.read)).is_err()
+        || (try std.sys.close_on_exec(pair.write)).is_err() {
+        std.sys.close_raw(pair.read)
+        std.sys.close_raw(pair.write)
+        fail blood.dev.Fallback { reason: "fcntl(FD_CLOEXEC) on pipe failed" }
+    }
+    pair
+}
+
 priv fn unix_listen_fails(path: str) -> bool needs { std.os.Libc } {
     try {
         let fd: std.os.Fd = std.os.unix_listen(path, 1)?
@@ -899,7 +925,7 @@ test "spawn_worker_with_ino and dial_or_start_with_idle reap children and keep n
         let ok_script = "$root/ok.sh"
         let ok_body = std.bytes.of_str("#!/bin/sh\necho \"$$$$\" >&3\nexit 0\n")
         save_executable(ok_script, ok_body.view_of())?
-        let ok_pipe = blood.dev.open_cloexec_pipe()?
+        let ok_pipe = open_cloexec_pipe()?
         let ok_rfd = ok_pipe.read
         let ok_wfd = ok_pipe.write
         defer {
@@ -922,7 +948,7 @@ test "spawn_worker_with_ino and dial_or_start_with_idle reap children and keep n
         let fail_script = "$root/fail.sh"
         let fail_body = std.bytes.of_str("#!/bin/sh\nexit 3\n")
         save_executable(fail_script, fail_body.view_of())?
-        let fail_pipe = blood.dev.open_cloexec_pipe()?
+        let fail_pipe = open_cloexec_pipe()?
         defer { std.sys.close_raw(fail_pipe.read); std.sys.close_raw(fail_pipe.write) }
         assert (try spawn_worker_with_ino(fail_pipe.write, fail_script, root, "$root/s", false, 1000i32, .None)) is .Err(.Io(_))
 

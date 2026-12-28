@@ -991,3 +991,80 @@ test "debug walk skips PresLocalTable output and unwinds spilled active bits acr
     assert wl.debug.parent == [std.u32.MAX, 0u32, 0u32, 0u32]
     assert wl.debug.expr[1] == 1u32 && wl.debug.expr[3] == 2u32 && wl.debug.expr[5] == 3u32 && wl.debug.expr[7] == 0u32
 }
+
+test "Binders shares slots across reordered and nested Or patterns without leaking scope" {
+    // pats:
+    //  0..6:  (v0, v1) | (v1, v0)
+    //  7..11: (v2 | v2) | v2
+    // 12..16: v3 | (v3 | v3)
+    // 17..19: _ | v0 (after outermost Or exits, v0 must not remain in s.active)
+    let pats: Vec<std.meta.PatNode> = [
+        .Bind { name: "v0" },
+        .Bind { name: "v1" },
+        .Tuple { items: [std.meta.Pat { id: 0 }, std.meta.Pat { id: 1 }] },
+        .Bind { name: "v1" },
+        .Bind { name: "v0" },
+        .Tuple { items: [std.meta.Pat { id: 3 }, std.meta.Pat { id: 4 }] },
+        .Or { alts: [std.meta.Pat { id: 2 }, std.meta.Pat { id: 5 }] },
+        .Bind { name: "v2" },
+        .Bind { name: "v2" },
+        .Or { alts: [std.meta.Pat { id: 7 }, std.meta.Pat { id: 8 }] },
+        .Bind { name: "v2" },
+        .Or { alts: [std.meta.Pat { id: 9 }, std.meta.Pat { id: 10 }] },
+        .Bind { name: "v3" },
+        .Bind { name: "v3" },
+        .Bind { name: "v3" },
+        .Or { alts: [std.meta.Pat { id: 13 }, std.meta.Pat { id: 14 }] },
+        .Or { alts: [std.meta.Pat { id: 12 }, std.meta.Pat { id: 15 }] },
+        .Wildcard,
+        .Bind { name: "v0" },
+        .Or { alts: [std.meta.Pat { id: 17 }, std.meta.Pat { id: 18 }] },
+    ]
+    let exprs: Vec<std.meta.ExprNode> = [
+        .Unit,
+        .Local { name: "v0" },
+        .Local { name: "v2" },
+        .Local { name: "v3" },
+        .Match {
+            scrutinee: std.meta.Expr { id: 0 },
+            arms: [
+                std.meta.MatchArm {
+                    pat: std.meta.Pat { id: 6 }, has_guard: false,
+                    guard: std.meta.Expr { id: 0 }, body: std.meta.Expr { id: 1 },
+                },
+                std.meta.MatchArm {
+                    pat: std.meta.Pat { id: 11 }, has_guard: false,
+                    guard: std.meta.Expr { id: 0 }, body: std.meta.Expr { id: 2 },
+                },
+                std.meta.MatchArm {
+                    pat: std.meta.Pat { id: 16 }, has_guard: false,
+                    guard: std.meta.Expr { id: 0 }, body: std.meta.Expr { id: 3 },
+                },
+                std.meta.MatchArm {
+                    pat: std.meta.Pat { id: 19 }, has_guard: false,
+                    guard: std.meta.Expr { id: 0 }, body: std.meta.Expr { id: 0 },
+                },
+            ],
+        },
+    ]
+    let d = pres_test_def(move exprs, move pats, move DefKind.Fn { func: pres_test_fn(4) })
+    let w = pres_walk(d, .Binders, 512, 1000)
+    assert !w.cut
+    assert w.or_depth == 0
+    assert w.scope.is_empty()
+    assert w.active.is_empty()
+    assert w.out.pat_at(0) == .Some(0u32)
+    assert w.out.pat_at(1) == .Some(1u32)
+    assert w.out.pat_at(3) == .Some(1u32)
+    assert w.out.pat_at(4) == .Some(0u32)
+    assert w.out.pat_at(7) == .Some(2u32)
+    assert w.out.pat_at(8) == .Some(2u32)
+    assert w.out.pat_at(10) == .Some(2u32)
+    assert w.out.pat_at(12) == .Some(3u32)
+    assert w.out.pat_at(13) == .Some(3u32)
+    assert w.out.pat_at(14) == .Some(3u32)
+    assert w.out.pat_at(18) is .None
+    assert w.out.expr_at(1) is .None
+    assert w.out.expr_at(2) is .None
+    assert w.out.expr_at(3) is .None
+}

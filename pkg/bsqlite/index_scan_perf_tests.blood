@@ -1071,15 +1071,13 @@ test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-c
             // Parameterized query_params and prepare + bind + step parity.
             let (qp1, pp1) = isp_params_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = ? ORDER BY b ASC, c DESC LIMIT 2 OFFSET 1", [.Int(1)])?
             assert qp1 == "BETA\t30\nBeta\t20\n" && pp1 is .IndexEq
-            let st = db.prepare("SELECT b, c FROM wr3 WHERE a = ?1 ORDER BY b ASC, c DESC LIMIT 2 OFFSET 1")?
-            let sr = try {
+            let sql = "SELECT b, c FROM wr3 WHERE a = ?1 ORDER BY b ASC, c DESC LIMIT 2 OFFSET 1"
+            with_prepared(mut db, sql) { mut st, mut db =>
                 st.bind(1, .Int(1))?
                 assert st.step(mut db)? == .Row && text_is(st.column(0)?, b"BETA") && st.column(1)? is .Int(30)
                 assert st.step(mut db)? == .Row && text_is(st.column(0)?, b"Beta") && st.column(1)? is .Int(20)
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if sr is .Err(e) { fail e }
+            }?
 
             // Fallback controls: non-PK ORDER BY, mixed-direction mismatch, skipped PK column, collation mismatch, residual WHERE.
             let fallbacks = [
@@ -1346,8 +1344,7 @@ priv fn isp_seed_invoice_lines(path: str, n: i64, idx_sql: str) needs { std.sys.
     // Interleave rowids across the table (`i + k * n`) and assign `val` in reverse of `id`
     // so secondary-index order on `(invoice_id, val)` opposes `ORDER BY id`.
     let pad = "0123456789abcdef0123456789abcdef"
-    let st = w.prepare("INSERT INTO invoice_lines VALUES (?1, ?2, ?3, ?4)")?
-    let ins = try {
+    with_prepared(mut w, "INSERT INTO invoice_lines VALUES (?1, ?2, ?3, ?4)") { mut st, mut w =>
         for i in 1i64..=n {
             for k in 0i64..4i64 {
                 st.bind(1, .Int(i + k * n))?
@@ -1358,9 +1355,7 @@ priv fn isp_seed_invoice_lines(path: str, n: i64, idx_sql: str) needs { std.sys.
                 st.reset(mut w)?
             }
         }
-    }
-    checked_finish(move st, mut w)?
-    if ins is .Err(e) { fail e }
+    }?
     let _ = w.exec("COMMIT")?
 }
 
@@ -1447,8 +1442,7 @@ test "prepared secondary-index WHERE col = ? ORDER BY id: O(log N) page requests
             let w = Database.open_writer("/isp1282_fb.db", "")?
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size = 4096; CREATE TABLE big(id INTEGER PRIMARY KEY, k INT NOT NULL, v INT NOT NULL); CREATE INDEX big_k ON big(k); BEGIN;")?
-            let ins = w.prepare("INSERT INTO big VALUES (?1, ?2, ?3)")?
-            let r = try {
+            with_prepared(mut w, "INSERT INTO big VALUES (?1, ?2, ?3)") { mut ins, mut w =>
                 for i in 1i64..=400i64 {
                     ins.bind(1, .Int(i))?
                     ins.bind(2, .Int(1))?
@@ -1456,26 +1450,22 @@ test "prepared secondary-index WHERE col = ? ORDER BY id: O(log N) page requests
                     let _ = ins.step(mut w)?
                     ins.reset(mut w)?
                 }
-            }
-            checked_finish(move ins, mut w)?
-            if r is .Err(e) { fail e }
+            }?
             let _ = w.exec("COMMIT")?
         }
         {
             let ro = Database.open("/isp1282_fb.db")?
             defer Database.close(move ro)
             assert page_count(ro.session.pager) < INDEX_PROBE_CAP
-            let st = ro.prepare("SELECT id, v FROM big WHERE k = ? ORDER BY id LIMIT 3 OFFSET 2")?
-            let run = try {
+            let sql = "SELECT id, v FROM big WHERE k = ? ORDER BY id LIMIT 3 OFFSET 2"
+            with_prepared(mut ro, sql) { mut st, mut ro =>
                 st.bind(1, .Int(1))?
                 assert st.step(mut ro)? == .Row && test_integer(st, 0)? == 3 && test_integer(st, 1)? == 30
                 assert st.reading.len() == 1 && st.reading[0].cursor.resume is .Ordered && st.reading[0].cursor.rows.len() == 0
                 assert st.step(mut ro)? == .Row && test_integer(st, 0)? == 4
                 assert st.step(mut ro)? == .Row && test_integer(st, 0)? == 5
                 assert st.step(mut ro)? == .Done
-            }
-            checked_finish(move st, mut ro)?
-            if run is .Err(e) { fail e }
+            }?
 
             isp_check_prep_vs_qp(
                 mut ro,
@@ -1569,8 +1559,8 @@ test "prepared secondary-index ORDER BY id: ordering, NULL, collations, LIMIT, r
             }
 
             // Rebinding parameterized LIMIT/OFFSET and partial-step reset on one statement.
-            let st_lim = db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id LIMIT ?2 OFFSET ?3")?
-            let lr = try {
+            let sql = "SELECT id FROM t WHERE k = ?1 ORDER BY id LIMIT ?2 OFFSET ?3"
+            with_prepared(mut db, sql) { mut st_lim, mut db =>
                 assert isp_stmt_tsv(mut db, mut st_lim, [.Int(2), .Int(2), .Int(1)])?.0 == "2\n3\n"
                 assert isp_stmt_tsv(mut db, mut st_lim, [.Int(2), .Int(0), .Int(0)])?.0 == ""
                 assert isp_stmt_tsv(mut db, mut st_lim, [.Int(2), .Int(1), .Int(2)])?.0 == "3\n"
@@ -1589,13 +1579,11 @@ test "prepared secondary-index ORDER BY id: ordering, NULL, collations, LIMIT, r
                 st_lim.bind(2, .Int(4))?
                 st_lim.bind(3, .Int(0))?
                 assert st_lim.step(mut db)? == .Done
-            }
-            checked_finish(move st_lim, mut db)?
-            if lr is .Err(e) { fail e }
+            }?
 
             // Rebind across value classes, DROP INDEX, CREATE INDEX, and fast_paths toggle.
-            let st_rb = db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id")?
-            let rr = try {
+            with_prepared(mut db,
+                "SELECT id FROM t WHERE k = ?1 ORDER BY id") { mut st_rb, mut db =>
                 ix_check_param_reuse(mut db, mut st_rb, .Int(2), "1\n2\n3\n5\n")?
                 ix_check_param_reuse(mut db, mut st_rb, .Int(999), "")?
                 ix_check_param_reuse(mut db, mut st_rb, .Null, "")?
@@ -1614,17 +1602,14 @@ test "prepared secondary-index ORDER BY id: ordering, NULL, collations, LIMIT, r
                 st_rb.reset(mut db)?
                 let _ = db.exec("PRAGMA bsqlite_fast_paths = 1")?
                 ix_check_param_reuse(mut db, mut st_rb, .Int(2), "1\n2\n3\n5\n")?
-            }
-            checked_finish(move st_rb, mut db)?
-            if rr is .Err(e) { fail e }
+            }?
 
             // Interleaved concurrent prepared statements on the same connection stay isolated.
-            let sa = db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id")?
-            let sb = match (try db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id DESC")) {
-                .Ok(s) => move s,
-                .Err(e) => { test_close_statement(move sa, mut db); fail e }
-            }
-            let cr = try {
+            {
+                let sa = db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id")?
+                defer checked_finish(move sa, mut db)?
+                let sb = db.prepare("SELECT id FROM t WHERE k = ?1 ORDER BY id DESC")?
+                defer checked_finish(move sb, mut db)?
                 sa.bind(1, .Int(2))?
                 sb.bind(1, .Int(2))?
                 assert sa.step(mut db)? == .Row && test_integer(sa, 0)? == 1
@@ -1637,11 +1622,6 @@ test "prepared secondary-index ORDER BY id: ordering, NULL, collations, LIMIT, r
                 assert sb.step(mut db)? == .Row && test_integer(sb, 0)? == 1
                 assert sa.step(mut db)? == .Done && sb.step(mut db)? == .Done
             }
-            let fa = try checked_finish(move sa, mut db)
-            let fb = try checked_finish(move sb, mut db)
-            if cr is .Err(e) { fail e }
-            if fa is .Err(e) { fail e }
-            if fb is .Err(e) { fail e }
         }
 
         // Corrupt out-of-order rowids in a secondary index: prepared matches query_params (sorted).
@@ -1765,9 +1745,8 @@ test "prepared secondary-index ORDER BY id: streams past MAX_RETAINED and evalua
             let w = Database.open_writer("/isp1282_stream.db", "")?
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE s(id INTEGER PRIMARY KEY, k INT NOT NULL, v INT NOT NULL, pad TEXT NOT NULL); CREATE INDEX ix_s ON s(k); BEGIN;")?
-            let ins = w.prepare("INSERT INTO s VALUES (?1, ?2, ?3, ?4)")?
             let pad = "0123456789abcdef0123456789abcdef"
-            let r = try {
+            with_prepared(mut w, "INSERT INTO s VALUES (?1, ?2, ?3, ?4)") { mut ins, mut w =>
                 for i in 1i64..=36i64 {
                     ins.bind(1, .Int(i))?
                     ins.bind(2, .Int(1))?
@@ -1776,9 +1755,7 @@ test "prepared secondary-index ORDER BY id: streams past MAX_RETAINED and evalua
                     let _ = ins.step(mut w)?
                     ins.reset(mut w)?
                 }
-            }
-            checked_finish(move ins, mut w)?
-            if r is .Err(e) { fail e }
+            }?
             let _ = w.exec("COMMIT")?
         }
         {
@@ -1786,8 +1763,7 @@ test "prepared secondary-index ORDER BY id: streams past MAX_RETAINED and evalua
             defer Database.close(move ro)
             let big_sql = "SELECT id, zeroblob(4194304) FROM s WHERE k = ? ORDER BY id"
             assert try { let _ = ro.query_params(big_sql, [.Int(1)])?; false } catch { e => e is .ResourceLimit }
-            let st = ro.prepare(big_sql)?
-            let sr = try {
+            with_prepared(mut ro, big_sql) { mut st, mut ro =>
                 st.bind(1, .Int(1))?
                 let seen = 0i64
                 while st.step(mut ro)? == .Row {
@@ -1797,9 +1773,7 @@ test "prepared secondary-index ORDER BY id: streams past MAX_RETAINED and evalua
                     assert match st.column(1)? { .Blob(b) => b.len() == 4_194_304u64, _ => false }
                 }
                 assert seen == 36
-            }
-            checked_finish(move st, mut ro)?
-            if sr is .Err(e) { fail e }
+            }?
             let st_f = ro.prepare("SELECT id, zeroblob(4194304) FROM s INDEXED BY ix_s WHERE k = ? ORDER BY id DESC LIMIT 2")?
             let fr = try {
                 st_f.bind(1, .Int(1))?
@@ -1816,9 +1790,8 @@ test "prepared secondary-index ORDER BY id: streams past MAX_RETAINED and evalua
             let w = Database.open_writer("/isp1282_lazy.db", "")?
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE lz(id INTEGER PRIMARY KEY, k INT NOT NULL, v INT NOT NULL, pad TEXT NOT NULL); CREATE INDEX ix_lz ON lz(k); BEGIN;")?
-            let ins = w.prepare("INSERT INTO lz VALUES (?1, ?2, ?3, ?4)")?
             let pad = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"
-            let r = try {
+            with_prepared(mut w, "INSERT INTO lz VALUES (?1, ?2, ?3, ?4)") { mut ins, mut w =>
                 for i in 1i64..=450i64 {
                     let k: i64 = if i == 1 || i == 225 || i == 450 { 2 }
                         else if i == 10 || i == 235 { 3 }
@@ -1831,9 +1804,7 @@ test "prepared secondary-index ORDER BY id: streams past MAX_RETAINED and evalua
                     let _ = ins.step(mut w)?
                     ins.reset(mut w)?
                 }
-            }
-            checked_finish(move ins, mut w)?
-            if r is .Err(e) { fail e }
+            }?
             let _ = w.exec("COMMIT")?
         }
         {
@@ -1851,8 +1822,8 @@ test "prepared secondary-index ORDER BY id: streams past MAX_RETAINED and evalua
             assert fs_prepared(mut ro, "SELECT id, abs(v) FROM lz WHERE k = ? ORDER BY id LIMIT 1 OFFSET 1", [.Int(3)])? == "235\t1175\n"
 
             // Later rowids' table pages are fetched only when stepped to.
-            let st_pg = ro.prepare("SELECT id, pad FROM lz WHERE k = ? ORDER BY id")?
-            let pr = try {
+            with_prepared(mut ro,
+                "SELECT id, pad FROM lz WHERE k = ? ORDER BY id") { mut st_pg, mut ro =>
                 st_pg.bind(1, .Int(2))?
                 assert st_pg.step(mut ro)? == .Row && test_integer(st_pg, 0)? == 1
                 let r1 = ro.session.pager.requests
@@ -1862,9 +1833,7 @@ test "prepared secondary-index ORDER BY id: streams past MAX_RETAINED and evalua
                 let r3 = ro.session.pager.requests
                 assert st_pg.step(mut ro)? == .Done
                 assert r2 > r1 && r3 > r2
-            }
-            checked_finish(move st_pg, mut ro)?
-            if pr is .Err(e) { fail e }
+            }?
         }
     }
 }
@@ -1878,12 +1847,11 @@ test "prepared secondary-index ORDER BY id: DML, ROLLBACK, SAVEPOINT, WAL, and m
             defer Database.close(move db)
             let _ = db.exec("PRAGMA page_size = 512; PRAGMA journal_mode = $jmode; CREATE TABLE td(id INTEGER PRIMARY KEY, k INT NOT NULL, v INT NOT NULL); CREATE INDEX ix_td_k ON td(k); INSERT INTO td VALUES (10, 1, 100), (20, 1, 200), (30, 2, 300);")?
 
-            let st_asc = db.prepare("SELECT id, v FROM td WHERE k = ?1 ORDER BY id")?
-            let st_desc = match (try db.prepare("SELECT id, v FROM td WHERE k = ?1 ORDER BY id DESC")) {
-                .Ok(s) => move s,
-                .Err(e) => { test_close_statement(move st_asc, mut db); fail e }
-            }
-            let run = try {
+            {
+                let st_asc = db.prepare("SELECT id, v FROM td WHERE k = ?1 ORDER BY id")?
+                defer checked_finish(move st_asc, mut db)?
+                let st_desc = db.prepare("SELECT id, v FROM td WHERE k = ?1 ORDER BY id DESC")?
+                defer checked_finish(move st_desc, mut db)?
                 let (a0, _, r0) = isp_stmt_tsv(mut db, mut st_asc, [.Int(1)])?
                 let (d0, _, rd0) = isp_stmt_tsv(mut db, mut st_desc, [.Int(1)])?
                 assert r0 && rd0 && a0 == "10\t100\n20\t200\n" && d0 == "20\t200\n10\t100\n"
@@ -1940,11 +1908,6 @@ test "prepared secondary-index ORDER BY id: DML, ROLLBACK, SAVEPOINT, WAL, and m
                 assert st_asc.step(mut db)? == .Row && test_integer(st_asc, 0)? == 30
                 assert st_asc.step(mut db)? == .Done
             }
-            let fa = try checked_finish(move st_asc, mut db)
-            let fb = try checked_finish(move st_desc, mut db)
-            if run is .Err(e) { fail e }
-            if fa is .Err(e) { fail e }
-            if fb is .Err(e) { fail e }
         }
     }
 }
@@ -1973,9 +1936,8 @@ test "DML prefix seeks: untrusted NUMERIC single-column Int index and WITHOUT RO
                 CREATE INDEX iam ON tnm(a);
                 INSERT INTO tnm VALUES (1, 20), (2, 10), (3, 'abc');
             """)?
-            let ins = db.prepare("INSERT INTO tn VALUES (?, ?, ?)")?
             let pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-            let load = try {
+            with_prepared(mut db, "INSERT INTO tn VALUES (?, ?, ?)") { mut ins, mut db =>
                 let _ = db.exec("BEGIN")?
                 for i in 1..=600i64 {
                     ins.reset(mut db)?
@@ -1985,9 +1947,7 @@ test "DML prefix seeks: untrusted NUMERIC single-column Int index and WITHOUT RO
                     assert ins.step(mut db)? == .Done
                 }
                 let _ = db.exec("COMMIT")?
-            }
-            let fin = try checked_finish(move ins, mut db)
-            load?; fin?
+            }?
         }
         {
             let db = Database.open_writer("/isp_num_dml.db", "")?
@@ -2063,9 +2023,8 @@ test "DML prefix seeks: untrusted NUMERIC single-column Int index and WITHOUT RO
                 CREATE TABLE tag(s INT);
                 INSERT INTO tag VALUES (10), (20), (21);
             """)?
-            let ins = db.prepare("INSERT INTO tw VALUES (?, ?, ?, ?)")?
             let pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-            let load = try {
+            with_prepared(mut db, "INSERT INTO tw VALUES (?, ?, ?, ?)") { mut ins, mut db =>
                 let _ = db.exec("BEGIN")?
                 for i in 1..=600i64 {
                     ins.reset(mut db)?
@@ -2076,9 +2035,7 @@ test "DML prefix seeks: untrusted NUMERIC single-column Int index and WITHOUT RO
                     assert ins.step(mut db)? == .Done
                 }
                 let _ = db.exec("INSERT INTO tw VALUES (0, 1000, 20, 'dup'), (50, 1001, 20, 'dup2'); COMMIT;")?
-            }
-            let fin = try checked_finish(move ins, mut db)
-            load?; fin?
+            }?
         }
         {
             let db = Database.open_writer("/isp_wr_def.db", "")?
@@ -2303,6 +2260,48 @@ test "trimmed WITHOUT ROWID secondary scan charges TrimSeen from Vec.cap and re-
             a1.results.retained = MAX_RETAINED - row1_bytes
             let _ = scan_secondary(mut p, q1, t, s, p1, mut a1, mut out)?
             assert a1.results.rows.len() == 1 && a1.results.retained == MAX_RETAINED
+            // Exact-fit 1-row LIMIT 2 still falls back to .VerifyOnly, releases TrimSeen, and emits the row.
+            let q1_lim2 = parse_read("SELECT b FROM tb WHERE b >= 40 ORDER BY b ASC LIMIT 2", [], .None)?
+            bind_query(mut q1_lim2, t)?
+            q1_lim2.resident = resident_slots(q1_lim2, t)
+            let .Some(p1_lim2) = choose_index(s, q1_lim2, t)? else { fail Error.Corrupt }
+            assert trim_index_order(s, q1_lim2, t, p1_lim2, std.u64.MAX) == .Some((2, false))
+            let a1_lim2 = accumulator(q1_lim2, false)
+            a1_lim2.results.retained = MAX_RETAINED - row1_bytes
+            let _ = scan_secondary(mut p, q1_lim2, t, s, p1_lim2, mut a1_lim2, mut out)?
+            assert a1_lim2.results.rows.len() == 1
+            assert a1_lim2.results.retained == MAX_RETAINED
+            // Per-row load_row (MAX_BUFFERED_RECORD) and projection ResourceLimit fail without entering .VerifyOnly.
+            let ov_page = std.bytes.Bytes.new()
+            ov_page.push_bytes(b"\x06\x01")
+            put_varint(mut ov_page, (MAX_BUFFERED_RECORD + 1) * 2 + 12)
+            let hdr_len = ov_page.len()
+            assert hdr_len == 6
+            ov_page.push_bytes(b"\x01\x00\x00\x00\x00\x02")
+            let ov_total = hdr_len + 1 + MAX_BUFFERED_RECORD + 1
+            let ov_cell = TableCell { rowid: 0, payload_off: 0, total: ov_total, local: hdr_len + 2 }
+            let saved_main = p.snap.main_bytes
+            let saved_ext = p.snap.head.extent
+            p.snap.main_bytes = ov_total + page_size(p) * 2
+            p.snap.head.extent = .Stored((ov_total / usable(p) + 2).to_u32())
+            let ov_b = ScanBuffers.empty()
+            let ov_acc = accumulator(q1_lim2, false)
+            let ov_ts = trim_seen_new(.Some(2), 0)
+            trim_seen_record(mut ov_ts, PrimaryHit { page: 2, cell: ov_cell }, mut ov_acc)?
+            let ov_res = try trim_seen_emit(mut ov_ts, mut p, q1_lim2, t, ov_page.view_of(), ov_cell, mut ov_b.rec, mut ov_b.bytes, mut ov_acc, mut out)
+            p.snap.main_bytes = saved_main
+            p.snap.head.extent = saved_ext
+            assert ov_res is .Err(.ResourceLimit)
+            assert ov_ts.phase is .Combined
+            assert ov_acc.results.admit_shortfall == 0
+            let q_zb = parse_read("SELECT zeroblob(67108865) FROM tb ORDER BY b ASC LIMIT 2", [], .None)?
+            bind_query(mut q_zb, t)?
+            let zb_acc = accumulator(q_zb, false)
+            let zb_ts = trim_seen_new(.Some(2), 0)
+            let zb_cell = TableCell { rowid: 0, payload_off: 0, total: 5, local: 5 }
+            trim_seen_record(mut zb_ts, PrimaryHit { page: 2, cell: zb_cell }, mut zb_acc)?
+            assert (try trim_seen_emit(mut zb_ts, mut p, q_zb, t, b"\x03\x01\x01\x01\x0a", zb_cell, mut ov_b.rec, mut ov_b.bytes, mut zb_acc, mut out)) is .Err(.ResourceLimit)
+            assert zb_ts.phase is .Combined
         }
         // Corrupt duplicate locator fails Corrupt when emit hits MAX_RETAINED and transitions to .VerifyOnly.
         {
@@ -2337,6 +2336,19 @@ test "trimmed WITHOUT ROWID secondary scan charges TrimSeen from Vec.cap and re-
                 acc.results.retained = seed
                 assert (try scan_secondary(mut p, q, t, s, plan, mut acc, mut out)) is .Err(.Corrupt)
                 assert acc.results.retained == seed
+                // Exact-fit hit 1 transitions to .VerifyOnly (shortfall == ts.charged) and catches duplicate hit 2.
+                let fit_seed = MAX_RETAINED - row1_bytes
+                let fit_acc = accumulator(q, false)
+                fit_acc.results.retained = fit_seed
+                assert (try scan_secondary(mut p, q, t, s, plan, mut fit_acc, mut out)) is .Err(.Corrupt)
+                assert fit_acc.results.retained == fit_seed
+                // One byte short of hit 1 cannot fit even without TrimSeen: fail ResourceLimit before scanning hit 2.
+                let over_seed = MAX_RETAINED - row1_bytes + 1
+                let over_acc = accumulator(q, false)
+                over_acc.results.retained = over_seed
+                assert (try scan_secondary(mut p, q, t, s, plan, mut over_acc, mut out)) is .Err(.ResourceLimit)
+                assert over_acc.results.rows.len() == 0
+                assert over_acc.results.retained == over_seed
             }
         }
         // LIMIT 18 at exact 18-row headroom forces the 16->32 resize at hit 17 into .VerifyOnly.

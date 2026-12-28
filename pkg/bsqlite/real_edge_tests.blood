@@ -559,13 +559,20 @@ test "script INSERT VALUES parses standalone expressions directly (c123) and ren
             ] {
                 assert (try drop_script("$verb v_c123 VALUES $bad;")) is .Err(.Sql { .. })
             }
-            for bad_u in ["(count(1 ORDER BY 1))", "(count(*))", "(sum(1) OVER ())", "((SELECT 1))"] {
+            for bad_u in ["(count(1 ORDER BY 1))", "(count(*))", "(sum(1) OVER ())"] {
                 assert (try drop_script("$verb v_c123 VALUES $bad_u;")) is .Err(.Unsupported)
             }
         }
         assert drop_script("SELECT count(*) FROM v_c123;")? == "0\n"
         let _ = drop_script("INSERT INTO v_c123 VALUES (1 + 2), (abs(-4)), (coalesce(NULL, 5)), (NULL);")?
         assert drop_script("SELECT coalesce(x, -1) FROM v_c123 ORDER BY rowid;")? == "3\n4\n5\n-1\n"
+        for fp in ["1", "0"] {
+            for verb in ["INSERT", "REPLACE", "INSERT OR ABORT", "INSERT OR IGNORE"] {
+                let sql = "PRAGMA bsqlite_fast_paths=$fp; $verb INTO v_c123 VALUES ((SELECT 1));"
+                let _ = drop_script(sql)?
+            }
+        }
+        assert drop_script("SELECT count(*) FROM v_c123 WHERE x = 1;")? == "8\n"
         // ALTER TABLE RENAME COLUMN keeps exact byte offsets across CHECK, generated column, and partial index (including multibyte comment).
         let _ = drop_script("CREATE TABLE r_c123(a INT CHECK(/* café */ a > 0), g INT GENERATED ALWAYS AS (a * 2) STORED); CREATE INDEX ix_r_c123 ON r_c123(a) WHERE /* café */ a > 1; ALTER TABLE r_c123 RENAME COLUMN a TO b; INSERT INTO r_c123(b) VALUES (3);")?
         assert drop_script("SELECT b, g FROM r_c123;")? == "3\t6\n"
@@ -628,4 +635,59 @@ test "try_pop_range_buf and bas_finish_gate enforce drain_buf_is_int2 (c124)" {
         assert c_bs_finalize(st) == ABI_OK
         assert c_bs_close(db) == ABI_OK
     }
+}
+
+test "text Inf converts to infinity in SQLite 3.55.0 while affinity keeps text" {
+    provide { std.sys.MemFs } {
+        let pos = drop_script("""
+            SELECT CAST('Inf' AS REAL), CAST('+Inf' AS REAL), CAST('inf' AS REAL),
+                CAST('INF' AS REAL), CAST('  Inf' AS REAL), CAST('Inf' || char(0) || 'x' AS REAL)
+        """)?
+        assert pos == "Inf\tInf\tInf\tInf\tInf\tInf\n"
+        let neg = drop_script("""
+            SELECT CAST('-Inf' AS REAL), CAST('  -inf' AS REAL),
+                CAST('-Inf' AS NUMERIC), typeof(CAST('Inf' AS NUMERIC)), CAST('Inf' AS INTEGER)
+        """)?
+        assert neg == "-Inf\t-Inf\t-Inf\treal\t0\n"
+        let ops = drop_script("""
+            SELECT 'Inf' + 0, abs('-Inf'), round('Inf'), printf('%f', '-Inf'),
+                CASE WHEN 'Inf' THEN 1 ELSE 0 END, quote(sign('Inf')), quote(floor('Inf'))
+        """)?
+        assert ops == "Inf\tInf\tInf\t-Inf\t1\tNULL\tNULL\n"
+        let rej = drop_script("""
+            SELECT CAST('  Inf  ' AS REAL), CAST('Inf ' AS REAL), CAST('Infinity' AS REAL),
+                CAST('-infinity' AS REAL), CAST('Inf123' AS REAL), CAST('info' AS REAL),
+                CAST('infin' AS REAL), CAST('NaN' AS REAL), CAST('++Inf' AS REAL),
+                CAST('- Inf' AS REAL)
+        """)?
+        assert rej == "0.0\t0.0\t0.0\t0.0\t0.0\t0.0\t0.0\t0.0\t0.0\t0.0\n"
+        let aff = drop_script("""
+            CREATE TABLE tn(x NUMERIC);
+            CREATE TABLE ti(x INTEGER);
+            CREATE TABLE tr(x REAL);
+            INSERT INTO tn VALUES ('Inf'), ('-Inf');
+            INSERT INTO ti VALUES ('Inf');
+            INSERT INTO tr VALUES ('Inf'), (1e999);
+            SELECT typeof(x) FROM tn ORDER BY rowid;
+            SELECT typeof(x) FROM ti;
+            SELECT typeof(x) FROM tr ORDER BY rowid;
+            SELECT count(*) FROM tr WHERE x = 'Inf';
+            SELECT sum(x) FROM tn WHERE rowid = 1;
+        """)?
+        assert aff == "text\ntext\ntext\ntext\nreal\n1\nInf\n"
+    }
+    assert abi_double_prefix(b"Inf") == std.f64.INFINITY
+    assert abi_double_prefix(b"+Inf") == std.f64.INFINITY
+    assert abi_double_prefix(b"-Inf") == -std.f64.INFINITY
+    assert abi_double_prefix(b"  -inf") == -std.f64.INFINITY
+    assert abi_double_prefix(b"Inf\0x") == std.f64.INFINITY
+    assert abi_double_prefix(b"Inf ") == 0.0
+    assert abi_double_prefix(b"Infinity") == 0.0
+    assert abi_double_prefix(b"info") == 0.0
+    assert abi_double_prefix(b"NaN") == 0.0
+    let fout = 0.0
+    assert c_bs_parse_real(b"Inf", mut fout) == ABI_OK
+    assert fout == std.f64.INFINITY
+    assert c_bs_parse_real(b"-inf", mut fout) == ABI_OK
+    assert fout == -std.f64.INFINITY
 }

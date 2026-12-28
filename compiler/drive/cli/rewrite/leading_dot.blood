@@ -109,7 +109,25 @@ priv fn LeadingDotDefSpan.assign_owners(
     out
 }
 
-priv fn LeadingDotBaseline.collect(
+/// Return the physical `[lo, hi)` byte span of a stored item when its body (after stripping the
+/// synthetic `namespace` header of `prefix_bytes`) contains `.`. Fails closed on an out-of-range or
+/// non-UTF-8-boundary `prefix_bytes` so a malformed header cannot overshoot into a sibling item.
+priv fn leading_dot_item_span(
+    item_text: str,
+    prefix_bytes: u32,
+    file_byte_lo: u32,
+) -> Option<(u64, u64)> {
+    let pfx = prefix_bytes.to_u64()
+    let total = item_text.len()
+    if pfx > total || !std.text.is_char_boundary(item_text, pfx) { return .None }
+    let body: view str = item_text[pfx..total]
+    if !body.contains(".") { return .None }
+    let lo = file_byte_lo.to_u64()
+    let hi = if body.len <= std.u64.MAX - lo { lo + body.len } else { std.u64.MAX }
+    .Some((lo, hi))
+}
+
+priv fn collect_leading_dot_baseline(
     mut read: Qv2Read,
     digests: std.BTreeMap<str, blood_core.ContentDigest>,
     filters: [(str, str)],
@@ -161,9 +179,9 @@ priv fn LeadingDotBaseline.collect(
         let .Some(anchor) = ctx.anchor else { continue }
         if ctx.path == "" || !digests.contains(ctx.path) || !matches_any_filter(ctx.path, filters) { continue }
         if check_edit_path(ctx.path) is .Err(.ManifestDenied) { continue }
-        let lo = anchor.file_byte_lo.to_u64()
-        let hi = if ctx.item_text.len() <= std.u64.MAX - lo { lo + ctx.item_text.len() } else { std.u64.MAX }
-        if !ctx.item_text.contains(".") { continue }
+        let .Some((lo, hi)) = leading_dot_item_span(
+            ctx.item_text, ctx.smap.prefix_bytes, anchor.file_byte_lo,
+        ) else { continue }
         // Struct/enum/trait/fn defaults are checked before publishing a header-only `TypedCore`,
         // so a ready `TypedCore` digest confirms `.Check` ran cleanly without loading the blob.
         let checked = !baseline_bad.contains(e.name)
@@ -174,18 +192,28 @@ priv fn LeadingDotBaseline.collect(
     LeadingDotBaseline { enum_variants, pub_enums, baseline_bad, has_group_issue, def_spans }
 }
 
+priv enum LeadingDotIssue {
+    Baseline
+    Unattributed
+    New { mid: blood_core.DefId, name: blood_core.DefName }
+}
+
+priv fn LeadingDotBaseline.classify_issue(
+    base: LeadingDotBaseline,
+    mut cs: blood.query.QuerySession,
+    issue: blood.query.QueryIssue,
+) -> LeadingDotIssue needs { std.sys.Fs } {
+    let .Some(mid) = issue.member_id() else { return .Unattributed }
+    let .Some(name) = cs.binding(mid) else { return .Unattributed }
+    if base.baseline_bad.contains(name) { .Baseline } else { .New { mid, name } }
+}
+
 priv fn LeadingDotBaseline.is_new_issue(
     base: LeadingDotBaseline,
     mut cs: blood.query.QuerySession,
     issue: blood.query.QueryIssue,
 ) -> bool needs { std.sys.Fs } {
-    match issue.member_id() {
-        .Some(mid) => match cs.binding(mid) {
-            .Some(nm) => !base.baseline_bad.contains(nm)
-            .None => true
-        }
-        .None => true
-    }
+    !(base.classify_issue(mut cs, issue) is .Baseline)
 }
 
 priv fn LeadingDotEntry.hits_span(entry: LeadingDotEntry, dlo: u64, dhi: u64) -> bool {
@@ -203,7 +231,7 @@ priv fn LeadingDotState.push_file(mut state: LeadingDotState, move file: Leading
     state.files.push(move file)
 }
 
-priv fn LeadingDotState.drop_all(mut state: LeadingDotState) -> u64 {
+priv fn LeadingDotState.drop_all(mut state: LeadingDotState, mut rp: RewritePlan, message: str) -> u64 {
     if state.active_count == 0 { return 0 }
     let n = state.active_count
     for f in mut state.files {
@@ -212,6 +240,7 @@ priv fn LeadingDotState.drop_all(mut state: LeadingDotState) -> u64 {
     state.by_owner.clear()
     state.by_path.clear()
     state.active_count = 0
+    rp.notes.push(RewriteNoteJson { path: "leading-dot", line: 1, col: 1, symbol: "", message: message.clone() })
     n
 }
 
@@ -265,7 +294,7 @@ priv fn LeadingDotState.drop_owner_spans(
         if sp_file != "" && state.files[file_idx].path != sp_file { continue }
         // Prefer a candidate starting right at `dlo` so an unannotated outer `E.Wrap(Color.Red)`
         // drops `.Wrap` first and keeps the inner `.Red` on the next round. `refs` retains only
-        // active entries between calls, so a duplicate `dlo` in one issue does not spill inward.
+        // active entries between calls, so a duplicate `dlo` in one call does not spill inward.
         let idx = state.lower_bound(refs.view_of(), file_idx, dlo)
         if idx < refs.len() {
             let ei = refs[idx].1
@@ -304,6 +333,13 @@ priv fn LeadingDotState.drop_owner_spans(
     n
 }
 
+/// Drop active candidates attributable to new entries in `issues`, returning
+/// `(dropped, saw_unattributed)` without escalating to `drop_all` mid-loop so a repeated or
+/// unattributed issue cannot wipe unrelated files in a round that already made progress.
+/// Spans are grouped per `DefName` first so a spanless issue before a spanned one does not widen
+/// the whole definition, and two issues citing the same outer span do not spill into an inner
+/// candidate between `drop_owner_spans` calls. File-level fallbacks run after all per-owner drops
+/// so the emitted `RoundCap` note set and `saw_unattributed` do not depend on issue order.
 priv fn LeadingDotState.drop_for_issues(
     mut state: LeadingDotState,
     mut cand_read: Qv2Read,
@@ -312,27 +348,34 @@ priv fn LeadingDotState.drop_for_issues(
     scope: DropScope,
     mut capped_noted: Set<blood_core.DefName>,
     mut rp: RewritePlan,
-) -> u64 needs { std.sys.Fs } {
+) -> (u64, bool) needs { std.sys.Fs } {
     let contexts = if scope is .BySpan { query_issue_contexts(mut cand_read.cs, cand_read.sites) }
         else { Map.new<blood_core.DefId, blood.diag.DiagSpanContext>() }
-    let dropped: u64 = 0
+    let unattributed = false
+    let grouped = Map.new<blood_core.DefName, Vec<(str, u64, u64)>>()
     for issue in issues {
-        if !base.is_new_issue(mut cand_read.cs, issue) { continue }
-        let .Some(mid) = issue.member_id() else { return dropped + state.drop_all() }
-        let .Some(nm) = cand_read.cs.binding(mid) else { return dropped + state.drop_all() }
-        if scope is .BySpan {
-            let spans: Vec<(str, u64, u64)> = []
+        let (mid, nm) = match base.classify_issue(mut cand_read.cs, issue) {
+            .Baseline => continue
+            .Unattributed => { unattributed = true; continue }
+            .New { mid, name } => (mid, name)
+        }
+        let idx = grouped.ensure_default<blood_core.DefName, Vec<(str, u64, u64)>>(nm)
+        if scope is .BySpan && qv2_diagnostic_groups(issue) is .Some(groups) {
             let ctx = contexts.get_cloned(mid)
-            if qv2_diagnostic_groups(issue) is .Some(groups) {
-                for g in groups {
-                    let wd = blood.diag.hydrate_fault_with_peers(g, ctx, Map.new(), 0u32)
-                    if wd.span is .Some(fs) && fs.byte_lo is .Some(blo) && fs.byte_hi is .Some(bhi) {
-                        let lo = blo.to_u64()
-                        let hi = if bhi >= blo { bhi.to_u64() } else { lo }
-                        spans.push((fs.file ?? "", lo, hi))
-                    }
+            for g in groups {
+                let wd = blood.diag.hydrate_fault_with_peers(g, ctx, Map.new(), 0u32)
+                if wd.span is .Some(fs) && fs.byte_lo is .Some(blo) && fs.byte_hi is .Some(bhi) {
+                    let lo = blo.to_u64()
+                    let hi = if bhi >= blo { bhi.to_u64() } else { lo }
+                    grouped.push_at(idx, (fs.file ?? "", lo, hi))
                 }
             }
+        }
+    }
+    let dropped: u64 = 0
+    let file_fallbacks = Set.new<str>()
+    for (nm, spans) in (move grouped).into_entries() {
+        if scope is .BySpan {
             let hit = state.drop_owner_spans(nm, spans.view_of())
             if hit > 0 { dropped += hit; continue }
         }
@@ -343,19 +386,54 @@ priv fn LeadingDotState.drop_for_issues(
                 let path = match cand_read.sites.context(nm) { .Some(c) => c.path, .None => "leading-dot" }
                 rp.notes.push(RewriteNoteJson {
                     path, line: 1, col: 1, symbol: disp,
-                    message: "skipped remaining `leading-dot` candidates in definition after $MAX_LEADING_DOT_ROUNDS check rounds",
+                    message: "skipped remaining `leading-dot` candidates in definition to stay within the $MAX_LEADING_DOT_ROUNDS-round limit",
                 })
             }
             dropped += d_owner
             continue
         }
         if cand_read.sites.context(nm) is .Some(c) && c.path != "" {
-            let d_file = state.drop_file(c.path)
-            if d_file > 0 { dropped += d_file; continue }
+            let _ = file_fallbacks.insert(c.path)
+        } else {
+            unattributed = true
         }
-        return dropped + state.drop_all()
     }
-    dropped
+    for path in file_fallbacks.items_view() {
+        let d_file = state.drop_file(path)
+        if d_file > 0 { dropped += d_file } else { unattributed = true }
+    }
+    (dropped, unattributed)
+}
+
+/// Drop candidates blamed by new issues in `cand_read.cs.result.issues` for one verification
+/// round. Checks `blood.query.reported_issues` first, then clones and checks all issues only when
+/// nothing dropped (reaching newly blocked items hidden behind a baseline or unattributed root
+/// cause), and calls `drop_all` with a note only when a new issue stayed unattributed and no
+/// candidate could be dropped this round.
+priv fn leading_dot_drop_round(
+    mut state: LeadingDotState,
+    mut cand_read: Qv2Read,
+    base: LeadingDotBaseline,
+    scope: DropScope,
+    mut capped_noted: Set<blood_core.DefName>,
+    mut rp: RewritePlan,
+) -> u64 needs { std.sys.Fs } {
+    let total = cand_read.cs.result.issues.len()
+    let reported = blood.query.reported_issues(cand_read.cs.result.issues.view_of())
+    let (dropped, unattr) = state.drop_for_issues(mut cand_read, reported.view_of(), base, scope, mut capped_noted, mut rp)
+    if dropped > 0 { return dropped }
+    let saw_unattr = unattr
+    if reported.len() < total {
+        let all_issues = cand_read.cs.result.issues.clone()
+        let fallback_scope: DropScope = if scope is .RoundCap { .RoundCap } else { .WholeDef }
+        let (d2, unattr2) = state.drop_for_issues(mut cand_read, all_issues.view_of(), base, fallback_scope, mut capped_noted, mut rp)
+        if d2 > 0 { return d2 }
+        saw_unattr = saw_unattr || unattr2
+    }
+    if saw_unattr {
+        return state.drop_all(mut rp, "skipped `leading-dot`: new check diagnostic could not be attributed to a candidate")
+    }
+    0
 }
 
 priv fn LeadingDotState.build_round_overrides(
@@ -437,7 +515,7 @@ priv fn apply_leading_dot_plan(
             read.cs.close()
             return .Err(err)
         }
-        let base_info = match (try LeadingDotBaseline.collect(mut read, rp.digests, filters)) {
+        let base_info = match (try collect_leading_dot_baseline(mut read, rp.digests, filters)) {
             .Ok(v) => v
             .Err(fault) => {
                 read.cs.close()
@@ -561,8 +639,7 @@ priv fn apply_leading_dot_plan(
                     if reconcile_rewrite_digests(stage_prog, observed, .Verify, fmt, mut rp) is .Err(err) {
                         return .Err(err)
                     }
-                    let _ = state.drop_all()
-                    rp.notes.push(RewriteNoteJson { path: "leading-dot", line: 1, col: 1, symbol: "", message: "skipped `leading-dot`: candidate overlay failed to resolve" })
+                    let _ = state.drop_all(mut rp, "skipped `leading-dot`: candidate overlay failed to resolve")
                     break
                 }
                 .Err(.Fatal(err)) => return .Err(err)
@@ -581,19 +658,11 @@ priv fn apply_leading_dot_plan(
             }
             if round + 1 >= MAX_LEADING_DOT_ROUNDS {
                 cand_read.cs.close()
-                let _ = state.drop_all()
-                rp.notes.push(RewriteNoteJson { path: "leading-dot", line: 1, col: 1, symbol: "", message: "skipped `leading-dot`: candidate verification did not settle within $MAX_LEADING_DOT_ROUNDS rounds" })
+                let _ = state.drop_all(mut rp, "skipped `leading-dot`: candidate verification did not settle within $MAX_LEADING_DOT_ROUNDS rounds")
                 break
             }
             let scope: DropScope = if round + 2 == MAX_LEADING_DOT_ROUNDS { .RoundCap } else { .BySpan }
-            let reported = blood.query.reported_issues(cand_read.cs.result.issues.view_of())
-            let dropped = state.drop_for_issues(mut cand_read, reported.view_of(), base_info, scope, mut capped_noted, mut rp)
-            if dropped == 0 {
-                let fallback_scope: DropScope = if scope is .RoundCap { .RoundCap } else { .WholeDef }
-                let all_issues = cand_read.cs.result.issues.clone()
-                let d2 = state.drop_for_issues(mut cand_read, all_issues.view_of(), base_info, fallback_scope, mut capped_noted, mut rp)
-                if d2 == 0 { let _ = state.drop_all() }
-            }
+            let _ = leading_dot_drop_round(mut state, mut cand_read, base_info, scope, mut capped_noted, mut rp)
             cand_read.cs.close()
         }
         if !verified { return .Ok(()) }

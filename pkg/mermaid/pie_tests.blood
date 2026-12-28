@@ -584,3 +584,76 @@ test "layout_pie rejects directly constructed invalid Pie values" {
         "layout max_nodes",
     )
 }
+
+test "HeadlessMeasure and pie legends size CJK labels by display width" {
+    let hm = HeadlessMeasure {}
+    let font = FontSpec { size_pt: 10.0 }
+    assert_f32_close(hm.measure_line("abcd", font).w, 24.0, "ascii unchanged")
+    assert_f32_close(hm.measure_line("A\tB", font).w, 18.0, "ascii tab width")
+    assert_f32_close(hm.measure_line("e\u{0301}", font).w, 6.0, "combining mark width")
+    assert_f32_close(hm.measure_line("\u{65E5}\u{672C}\u{8A9E}", font).w, 36.0, "japanese width")
+    assert_f32_close(hm.measure_line("\u{4E2D}\u{6587}", font).w, 24.0, "chinese width")
+    assert_f32_close(hm.measure_line("\u{D55C}\u{AD6D}\u{C5B4}", font).w, 36.0, "korean width")
+    assert_f32_close(hm.measure_line("API\u{65E5}\u{672C}", font).w, 42.0, "mixed width")
+
+    let wrap_hm = HeadlessMeasure { char_width_ratio: 0.5, line_height_ratio: 1.5 }
+    let wrap_font = FontSpec { size_pt: 20.0 }
+    let wrapped = wrap_hm.measure_wrap("\u{65E5}\u{672C}\u{8A9E}", wrap_font, 30.0)
+    assert wrapped.wrapped
+    assert_f32_close(wrapped.w, 20.0, "cjk wrap keeps whole glyph")
+    assert_f32_close(wrapped.h, 90.0, "cjk wrap line count")
+    for sample in ["\u{65E5}", "\u{65E5}\u{200B}", "\u{65E5}\r"] {
+        let single = wrap_hm.measure_wrap(sample, wrap_font, 10.0)
+        assert !single.wrapped
+        assert_f32_close(single.w, 20.0, "single wide glyph not split")
+        assert_f32_close(single.h, 30.0, "single wide glyph height")
+    }
+    let crlf = wrap_hm.measure_wrap("\u{65E5}\r\nX", wrap_font, 10.0)
+    assert crlf.wrapped
+    assert_f32_close(crlf.w, 20.0, "wide crlf width")
+    assert_f32_close(crlf.h, 60.0, "wide crlf line count")
+    let tab_wrap = wrap_hm.measure_wrap("\u{65E5}\t\u{672C}", wrap_font, 30.0)
+    assert tab_wrap.wrapped
+    assert_f32_close(tab_wrap.w, 30.0, "mixed tab wrap width")
+    assert_f32_close(tab_wrap.h, 60.0, "mixed tab wrap height")
+    let tab_txt = render_text("flowchart LR\n  A[\"A\tB\"]\n")?
+    let sp_txt = render_text("flowchart LR\n  A[\"A B\"]\n")?
+    std.test.assert_eq_str("tab renders as space", tab_txt, sp_txt)
+
+    let style = Style.light()
+    let cjk_label = "\u{65E5}\u{672C}\u{8A9E}\u{30E9}\u{30D9}\u{30EB}"
+    let cjk_flow = layout(parse("flowchart LR\n  A[\"${cjk_label}\"]\n")?, style)?
+    let asc_flow = layout(parse("flowchart LR\n  A[\"abcdefghijkl\"]\n")?, style)?
+    assert_f32_close(cjk_flow.nodes[0].rect.w, asc_flow.nodes[0].rect.w, "cjk box matches 2x ascii")
+
+    let jp_legend = "\u{65E5}\u{672C}\u{8A9E}\u{306E}\u{9577}\u{3044}\u{51E1}\u{4F8B}"
+    let cjk_pie = layout_pie(
+        parse_pie("pie showData\n  \"${jp_legend}\" : 60\n  \"\u{4E2D}\u{6587}\" : 40\n")?,
+        style,
+        hm,
+    )?
+    let asc_pie = layout_pie(
+        parse_pie("pie showData\n  \"abcdefghijklmnop\" : 60\n  \"abcd\" : 40\n")?,
+        style,
+        hm,
+    )?
+    Pie.assert_scene_valid(cjk_pie, "cjk pie")
+    assert_f32_close(cjk_pie.width, asc_pie.width, "cjk pie width matches display cells")
+    let want_text = "${jp_legend} [60]"
+    let want_w = 21.0 * style.font_pt * hm.char_width_ratio
+    let found = false
+    for label in cjk_pie.labels {
+        if label.text == want_text {
+            found = true
+            assert_f32_close(label.w, want_w, "cjk legend measured width")
+            assert label.x + label.w + style.padding <= cjk_pie.width + 0.01
+        }
+    }
+    assert found
+    let svg = to_svg(cjk_pie, style)
+    let asc_svg = to_svg(asc_pie, style)
+    assert_svg_safe(svg, .Standalone, "cjk pie svg")
+    let svg_nl = std.text.find(svg, "\n")?
+    let asc_nl = std.text.find(asc_svg, "\n")?
+    std.test.assert_eq_str("cjk pie svg viewport", svg[0..svg_nl], asc_svg[0..asc_nl])
+}

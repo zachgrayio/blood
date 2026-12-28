@@ -39,11 +39,14 @@ priv fn nominal_check_linear(ownership: blood.DeclOwnership, linear: LinearPolic
     is_lin
 }
 
-pub fn nominal_struct_def_origin(def: u32, origin: blood.NominalOrigin, move fields: Vec<compiler.BirField>, move ranges: Vec<Option<compiler.WrappingRange>>, repr: blood.StructRepr, align: u32, flags: NominalStructFlags) -> compiler.BirStructDef fails { blood.Unsupported } {
+pub fn nominal_struct_def_origin(def: u32, origin: blood.NominalOrigin, move fields: Vec<compiler.BirField>, move ranges: Vec<Option<compiler.WrappingRange>>, repr: blood.StructRepr, align: u32, flags: NominalStructFlags, types: Vec<compiler.BirTypeNode>) -> compiler.BirStructDef fails { blood.Unsupported } {
     let n = fields.len()
     let checked = nominal_ranges(n, ranges)?
     let field_ranges = if repr is blood.StructRepr.Default { checked } else { Vec.filled(n, Option<compiler.WrappingRange>.None) }
-    if origin == blood.STD_BOX_ORIGIN && n == 1u64 && repr is blood.StructRepr.Default && align == 0u32 && !flags.linear && !flags.interior_mut && !flags.copy && field_ranges.len() == 1u64 && field_ranges[0] is Option.None {
+    // The explicit four-byte minimum identifies the dedicated allocator ABI. Tagged Box already
+    // has pointer alignment, so its BIR uses natural alignment (including for the Option niche).
+    let native_box = origin == blood.STD_BOX_ORIGIN && n == 1u64 && repr is blood.StructRepr.Default && align == 4u32 && !flags.linear && !flags.interior_mut && !flags.copy && field_ranges.len() == 1u64 && field_ranges[0] is Option.None
+    if native_box {
         field_ranges[0] = Option.Some(compiler.STD_BOX_FIELD_RANGE)
     }
     if origin == blood.STD_FFI_CTX_ORIGIN && n == 1 && repr is .Transparent
@@ -53,6 +56,15 @@ pub fn nominal_struct_def_origin(def: u32, origin: blood.NominalOrigin, move fie
     {
         field_ranges[0] = .Some(compiler.STD_FFI_CTX_FIELD_RANGE)
     }
+    if origin == blood.STD_NON_EMPTY_VEC_ORIGIN && n == 1 && repr is .Default
+        && align == 0 && !flags.linear && !flags.interior_mut && !flags.copy
+        && fields[0].private && fields[0].align == 0 && fields[0].name == "items"
+        && field_ranges.len() == 1 && field_ranges[0] is .None
+        && fields[0].ty.to_u64() < types.len()
+        && types[fields[0].ty.to_u64()] is compiler.BirTypeNode.Buf
+    {
+        field_ranges[0] = .Some(compiler.STD_NON_EMPTY_VEC_FIELD_RANGE)
+    }
     let brepr: compiler.BirRepr = if n == 1 && repr is blood.StructRepr.Transparent {
         match blood.check.foreign_target_int_origin(origin) {
             .Some((kind, signed)) => compiler.BirRepr.TargetInt { kind, signed }
@@ -60,7 +72,7 @@ pub fn nominal_struct_def_origin(def: u32, origin: blood.NominalOrigin, move fie
         }
     } else { bir_struct_repr(repr) }
     nominal_check_struct_flags(flags)?
-    compiler.BirStructDef { def, fields, field_ranges, repr: brepr, align, linear: flags.linear, interior_mut: flags.interior_mut, copy: flags.copy }
+    compiler.BirStructDef { def, fields, field_ranges, repr: brepr, align: if native_box { 0u32 } else { align }, linear: flags.linear, interior_mut: flags.interior_mut, copy: flags.copy }
 }
 priv fn nominal_enum_def(def: u32, move variants: Vec<compiler.BirVariantDef>, repr: blood.EnumRepr, align: u32, linear: bool, copy: bool) -> compiler.BirEnumDef fails { blood.Unsupported } {
     nominal_check_enum_flags(linear, copy)?
@@ -110,7 +122,7 @@ priv fn nominal_layout_from_sig_with_cbs(
             let is_copy = ownership.is_copy()
             let fs = [compiler.BirField { name: f.name.clone(), ty: cx_sig_type_with_cbs_named(sig.types, f.ty, row, env, named_ids, mut cx)?, align: f.align, private: f.private } for f in fields]
             let rs = [sig_field_range(sig.types, f.ty, row, env) for f in fields]
-            let compiler.BirStructDef { fields: sfs, field_ranges, repr: brepr, align: balign, .. } = nominal_struct_def_origin(0, origin, move fs, move rs, repr, align, NominalStructFlags { linear: is_lin, interior_mut, copy: is_copy })?
+            let compiler.BirStructDef { fields: sfs, field_ranges, repr: brepr, align: balign, .. } = nominal_struct_def_origin(0, origin, move fs, move rs, repr, align, NominalStructFlags { linear: is_lin, interior_mut, copy: is_copy }, cx.types)?
             NominalLayout.Struct { id, fields: sfs, field_ranges, types: cx.types, defs: cx.layout_defs, repr: brepr, align: balign, linear: is_lin, interior_mut, copy: is_copy }
         }
         blood.SigNode.Enum { variants, ownership, repr, align } => {
@@ -795,7 +807,7 @@ enum NominalTop { Other, Struct { row: u32 }, Enum { row: u32 } }
 
 /// A struct's fields, or one enum variant's, as [[nominal_closure_stamp]] reads them: the closure
 /// rows they reach inline in first-seen order (the walk of [[nominal_type_children_into]]), and
-/// each field's top.
+/// (for enum variants) each non-`Other` field top used by [[nominal_scan_is_cell]].
 struct NominalScanVariant { inline: Vec<u32> = [], tops: Vec<NominalTop> = [] }
 
 /// [[nominal_closure_stamp]]'s closure: its rows in discovery order with each one's position,
@@ -816,10 +828,15 @@ struct NominalScan {
 }
 
 @derive(Copy)
-priv enum ScanMemo {
-    Visiting
-    Done { top: NominalTop, height: u32, stamp_start: u64, stamp_len: u64 }
+priv struct ScanMemo {
+    top: NominalTop
+    height: u32
+    stamp_start: u64
+    stamp_len: u64
 }
+
+@derive(Copy)
+priv enum ScanTops { Skip, Record }
 
 /// Records one concrete named nominal in `scan`'s closure, stamp, and (when `inline`) `v.inline`.
 priv fn nominal_scan_note_named(identity: blood.Hash, inline: bool, mut scan: NominalScan, mut v: NominalScanVariant) -> u32 {
@@ -857,25 +874,20 @@ priv fn nominal_scan_type(
     let active_key = (row, idx)
     if cacheable {
         if scan.cb_cache.active_nodes.contains(active_key) { fail link_stop(.BadIndex) }
-        match scan.scan_memo.lookup(memo_key) {
-            .Some(.Visiting) => fail link_stop(.BadIndex)
-            .Some(.Done { top, height, stamp_start, stamp_len }) => {
-                if depth >= MAX_TYPE_DEPTH || depth + height >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
-                if stamp_len > 0 {
-                    bind.Pack.pack(4u8, mut scan.stamp.items)
-                    bind.Pack.pack(stamp_start, mut scan.stamp.items)
-                    bind.Pack.pack(stamp_len, mut scan.stamp.items)
-                }
-                return (top, height)
+        if scan.scan_memo.len() != 0 && scan.scan_memo.lookup(memo_key) is .Some(hit) {
+            if depth >= MAX_TYPE_DEPTH || depth + hit.height >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
+            if hit.stamp_len > 0 {
+                bind.Pack.pack(4u8, mut scan.stamp.items)
+                bind.Pack.pack(hit.stamp_start, mut scan.stamp.items)
+                bind.Pack.pack(hit.stamp_len, mut scan.stamp.items)
             }
-            .None => ()
+            return (hit.top, hit.height)
         }
-        if depth >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
-        scan.scan_memo.insert(memo_key, .Visiting)
-        let _ = scan.cb_cache.active_nodes.insert(active_key)
-    } else if depth >= MAX_TYPE_DEPTH {
-        fail link_stop(depth_stop)
     }
+    if depth >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
+    // Non-refined Named nodes (.Struct/.Enum) never recurse, so push only when descending.
+    let pushed = cacheable && !(t is .Named)
+    if pushed { scan.cb_cache.active_nodes.push(active_key) }
     let stamp_start = scan.stamp.items.len()
     let (top, height): (NominalTop, u32) = try {
         if t is .Named { slot, args } {
@@ -886,6 +898,8 @@ priv fn nominal_scan_type(
                     bind.Pack.pack(tag_ref, mut scan.stamp.items)
                     bind.Pack.pack(env.defs[at], mut scan.stamp.items)
                     bind.Pack.pack(sig.hash, mut scan.stamp.items)
+                    scan.cb_cache.active_nodes.push(active_key)
+                    pushed = true
                     let (rtop, rh) = nominal_scan_type(env, rows, sig.types, base, at, inline, mut scan, mut v, depth + 1)?
                     (rtop, rh + 1)
                 }
@@ -976,32 +990,30 @@ priv fn nominal_scan_type(
         }
     } catch {
         err => {
-            if cacheable {
-                let _ = scan.scan_memo.remove(memo_key)
-                let _ = scan.cb_cache.active_nodes.remove(active_key)
-            }
+            if pushed { scan.cb_cache.active_nodes.truncate(scan.cb_cache.active_nodes.len() - 1) }
             fail err
         }
     }
+    if pushed { scan.cb_cache.active_nodes.truncate(scan.cb_cache.active_nodes.len() - 1) }
     if cacheable {
-        let _ = scan.cb_cache.active_nodes.remove(active_key)
         let stamp_len = scan.stamp.items.len() - stamp_start
-        scan.scan_memo.insert(memo_key, .Done { top, height, stamp_start, stamp_len })
+        scan.scan_memo.insert(memo_key, ScanMemo { top, height, stamp_start, stamp_len })
     }
     (top, height)
 }
 
 /// One struct's fields, or one enum variant's, read as [[nominal_scan_type]] reads each.
-priv fn nominal_scan_fields(fields: Vec<blood.SigField>, types: blood.Types, row: u64, env: blood.Sigs, rows: Map<blood.Hash, u32>, mut scan: NominalScan) -> NominalScanVariant fails { blood.Unsupported } {
+/// Expects `scan.root_depth_stop` to be initialized for `row` by [[nominal_scan_sig]].
+priv fn nominal_scan_fields(fields: Vec<blood.SigField>, types: blood.Types, row: u64, env: blood.Sigs, rows: Map<blood.Hash, u32>, tops: ScanTops, mut scan: NominalScan) -> NominalScanVariant fails { blood.Unsupported } {
+    if fields.len() == 0 { return NominalScanVariant {} }
     if scan.scan_memo.len() != 0 { scan.scan_memo.clear() }
     if scan.cb_cache.entries.len() != 0 { scan.cb_cache.entries.clear() }
     if scan.cb_cache.layouts.len() != 0 { scan.cb_cache.layouts.clear() }
     if scan.cb_cache.active_nodes.len() != 0 { scan.cb_cache.active_nodes.clear() }
-    scan.root_depth_stop = nominal_row_depth_stop(env, row)
-    let v = NominalScanVariant { tops: Vec.with_capacity(fields.len()) }
+    let v = NominalScanVariant {}
     for f in fields {
         let (top, _) = nominal_scan_type(env, rows, types, f.ty, row, true, mut scan, mut v, 0)?
-        v.tops.push(top)
+        if tops is .Record && !(top is .Other) { v.tops.push(top) }
     }
     if scan.inline_seen.len() != 0 { scan.inline_seen.clear() }
     v
@@ -1014,17 +1026,24 @@ priv fn nominal_scan_sig(row: u64, env: blood.Sigs, rows: Map<blood.Hash, u32>, 
     bind.Pack.pack(2u8, mut scan.stamp.items)
     bind.Pack.pack(env.defs[row], mut scan.stamp.items)
     bind.Pack.pack(sig.hash, mut scan.stamp.items)
+    scan.root_depth_stop = nominal_row_depth_stop(env, row)
     let vs: Vec<NominalScanVariant> = []
     let is_enum = match sig.node {
-        blood.SigNode.Struct { fields, ownership, interior_mut } => {
+        blood.SigNode.Struct { origin, fields, ownership, interior_mut } => {
             let is_lin = nominal_check_linear(ownership, linear, LinkStop.LinearStruct)?
-            vs.push(nominal_scan_fields(fields, sig.types, row, env, rows, mut scan)?)
+            vs.reserve(1)
+            vs.push(nominal_scan_fields(fields, sig.types, row, env, rows, .Skip, mut scan)?)
             nominal_check_struct_flags(NominalStructFlags { linear: is_lin, interior_mut, copy: ownership.is_copy() })?
+            if origin == blood.STD_BOX_ORIGIN {
+                let (nom, _) = nominal_layout_from_sig_with_cbs(row, env, linear, scan.named_ids)?
+                scan.bits |= rt_nominal_box_bits(nom)
+            }
             false
         }
         blood.SigNode.Enum { variants, ownership } => {
             let is_lin = nominal_check_linear(ownership, linear, LinkStop.LinearEnum)?
-            for sv in variants { vs.push(nominal_scan_fields(sv.fields, sig.types, row, env, rows, mut scan)?) }
+            vs.reserve(variants.len())
+            for sv in variants { vs.push(nominal_scan_fields(sv.fields, sig.types, row, env, rows, .Record, mut scan)?) }
             nominal_check_enum_flags(is_lin, ownership.is_copy())?
             true
         }
@@ -1078,13 +1097,24 @@ priv fn nominal_scan_edges(
 }
 
 /// [[nominal_closure_mut]]'s refusals and the runtime glue bits its layouts' type tables need,
-/// without building a layout: each row's sig is read in place. The stamp moves whenever one of
+/// reading each row's sig in place. Only a `std.Box` origin materializes its layout here, to use
+/// the same authenticated field marker as the emitter. The stamp moves whenever one of
 /// those layouts could. It binds, in closure order, each row's definition and sig hash (which
 /// signs its fields' names and types, `repr`, `align` and ownership), each refined alias a field
 /// reads through, and the closure row of each nominal a field names. No rows stamp zero.
 pub fn nominal_closure_stamp(roots: Vec<LayoutId>, keys: Vec<CanonInstKey>, mut env: blood.Sigs, mut rows: Map<blood.Hash, u32>, linear: LinearPolicy) -> (u64, blood.Hash) fails { blood.Unsupported } {
     let (pending, at_of, named_ids) = nominal_closure_seed(roots, keys, mut env, mut rows)?
-    let scan = NominalScan { pending, at_of, named_ids }
+    let seed_len = pending.len()
+    if seed_len == 0 { return (0u64, blood.zero_hash()) }
+    // Each scanned sig row packs a 1-byte tag plus two 32-byte hashes (65 bytes minimum).
+    let scan = NominalScan {
+        pending,
+        at_of,
+        named_ids,
+        stamp: Vec.with_capacity(seed_len.saturating_mul(65u64)),
+        is_enum: Vec.with_capacity(seed_len),
+        shapes: Vec.with_capacity(seed_len),
+    }
     let at: u64 = 0
     while at < scan.pending.len() {
         let lh = scan.pending[at]
@@ -1106,7 +1136,12 @@ pub fn nominal_closure_stamp(roots: Vec<LayoutId>, keys: Vec<CanonInstKey>, mut 
     let out_seen = Set.new<u32>()
     let edges: Vec<Vec<u32>> = Vec.with_capacity(count)
     for i in 0..count {
-        edges.push(nominal_scan_edges(scan.shapes[i], i.to_u32(), .None, mut out_seen))
+        if !scan.is_enum[i] && scan.shapes[i].len() == 1 {
+            // Struct rows are never re-read for enum-cycle boxing, and inline is already unique.
+            edges.push(std.mem.replace<Vec<u32>>(mut scan.shapes[i][0].inline, []))
+        } else {
+            edges.push(nominal_scan_edges(scan.shapes[i], i.to_u32(), .None, mut out_seen))
+        }
     }
     if scan.is_enum.contains(true) {
         let sccs = nominal_sccs(edges)
@@ -1145,7 +1180,8 @@ pub fn lower_nominal_struct_module(
     root_hash: blood.Hash,
     ref_kind: str,
 ) -> Option<compiler.BirModule> {
-    lower_nominal_root_module(move work, move rows, root_hash, compiler.BirTypeNode.Struct { def: 0 }, ref_kind)
+    let root_ty = compiler.BirTypeNode.Struct { def: 0 }
+    lower_nominal_root_module(move work, move rows, root_hash, move root_ty, [], ref_kind)
 }
 
 priv fn lower_nominal_root_module(
@@ -1153,6 +1189,7 @@ priv fn lower_nominal_root_module(
     move rows: Map<blood.Hash, u32>,
     root_hash: blood.Hash,
     move root_ty: compiler.BirTypeNode,
+    keys: Vec<CanonInstKey>,
     ref_kind: str,
 ) -> Option<compiler.BirModule> {
     let m = compiler.empty_module()
@@ -1164,7 +1201,7 @@ priv fn lower_nominal_root_module(
         quotes: Map.new(),
     }
     let ok = try {
-        complete_nominals_with(mut work, mut rows, [], .AllowWithProof, mut m, mut hashes)?
+        complete_nominals_with(mut work, mut rows, keys, .AllowWithProof, mut m, mut hashes)?
         true
     } catch {
         blood.Unsupported { .. } => false
@@ -1176,15 +1213,18 @@ priv fn lower_nominal_root_module(
     .Some(m)
 }
 
-/// Push synthetic concrete struct or enum `sig` (with `root_edges` and a collision-free hash
-/// derived from `seed_hash` under `domain`) into a copy of `env` and lower it into a stamped
-/// single-root `BirModule` whose `m.types[0]` matches `sig.node` (`def == 0`). Returns `.None`
-/// when `sig.node` is neither a struct nor an enum, `env` is inconsistent, or nominal closure or
-/// layout stamping cannot complete.
+/// Push synthetic struct or enum `sig` (with `root_edges` and a collision-free hash derived from
+/// `seed_hash` under `domain`) into a copy of `env`, instantiate it at `type_args` when generic
+/// (pass `[]` for concrete nominals; named slot paths in `type_args` resolve through `env.slot`),
+/// and lower it into a stamped single-root `BirModule` whose `m.types[0]` matches `sig.node`
+/// (`def == 0`). Returns `.None` when `sig.node` is neither a struct nor an enum, `type_args`
+/// mismatches `sig.generics.len()` or cannot be closed (including unresolved trait bounds or
+/// slots), `env` is inconsistent, or nominal closure or layout stamping cannot complete.
 pub fn lower_synthetic_nominal_module(
     env: blood.Sigs,
     sig: blood.Sig,
     root_edges: Vec<Option<u32>>,
+    type_args: Vec<blood.TyTree>,
     seed_hash: blood.Hash,
     domain: str,
     ref_kind: str,
@@ -1194,6 +1234,7 @@ pub fn lower_synthetic_nominal_module(
         blood.SigNode.Enum { .. } => compiler.BirTypeNode.Enum { def: 0 }
         _ => return .None
     }
+    if sig.generics.len() != type_args.len() { return .None }
     let n = env.sig_count()
     if env.defs.len() != n || env.edges.len() != n { return .None }
     let work = env.clone()
@@ -1212,5 +1253,15 @@ pub fn lower_synthetic_nominal_module(
     }
     let root_row = blood.Sigs.push_instance(mut work, root_h, sig, root_edges)
     rows.insert(root_h, root_row)
-    lower_nominal_root_module(move work, move rows, root_h, move root_ty, ref_kind)
+    if type_args.len() == 0 {
+        return lower_nominal_root_module(move work, move rows, root_h, move root_ty, [], ref_kind)
+    }
+    let closed: Option<CanonInstKey> = try {
+        .Some(nominal_closed_key(root_row.to_u64(), type_args, work.slot, work)?)
+    } catch {
+        blood.Unsupported { .. } => .None
+    }
+    let .Some(key) = move closed else { return .None }
+    let inst_h = inst_hash_canonical(key)
+    lower_nominal_root_module(move work, move rows, inst_h, move root_ty, [key], ref_kind)
 }

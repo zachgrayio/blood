@@ -100,7 +100,7 @@ priv struct ProjSink {
     priv route: ProjRoute, priv log: FieldLog,
     priv cols: Option<Vec<u64>>, priv quote_flags: Vec<bool>, priv rows: Vec<Row>,
     priv field_rows: Vec<u64>, priv field_cols: Vec<u64>, priv fields: Vec<Vec<u8>>,
-    priv chunk_raw: std.bytes.Bytes,
+    priv chunk_raw: Vec<u8>,
     priv sel_idx: u64 = 0, priv col: u64 = 0, priv quote_byte: u8 = '"',
     priv quote_flag_mismatch: bool = false, priv plain_rows: u64 = 0,
     priv quoted_rows: u64 = 0, priv fallback_rows: u64 = 0, priv bad: bool = false,
@@ -128,7 +128,8 @@ priv fn proj_sink(route: ProjRoute, cols: Cols, log: FieldLog) -> ProjSink {
     }
     ProjSink {
         route, log, cols: move picked,
-        quote_flags: [], rows: [], field_rows: [], field_cols: [], fields: [], chunk_raw: std.bytes.Bytes.new(),
+        quote_flags: [], rows: [], field_rows: [], field_cols: [], fields: [],
+        chunk_raw: Vec.new<u8>(),
     }
 }
 
@@ -393,45 +394,19 @@ priv fn assert_two_chunk_parity(data: [u8], opts: Options, pull: RowPull) -> (Sc
 }
 
 priv fn capture_pull_err(data: [u8], sz: u64, opts: Options) -> Option<Error> needs { std.r#test.Asserts } {
-    try {
-        let _ = stream_pull_next_row(data, sz, opts, .Raw)?
-        .None
-    } catch { e => .Some(e) }
+    (try stream_pull_next_row(data, sz, opts, .Raw)).err()
 }
 
 priv fn capture_push_err(data: [u8], sz: u64, opts: Options) -> Option<Error> needs { std.r#test.Asserts } {
-    try {
-        let _ = stream_push_feed_sink(data, sz, opts, .Raw)?
-        .None
-    } catch { e => .Some(e) }
+    (try stream_push_feed_sink(data, sz, opts, .Raw)).err()
 }
 
 priv fn capture_feed_err(mut r: StreamReader, chunk: [u8], mut s: RecSink) -> Option<Error> {
-    try {
-        let _ = r.feed_sink(chunk, mut s)?
-        .None
-    } catch { e => .Some(e) }
+    (try r.feed_sink(chunk, mut s)).err()
 }
 
 priv fn capture_count_err(mut r: StreamReader, chunk: [u8]) -> Option<Error> {
-    try {
-        let _ = r.feed_count(chunk)?
-        .None
-    } catch { e => .Some(e) }
-}
-
-priv fn capture_scan_err(mut r: StreamReader, mut s: RecSink) -> Option<Error> {
-    try {
-        let _ = r.scan_row(mut s)?
-        .None
-    } catch { e => .Some(e) }
-}
-
-priv fn capture_finish_err(mut r: StreamReader, mut s: RecSink) -> Option<Error> {
-    try {
-        let _ = r.finish_sink(mut s)?
-        .None
-    } catch { e => .Some(e) }
+    (try r.feed_count(chunk)).err()
 }
 
 priv fn step_plain_parity(mut rp: StreamReader, mut sp: ProjSink, mut rf: StreamReader, mut sf: ProjSink, data: [u8], pos: u64, take: u64) needs { std.r#test.Asserts } fails { Error } {
@@ -489,24 +464,16 @@ priv fn check_plain_chunks(data: [u8], sz: u64, opts: Options, cols: Cols, route
 priv fn capture_plain_and_sink_err(data: [u8], opts: Options) -> (Option<Error>, Option<Error>) {
     let rp = StreamReader.new(opts)
     let sp = proj_sink(.Plain, .All, .Record)
-    let ep: Option<Error> = try {
-        let _ = rp.feed_projected(data, mut sp)?
-        let _ = rp.finish_sink(mut sp)?
-        .None
-    } catch { e => .Some(e) }
+    let ep = (try { let _ = rp.feed_projected(data, mut sp)?; rp.finish_sink(mut sp)? }).err()
     let rf = StreamReader.new(opts)
     let sf = proj_sink(.Plain, .All, .Record)
-    let ef: Option<Error> = try {
-        let _ = rf.feed_sink(data, mut sf)?
-        let _ = rf.finish_sink(mut sf)?
-        .None
-    } catch { e => .Some(e) }
+    let ef = (try { let _ = rf.feed_sink(data, mut sf)?; rf.finish_sink(mut sf)? }).err()
     (ep, ef)
 }
 
 /// Shared boundary corpus: 58..=70 B plain fields paired with quoted-multiline fields, a 300 B plain field with a 302 B inner (301 B decoded) quoted-multiline field, and two 90-col rows.
-priv fn build_boundary_stream() -> std.bytes.Bytes {
-    let data = std.bytes.Bytes.with_capacity(8192)
+priv fn build_boundary_stream() -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(8192)
     for pad in 58..=70u64 {
         push_rep(mut data, 'p', pad)
         data.push_str(",\"")
@@ -651,7 +618,7 @@ priv const STREAM_ERR_CASES: [(str, str, Options, Error); 7] = [
 
 test "StreamReader matches scan_all across chunk sizes, dialects, escapes, and raw bytes" {
     let opts = Options.rfc4180()
-    let tricky = std.bytes.Bytes.new()
+    let tricky = Vec.new<u8>()
     tricky.push_str("id,name,note,tags\r\n1,\"Smith, Alice\",\"line1\r\nline2\nline3\rline4\",\"a\"\"b\"\"\"\"c\"\r\n\n\r\n\r2,\"\",,\"\"\"\"\n")
     tricky.push_str("3,café,日本語,\"🚀,🔥\n\"\"quoted\"\"\"\r\n4,bare_cr_row,val\r5,after_bare_cr,\"\"\"\"\"\"\r\n6,trailing,empty,\n7,no_final_newline,\"end\"\"quote\"")
     assert_all_stream_parity(tricky.view_of(), opts)?
@@ -678,7 +645,7 @@ test "StreamReader matches scan_all across chunk sizes, dialects, escapes, and r
     assert_all_stream_parity("\"\"\n\"\",,\"\"\r\n", Options { max_field_bytes: 0 })?
     assert_all_stream_parity("a,\"b\"\"c\",d\r\n1,2,3\n", Options { max_field_bytes: std.u64.MAX })?
     assert_all_stream_parity("\n\r\n\r", Options { max_fields_per_row: 0 })?
-    let big = std.bytes.Bytes.with_capacity(12000)
+    let big = Vec.with_capacity<u8>(12000)
     for col in 0..80u64 {
         if col > 0 { big.push_byte(',') }
         big.push_byte('c')
@@ -701,7 +668,7 @@ test "StreamReader matches scan_all on seeded multi-block buffers and random spl
     let configs: [Options; 4] = [Options.rfc4180(), STRICT, Options.tsv(), SEMI_SQ_STRICT]
     for _ in 0..20 {
         let opts = configs[t.pick(configs.len())]
-        let b = std.bytes.Bytes.with_capacity(1536)
+        let b = Vec.with_capacity<u8>(1536)
         for ri in 0..t.uint_span(1, 28) {
             for c in 0..t.pick(7) {
                 if c > 0 { b.push_byte(opts.delimiter) }
@@ -767,15 +734,53 @@ test "StreamReader emits zero premature callbacks and handles surgical splits an
     let s2 = rec_sink_new(true)
     r2.feed("alpha,beta,\"gamma")
     assert r2.scan_row(mut s2)? is .NeedMore
+    assert r2.ubuf.scratch.cap() == 0
     assert s2.on_field_calls == 0
     assert s2.on_row_calls == 0
     r2.feed("\"\"delta\"\n")
     assert r2.scan_row(mut s2)? is .Row(_)
+    assert r2.ubuf.scratch.len() == SCRATCH_INIT
+    assert std.bytes.eq(s2.rows[0][2].view_of(), b"gamma\"delta")
     assert s2.on_field_calls == 3
     assert s2.on_row_calls == 1
     assert r2.scan_row(mut s2)? is .NeedMore
     r2.finish()
     assert r2.scan_row(mut s2)? is .Eof
+
+    let r_empty = StreamReader.new(opts)
+    let s_empty = rec_sink_new(true)
+    assert r_empty.scan_row(mut s_empty)? is .NeedMore
+    assert r_empty.ubuf.scratch.cap() == 0
+    r_empty.finish()
+    assert r_empty.scan_row(mut s_empty)? is .Eof
+    assert r_empty.ubuf.scratch.cap() == 0
+
+    let r_plain = StreamReader.new(opts)
+    let s_plain = rec_sink_new(true)
+    r_plain.feed("a,b")
+    assert r_plain.scan_row(mut s_plain)? is .NeedMore
+    assert r_plain.ubuf.scratch.cap() == 0
+    r_plain.finish()
+    assert r_plain.scan_row(mut s_plain)? is .Row(_)
+    assert s_plain.on_field_calls == 2
+    assert r_plain.ubuf.scratch.cap() == 0
+    assert r_plain.ubuf.overflow.cap() == 0
+
+    let r_err = StreamReader.new(Options { strict_quotes: true })
+    let s_err = rec_sink_new(true)
+    r_err.feed("a\"b\n")
+    assert (try r_err.scan_row(mut s_err)) is .Err(.BareQuote)
+    assert r_err.ubuf.scratch.cap() == 0
+
+    let r_carry = StreamReader.new(opts)
+    let s_carry = rec_sink_new(true)
+    r_carry.feed("a,\"b")
+    assert r_carry.feed_sink("c", mut s_carry)? == ScanStats { rows: 0, fields: 0, line: 1 }
+    assert r_carry.ubuf.scratch.cap() == 0
+    let carry_done = r_carry.feed_sink("\"\"d\"\n", mut s_carry)?
+    assert carry_done == ScanStats { rows: 1, fields: 2, line: 2 }
+    assert r_carry.ubuf.scratch.len() == SCRATCH_INIT
+    assert std.bytes.eq(s_carry.rows[0][1].view_of(), b"bc\"d")
 
     let _ = assert_two_chunk_parity(b"a,b\r\n\"c\"\"d\",e\r\r\n\"f\r\ng\"\r\"h\"\"i\"", opts, .AlsoNextRow)?
 
@@ -791,10 +796,7 @@ test "StreamReader emits zero premature callbacks and handles surgical splits an
     assert si.rows.len() == 2
     assert ri.buffered_bytes() == 10
     ri.feed("ld\",3\r\n4,5")
-    let .Row(row) = ri.next_row(mut spans)? else {
-        assert false
-        return
-    }
+    let assert .Row(row) = ri.next_row(mut spans)?
     assert row.fields == 2
     assert row.line == 5
     assert spans.len() == 2
@@ -822,11 +824,8 @@ test "StreamReader emits zero premature callbacks and handles surgical splits an
     assert body.row_lines[2] == 4
 
     let cur = Cursor.new(0, 1)
-    let cerr: Option<Error> = try {
-        let _ = cur.next_row("first,\"open", opts, mut spans)?
-        .None
-    } catch { e => .Some(e) }
-    assert cerr == .Some(.UnclosedQuote { line: 1, offset: 7 })
+    assert (try cur.next_row("first,\"open", opts, mut spans)) is
+        .Err(.UnclosedQuote { line: 1, offset: 7 })
     assert spans.len() == 0
     assert cur.at == 0
 }
@@ -860,10 +859,7 @@ test "StreamReader preserves exact error variants and global coordinates across 
     assert rn.next_row(mut spans)? is .Row(Row { fields: 2, line: 4, .. })
     rn.feed(inp[19..inp.len()])
     rn.finish()
-    let ne: Option<Error> = try {
-        let _ = rn.next_row(mut spans)?
-        .None
-    } catch { e => .Some(e) }
+    let ne = (try rn.next_row(mut spans)).err()
     assert ne == scan_all_error(inp, STRICT)
     assert ne == .Some(.TrailingAfterQuote { line: 4, offset: 31 })
 
@@ -898,10 +894,7 @@ test "StreamReader preserves exact error variants and global coordinates across 
     let rp = StreamReader.new(STRICT)
     let _ = rp.feed_sink("\"a", mut noop)?
     let e1 = capture_feed_err(mut rp, "\"x", mut s)
-    let e2: Option<Error> = try {
-        let _ = rp.next_row(mut spans)?
-        .None
-    } catch { e => .Some(e) }
+    let e2 = (try rp.next_row(mut spans)).err()
     assert e1 == .Some(.TrailingAfterQuote { line: 1, offset: 4 })
     assert e2 == e1
 }
@@ -924,7 +917,7 @@ test "owned pulls preserve earlier records across NeedMore, real compaction, and
 
     // Trigger real amortized compaction (consumed >= 4096 B and >= half of buffer) while holding `rec`.
     let rc = StreamReader.new(SEMI_SQ)
-    let big = std.bytes.Bytes.with_capacity(4300)
+    let big = Vec.with_capacity<u8>(4300)
     big.push_str("'a,b';'")
     push_rep(mut big, 'x', 4200)
     big.push_str("'\r\n'tail")
@@ -1061,7 +1054,7 @@ test "prefix and block counts enforce tight limits, caps, and CRLF 256-byte seam
     assert s.consumed == 2
     assert s.rows == 1
 
-    let buf = std.bytes.Bytes.new()
+    let buf = Vec.new<u8>()
     for _ in 0..128 { buf.push_str("a,b\n") }
     buf.push_str("last")
     let r = StreamReader.new(STRICT)
@@ -1074,12 +1067,12 @@ test "prefix and block counts enforce tight limits, caps, and CRLF 256-byte seam
     buf.push_byte('\n')
     assert capture_count_err(mut narrow, buf.view_of()) == .Some(.TooManyFields { line: 1, offset: 129 })
 
-    let base = std.bytes.Bytes.with_capacity(400)
+    let base = Vec.with_capacity<u8>(400)
     while base.len() < 340 { base.push_str("123,abc,99\r\n") }
     { assert count_rows(base.view_of(), opts)? == base.len() / 12 }
     base.push_str("x,y")
     assert count_rows(base.view_of(), opts)? == base.len() / 12 + 1
-    let b256 = std.bytes.Bytes.with_capacity(300)
+    let b256 = Vec.with_capacity<u8>(300)
     while b256.len() < 244 { b256.push_str("ab,cd,efgh\r\n") }
     while b256.len() < 255 { b256.push_byte('x') }
     b256.push_str("\r\"q1\r\nq2\",z\r\n")
@@ -1088,7 +1081,7 @@ test "prefix and block counts enforce tight limits, caps, and CRLF 256-byte seam
     assert c1 == 252
     assert a1 == 21
     assert count_rows(b256.view_of(), opts)? == 23
-    let b257 = std.bytes.Bytes.with_capacity(360)
+    let b257 = Vec.with_capacity<u8>(360)
     while b257.len() < 240 { b257.push_str("ab,cd,efgh\r\n") }
     while b257.len() < 255 { b257.push_byte('y') }
     b257.push_str("\r\n\"q\",w\r\n")
@@ -1113,7 +1106,7 @@ test "prefix and block counts enforce tight limits, caps, and CRLF 256-byte seam
 
 test "feed_projected plain path matches feed_sink across seams, column picks, and fallbacks" {
     let opts = Options.rfc4180()
-    let b = std.bytes.Bytes.with_capacity(640)
+    let b = Vec.with_capacity<u8>(640)
     b.push_str("\nc0,c1,c2,c3,c4,c5,c6,c7\n\n,\n,,\ntrail0,trail1,\nonly\npre,")
     push_rep(mut b, 'w', 72)
     b.push_str(",mid,")
@@ -1157,12 +1150,12 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
             assert fa == 1
         }
     }
-    let term = std.bytes.Bytes.with_capacity(data.len() + 2)
+    let term = Vec.with_capacity<u8>(data.len() + 2)
     term.push_bytes(data)
     term.push_str("\n\n")
     assert check_plain_chunks(term.view_of(), 1024, opts, .Pick(sel_sp.view_of()), .Plain)? == (13, 0, 13)
     assert check_plain_chunks(data, 1024, LAZY, .All, .Plain)? == (11, 1, 12)
-    let semi = std.bytes.Bytes.new()
+    let semi = Vec.new<u8>()
     for i in 0..16u64 {
         semi.push_str("a;")
         semi.push_u64(i)
@@ -1170,7 +1163,7 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
     }
     semi.push_str("last;row")
     assert check_plain_chunks(semi.view_of(), 512, SEMI_SQ, .Pick(sel_sp.view_of()), .Plain)? == (16, 1, 17)
-    let tsv = std.bytes.Bytes.new()
+    let tsv = Vec.new<u8>()
     for i in 0..16u64 {
         tsv.push_str("x\t")
         tsv.push_u64(i)
@@ -1179,7 +1172,7 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
     assert check_plain_chunks(tsv.view_of(), 512, Options.tsv(), .Pick(sel_2.view_of()), .Plain)? == (16, 0, 16)
 
     for pad in 0..80u64 {
-        let pb = std.bytes.Bytes.with_capacity(384)
+        let pb = Vec.with_capacity<u8>(384)
         push_rep(mut pb, 'p', pad)
         pb.push_str(",c1,c2\n\n,a,,b,\nv0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11\n")
         push_rep(mut pb, 'q', 70)
@@ -1189,7 +1182,7 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
         assert check_plain_chunks(pb.view_of(), 1024, opts, .Pick(sel_1.view_of()), .Plain)?.0 == 6
         assert check_plain_chunks(pb.view_of(), 1024, opts, .Pick(sel_jump.view_of()), .Plain)?.0 == 6
     }
-    let lane = std.bytes.Bytes.new()
+    let lane = Vec.new<u8>()
     push_rep(mut lane, 'a', 63)
     lane.push_str(",\n")
     push_rep(mut lane, 'b', 62)
@@ -1198,7 +1191,7 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
     lane.push_str(",x\n")
     assert check_plain_chunks(lane.view_of(), 512, opts, .All, .Plain)? == (4, 0, 4)
     assert check_plain_chunks(lane.view_of(), 512, opts, .Pick(sel_1.view_of()), .Plain)?.0 == 4
-    let two = std.bytes.Bytes.new()
+    let two = Vec.new<u8>()
     for i in 0..24u64 {
         two.push_str("row")
         two.push_u64(i)
@@ -1216,7 +1209,7 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
         finish_plain_parity(mut rp, mut sp, mut rf, mut sf, tv.len())?
         assert sp.plain_rows > 0
     }
-    let spfx = std.bytes.Bytes.new()
+    let spfx = Vec.new<u8>()
     spfx.push_str("a,b\n\nc,d,\n")
     push_rep(mut spfx, 'x', 140)
     assert spfx.len() == 150
@@ -1238,7 +1231,7 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
     assert sps.fallback_rows == 1
     finish_plain_parity(mut rps, mut sps, mut rfs, mut sfs, spfx.len())?
 
-    let plain = std.bytes.Bytes.new()
+    let plain = Vec.new<u8>()
     for i in 0..20u64 {
         plain.push_byte('k')
         plain.push_u64(i)
@@ -1257,19 +1250,19 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
         assert st1.fallback_rows == wf
     }
     finish_plain_parity(mut rt1, mut st1, mut rt2, mut st2, pv.len() * 3)?
-    let q_pfx = std.bytes.Bytes.new()
+    let q_pfx = Vec.new<u8>()
     q_pfx.push_bytes(pv[0..128])
     q_pfx.push_str("bad\"quote,x\nok,y\n")
-    let q_tail = std.bytes.Bytes.new()
+    let q_tail = Vec.new<u8>()
     q_tail.push_bytes(pv)
     q_tail.push_str("pending\"tail")
-    let cr_b = std.bytes.Bytes.new()
+    let cr_b = Vec.new<u8>()
     cr_b.push_bytes(pv)
     cr_b.push_str("crlf,row\r\nbare\rtail")
-    let cr_t = std.bytes.Bytes.new()
+    let cr_t = Vec.new<u8>()
     cr_t.push_bytes(pv)
     cr_t.push_str("pending\rtail")
-    let no_lf = std.bytes.Bytes.new()
+    let no_lf = Vec.new<u8>()
     push_rep(mut no_lf, 'n', 140)
     assert check_plain_chunks(q_pfx.view_of(), 512, opts, .All, .Plain)?.0 == 0
     assert check_plain_chunks(q_tail.view_of(), 512, opts, .All, .Plain)?.0 == 0
@@ -1283,23 +1276,17 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
     let rsf = StreamReader.new(STRICT)
     let ssp = proj_sink(.Plain, .All, .Record)
     let ssf = proj_sink(.Plain, .All, .Record)
-    let ip: Option<Error> = try {
-        let _ = rsp.feed_projected(q_tail.view_of(), mut ssp)?
-        .None
-    } catch { e => .Some(e) }
-    let ife: Option<Error> = try {
-        let _ = rsf.feed_sink(q_tail.view_of(), mut ssf)?
-        .None
-    } catch { e => .Some(e) }
+    let ip = (try rsp.feed_projected(q_tail.view_of(), mut ssp)).err()
+    let ife = (try rsf.feed_sink(q_tail.view_of(), mut ssf)).err()
     assert ip is .Some(.BareQuote { .. })
     assert ip == ife
     let cap128 = Options { max_field_bytes: 128, max_fields_per_row: 128 }
     assert check_plain_chunks(pv, 512, cap128, .Pick(sel_02.view_of()), .Plain)? == (20, 0, 20)
     assert check_plain_chunks(pv, 512, Options { max_field_bytes: 64 }, .All, .Plain)? == (0, 20, 20)
-    let ofb = std.bytes.Bytes.new()
+    let ofb = Vec.new<u8>()
     push_rep(mut ofb, 'a', 129)
     ofb.push_byte('\n')
-    let ocb = std.bytes.Bytes.new()
+    let ocb = Vec.new<u8>()
     push_rep(mut ocb, ',', 128)
     ocb.push_byte('\n')
     let (ofp, off) = capture_plain_and_sink_err(ofb.view_of(), cap128)
@@ -1309,7 +1296,7 @@ test "feed_projected plain path matches feed_sink across seams, column picks, an
     assert ocp is .Some(.TooManyFields { .. })
     assert ocp == ocf
 
-    let mb = std.bytes.Bytes.with_capacity(256)
+    let mb = Vec.with_capacity<u8>(256)
     for _ in 0..16 { mb.push_str("alpha,beta,12\n") }
     let routes: [(ProjRoute, u64, u64, u64); 3] = [(.Fallback, 0, 0, 16), (.Plain, 16, 0, 0), (.Quoted, 0, 13, 3)]
     for (route, wp, wq, wf) in routes {
@@ -1326,7 +1313,7 @@ test "feed_projected quoted path matches scan_all and reports exact has_quote fl
     let opts = Options.rfc4180()
     let sel_1: Vec<u64> = [1]
     for pad in 0..80u64 {
-        let b = std.bytes.Bytes.with_capacity(360)
+        let b = Vec.with_capacity<u8>(360)
         push_rep(mut b, 'p', pad)
         b.push_str(",\"")
         push_rep(mut b, 'x', 60)
@@ -1349,7 +1336,7 @@ test "feed_projected quoted path matches scan_all and reports exact has_quote fl
     let want_flags: [bool; 10] = [false, true, false, true, false, true, false, true, false, false]
     for pad in 0..80u64 {
         for cols in [Cols.Pick([]), .Pick(sel_1.view_of())] {
-            let b = std.bytes.Bytes.with_capacity(512)
+            let b = Vec.with_capacity<u8>(512)
             push_rep(mut b, 'p', pad)
             b.push_str(",a\n\"q1\",b\nplain,c\n\"q2\",\"q3\"\n\n\"m1\nm2\",d\ne,f\n\"lead\",")
             push_rep(mut b, 't', 90)
@@ -1368,7 +1355,7 @@ test "feed_projected quoted path matches scan_all and reports exact has_quote fl
             for i in 0..want_flags.len() { assert s.quote_flags[i] == want_flags[i] }
         }
     }
-    let l63 = std.bytes.Bytes.with_capacity(192)
+    let l63 = Vec.with_capacity<u8>(192)
     l63.push_byte('"')
     push_rep(mut l63, 'a', 62)
     l63.push_str("\"\nplain,row\n")
@@ -1388,7 +1375,7 @@ test "feed_carry, feed_direct, and scan_row agree on mixed fast paths and 64-byt
     let opts = Options.rfc4180()
     let bnd = build_boundary_stream()
     assert_stream_parity_sizes(bnd.view_of(), opts, [1, 3, 7, 16, 31, 64, 65, 127, 128, 1024])?
-    let corpus = std.bytes.Bytes.with_capacity(1400)
+    let corpus = Vec.with_capacity<u8>(1400)
     for i in 0..18 {
         corpus.push_str("r,alpha,beta,123456\n")
         if (i % 5) == 2 { corpus.push_str("c1,c2,c3\r\nd1,d2\re1,e2\r\n") }
@@ -1405,7 +1392,7 @@ test "feed_carry, feed_direct, and scan_row agree on mixed fast paths and 64-byt
         let (cnt, _) = stream_count_chunks(cv, csz, STRICT)?
         assert cnt == rst.rows
     }
-    let bad = std.bytes.Bytes.with_capacity(600)
+    let bad = Vec.with_capacity<u8>(600)
     while bad.len() < 520 { bad.push_str("a,b,c,d\n") }
     bad.push_str("x,bad\"q,z")
     let rb = StreamReader.new(STRICT)
@@ -1414,14 +1401,14 @@ test "feed_carry, feed_direct, and scan_row agree on mixed fast paths and 64-byt
 }
 
 test "FieldSink receives caller Options.track_lines with exact stream lines" {
-    let big = std.bytes.Bytes.with_capacity(512)
+    let big = Vec.with_capacity<u8>(512)
     for _ in 0..20 { big.push_str("row,alpha,beta,123456\n") }
     let bv = big.view_of()
-    let sb = std.bytes.Bytes.with_capacity(512)
+    let sb = Vec.with_capacity<u8>(512)
     sb.push_str("p1,p2,p3\n")
     push_rep(mut sb, 'x', 140)
     sb.push_str(",tail\n\"q1\nq2\",after\nmid1,mid2,mid3,mid4,mid5,mid6,mid7,mid8,mid9,mid10,mid11,mid12,mid13\nok,\"q\"bad\n")
-    let bs = std.bytes.Bytes.with_capacity(512)
+    let bs = Vec.with_capacity<u8>(512)
     bs.push_bytes(bv)
     bs.push_str("bad,\"unclosed")
     let want_sr = scan_all_error(sb.view_of(), STRICT)
@@ -1457,15 +1444,12 @@ test "FieldSink receives caller Options.track_lines with exact stream lines" {
         r3.feed(sb.view_of())
         r3.finish()
         for (wf, wl) in [(3u64, 2u64), (2, 3), (2, 5), (13, 6)] {
-            let .Row(rw) = r3.scan_row(mut s3)? else {
-                assert false
-                return
-            }
+            let assert .Row(rw) = r3.scan_row(mut s3)?
             assert rw.fields == wf
             assert rw.line == wl
         }
         assert r3.line() == 6
-        assert capture_scan_err(mut r3, mut s3) == want_sr
+        assert (try r3.scan_row(mut s3)).err() == want_sr
         assert_obs_track(s3, mode, 20, 4)
 
         let r4 = StreamReader.new(opts)
@@ -1476,7 +1460,7 @@ test "FieldSink receives caller Options.track_lines with exact stream lines" {
         let _ = r4.feed_sink("bad,\"unclosed", mut s4)?
         assert_obs_track(s4, mode, 80, 20)
         // On EOF, the direct cold step emits the preceding field "bad" before raising UnclosedQuote.
-        assert capture_finish_err(mut r4, mut s4) == want_u
+        assert (try r4.finish_sink(mut s4)).err() == want_u
         assert_obs_track(s4, mode, 81, 20)
 
         let s5 = obs_sink(opts)
@@ -1485,10 +1469,7 @@ test "FieldSink receives caller Options.track_lines with exact stream lines" {
         assert_obs_track(s5, mode, 80, 20)
         let cur = Cursor.new(0, 1)
         let s6 = obs_sink(opts)
-        let .Some(r6) = cur.scan_row(bv, opts, mut s6)? else {
-            assert false
-            return
-        }
+        let assert .Some(r6) = cur.scan_row(bv, opts, mut s6)?
         assert r6.fields == 4
         assert r6.line == (if track { 2 } else { 0 })
         assert_obs_track(s6, mode, 4, 1)
@@ -1502,7 +1483,7 @@ test "StreamState spill and clear behave identically at compile time and run tim
 
 test "streaming stays linear on 1-byte chunks, steady carry, and amortized compaction" {
     let opts = Options.rfc4180()
-    let lr = std.bytes.Bytes.with_capacity(9000)
+    let lr = Vec.with_capacity<u8>(9000)
     lr.push_byte('"')
     for i in 0..4096 { lr.push_byte(if (i % 97) == 0 { '\n' } else { 'a' }) }
     lr.push_str("\"\n")
@@ -1525,7 +1506,7 @@ test "streaming stays linear on 1-byte chunks, steady carry, and amortized compa
     assert warm + steady + rs.finish_sink(mut ns)?.rows == want_rows * 64
     assert max_carry == 0
 
-    let lp = std.bytes.Bytes.with_capacity(131_080)
+    let lp = Vec.with_capacity<u8>(131_080)
     push_rep(mut lp, 'a', 131_072)
     lp.push_str("\ntail")
     let rw = StreamReader.new(Options { max_field_bytes: 512_000, max_fields_per_row: 512_000 })
@@ -1533,7 +1514,7 @@ test "streaming stays linear on 1-byte chunks, steady carry, and amortized compa
     assert rw.finish_count()? == 1
     assert rw.line() == 2
     assert rw.consumed_bytes() == lp.len()
-    let dp = std.bytes.Bytes.with_capacity(70_010)
+    let dp = Vec.with_capacity<u8>(70_010)
     push_rep(mut dp, 'b', 70_000)
     dp.push_byte('\n')
     let rd = StreamReader.new(opts)
@@ -1542,7 +1523,7 @@ test "streaming stays linear on 1-byte chunks, steady carry, and amortized compa
     assert rd.line() == 2
     assert rd.consumed_bytes() == dp.len()
 
-    let qb = std.bytes.Bytes.new()
+    let qb = Vec.new<u8>()
     push_rep(mut qb, 'c', 2048)
     qb.push_str("\"\n")
     let rl = StreamReader.new(opts)
@@ -1551,14 +1532,14 @@ test "streaming stays linear on 1-byte chunks, steady carry, and amortized compa
     let rsq = StreamReader.new(STRICT)
     for i in 0..2048 { assert rsq.feed_count(qb.view_of()[i..i + 1])? == 0 }
     assert capture_count_err(mut rsq, qb.view_of()[2048..2049]) == .Some(.BareQuote { line: 1, offset: 2049 })
-    let crb = std.bytes.Bytes.new()
+    let crb = Vec.new<u8>()
     push_rep(mut crb, 'd', 2048)
     crb.push_str("\r\n")
     let rcr = StreamReader.new(opts)
     assert feed_count_1byte_budget(mut rcr, crb.view_of())? == 1
     assert rcr.finish_count()? == 0
     assert rcr.line() == 2
-    let bcr = std.bytes.Bytes.new()
+    let bcr = Vec.new<u8>()
     push_rep(mut bcr, 'e', 2048)
     bcr.push_str("\rx\n")
     let rbcr = StreamReader.new(opts)
@@ -1572,7 +1553,7 @@ test "streaming stays linear on 1-byte chunks, steady carry, and amortized compa
     rm.feed("a,b\nc,")
     assert rm.feed_count("d\n")? == 2
     assert rm.finish_count()? == 0
-    let alt = std.bytes.Bytes.new()
+    let alt = Vec.new<u8>()
     push_rep(mut alt, 'f', 4096)
     alt.push_byte('\n')
     let ra = StreamReader.new(opts)
@@ -1581,7 +1562,7 @@ test "streaming stays linear on 1-byte chunks, steady carry, and amortized compa
     assert na == 1
     assert ra.finish_count()? == 0
 
-    let all = std.bytes.Bytes.with_capacity(65536)
+    let all = Vec.with_capacity<u8>(65536)
     let row_ends: Vec<u64> = []
     for i in 0..1600u64 {
         all.push_u64(i)

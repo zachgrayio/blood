@@ -83,7 +83,7 @@ priv fn bt_theme_is(key: str, want: Theme) -> bool {
 }
 
 /// The SGR escape `push_sgr_token` writes for one token kind at `depth`.
-priv fn bt_sgr(p: ThemePalette, kind: TokenKind, depth: ColorDepth) -> str fails { std.Malformed } {
+priv fn bt_sgr(p: ThemePalette, kind: TokenKind, depth: std.sys.ColorDepth) -> str fails { std.Malformed } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48)
     push_sgr_token(mut out, p.tokens[token_kind_idx(kind)], depth)
     out.to_str()?
@@ -129,10 +129,13 @@ priv fn bt_lang_head(path: str, line: str) -> Lang {
     detect_lang(path, head.view_of())
 }
 
-/// The per-line change table of a unified diff.
-priv fn bt_changes(diff: str) -> Vec<ChangeKind> {
-    let d: Vec<u8> = std.bytes.of_str(diff)
-    parse_git_changes(d.view_of())
+/// The per-line change table folded from zero-context hunk spans, dropping all on overflow.
+priv fn bt_changes(spans: [HunkSpan]) -> Vec<ChangeKind> {
+    let changes: Vec<ChangeKind> = []
+    for h in spans {
+        if !apply_hunk_span(h, mut changes) { return [] }
+    }
+    changes
 }
 
 /// 9000 ASCII bytes with one NUL at `at`, for the binary probe window.
@@ -177,7 +180,7 @@ priv fn bt_opts(style_flags: StyleFlags, color: bool, deco: bool, width: u64) ->
     RenderOpts {
         lang: Lang.Plaintext,
         color_enabled: color,
-        color_depth: ColorDepth.Ansi256,
+        color_depth: std.sys.ColorDepth.C256,
         deco_enabled: deco,
         style: style_flags,
         palette: theme_palette(Theme.MonokaiExtended),
@@ -286,15 +289,15 @@ test "explicit color hints override TERM and generic 256color terminals stay ind
     provide { std.sys.Env.Test } {
         for name in ["xterm-256color", "tmux-256color", "screen-256color"] {
             std.sys.Env.Test.set("TERM", name)
-            assert detect_color_depth(true) == .Ansi256
+            assert detect_color_depth(true) == .C256
         }
         std.sys.Env.Test.set("COLORTERM", "truecolor")
-        assert detect_color_depth(true) == .TrueColor
+        assert detect_color_depth(true) == .Truecolor
         std.sys.Env.Test.set("COLORTERM", "")
         std.sys.Env.Test.set("TERM", "xterm-kitty")
-        assert detect_color_depth(true) == .TrueColor
+        assert detect_color_depth(true) == .Truecolor
         std.sys.Env.Test.set("TERM", "dumb")
-        assert detect_color_depth(true) == .Ansi16
+        assert detect_color_depth(true) == .C16
     }
 }
 
@@ -451,8 +454,8 @@ test "--color, --decorations and --paging take auto, always and never" {
 
 test "resolve_deco_enabled: a pipe honours -n like cat -n, a terminal keeps every style" {
     provide { std.sys.Env.Empty } {
-        let pipe: TermEnv = TermEnv { stdout_tty: false, width: 80u64, color_depth: ColorDepth.Ansi256 }
-        let tty: TermEnv = TermEnv { stdout_tty: true, width: 80u64, color_depth: ColorDepth.Ansi256 }
+        let pipe: TermEnv = TermEnv { stdout_tty: false, width: 80u64, color_depth: std.sys.ColorDepth.C256 }
+        let tty: TermEnv = TermEnv { stdout_tty: true, width: 80u64, color_depth: std.sys.ColorDepth.C256 }
         let bare: Vec<str> = []
         assert !resolve_deco_enabled(bt_parse_cfg(bare)?, pipe)
         // A terminal decorates under every style, explicit or not.
@@ -700,7 +703,7 @@ test "BAT_TABS and BAT_STYLE are validated only when argv needs them" {
 }
 
 test "an empty pager disables paging and never falls through to PAGER" {
-    let tty: TermEnv = TermEnv { stdout_tty: true, width: 80, color_depth: .Ansi256 }
+    let tty: TermEnv = TermEnv { stdout_tty: true, width: 80, color_depth: .C256 }
     provide { std.sys.Env.Empty } {
         let blank: Config = bt_parse_cfg(["--pager="])?
         assert bt_opt_eq(blank.pager, "")
@@ -855,14 +858,29 @@ test "an unknown theme fails Fault.UnknownTheme" {
 
 test "push_sgr_token emits true-color, 256-color and 16-color escapes" {
     let mono: ThemePalette = resolve_theme(.Some("monokai"))?
-    assert bt_sgr(mono, TokenKind.Keyword, ColorDepth.TrueColor)? == "\x1b[0;38;2;249;38;114m"
-    assert bt_sgr(mono, TokenKind.Control, ColorDepth.TrueColor)? == "\x1b[0;1;38;2;249;38;114m"
-    assert bt_sgr(mono, TokenKind.Keyword, ColorDepth.Ansi256)? == "\x1b[0;38;5;197m"
-    assert bt_sgr(mono, .Keyword, .Ansi16)? == "\x1b[0;91m"
+    assert bt_sgr(mono, TokenKind.Keyword, std.sys.ColorDepth.Truecolor)? == "\x1b[0;38;2;249;38;114m"
+    assert bt_sgr(mono, TokenKind.Control, std.sys.ColorDepth.Truecolor)? == "\x1b[0;1;38;2;249;38;114m"
+    assert bt_sgr(mono, TokenKind.Keyword, std.sys.ColorDepth.C256)? == "\x1b[0;38;5;197m"
+    assert bt_sgr(mono, .Keyword, .C16)? == "\x1b[0;91m"
+    assert bt_sgr(mono, .Keyword, .Mono)? == ""
+    let mono_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_sgr_color(mut mono_buf, mono.tokens[0], .Mono)
+    push_sgr_bg(mut mono_buf, mono.highlight_bg, .Mono)
+    push_sgr_token_hl(mut mono_buf, mono, mono.tokens[0], .Mono)
+    let mono_baked: ThemeSgr = bake_theme_sgr(mono, .Mono)
+    push_baked_token(mut mono_buf, mono_baked, .Keyword)
+    push_baked_token_hl(mut mono_buf, mono_baked, .Keyword)
+    assert mono_buf.len() == 0
     let ansi_theme: ThemePalette = resolve_theme(.Some("ansi"))?
-    assert bt_sgr(ansi_theme, TokenKind.Keyword, ColorDepth.TrueColor)? == "\x1b[0;94m"
-    assert bt_sgr(ansi_theme, TokenKind.Comment, ColorDepth.Ansi16)? == "\x1b[0;3;90m"
-    assert bt_sgr(ansi_theme, TokenKind.Plain, ColorDepth.Ansi16)? == "\x1b[0;37m"
+    push_sgr_bg(mut mono_buf, ansi_theme.highlight_bg, .Mono)
+    push_sgr_token_hl(mut mono_buf, ansi_theme, ansi_theme.tokens[0], .Mono)
+    let ansi_baked: ThemeSgr = bake_theme_sgr(ansi_theme, .Mono)
+    push_baked_token(mut mono_buf, ansi_baked, .Keyword)
+    push_baked_token_hl(mut mono_buf, ansi_baked, .Keyword)
+    assert mono_buf.len() == 0
+    assert bt_sgr(ansi_theme, TokenKind.Keyword, std.sys.ColorDepth.Truecolor)? == "\x1b[0;94m"
+    assert bt_sgr(ansi_theme, TokenKind.Comment, std.sys.ColorDepth.C16)? == "\x1b[0;3;90m"
+    assert bt_sgr(ansi_theme, TokenKind.Plain, std.sys.ColorDepth.C16)? == "\x1b[0;37m"
 }
 
 /// Check the entire baked sequence: reset, optional highlight, attributes, then foreground.
@@ -891,7 +909,7 @@ priv fn bt_valid_ansi16(run: [u8], highlight: bool) -> bool {
 test "all Ansi16 foreground and highlight parameters stay in their own SGR banks" {
     for spec in THEMES {
         let palette = theme_palette(spec.theme)
-        let sgr = bake_theme_sgr(palette, .Ansi16)
+        let sgr = bake_theme_sgr(palette, .C16)
         for k in 0..TOKEN_KIND_COUNT {
             let fg = sgr.off[k].to_u64()
             let hl = sgr.hl_off[k].to_u64()
@@ -901,7 +919,7 @@ test "all Ansi16 foreground and highlight parameters stay in their own SGR banks
         for c in [palette.gutter, palette.line_number, palette.header_label, palette.header_value,
                   palette.git_add, palette.git_mod, palette.git_del] {
             let buf = std.bytes.Bytes.new()
-            push_sgr_token(mut buf, c, .Ansi16)
+            push_sgr_token(mut buf, c, .C16)
             assert bt_valid_ansi16(buf.view_of(), false)
         }
     }
@@ -912,7 +930,7 @@ test "the baked pools hold every fully styled three-digit RGB escape" {
     let color = ThemeColor { r: 255, g: 255, b: 255, ansi256: 231, flags: COLOR_BOLD | COLOR_ITALIC | COLOR_UNDERLINE }
     for i in 0..TOKEN_KIND_COUNT { palette.tokens[i] = color }
     palette.highlight_bg = ThemeColor { r: 100, g: 100, b: 100, ansi256: 241, flags: 0 }
-    let sgr = bake_theme_sgr(palette, .TrueColor)
+    let sgr = bake_theme_sgr(palette, .Truecolor)
     let out = std.bytes.Bytes.new()
     push_baked_token(mut out, sgr, .Link)
     assert out.to_str()? == "\x1b[0;1;3;4;38;2;255;255;255m"
@@ -1043,27 +1061,30 @@ test "is_binary_chunk sees a NUL only inside the 8 KiB probe and any UTF-16 BOM"
     assert !is_binary_chunk(empty.view_of())
 }
 
-test "parse_git_changes marks additions and a deletion above line one" {
-    let add: Vec<ChangeKind> = bt_changes("@@ -0,0 +1,3 @@\n+a\n+b\n+c\n")
+test "apply_hunk_span marks additions and a deletion above line one" {
+    let add: Vec<ChangeKind> = bt_changes([HunkSpan { old_count: 0, new_start: 1, new_count: 3 }])
     assert add.len() == 4
     assert add[0] == ChangeKind.None
     assert add[1] == ChangeKind.Added
     assert add[2] == ChangeKind.Added
     assert add[3] == ChangeKind.Added
-    let above: Vec<ChangeKind> = bt_changes("@@ -1,2 +0,0 @@\n-a\n-b\n")
+    let above: Vec<ChangeKind> = bt_changes([HunkSpan { old_count: 2, new_start: 0, new_count: 0 }])
     assert above.len() == 2
     assert above[1] == ChangeKind.RemovedAbove
 }
 
-test "parse_git_changes marks a deletion below, replacements and several hunks" {
-    let below: Vec<ChangeKind> = bt_changes("@@ -7,1 +6,0 @@\n-x\n")
+test "apply_hunk_span marks a deletion below, replacements and several hunks" {
+    let below: Vec<ChangeKind> = bt_changes([HunkSpan { old_count: 1, new_start: 6, new_count: 0 }])
     assert below.len() == 7
     assert below[6] == ChangeKind.RemovedBelow
-    let repl: Vec<ChangeKind> = bt_changes("@@ -3,2 +3,2 @@\n-a\n+b\n")
+    let repl: Vec<ChangeKind> = bt_changes([HunkSpan { old_count: 2, new_start: 3, new_count: 2 }])
     assert repl.len() == 5
     assert repl[3] == ChangeKind.Modified
     assert repl[4] == ChangeKind.Modified
-    let multi: Vec<ChangeKind> = bt_changes("@@ -1 +1 @@\n-a\n+b\n@@ -10,1 +12,2 @@\n-x\n+y\n+z\n")
+    let multi: Vec<ChangeKind> = bt_changes([
+        HunkSpan { old_count: 1, new_start: 1, new_count: 1 },
+        HunkSpan { old_count: 1, new_start: 12, new_count: 2 },
+    ])
     assert multi.len() == 14
     assert multi[1] == ChangeKind.Modified
     assert multi[2] == ChangeKind.None
@@ -1071,40 +1092,23 @@ test "parse_git_changes marks a deletion below, replacements and several hunks" 
     assert multi[13] == ChangeKind.Modified
 }
 
-test "parse_git_changes marks a single line added at EOF from a count-less hunk" {
-    let eof: Vec<ChangeKind> = bt_changes("@@ -12,0 +12 @@\n+newline-added\n\\ No newline at end of file\n")
-    assert eof.len() == 13
-    assert eof[12] == ChangeKind.Added
-    assert eof[0] == ChangeKind.None
-    let counted: Vec<ChangeKind> = bt_changes("@@ -12,0 +12,2 @@\n+\n+newline-added\n")
-    assert counted.len() == 14
-    assert counted[12] == ChangeKind.Added && counted[13] == ChangeKind.Added
-}
+test "apply_hunk_span validates bounds and overflow before growing the gutter" {
+    let first = HunkSpan { old_count: 1, new_start: 1, new_count: 1 }
+    assert bt_changes([first, HunkSpan { old_count: 1, new_start: GIT_LINE_LIMIT + 1, new_count: 1 }]).len() == 0
+    assert bt_changes([first, HunkSpan { old_count: 1, new_start: GIT_LINE_LIMIT, new_count: 2 }]).len() == 0
+    assert bt_changes([HunkSpan { old_count: 1, new_start: std.u64.MAX, new_count: 1 }]).len() == 0
+    assert bt_changes([HunkSpan { old_count: 1, new_start: std.u64.MAX, new_count: 0 }]).len() == 0
+    assert bt_changes([HunkSpan { old_count: 1, new_start: 2, new_count: std.u64.MAX }]).len() == 0
+    assert bt_changes([HunkSpan { old_count: 1, new_start: 999_999_999, new_count: 1 }]).len() == 0
+    assert bt_changes([HunkSpan { old_count: 0, new_start: 0, new_count: 1 }]).len() == 0
 
-test "parse_git_changes ignores malformed and combined hunk headers" {
-    assert bt_changes("@@@ -1,2 -1,2 +1,2 @@@\n-a\n+b\n").len() == 0
-    assert bt_changes("@@ -x +1 @@\n-a\n+b\n").len() == 0
-    assert bt_changes("not a diff\n").len() == 0
-}
-
-test "parse_git_changes drops earlier hunks when a later hunk exceeds the gutter or overflows" {
-    let first = "@@ -1 +1 @@\n-a\n+b\n"
-    assert bt_changes("${first}@@ -2 +${GIT_LINE_LIMIT + 1} @@\n").len() == 0
-    assert bt_changes("${first}@@ -2 +${GIT_LINE_LIMIT},2 @@\n").len() == 0
-    assert bt_changes("${first}@@ -2 +2,18446744073709551616 @@\n").len() == 0
-    assert bt_changes("${first}@@ -18446744073709551616 +2 @@\n").len() == 0
-    assert bt_changes("${first}@@ -x +2 @@\n").len() == 2
-}
-
-test "git hunk bounds and closing markers are validated before growing the gutter" {
-    assert bt_changes("@@ -1 +18446744073709551615,1 @@\n").len() == 0
-    assert bt_changes("@@ -1 +18446744073709551615,0 @@\n").len() == 0
-    assert bt_changes("@@ -1 +2,18446744073709551615 @@\n").len() == 0
-    assert bt_changes("@@ -1 +999999999 @@\n").len() == 0
-    assert bt_changes("@@ -1 +2 @@garbage\n").len() == 0
-    assert bt_changes("@@ -1 +2,1\n").len() == 0
-    assert bt_changes("@@ -1 +2 @@ function\n").len() == 3
-    assert bt_changes("@@ -1 +2,1 @@\r\n").len() == 3
+    let changes: Vec<ChangeKind> = []
+    assert apply_hunk_span(first, mut changes)
+    assert !apply_hunk_span(HunkSpan { old_count: 1, new_start: GIT_LINE_LIMIT, new_count: 2 }, mut changes)
+    assert changes.len() == 2
+    assert apply_hunk_span(HunkSpan { old_count: 0, new_start: GIT_LINE_LIMIT, new_count: 0 }, mut changes)
+    assert !apply_hunk_span(HunkSpan { old_count: 0, new_start: GIT_LINE_LIMIT + 1, new_count: 0 }, mut changes)
+    assert changes.len() == 2
 }
 
 test "the language list names every language with its extensions" {
@@ -1209,7 +1213,11 @@ test "can_passthrough needs no color, decoration, tabs, ranges or rewriting" {
 }
 
 test "diff_ranges widens each change by --diff-context and clamps at EOF" {
-    let changes: Vec<ChangeKind> = bt_changes("@@ -3,2 +3,2 @@\n-a\n+b\n@@ -6 +5,0 @@\n-x\n@@ -12,0 +12,2 @@\n+\n+newline-added\n")
+    let changes: Vec<ChangeKind> = bt_changes([
+        HunkSpan { old_count: 2, new_start: 3, new_count: 2 },
+        HunkSpan { old_count: 1, new_start: 5, new_count: 0 },
+        HunkSpan { old_count: 0, new_start: 12, new_count: 2 },
+    ])
     let one: Vec<LineRange> = diff_ranges(changes.view_of(), 1, 12)
     assert one.len() == 2
     assert one[0].start == 2 && one[0].end == 6
@@ -1257,7 +1265,7 @@ test "explicit line ranges intersect the diff and never substitute for it" {
     let opts = bt_opts(style_full(), true, true, 40)
     opts.diff_only = true
     opts.diff_context = 2
-    let changes = bt_changes("@@ -10,1 +10,1 @@\n-old\n+new\n")
+    let changes = bt_changes([HunkSpan { old_count: 1, new_start: 10, new_count: 1 }])
     let data = std.text.repeat("line\n", 12)
     let early: Vec<LineRange> = [LineRange { start: 1, end: 2 }]
     assert bt_render_full(data, "file.txt", opts, early.view_of(), [], changes.view_of())? == ""
@@ -1391,7 +1399,7 @@ test "-H paints its line with the highlight background, leaving others untouched
 test "-H under the ansi theme underlines the highlighted line" {
     let o: RenderOpts = bt_opts(style_plain(), true, true, 40)
     o.palette = resolve_theme(.Some("ansi"))?
-    o.color_depth = ColorDepth.Ansi16
+    o.color_depth = std.sys.ColorDepth.C16
     let ranges: Vec<LineRange> = []
     let hl: Vec<LineRange> = [LineRange { start: 1, end: 1 }]
     let changes: Vec<ChangeKind> = []
@@ -1414,6 +1422,73 @@ test "-A shows unicode pictures for space, tab, CR, LF and NUL" {
     assert bt_render_str("x\0y\n", caret)? == "x^@y^J\n"
     assert bt_render_str("a\rb\n", caret)? == "a^Mb^J\n"
     assert bt_render_str("a b\tc\r\n", caret)? == "a·b↹c^M^J\n"
+}
+
+test "-A escapes C1 controls and invalid UTF-8 bytes in both notations" {
+    let uni = bt_opts(style_plain(), false, true, 80)
+    uni.show_all = true
+    let caret = bt_opts(style_plain(), false, true, 80)
+    caret.show_all = true
+    caret.show_all_notation = .Caret
+
+    let c1: [u8] = b"\xc2\x80\xc2\x85\xc2\x9b\xc2\x9f\n"
+    assert bt_render_data(c1, "t.bin", uni)? == "\\u{80}\\u{85}\\u{9b}\\u{9f}\u{240a}\n"
+    assert bt_render_data(c1, "t.bin", caret)? == "\\u{80}\\u{85}\\u{9b}\\u{9f}^J\n"
+
+    let bad: [u8] = b"\x80\x9b\xff\xc0\xaf\xed\xa0\x80\xc3"
+    let want_bad = "\\x80\\x9B\\xFF\\xC0\\xAF\\xED\\xA0\\x80\\xC3"
+    assert bt_render_data(bad, "t.bin", uni)? == want_bad
+    assert bt_render_data(bad, "t.bin", caret)? == want_bad
+
+    // A truncated lead byte does not swallow a following valid scalar or C1 control.
+    assert bt_render_data(b"\xc3a\xc2\xc2\x9b", "t.bin", uni)? == "\\xC3a\\xC2\\u{9b}"
+    assert bt_render_data(b"\xc1\xf5\xe0\x80\xaf", "t.bin", caret)? == "\\xC1\\xF5\\xE0\\x80\\xAF"
+
+    // Valid non-C1 UTF-8 scalars (NBSP, Latin, CJK, emoji, U+FFFD) stay intact.
+    let valid = "\u{a0}\u{e9}\u{65e5}\u{1f680}\u{fffd}"
+    assert bt_render_str(valid, uni)? == valid
+    assert bt_render_str(valid, caret)? == valid
+}
+
+test "-A keeps wrapping, tab stops, padding and colored spans aligned for C1 and invalid bytes" {
+    let w6 = bt_opts(style_plain(), false, true, 6)
+    w6.show_all = true
+    w6.wrap = .Character
+    assert bt_render_data(b"a\xc2\x9bx\n", "t.bin", w6)? == "a\n\\u{9b}\nx\u{240a}\n"
+    assert bt_render_data(b"a\x80xy\n", "t.bin", w6)? == "a\\x80x\ny\u{240a}\n"
+    w6.show_all_notation = .Caret
+    assert bt_render_data(b"a\xc2\x9bx\n", "t.bin", w6)? == "a\n\\u{9b}\nx^J\n"
+    assert bt_render_data(b"a\x80xy\n", "t.bin", w6)? == "a\\x80x\ny^J\n"
+
+    // A 6-column C1 escape on a 4-column row stays intact and still advances.
+    let w4 = bt_opts(style_plain(), false, true, 4)
+    w4.show_all = true
+    w4.wrap = .Character
+    assert bt_render_data(b"\xc2\x80x\n", "t.bin", w4)? == "\\u{80}\nx\u{240a}\n"
+
+    // Tab stops advance by 6 for C1 (2 cols left) and 4 for an invalid byte (4 cols left).
+    let tabs = bt_opts(style_plain(), false, true, 80)
+    tabs.show_all = true
+    tabs.tabs = 4
+    assert bt_render_data(b"\xc2\x80\tx", "t.bin", tabs)? == "\\u{80}\u{251c}\u{2524}x"
+    assert bt_render_data(b"\x80\tx", "t.bin", tabs)? == "\\x80\u{251c}\u{2500}\u{2500}\u{2524}x"
+
+    // Highlight padding measures the escaped display widths (6 and 4 of 10 columns).
+    let hl_opts = bt_opts(style_plain(), true, true, 10)
+    hl_opts.show_all = true
+    let hl: Vec<LineRange> = [LineRange { start: 1, end: 1 }]
+    let p_c1 = bt_render_full(b"\xc2\x9b\n", "t.bin", hl_opts, [], hl.view_of(), [])?
+    assert bt_strip_str(p_c1)? == "\\u{9b}    \u{240a}\n"
+    let p_bad = bt_render_full(b"\xff\n", "t.bin", hl_opts, [], hl.view_of(), [])?
+    assert bt_strip_str(p_bad)? == "\\xFF      \u{240a}\n"
+
+    // A byte-oriented backslash escape span does not split a C1 control or valid scalar.
+    let md = bt_opts(style_plain(), true, true, 80)
+    md.show_all = true
+    md.lang = .Markdown
+    md.strip_ansi = .Never
+    let md_out = bt_render_data(b"\\\xc2\x9b\\\xc3\xa9\n", "t.md", md)?
+    assert bt_strip_str(md_out)? == "\\\\u{9b}\\\u{e9}\u{240a}\n"
 }
 
 test "retained CSI and OSC are indivisible zero-width runs for tabs, wrapping and padding" {
@@ -2681,7 +2756,7 @@ test "range -r 2:2 matches full render when // is inside #include or escaped cha
     for (lang, name, src) in cases {
         let opts: RenderOpts = bt_opts(style_plain(), true, false, 80)
         opts.lang = lang
-        opts.color_depth = .TrueColor
+        opts.color_depth = .Truecolor
         opts.tabs = 0
         let sgr: ThemeSgr = bake_theme_sgr(opts.palette, opts.color_depth)
         let full = bt_render_raw(src, name, opts, sgr, SCRATCH_CAP, [], [])
@@ -2695,7 +2770,7 @@ test "YAML vertical whitespace trailing Plain span and Markdown yaml fence SGR p
     let opts: RenderOpts = bt_opts(style_plain(), true, false, 80)
     opts.lang = .Yaml
     opts.palette = theme_palette(Theme.MonokaiExtended)
-    opts.color_depth = .TrueColor
+    opts.color_depth = .Truecolor
     opts.tabs = 0
     let sgr: ThemeSgr = bake_theme_sgr(opts.palette, opts.color_depth)
 
@@ -2737,7 +2812,7 @@ test "fast_deco --color=never, 32-byte sgr budget, plaintext streaming, and boun
     assert std.bytes.eq(nc_fast.view_of(), nc_slow.view_of())
 
     // 2. Custom ThemeSgr with max 32-byte slots on 500 alternating 1-byte tokens near SCRATCH_FLUSH.
-    let big_sgr: ThemeSgr = bake_theme_sgr(theme_palette(Theme.MonokaiExtended), .TrueColor)
+    let big_sgr: ThemeSgr = bake_theme_sgr(theme_palette(Theme.MonokaiExtended), .Truecolor)
     let ti: u64 = 1
     while ti < 21 {
         let slot: u64 = ti << 5
@@ -2765,7 +2840,7 @@ test "fast_deco --color=never, 32-byte sgr budget, plaintext streaming, and boun
     bt_push_bytes(mut bud, b"padding_after_line_012345678901234567890123456789\n")
     let b_opts: RenderOpts = bt_opts(style_plain(), true, false, 80)
     b_opts.lang = .C
-    b_opts.color_depth = .TrueColor
+    b_opts.color_depth = .Truecolor
     b_opts.tabs = 0
     let slow_hl: [LineRange; 1] = [LineRange { start: 999_999, end: 999_999 }]
     let b_fast = bt_render_raw(bud.view_of(), "b.c", b_opts, big_sgr, SCRATCH_CAP, [], [])
@@ -2774,7 +2849,7 @@ test "fast_deco --color=never, 32-byte sgr budget, plaintext streaming, and boun
 
     let bw_opts: RenderOpts = bt_opts(style_full(), true, true, 16)
     bw_opts.lang = .C
-    bw_opts.color_depth = .TrueColor
+    bw_opts.color_depth = .Truecolor
     bw_opts.tabs = 0
     bw_opts.wrap = .Character
     let wbud: Vec<u8> = []
@@ -2831,7 +2906,7 @@ test "fast_deco --color=never, 32-byte sgr budget, plaintext streaming, and boun
 
 test "bulk 32-byte range skip past line 33 and fused mid-line bailout parity" {
     let r60: [LineRange; 1] = [LineRange { start: 60, end: 65 }]
-    let sgr: ThemeSgr = bake_theme_sgr(theme_palette(Theme.MonokaiExtended), .TrueColor)
+    let sgr: ThemeSgr = bake_theme_sgr(theme_palette(Theme.MonokaiExtended), .Truecolor)
 
     // 1. 80-line bulk range skip parity (JSON, TOML, Plaintext, Blood quote-free w/ 32B-aligned NL,
     //    Blood with raw string across line 60, Blood with /*, C with #include <dir//hdr.h> /*, no-color).
@@ -2872,7 +2947,7 @@ test "bulk 32-byte range skip past line 33 and fused mid-line bailout parity" {
     for (lang, colored, data) in skip_cases {
         let o: RenderOpts = bt_opts(style_plain(), colored, false, 80)
         o.lang = lang
-        o.color_depth = .TrueColor
+        o.color_depth = .Truecolor
         o.tabs = 0
         let ts: ThemeSgr = if colored { sgr } else { ThemeSgr {} }
         let full = bt_render_raw(data, "s", o, ts, SCRATCH_CAP, [], [])
@@ -2912,7 +2987,7 @@ test "bulk 32-byte range skip past line 33 and fused mid-line bailout parity" {
         bt_push_bytes(mut buf, pad_tail)
         let o: RenderOpts = bt_opts(style_plain(), true, false, 80)
         o.lang = lang
-        o.color_depth = .TrueColor
+        o.color_depth = .Truecolor
         o.tabs = 0
         bt_assert_fast_matches_slow(buf.view_of(), "f", o)
     }
@@ -2920,7 +2995,7 @@ test "bulk 32-byte range skip past line 33 and fused mid-line bailout parity" {
     // Wrapped C-family mid-line bailout.
     let wo: RenderOpts = bt_opts(style_full(), true, true, 20)
     wo.lang = .C
-    wo.color_depth = .TrueColor
+    wo.color_depth = .Truecolor
     wo.tabs = 0
     wo.wrap = .Character
     let wbuf: Vec<u8> = []

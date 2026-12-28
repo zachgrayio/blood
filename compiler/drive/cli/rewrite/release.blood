@@ -10,9 +10,9 @@ priv const ALL_MIGRATION_ORIGINS: [blood.rewrite.Migration.Origin; 4] = [
     .Std, .Blood, .Workspace, .Git,
 ]
 
-/// One bundled `migrations/` probe candidate as a base directory plus no-follow child directory
+/// One installed `share/` probe candidate as a base directory plus no-follow child directory
 /// steps for `blood.host.StageDir`, alongside its formatted display path.
-priv struct MigrationsDirCandidate {
+priv struct ShareDirCandidate {
     priv base: str
     priv steps: Vec<str>
     priv display: str
@@ -25,14 +25,21 @@ priv struct BundledMigrationRow {
     priv version: blood.drive_core.LockSemver
 }
 
-/// Preflighted `toolchain:` update for the workspace's root manifest.
+/// Preflighted `toolchain:` update for the workspace's root manifest. `next` is `.None` while
+/// deferred behind `drop-batches` on a root `package.blood`.
 priv struct ManifestPinPlan {
     priv abs_root: str
     priv rel: str
     priv base: str
-    priv next: str
+    priv next: Option<str>
     priv from: str
     priv target: str
+}
+
+/// Root manifest `toolchain:` pin left unchanged because `--in` scoped the migration.
+priv struct SkippedManifestPin {
+    priv rel: str
+    priv from: str
 }
 
 @derive(Copy, Eq)
@@ -54,14 +61,14 @@ priv struct ReleaseRewritePlan {
     priv migration: blood.rewrite.Migration
     priv passes: Vec<blood.rewrite.Pass>
     priv pin_plan: Option<ManifestPinPlan>
-    priv pin_skipped_for_in: Option<str>
+    priv pin_skipped_for_in: Option<SkippedManifestPin>
     priv allow_absent_std_dest: bool
 }
 
 priv enum DirProbe {
     Found(blood.host.StageDir)
     Absent
-    Failed(str)
+    Failed { kind: blood.host.FsError.Kind, at_base: bool, msg: str }
 }
 
 @derive(Eq, Ord)
@@ -100,25 +107,29 @@ priv struct ComposedRules {
     priv reverted_at: std.BTreeMap<ComposedRenameKey, u64> = std.BTreeMap.new()
 }
 
-/// Ordered bundled `migrations/` probe candidates for `exe_path`: POSIX archive layout
-/// (`<dir>/share/migrations`) followed by Windows/FHS layout (`<dir>/../share/blood/migrations`).
-priv fn bundled_migrations_candidates(exe_path: str) -> Vec<MigrationsDirCandidate> {
+/// Ordered installed `share/<subdir>` probe candidates for `exe_path`: POSIX archive layout
+/// (`<dir>/share/<subdir>`) followed by Windows/FHS layout (`<dir>/../share/blood/<subdir>`).
+priv fn installed_share_candidates(exe_path: str, subdir: str) -> Vec<ShareDirCandidate> {
     let dir = cli_dir_of(exe_path)
     let pref = std_store_prefixes(exe_path)
     let sep = if pref.bin_prefix.ends_with("\\") { "\\" } else { "/" }
     let parent = if dir == "." { ".." } else { cli_dir_of(dir) }
     [
-        MigrationsDirCandidate {
+        ShareDirCandidate {
             base: dir,
-            steps: ["share", "migrations"],
-            display: "${pref.bin_prefix}share${sep}migrations",
+            steps: ["share", subdir.clone()],
+            display: "${pref.bin_prefix}share${sep}${subdir}",
         },
-        MigrationsDirCandidate {
+        ShareDirCandidate {
             base: parent,
-            steps: ["share", "blood", "migrations"],
-            display: "${pref.share_prefix}migrations",
+            steps: ["share", "blood", subdir.clone()],
+            display: "${pref.share_prefix}${subdir}",
         },
     ]
+}
+
+priv fn bundled_migrations_candidates(exe_path: str) -> Vec<ShareDirCandidate> {
+    installed_share_candidates(exe_path, "migrations")
 }
 
 priv fn fs_error_reason(kind: blood.host.FsError.Kind) -> str {
@@ -126,6 +137,7 @@ priv fn fs_error_reason(kind: blood.host.FsError.Kind) -> str {
         .Symlink => "symbolic links are not accepted"
         .NotDirectory => "path is not a directory"
         .NotRegular => "path is not a regular file"
+        .InsecurePermissions => "untrusted owner or group/other-writable permissions; verify owner or remove write permission with chmod go-w"
         .TooLarge => "file exceeds size limit"
         .IdentityChanged => "file changed while being read"
         .NotFound => "not found"
@@ -133,13 +145,26 @@ priv fn fs_error_reason(kind: blood.host.FsError.Kind) -> str {
     }
 }
 
-priv fn probe_migrations_candidate(cand: MigrationsDirCandidate) -> DirProbe needs { std.sys.Fs } {
-    let opts = blood.host.StageDir.OpenOptions {}
+priv fn probe_open_failed(label: str, display: str, err: blood.host.FsError, at_base: bool) -> DirProbe {
+    let at = if err.path != "" && err.path != display { " (at `${err.path}`)" } else { "" }
+    .Failed {
+        kind: err.kind,
+        at_base,
+        msg: "cannot open $label directory `$display`$at: ${fs_error_reason(err.kind)}",
+    }
+}
+
+priv fn probe_share_candidate(
+    cand: ShareDirCandidate,
+    label: str,
+    ownership: blood.host.StageDir.Ownership,
+) -> DirProbe needs { std.sys.Fs } {
+    let opts = blood.host.StageDir.OpenOptions { ownership }
     let cur = match move (try blood.host.StageDir.open(cand.base, opts)) {
         .Ok(d) => d
         .Err(err) => {
             if err.kind is .NotFound { return .Absent }
-            return .Failed("cannot open bundled migrations directory `${cand.display}`: ${fs_error_reason(err.kind)}")
+            return probe_open_failed(label, cand.display, err, true)
         }
     }
     for step in cand.steps {
@@ -148,7 +173,7 @@ priv fn probe_migrations_candidate(cand: MigrationsDirCandidate) -> DirProbe nee
             .Err(err) => {
                 blood.host.StageDir.close(move cur)
                 if err.kind is .NotFound { return .Absent }
-                return .Failed("cannot open bundled migrations directory `${cand.display}`: ${fs_error_reason(err.kind)}")
+                return probe_open_failed(label, cand.display, err, false)
             }
         }
         blood.host.StageDir.close(move cur)
@@ -157,8 +182,12 @@ priv fn probe_migrations_candidate(cand: MigrationsDirCandidate) -> DirProbe nee
     .Found(move cur)
 }
 
-/// Open the bundled `migrations/` directory (or test `override_dir`) without following symlinks.
-/// Only genuine absence falls through to the next candidate; symlinks and I/O errors fail closed.
+/// Open the installed `migrations/` directory (or test `override_dir`) without following symlinks.
+/// Executable-relative probes apply `StageDir.Ownership.for_executable(exe)` to each candidate
+/// base, every walked child directory, and subsequent `read_bounded` calls; explicit test
+/// `override_dir` keeps `.Any` so repo checkouts under permissive umasks remain readable. Only
+/// genuine absence falls through to the next candidate; symlinks, ownership/mode rejections, and
+/// I/O errors fail closed.
 priv fn open_bundled_migrations_dir(
     override_dir: Option<str>,
     exe_path: Option<str>,
@@ -175,14 +204,15 @@ priv fn open_bundled_migrations_dir(
     let .Some(exe) = exe_path else {
         return .Err(("read_failed", "cannot locate running compiler binary to find bundled migrations"))
     }
+    let ownership = blood.host.StageDir.Ownership.for_executable(exe)
     let cands = bundled_migrations_candidates(exe)
     let looked: Vec<str> = Vec.with_capacity(cands.len())
     for cand in cands {
         looked.push(cand.display.clone())
-        match move probe_migrations_candidate(cand) {
+        match move probe_share_candidate(cand, "bundled migrations", ownership) {
             .Found(d) => return .Ok((move d, cand.display.clone()))
             .Absent => ()
-            .Failed(msg) => return .Err(("read_failed", msg))
+            .Failed { msg, .. } => return .Err(("read_failed", msg))
         }
     }
     let joined = std.text.join(looked, "`, `")
@@ -624,20 +654,30 @@ priv fn prepare_release_rewrite(
         .Err(msg) => return .Err(("invalid_migration", msg, 2))
     }
     let pin_plan: Option<ManifestPinPlan> = .None
-    let pin_skipped_for_in: Option<str> = .None
+    let pin_skipped_for_in: Option<SkippedManifestPin> = .None
     if manifest_pin is .Some(pin) {
         let .Ok(pin_sv) = (try blood.drive_core.lock_semver(pin)) else {
             return .Err(("manifest_failed", "$manifest_rel: invalid `toolchain` pin `$pin`", 2))
         }
         if blood.drive_core.lock_later(eff_to_sv, pin_sv) {
             if has_in_filter {
-                pin_skipped_for_in = .Some(pin.clone())
+                pin_skipped_for_in = .Some(SkippedManifestPin {
+                    rel: manifest_rel.clone(),
+                    from: pin.clone(),
+                })
             } else {
                 if !blood.drive_core.pkg_toolchain_version_ok(eff_to) {
                     let kind_label = if stop_reason is .Some(.Replace) { "prerelease `.Replace` stop" } else { "prerelease bridge" }
                     return .Err((
                         "invalid_migration",
                         "cannot update `toolchain` pin in `$manifest_rel` to $kind_label version `$eff_to`",
+                        2,
+                    ))
+                }
+                try { blood.drive_core.toolchain_check_pin(eff_to)? } catch {
+                    blood.drive_core.ToolchainPinError { message } => return .Err((
+                        "manifest_failed",
+                        "cannot update `toolchain` pin in `$manifest_rel`: $message",
                         2,
                     ))
                 }
@@ -654,14 +694,22 @@ priv fn prepare_release_rewrite(
                         2,
                     ))
                 }
-                let outcome = try { blood.drive_core.manifest_set_toolchain(manifest_text, eff_to)? } catch {
-                    blood.Rejected { .. } => return .Err(("manifest_failed", "`$manifest_rel` is not a valid Workspace or Package manifest", 2))
-                    err => return .Err(("manifest_failed", "$manifest_rel: ${blood.drive_core.pkg_error_plain(err)}", 2))
-                }
-                if outcome.changed {
+                if passes.contains(.DropBatches) && manifest_rel == "package.blood" {
+                    // Defer `manifest_set_toolchain` (which calls `pkg_decode`) until `drop-batches`
+                    // removes `batches:` from the root `package.blood`.
                     pin_plan = .Some(ManifestPinPlan {
-                        abs_root, rel: manifest_rel, base: manifest_text, next: outcome.text, from: pin.clone(), target: eff_to.clone(),
+                        abs_root, rel: manifest_rel, base: manifest_text, next: .None, from: pin.clone(), target: eff_to.clone(),
                     })
+                } else {
+                    let outcome = match compute_manifest_pin(manifest_rel, manifest_text, eff_to) {
+                        .Ok(v) => v
+                        .Err(msg) => return .Err(("manifest_failed", msg, 2))
+                    }
+                    if outcome.changed {
+                        pin_plan = .Some(ManifestPinPlan {
+                            abs_root, rel: manifest_rel, base: manifest_text, next: .Some(outcome.text), from: pin.clone(), target: eff_to.clone(),
+                        })
+                    }
                 }
             }
         }
@@ -679,6 +727,50 @@ priv fn prepare_release_rewrite(
     })
 }
 
+priv fn compute_manifest_pin(
+    rel: str,
+    text: str,
+    target: str,
+) -> Result<blood.drive_core.ManifestEditOutcome, str> {
+    try { .Ok(blood.drive_core.manifest_set_toolchain(text, target)?) } catch {
+        blood.Rejected { .. } => .Err("`$rel` is not a valid Workspace or Package manifest")
+        err => .Err("$rel: ${blood.drive_core.pkg_error_plain(err)}")
+    }
+}
+
+/// Resolve a deferred root `package.blood` `toolchain:` update on its post-`drop-batches` text.
+priv fn resolve_deferred_pin(
+    mut pin_plan: Option<ManifestPinPlan>,
+    manifest_edits: [blood.drive_core.DropBatchesPlan.Edit],
+    fmt: blood.diag.RenderFormat,
+) -> Result<(), blood.diag.Rendered> {
+    let .Some(pp) = std.mem.take(mut pin_plan) else { return .Ok(()) }
+    if pp.next is .Some {
+        pin_plan = .Some(move pp)
+        return .Ok(())
+    }
+    let src = pp.base.clone()
+    for edit in manifest_edits {
+        if edit.rel == pp.rel {
+            if edit.base != pp.base {
+                return .Err(rewrite_error(
+                    "stale_file", "`${pp.rel}` changed during rewrite; re-run `blood rewrite`", fmt, 1,
+                ))
+            }
+            src = edit.next.clone()
+            break
+        }
+    }
+    let outcome = match compute_manifest_pin(pp.rel, src, pp.target) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(rewrite_error("manifest_failed", msg, fmt, 2))
+    }
+    if outcome.changed {
+        pin_plan = .Some(ManifestPinPlan { next: .Some(outcome.text), ..pp })
+    }
+    .Ok(())
+}
+
 /// Preview or commit a preflighted `toolchain:` pin update through `toolchain_use` (which acquires
 /// the workspace `pkg-mutation` lock and replaces the manifest atomically).
 priv fn apply_or_preview_pin(
@@ -688,7 +780,10 @@ priv fn apply_or_preview_pin(
     mut sweep: RewriteSweep,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc } {
     if apply is .DryRun {
-        let patch = format_rewrite_diff(plan.rel, plan.base, plan.next)
+        let .Some(next) = plan.next else {
+            return .Err(rewrite_error("manifest_failed", "unresolved toolchain pin update for `${plan.rel}`", fmt, 1))
+        }
+        let patch = format_rewrite_diff(plan.rel, plan.base, next)
         record_rewrite_change(plan.rel, 1, .Some(patch), false, fmt, mut sweep)
         return .Ok(())
     }

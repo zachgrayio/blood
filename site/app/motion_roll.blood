@@ -1,0 +1,777 @@
+/// Changing text for the page: digits that turn on their own wheels, whole lines that roll to a
+/// new face, and words that sweep across under a soft edge. Settled, each draws exactly the
+/// markup the server sent.
+namespace bl_app
+
+/// How long a sweep takes (seconds).
+pub const MR_SWEEP_SECS: f32 = 0.22
+
+/// In em: a line box, and how far one whole face travels (125% of it).
+priv const MR_LINE_EM: f32 = 1.38
+priv const MR_FACE_EM: f32 = 1.725
+/// Pixels of vertical smear per pixel a second, and the most there can be.
+priv const MR_BLUR: f32 = 0.0042
+priv const MR_BLUR_MAX: f32 = 2.4
+/// A sweep reads its spring until 6.5 turns of its rate, 98.9% of the way there.
+priv const MR_SWEEP_TAU: f32 = 6.5
+
+priv const MR_KEY_COMMA: i32 = 1000i32
+priv const MR_KEY_MINUS: i32 = 2000i32
+priv const MR_KEY_DOT: i32 = 2001i32
+priv const MR_KEY_UNIT: i32 = 2002i32
+priv const MR_KEY_WORD: i32 = 2003i32
+
+// ── Values ───────────────────────────────────────────────────────────────────
+
+/// A number with `d` decimals and the unit after it, or a plain word (`has` is false, the word is
+/// in `unit`).
+pub struct RollVal {
+    pub has: bool
+    pub n: f64
+    pub d: u64
+    pub unit: str
+    /// Thousands take commas.
+    pub group: bool
+}
+
+pub fn RollVal.num(n: f64, d: u64, unit: str) -> RollVal {
+    RollVal { has: true, n: n, d: d, unit: unit.clone(), group: true }
+}
+
+pub fn RollVal.word(text: str) -> RollVal {
+    RollVal { has: false, n: 0.0, d: 0u64, unit: text.clone(), group: true }
+}
+
+/// Reads a printed value: `1.68× faster` is 1.68 with two decimals and the unit `× faster`,
+/// `1,545 ms` is 1545 and ` ms`, and text that starts with no digit is a word.
+pub fn RollVal.parse(text: str) -> RollVal {
+    let n = text.len()
+    let neg = n > 0u64 && text.byte(0u64) == '-'
+    let at: u64 = if neg { 1u64 } else { 0u64 }
+    let value: f64 = 0.0
+    let scale: f64 = 1.0
+    let whole: u64 = 0u64
+    let d: u64 = 0u64
+    let dot = false
+    let comma = false
+    while at < n {
+        let b: u8 = text.byte(at)
+        let digit_next = at + 1u64 < n && mr_is_digit(text.byte(at + 1u64))
+        if mr_is_digit(b) {
+            value = value * 10.0 + (b - '0').to_u64().to_f64()
+            if dot { d += 1u64; scale = scale * 10.0 } else { whole += 1u64 }
+        } else if b == ',' && whole > 0u64 && !dot && digit_next {
+            comma = true
+        } else if b == '.' && whole > 0u64 && !dot && digit_next {
+            dot = true
+        } else {
+            break
+        }
+        at += 1u64
+    }
+    if whole == 0u64 { return RollVal.word(text) }
+    let size: f64 = value / scale
+    RollVal {
+        has: true, n: if neg { 0.0 - size } else { size }, d: d,
+        unit: text[at..].clone(), group: comma || whole < 4u64,
+    }
+}
+
+/// The whole value as printed.
+pub fn RollVal.text(v: RollVal) -> str { mr_text(mr_tokens(v, false)) }
+
+/// The number alone, without its unit.
+pub fn RollVal.bare(v: RollVal) -> RollVal {
+    if !v.has { return RollVal.word("") }
+    RollVal { has: true, n: v.n, d: v.d, unit: "", group: v.group }
+}
+
+priv fn mr_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// One glyph or word: `digit` is what a wheel shows (-1 for plain text), `x` counts characters from
+/// the edge the value is pinned to.
+priv struct RollTok { key: i32, text: str, digit: i32, x: f32 }
+
+priv fn mr_tok(key: i32, text: str) -> RollTok { RollTok { key: key, text: text.clone(), digit: -1i32, x: 0.0 } }
+
+priv fn mr_digit(key: i32, b: u8) -> RollTok {
+    let n = (b - '0').to_i32()
+    RollTok { key: key, text: "${n}", digit: n, x: 0.0 }
+}
+
+priv fn mr_width(digit: bool, text: str) -> f32 {
+    if digit { 1.0 } else { std.text.char_count(text).to_f32() }
+}
+
+/// A value's glyphs, keyed by place so the same column finds itself in the next value.
+priv fn mr_tokens(v: RollVal, right: bool) -> Vec<RollTok> {
+    let out: Vec<RollTok> = []
+    if v.has {
+        let body = std.text.fmt_f64_fixed(std.f64.abs(v.n), v.d)
+        let whole: u64 = if v.d > 0u64 { body.len() - v.d - 1u64 } else { body.len() }
+        if v.n < 0.0 { out.push(mr_tok(MR_KEY_MINUS, "-")) }
+        for i in 0..whole {
+            let e = whole - 1u64 - i
+            out.push(mr_digit(e.to_i32(), body.byte(i)))
+            if v.group && e > 0u64 && e % 3u64 == 0u64 { out.push(mr_tok(MR_KEY_COMMA + e.to_i32(), ",")) }
+        }
+        if v.d > 0u64 {
+            out.push(mr_tok(MR_KEY_DOT, "."))
+            for i in 0..v.d {
+                let key: i32 = -1i32 - i.to_i32()
+                out.push(mr_digit(key, body.byte(whole + 1u64 + i)))
+            }
+        }
+        if !v.unit.is_empty() { out.push(mr_tok(MR_KEY_UNIT, v.unit)) }
+    } else {
+        out.push(mr_tok(MR_KEY_WORD, v.unit))
+    }
+    let at: f32 = 0.0
+    if right {
+        for i in 0..out.len() { at -= mr_width(out[i].digit >= 0i32, out[i].text) }
+    }
+    for i in 0..out.len() {
+        out[i].x = at
+        at += mr_width(out[i].digit >= 0i32, out[i].text)
+    }
+    out
+}
+
+priv fn mr_text(toks: Vec<RollTok>) -> str {
+    let out: str = ""
+    for i in 0..toks.len() { out.push(toks[i].text) }
+    out
+}
+
+/// Whether going from `a` to `b` turns digits (same sign and unit) or rolls the whole face.
+priv fn mr_same_shape(a: RollVal, b: RollVal) -> bool {
+    a.has && b.has && a.unit == b.unit && (a.n < 0.0) == (b.n < 0.0)
+}
+
+// ── Wheels and faces ─────────────────────────────────────────────────────────
+
+/// One digit wheel or one piece of plain text on its springs.
+pub struct RollRun {
+    pub id: u32, pub key: i32, pub text: str, pub digit: bool, pub face: i32, pub leaving: bool,
+    pub x: MotSpring, pub wheel: MotSpring, pub alpha: MotSpring, pub lift: MotSpring,
+}
+
+/// A cell of rolling text. A new number with the same unit turns each changed digit the way the
+/// value moved, glides the columns and fades those that come or go; anything else rolls the whole
+/// cell to a new face. It holds runs only while something moves.
+pub struct RollTicker {
+    pub right: bool
+    /// Em between the digits of a wheel.
+    pub pitch: f32
+    /// The font size in px, which the smear is measured by.
+    pub px: f32
+    pub val: RollVal
+    pub live: bool
+    pub target: i32
+    pub reel: MotSpring
+    pub next_id: u32
+    pub runs: Vec<RollRun>
+}
+
+pub fn RollTicker.new(val: RollVal, right: bool, pitch: f32) -> RollTicker {
+    RollTicker {
+        right: right, pitch: pitch, px: 13.0, val: val.clone(), live: false, target: 0i32,
+        reel: MotSpring.new(0.0, MOT_ROLL_SECS, MOT_BOUNCE), next_id: 0u32, runs: [],
+    }
+}
+
+priv fn RollTicker.rest(mut t: RollTicker) {
+    t.runs = []
+    t.live = false
+    t.target = 0i32
+    t.reel.snap(0.0)
+}
+
+pub fn RollTicker.snap(mut t: RollTicker, val: RollVal) {
+    t.rest()
+    t.val = val.clone()
+}
+
+/// A run at rest showing `tok` on `face`.
+priv fn RollTicker.add(mut t: RollTicker, tok: RollTok, face: i32) {
+    let shown: f32 = if tok.digit >= 0i32 { tok.digit.to_f32() } else { 0.0 }
+    t.next_id += 1u32
+    t.runs.push(RollRun {
+        id: t.next_id, key: tok.key, text: tok.text.clone(), digit: tok.digit >= 0i32, face: face, leaving: false,
+        x: MotSpring.new(tok.x, MOT_DIGIT_SECS, MOT_BOUNCE),
+        wheel: MotSpring.new(shown, MOT_DIGIT_SECS, MOT_BOUNCE),
+        alpha: MotSpring.new(1.0, MOT_DIGIT_SECS, 0.0),
+        lift: MotSpring.new(0.0, MOT_DIGIT_SECS, MOT_BOUNCE),
+    })
+}
+
+/// Drops faces two or more places off, the face at `replaced`, and columns that have faded out.
+priv fn RollTicker.sweep(mut t: RollTicker, replaced: i32) {
+    let target = t.target
+    let old = std.mem.replace(mut t.runs, [])
+    for r in move old {
+        let off = r.face - target
+        let gone = r.leaving && r.alpha.is_settled()
+        if !gone && off > -2i32 && off < 2i32 && r.face != replaced { t.runs.push(move r) }
+    }
+}
+
+/// The place on a wheel that shows `digit`, reached by turning the way `turn` points.
+priv fn mr_wheel_target(at: f32, digit: f32, turn: f32) -> f32 {
+    let r: f32 = std.f32.floor(at / 10.0) * 10.0 + digit
+    if turn > 0.0 { return if r < at - 0.001 { r + 10.0 } else { r } }
+    if turn < 0.0 { return if r > at + 0.001 { r - 10.0 } else { r } }
+    r + std.f32.round((at - r) / 10.0) * 10.0
+}
+
+/// Heads for `next`. `dir` is the way a whole face rolls (1 up, -1 down); digits follow the value.
+/// True when it needs frames.
+pub fn RollTicker.update(mut t: RollTicker, next: RollVal, dir: i32, delay: f32) -> bool {
+    let toks = mr_tokens(next, t.right)
+    let same = mr_same_shape(t.val, next)
+    if t.val.has == next.has && t.val.text() == next.text() { return t.live }
+    if !t.live {
+        let shown = mr_tokens(t.val, t.right)
+        for i in 0..shown.len() { t.add(shown[i], 0i32) }
+        t.live = true
+    }
+    if same {
+        let turn: f32 = if next.n > t.val.n { 1.0 } else if next.n < t.val.n { -1.0 } else { 0.0 }
+        // No face is ever this far off, so none is replaced.
+        let none = t.target + 9i32
+        t.sweep(none)
+        t.morph(toks, turn, delay)
+    } else {
+        let face = t.target + (if dir < 0i32 { -1i32 } else { 1i32 })
+        t.sweep(face)
+        for i in 0..toks.len() { t.add(toks[i], face) }
+        t.target = face
+        t.reel.set_target_with(face.to_f32(), MOT_ROLL_SECS, MOT_BOUNCE, delay)
+    }
+    t.val = next.clone()
+    true
+}
+
+/// The live run on the current face for `key`, or the run count when there is none.
+priv fn RollTicker.find(t: RollTicker, key: i32) -> u64 {
+    for i in 0..t.runs.len() {
+        if t.runs[i].key == key && t.runs[i].face == t.target && !t.runs[i].leaving { return i }
+    }
+    t.runs.len()
+}
+
+/// Same unit, new number: kept columns glide and turn, new ones open beside them, old ones close.
+priv fn RollTicker.morph(mut t: RollTicker, toks: Vec<RollTok>, turn: f32, delay: f32) {
+    let n = toks.len()
+    let had = t.runs.len()
+    let at: Vec<u64> = []
+    for i in 0..n { at.push(t.find(toks[i].key)) }
+
+    // A new column opens from the left edge of the next kept one, or the right edge of the last.
+    let start: Vec<f32> = []
+    for i in 0..n {
+        let from: f32 = toks[i].x
+        for j in 0..n {
+            if at[j] < had {
+                let k = at[j]
+                if j > i { from = t.runs[k].x.x; break }
+                from = t.runs[k].x.x + mr_width(t.runs[k].digit, t.runs[k].text)
+            }
+        }
+        start.push(from)
+    }
+
+    // A new column waits by its distance from the nearest digit that stays.
+    let ranks: Vec<u64> = []
+    let far: u64 = 1u64
+    for i in 0..n {
+        let best: u64 = i + 1u64
+        let found = false
+        for j in 0..n {
+            if at[j] < had && toks[j].digit >= 0i32 {
+                let gap: u64 = if i > j { i - j } else { j - i }
+                if !found || gap < best { best = gap }
+                found = true
+            }
+        }
+        if best > far + 1u64 { far = best - 1u64 }
+        ranks.push(best)
+    }
+    let span: f32 = MOT_DIGIT_SECS * 10.0 / MOT_TAU
+    let pace: f32 = std.f32.min(span * 0.045, span * 0.3 / far.to_f32())
+    let short: f32 = MOT_DIGIT_SECS * 0.39
+
+    // An old column closes onto where the next kept one is going, or the end of the last.
+    let gone: Vec<u64> = []
+    let exits: Vec<f32> = []
+    for k in 0..had {
+        if t.runs[k].face == t.target && !t.runs[k].leaving {
+            let here: f32 = t.runs[k].x.x
+            let stays = false
+            let after: f32 = 1000000.0
+            let last: f32 = -1000000.0
+            let to: f32 = here
+            let ahead = false
+            for j in 0..n {
+                if at[j] == k { stays = true }
+                if at[j] < had {
+                    let x: f32 = t.runs[at[j]].x.x
+                    if x >= here && x < after {
+                        after = x
+                        to = toks[j].x
+                        ahead = true
+                    } else if !ahead && x < here && x > last {
+                        last = x
+                        to = toks[j].x + mr_width(toks[j].digit >= 0i32, toks[j].text)
+                    }
+                }
+            }
+            if !stays {
+                gone.push(k)
+                exits.push(to)
+            }
+        }
+    }
+    for g in 0..gone.len() {
+        let k = gone[g]
+        let fade: f32 = if t.runs[k].digit { MOT_DIGIT_SECS * 0.65 } else { short }
+        t.runs[k].leaving = true
+        t.runs[k].x.set_target_with(exits[g], MOT_DIGIT_SECS, MOT_BOUNCE, delay)
+        t.runs[k].alpha.set_target_with(0.0, fade, 0.0, delay)
+    }
+
+    let face = t.target
+    for i in 0..n {
+        let to: f32 = toks[i].x
+        if at[i] < had {
+            let k = at[i]
+            t.runs[k].x.set_target_with(to, MOT_DIGIT_SECS, MOT_BOUNCE, delay)
+            if toks[i].digit >= 0i32 {
+                let goal: f32 = mr_wheel_target(t.runs[k].wheel.target, toks[i].digit.to_f32(), turn)
+                t.runs[k].wheel.set_target_with(goal, MOT_DIGIT_SECS, MOT_BOUNCE, delay)
+            }
+        } else {
+            let wait: f32 = delay + (ranks[i] - 1u64).to_f32() * pace
+            let digit = toks[i].digit >= 0i32
+            t.add(toks[i], face)
+            let k = t.runs.len() - 1u64
+            t.runs[k].x.snap(start[i])
+            t.runs[k].x.set_target_with(to, MOT_DIGIT_SECS, MOT_BOUNCE, wait)
+            t.runs[k].alpha.snap(0.0)
+            t.runs[k].alpha.set_target_with(1.0, if digit { MOT_DIGIT_SECS } else { short }, 0.0, wait)
+            if digit {
+                t.runs[k].lift.snap(1.0)
+                t.runs[k].lift.set_target_with(0.0, MOT_DIGIT_SECS, MOT_BOUNCE, wait + span * 0.14)
+            }
+        }
+    }
+}
+
+/// Advances every spring. When the last one lands the runs go and the plain text shows.
+pub fn RollTicker.step(mut t: RollTicker, dt: f32) -> bool {
+    if !t.live { return false }
+    let busy = t.reel.step(dt)
+    for i in 0..t.runs.len() {
+        if t.runs[i].x.step(dt) { busy = true }
+        if t.runs[i].wheel.step(dt) { busy = true }
+        if t.runs[i].alpha.step(dt) { busy = true }
+        if t.runs[i].lift.step(dt) { busy = true }
+    }
+    if !busy { t.rest() }
+    busy
+}
+
+priv fn RollTicker.run_style(t: RollTicker, i: u64) -> str {
+    let r = t.runs[i].clone()
+    let y: f32 = (r.face.to_f32() - t.reel.x) * MR_FACE_EM
+    let speed: f32 = 0.0 - t.reel.v * MR_FACE_EM
+    if r.digit { speed += (r.lift.v - r.wheel.v) * t.pitch }
+    let out: str = "transform:translate3d(${mot_num(r.x.x)}ch,${mot_num(y)}em,0)"
+    let a: f32 = std.f32.max(0.0, std.f32.min(1.0, r.alpha.x))
+    if a < 0.999 { out.push(";opacity:${mot_fix(a, 3u64)}") }
+    let blur: f32 = std.f32.min(MR_BLUR_MAX, std.f32.abs(speed) * t.px * MR_BLUR)
+    if blur >= 0.2 {
+        let half = mot_fix(blur / 2.0, 2u64)
+        out.push(";text-shadow:0 ${half}px 0 var(--bm-smear),0 -${half}px 0 var(--bm-smear)")
+    }
+    out
+}
+
+priv fn RollTicker.draw_run<M>(t: RollTicker, i: u64, mut v: web.View<M>) {
+    let id = t.runs[i].id
+    let digit = t.runs[i].digit
+    let _ = v.open("span")
+    v.key("r${id}")
+    v.class(if digit { "bm-run bm-wheel" } else { "bm-run" })
+    v.attr("data-align", if t.right { "right" } else { "left" })
+    v.style_attr(t.run_style(i))
+    if digit {
+        let w: f32 = t.runs[i].wheel.x
+        let low: f32 = std.f32.floor(w)
+        let up = mot_num((t.runs[i].lift.x - (w - low)) * t.pitch)
+        let one = std.f32.rem_euclid(low, 10.0).to_i32()
+        let two = (one + 1i32) % 10i32
+        let _ = v.open("span")
+        v.class("bm-reel")
+        v.style_attr("transform:translate3d(0,${up}em,0)")
+        let _ = v.open("span")
+        v.text("${one}")
+        v.close()
+        let _ = v.open("span")
+        v.class("bm-next")
+        v.text("${two}")
+        v.close()
+        v.close()
+    } else {
+        v.text(t.runs[i].text)
+    }
+    v.close()
+}
+
+/// The layer the runs are drawn in, empty at rest.
+pub fn RollTicker.draw_layer<M>(t: RollTicker, cls: str, mut v: web.View<M>) {
+    let _ = v.open("span")
+    v.class(cls)
+    v.aria_hidden()
+    if t.live { v.style_attr("--bm-pitch:${mot_num(t.pitch)}em") }
+    for i in 0..t.runs.len() { t.draw_run(i, mut v) }
+    v.close()
+}
+
+// ── A number on its wheels ───────────────────────────────────────────────────
+
+/// `span.bn`: a number whose digits turn. `after` is how many characters follow it on its line, so
+/// when the unit beside it changes length the number glides to its new place.
+pub struct RollNum {
+    pub ticker: RollTicker
+    pub after: u64
+    /// The glide to a new place, in characters, and how far a number in a word's place has come in.
+    pub shift: MotSpring, pub shown: MotSpring,
+}
+
+pub fn RollNum.new(n: f64, d: u64) -> RollNum { RollNum.of(RollVal.num(n, d, ""), 0u64) }
+
+pub fn RollNum.of(val: RollVal, after: u64) -> RollNum {
+    RollNum {
+        ticker: RollTicker.new(val.bare(), true, 1.0), after: after,
+        shift: MotSpring.new(0.0, MOT_DIGIT_SECS, MOT_BOUNCE).with_eps(0.002),
+        shown: MotSpring.new(1.0, MOT_DIGIT_SECS, 0.0).with_eps(0.004),
+    }
+}
+
+pub fn RollNum.set(mut r: RollNum, n: f64, d: u64, reduced: bool) -> bool {
+    let after = r.after
+    r.set_val(RollVal.num(n, d, ""), after, reduced)
+}
+
+pub fn RollNum.set_val(mut r: RollNum, val: RollVal, after: u64, reduced: bool) -> bool {
+    let next = val.bare()
+    let had = r.ticker.val.has
+    let was = r.after
+    r.after = after
+    if reduced {
+        r.ticker.snap(next)
+        r.shift.snap(0.0)
+        r.shown.snap(1.0)
+        return false
+    }
+    if after != was && had && next.has {
+        // Layout has moved the number already, so it starts from where it was drawn. Characters the
+        // old unit is still leaving are cleared first.
+        let from: f32 = r.shift.x + after.to_f32() - was.to_f32()
+        let wait: f32 = if after < was { MR_SWEEP_SECS * 0.45 } else { 0.0 }
+        r.shift.place(from)
+        r.shift.set_target_with(0.0, MOT_DIGIT_SECS, MOT_BOUNCE, wait)
+    }
+    if had && next.has {
+        let _ = r.ticker.update(next, 1i32, 0.0)
+    } else if had || next.has {
+        // A number in a word's place has nothing to turn from; it comes in with the sweep.
+        r.ticker.snap(next)
+        r.shown.snap(if next.has { 0.0 } else { 1.0 })
+        if next.has { r.shown.set_target_with(1.0, MOT_TAU * MR_SWEEP_SECS / MR_SWEEP_TAU, 0.0, MR_SWEEP_SECS * 0.4) }
+    }
+    r.is_moving()
+}
+
+pub fn RollNum.is_moving(r: RollNum) -> bool { r.ticker.live || !r.shift.is_settled() || !r.shown.is_settled() }
+
+pub fn RollNum.step(mut r: RollNum, dt: f32) -> bool {
+    let a = r.ticker.step(dt)
+    let b = r.shift.step(dt)
+    let c = r.shown.step(dt)
+    a || b || c
+}
+
+pub fn RollNum.draw<M>(r: RollNum, mut v: web.View<M>) {
+    let style: str = ""
+    if std.f32.abs(r.shift.x) >= 0.003 { style.push("transform:translate3d(${mot_num(r.shift.x)}ch,0,0);") }
+    if r.shown.x < 0.995 { style.push("opacity:${mot_fix(std.f32.max(0.0, r.shown.x), 3u64)}") }
+    let _ = v.open("span")
+    v.class("bn")
+    if r.ticker.live { v.attr("data-live", "") }
+    if !style.is_empty() { v.style_attr(style) }
+    let _ = v.open("span")
+    v.class("bn-copy")
+    v.text(r.ticker.val.text())
+    v.close()
+    r.ticker.draw_layer("bm-layer bn-layer", mut v)
+    v.close()
+}
+
+// ── Text that sweeps ─────────────────────────────────────────────────────────
+
+/// `span.bs-dec`: one soft edge crosses the characters that change, the way the reader stepped,
+/// drawn as two masks that always add to one. At rest it is the plain text with no mask.
+pub struct SweepText {
+    pub text: str
+    pub right: bool
+    pub live: bool
+    /// Seconds into the sweep.
+    pub at: f32
+    pub dir: i32
+    pub from: str
+    pub to: str
+    pub keep: str
+    pub out: str
+    pub inn: str
+    /// The first and last characters that change, and how many the line has.
+    pub first: u64, pub last: u64, pub cells: u64,
+}
+
+pub fn SweepText.new(text: str, right: bool) -> SweepText {
+    SweepText {
+        text: text.clone(), right: right, live: false, at: 0.0, dir: 1i32, from: "", to: "",
+        keep: "", out: "", inn: "", first: 0u64, last: 0u64, cells: 0u64,
+    }
+}
+
+priv fn mr_sprung(tau: f32) -> f32 { 1.0 - (1.0 + tau) * std.f32.exp(0.0 - tau) }
+
+/// `text` as `n` characters, padded on the side away from its edge.
+priv fn mr_cells(text: str, n: u64, right: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let count = std.text.char_count(text)
+    let pad: u64 = if n > count { n - count } else { 0u64 }
+    if right { for _i in 0..pad { out.push(32u32) } }
+    for c: u32 in text.chars() { out.push(c) }
+    if !right { for _i in 0..pad { out.push(32u32) } }
+    out
+}
+
+/// `cells` as text, blank wherever `moves` is not `want`.
+priv fn mr_pick(cells: Vec<u32>, moves: Vec<bool>, want: bool) -> str {
+    let out: str = ""
+    for i in 0..cells.len() { out.push_scalar(if moves[i] == want { cells[i] } else { 32u32 }) }
+    out
+}
+
+/// Drops the blanks a grid added.
+priv fn mr_unpad(text: str, right: bool) -> str {
+    let a: u64 = 0u64
+    let b: u64 = text.len()
+    while right && a < b && text.byte(a) == ' ' { a += 1u64 }
+    while !right && b > a && text.byte(b - 1u64) == ' ' { b -= 1u64 }
+    text[a..b].clone()
+}
+
+/// Sweeps to `text`. `dir` is 1 left to right, -1 back. `snap` changes it at once: pass it under
+/// reduced motion and where the line wraps. True when it needs frames.
+pub fn SweepText.set(mut s: SweepText, text: str, dir: i32, snap: bool) -> bool {
+    if s.text == text {
+        if snap && s.live {
+            s.live = false
+            s.at = 0.0
+        }
+        return s.live
+    }
+    let prev: str = s.text.clone()
+    if s.live {
+        // Interrupted: carry on from whichever text is nearer what shows.
+        let right = s.right
+        prev = if s.at < MR_SWEEP_SECS * 0.5 { mr_unpad(s.from, right) } else { mr_unpad(s.to, right) }
+    }
+    s.live = false
+    s.at = 0.0
+    s.text = text.clone()
+    if snap { return false }
+    let a = std.text.char_count(prev)
+    let b = std.text.char_count(text)
+    let n: u64 = if a > b { a } else { b }
+    let was = mr_cells(prev, n, s.right)
+    let now = mr_cells(text, n, s.right)
+    let moves: Vec<bool> = []
+    let first: u64 = n
+    let last: u64 = 0u64
+    for i in 0..n {
+        let differs = was[i] != now[i]
+        // A short unchanged run between two changes goes with them, so a word never splits.
+        if differs && first < n && i - last <= 3u64 {
+            for k in last + 1u64..i { moves[k] = true }
+        }
+        moves.push(differs)
+        if differs {
+            if first == n { first = i }
+            last = i
+        }
+    }
+    if first == n { return false }
+    s.keep = mr_pick(now, moves, false)
+    s.out = mr_pick(was, moves, true)
+    s.inn = mr_pick(now, moves, true)
+    s.from = prev.clone()
+    s.to = text.clone()
+    s.first = first
+    s.last = last
+    s.cells = n
+    s.dir = if dir < 0i32 { -1i32 } else { 1i32 }
+    s.live = true
+    true
+}
+
+pub fn SweepText.step(mut s: SweepText, dt: f32) -> bool {
+    if !s.live { return false }
+    s.at += dt
+    s.live = s.at < MR_SWEEP_SECS
+    s.live
+}
+
+/// The masks of the outgoing and the incoming text.
+pub fn SweepText.masks(s: SweepText) -> (str, str) {
+    let done: f32 = mr_sprung(s.at / MR_SWEEP_SECS * MR_SWEEP_TAU) / mr_sprung(MR_SWEEP_TAU)
+    let lead: f32 = if s.dir > 0i32 { s.first.to_f32() } else { (s.cells - 1u64 - s.last).to_f32() }
+    let width: f32 = (s.last - s.first + 1u64).to_f32()
+    let feather: f32 = std.f32.min(26.0, std.f32.max(3.0, width * 0.36))
+    let edge: f32 = lead - feather + (width + feather) * done
+    let toward: str = if s.dir > 0i32 { "90deg" } else { "270deg" }
+    let ahead: str = "linear-gradient(${toward}"
+    let behind: str = "linear-gradient(${toward}"
+    for k in 0..7u64 {
+        let u: f32 = k.to_f32() / 6.0
+        let ink: f32 = u * u * (3.0 - 2.0 * u)
+        let stop = mot_fix(edge + feather * u, 2u64)
+        ahead.push(",rgba(0,0,0,${mot_fix(ink, 3u64)}) ${stop}ch")
+        behind.push(",rgba(0,0,0,${mot_fix(1.0 - ink, 3u64)}) ${stop}ch")
+    }
+    ahead.push(")")
+    behind.push(")")
+    (move ahead, move behind)
+}
+
+priv fn mr_mask_layer<M>(text: str, mask: str, mut v: web.View<M>) {
+    let _ = v.open("span")
+    v.class("bs-tx-move")
+    v.style_attr("-webkit-mask-image:${mask};mask-image:${mask}")
+    v.text(text)
+    v.close()
+}
+
+pub fn SweepText.draw<M>(s: SweepText, mut v: web.View<M>) { s.draw_as("", mut v) }
+
+/// `draw` with a class of the caller's after `bs-dec bs-dec-left`.
+pub fn SweepText.draw_as<M>(s: SweepText, cls: str, mut v: web.View<M>) {
+    let side: str = if s.right { "bs-dec bs-dec-right" } else { "bs-dec bs-dec-left" }
+    let _ = v.open("span")
+    v.class(if cls.is_empty() { side.clone() } else { "${side} ${cls}" })
+    if s.live { v.attr("data-live", "") }
+    let _ = v.open("span")
+    v.class("bs-dec-text")
+    v.text(s.text)
+    v.close()
+    let _ = v.open("span")
+    v.class("bs-dec-live")
+    v.aria_hidden()
+    if s.live {
+        let (ahead, behind) = s.masks()
+        let _ = v.open("span")
+        v.class("bs-tx-keep")
+        v.text(s.keep)
+        v.close()
+        mr_mask_layer(s.out, ahead, mut v)
+        mr_mask_layer(s.inn, behind, mut v)
+    }
+    v.close()
+    v.close()
+}
+
+// ── A chart value ────────────────────────────────────────────────────────────
+
+/// `span.bn-val`: a number on its wheels and the unit (or a word in the value's place) sweeping.
+pub struct MetricRoll { pub num: RollNum, pub unit: SweepText }
+
+pub fn MetricRoll.new(val: RollVal) -> MetricRoll {
+    MetricRoll { num: RollNum.of(val, std.text.char_count(val.unit)), unit: SweepText.new(val.unit, true) }
+}
+
+/// `dir` is the reader's step; it only matters while the unit keeps its length.
+pub fn MetricRoll.set(mut m: MetricRoll, val: RollVal, dir: i32, reduced: bool) -> bool {
+    let had = std.text.char_count(m.unit.text)
+    let cells = std.text.char_count(val.unit)
+    // A shorter unit clears the number's way first; a longer one ends on the number's side.
+    let way: i32 = if !val.has || cells == had { dir } else if cells < had { 1i32 } else { -1i32 }
+    let a = m.num.set_val(val, cells, reduced)
+    let b = m.unit.set(val.unit, way, reduced)
+    a || b
+}
+
+pub fn MetricRoll.step(mut m: MetricRoll, dt: f32) -> bool {
+    let a = m.num.step(dt)
+    let b = m.unit.step(dt)
+    a || b
+}
+
+pub fn MetricRoll.draw<M>(m: MetricRoll, mut v: web.View<M>) {
+    v.span { v =>
+        v.class("bn-val")
+        m.num.draw(mut v)
+        m.unit.draw(mut v)
+    }
+}
+
+// ── A label that rolls to a new face ─────────────────────────────────────────
+
+/// `span.bs-roll`: a chart label. New words roll the line; a number with the same unit turns.
+pub struct RollLine { pub ticker: RollTicker }
+
+pub fn RollLine.new(text: str, right: bool) -> RollLine {
+    RollLine { ticker: RollTicker.new(RollVal.word(text), right, MR_LINE_EM) }
+}
+
+pub fn RollLine.set(mut r: RollLine, text: str, dir: i32, delay: f32, reduced: bool) -> bool {
+    r.set_val(RollVal.word(text), dir, delay, reduced)
+}
+
+pub fn RollLine.set_val(mut r: RollLine, val: RollVal, dir: i32, delay: f32, reduced: bool) -> bool {
+    if reduced {
+        r.ticker.snap(val)
+        return false
+    }
+    r.ticker.update(val, dir, delay)
+}
+
+pub fn RollLine.step(mut r: RollLine, dt: f32) -> bool { r.ticker.step(dt) }
+
+/// `cls` follows the host's own classes (`bs-lbl` on a chart row).
+pub fn RollLine.draw<M>(r: RollLine, cls: str, mut v: web.View<M>) {
+    let text = r.ticker.val.text()
+    let side: str = if r.ticker.right { "bs-roll bs-roll-right bm-host" } else { "bs-roll bs-roll-left bm-host" }
+    let _ = v.open("span")
+    v.class(if cls.is_empty() { side.clone() } else { "${side} ${cls}" })
+    if r.ticker.live { v.attr("data-live", "") }
+    let _ = v.open("span")
+    v.class("bs-roll-sizer")
+    v.aria_hidden()
+    v.text(text)
+    v.close()
+    let _ = v.open("span")
+    v.class("bm-static")
+    v.aria_hidden()
+    v.text(text)
+    v.close()
+    r.ticker.draw_layer("bm-layer", mut v)
+    let _ = v.open("span")
+    v.class("bs-sr-only")
+    v.text(text)
+    v.close()
+    v.close()
+}

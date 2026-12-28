@@ -91,62 +91,24 @@ priv fn big_cmp_mag(a: BigInt, b: BigInt) -> Ordering {
 }
 
 /// `|a| + |b|`.
-@overflow(wrap) priv fn big_add_mag(a: BigInt, b: BigInt) -> Vec<u64> {
+priv fn big_add_mag(a: BigInt, b: BigInt) -> Vec<u64> {
     let as_: [u64] = a.limbs.view_of()
     let bs_: [u64] = b.limbs.view_of()
     let (lo, hi): ([u64], [u64]) = if as_.len <= bs_.len { (as_, bs_) } else { (bs_, as_) }
-    let ln: u64 = lo.len
     let hn: u64 = hi.len
     let out: Vec<u64> = Vec.filled<u64>(hn + 1u64, 0u64)
-    let os: [u64] = std.buf.slice_mut<u64>(mut out.items, 0u64, hn + 1u64)
-    assert lo.len == ln && hi.len == hn && os.len == hn + 1u64 && ln <= hn
-    let carry: u64 = 0u64
-    let i: u64 = 0u64
-    while i < ln {
-        let av: u64 = lo[i]
-        let s0: u64 = av + hi[i]
-        let sum: u64 = s0 + carry
-        os[i] = sum
-        // If `s0 < av` then `s0 <= u64.MAX - 1`, so `s0 + carry` cannot also wrap.
-        carry = (if s0 < av { 1u64 } else { 0u64 }) | (if sum < s0 { 1u64 } else { 0u64 })
-        i += 1u64
-    }
-    while i < hn && carry != 0u64 {
-        let sum: u64 = hi[i] + 1u64
-        os[i] = sum
-        carry = if sum == 0u64 { 1u64 } else { 0u64 }
-        i += 1u64
-    }
-    while i < hn { os[i] = hi[i]; i += 1u64 }
-    if carry != 0u64 { os[hn] = 1u64 } else { out.truncate(hn) }
+    let os: [u64] = out.slice_mut(0u64, hn + 1u64)
+    let len: u64 = add_slices_into(mut os, 0u64, hi, 0u64, hn, lo, 0u64, lo.len)
+    out.truncate(len)
     out
 }
 
 /// `|a| - |b|`, requiring `|a| >= |b|`.
-@overflow(wrap) priv fn big_sub_mag(a: BigInt, b: BigInt) -> Vec<u64> {
-    let as_: [u64] = a.limbs.view_of()
+priv fn big_sub_mag(a: BigInt, b: BigInt) -> Vec<u64> {
     let bs_: [u64] = b.limbs.view_of()
-    let an: u64 = as_.len
-    let bn: u64 = bs_.len
-    let out: Vec<u64> = Vec.filled<u64>(an, 0u64)
-    let os: [u64] = std.buf.slice_mut<u64>(mut out.items, 0u64, an)
-    assert as_.len == an && bs_.len == bn && os.len == an && bn <= an
-    let borrow: u64 = 0u64
-    let i: u64 = 0u64
-    while i < bn {
-        let av: u64 = as_[i]
-        let (sub_v, c0): (u64, u64) = std.u64.add_carry(bs_[i], borrow, 0u64)
-        os[i] = av - sub_v
-        borrow = c0 | (if av < sub_v { 1u64 } else { 0u64 })
-        i += 1u64
-    }
-    while i < an && borrow != 0u64 {
-        let av: u64 = as_[i]
-        os[i] = av - 1u64
-        borrow = if av == 0u64 { 1u64 } else { 0u64 }
-        i += 1u64
-    }
-    while i < an { os[i] = as_[i]; i += 1u64 }
+    let out: Vec<u64> = a.limbs.clone()
+    let os: [u64] = out.slice_mut(0u64, out.len())
+    sub_into(mut os, bs_, 0u64, bs_.len)
     out
 }
 
@@ -155,7 +117,7 @@ priv fn big_cmp_mag(a: BigInt, b: BigInt) -> Ordering {
     let n: u64 = v.len()
     let carry: u64 = add
     if n > 0u64 {
-        let vs: [u64] = std.buf.slice_mut<u64>(mut v.items, 0u64, n)
+        let vs: [u64] = v.slice_mut(0u64, n)
         assert vs.len == n
         let i: u64 = 0u64
         while i < n {
@@ -170,40 +132,15 @@ priv fn big_cmp_mag(a: BigInt, b: BigInt) -> Ordering {
 }
 
 /// Exact `floor((2^128 - 1) / d) - 2^64` for normalized `d >= 2^63` (Granlund-Moller Alg 4
-/// reciprocal word). Uses a strict 32-bit lower bound from `d_hi = (d >> 32) + 1` followed by one
-/// remainder refinement (at most two `u64` divisions, plus a short `2^32`-step and unit-step adjustment).
-@inline @overflow(wrap) priv fn gm_inv_norm(d: u64) -> u64 requires d >= 0x8000_0000_0000_0000u64 {
-    if d == std.u64.MAX { return 1u64 }
-    let d_hi: u64 = (d >> 32u64) + 1u64
-    let v: u64 = if d_hi == 0x1_0000_0000u64 {
-        0u64
-    } else {
-        ((((0xffff_ffffu64 - d_hi) << 32u64) | 0xffff_ffffu64) / d_hi) << 32u64
+/// reciprocal word), computed via [[std.u64.div_rem_wide]] since `~d < 2^63 <= d`.
+@inline priv fn gm_inv_norm(d: u64) -> u64 requires d >= 0x8000_0000_0000_0000u64 {
+    let (q, _) = std.u64.div_rem_wide(std.u64.Wide { hi: ~d, lo: std.u64.MAX }, d) catch {
+        std.DivByZero {} | std.Overflow {} => {
+            assert false
+            return 0u64
+        }
     }
-    // Exact remainder `r = (2^128 - 1) - (2^64 + v) * d >= 0` since `(2^64 + v) * d < (2^64 + v) * d_hi * 2^32 <= 2^128`.
-    let p: std.u64.Wide = std.u64.mul_wide(v, d)
-    let r_lo: u64 = std.u64.MAX - p.lo
-    let r_hi: u64 = (std.u64.MAX - d) - p.hi
-    while r_hi >= 0x1_0000_0000u64 {
-        v += 0x1_0000_0000u64
-        let q: std.u64.Wide = std.u64.mul_wide(0x1_0000_0000u64, d)
-        let b0: u64 = if r_lo < q.lo { 1u64 } else { 0u64 }
-        r_lo -= q.lo
-        r_hi = r_hi - q.hi - b0
-    }
-    let dq: u64 = ((r_hi << 32u64) | (r_lo >> 32u64)) / d_hi
-    v += dq
-    let qp: std.u64.Wide = std.u64.mul_wide(dq, d)
-    let b1: u64 = if r_lo < qp.lo { 1u64 } else { 0u64 }
-    r_lo -= qp.lo
-    r_hi = r_hi - qp.hi - b1
-    while r_hi > 0u64 || r_lo >= d {
-        v += 1u64
-        let b2: u64 = if r_lo < d { 1u64 } else { 0u64 }
-        r_lo -= d
-        r_hi -= b2
-    }
-    v
+    q
 }
 
 /// One Granlund-Moller Algorithm 4 2-by-1 normalized `u64` division step for `dn >= 2^63`,
@@ -234,7 +171,7 @@ priv fn big_cmp_mag(a: BigInt, b: BigInt) -> Ordering {
     let rem: u64 = 0u64
     let new_n: u64 = n
     {
-        let vs: [u64] = std.buf.slice_mut<u64>(mut v.items, 0u64, n)
+        let vs: [u64] = v.slice_mut(0u64, n)
         assert vs.len == n
         let i: u64 = n - 1u64
         let top: u64 = vs[i]
@@ -385,6 +322,38 @@ pub fn BigInt.bit_len(x: BigInt) -> u64 {
     }
 }
 
+/// Low zero bits in `|x|` (same as infinite two's complement for negatives), or `.None` when `x` is zero.
+@inline
+pub fn BigInt.trailing_zeros(x: BigInt) -> std.Option<u64> {
+    let n: u64 = x.limbs.len()
+    if n == 0 { return .None }
+    let xs: [u64] = x.limbs.view_of()
+    let i: u64 = 0
+    while i < n {
+        let w: u64 = xs[i]
+        if w != 0 { return .Some(i * 64 + w.trailing_zeros()) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether `x` equals `2^k` for some integer `k >= 0`; `false` for zero and negatives.
+@inline
+pub fn BigInt.is_power_of_two(x: BigInt) -> bool {
+    let n: u64 = x.limbs.len()
+    if x.neg || n == 0 { return false }
+    let xs: [u64] = x.limbs.view_of()
+    let last: u64 = n - 1
+    let top: u64 = xs[last]
+    if (top & (top - 1)) != 0 { return false }
+    let i: u64 = 0
+    while i < last {
+        if xs[i] != 0 { return false }
+        i += 1
+    }
+    true
+}
+
 /// Parses digits of `s[start..]` in `radix`, with no sign and at least one digit.
 @overflow(wrap) priv fn big_parse_mag(s: str, start: u64, radix: u32) -> Vec<u64> fails { std.Malformed } {
     let src: [u8] = s
@@ -446,7 +415,7 @@ pub fn BigInt.bit_len(x: BigInt) -> u64 {
         let digits: u64 = slen - first
         let nlimbs: u64 = (digits + 15u64) >> 4u64
         let limbs: Vec<u64> = Vec.filled<u64>(nlimbs, 0u64)
-        let dst: [u64] = std.buf.slice_mut<u64>(mut limbs.items, 0u64, nlimbs)
+        let dst: [u64] = limbs.slice_mut(0u64, nlimbs)
         assert src.len == slen && dst.len == nlimbs
         let rem: u64 = digits & 15u64
         let i: u64 = first
@@ -487,7 +456,7 @@ pub fn BigInt.bit_len(x: BigInt) -> u64 {
         let digits: u64 = slen - first
         let nlimbs: u64 = (digits + 63u64) >> 6u64
         let limbs: Vec<u64> = Vec.filled<u64>(nlimbs, 0u64)
-        let dst: [u64] = std.buf.slice_mut<u64>(mut limbs.items, 0u64, nlimbs)
+        let dst: [u64] = limbs.slice_mut(0u64, nlimbs)
         assert src.len == slen && dst.len == nlimbs
         let rem: u64 = digits & 63u64
         let i: u64 = first
@@ -541,7 +510,7 @@ pub fn BigInt.bit_len(x: BigInt) -> u64 {
         let digits: u64 = slen - first
         let nlimbs: u64 = (digits * k + 63u64) >> 6u64
         let limbs: Vec<u64> = Vec.filled<u64>(nlimbs, 0u64)
-        let dst: [u64] = std.buf.slice_mut<u64>(mut limbs.items, 0u64, nlimbs)
+        let dst: [u64] = limbs.slice_mut(0u64, nlimbs)
         let i: u64 = first
         while i < slen {
             let dv: u64 = std.num.digit_value(src[i]).to_u64()
@@ -806,8 +775,8 @@ priv fn big_to_str(x: BigInt, radix: u32) -> str {
         // `log_{10^18}(2^64) = 1.0703 < 1.125 = 1 + 1/8`.
         let pcap: u64 = n + (n >> 3u64) + 2u64
         let dparts: Vec<u64> = Vec.filled<u64>(pcap, 0u64)
-        let ws: [u64] = std.buf.slice_mut<u64>(mut dwork.items, 0u64, n)
-        let ps: [u64] = std.buf.slice_mut<u64>(mut dparts.items, 0u64, pcap)
+        let ws: [u64] = dwork.slice_mut(0u64, n)
+        let ps: [u64] = dparts.slice_mut(0u64, pcap)
         return big_fmt_dec(x.neg, mut ws, n, mut ps)
     }
     if radix >= 2u32 && radix <= 32u32 && (radix & (radix - 1u32)) == 0u32 {

@@ -1324,7 +1324,7 @@ priv fn xt_mixed_wire() -> BirWire {
             BirVariantDef { name: "Ok", fields: [BirField { name: "value", ty: u32_ty }], field_ranges: [Option.None] },
             BirVariantDef { name: "Err", fields: [BirField { name: "value", ty: u32_ty }], field_ranges: [Option.None] },
         ],
-        group: [],
+        group: [], repr: BirRepr.Tag { tag: BirScalar.U8 },
     })
     m.enum_order.push(def)
     // Native caller, LLVM `{ i64, i64 }` callee return: the sentinel sits above the enum's
@@ -1357,16 +1357,16 @@ priv fn xt_mixed_syms() -> Vec<AsmSymbol> {
 
 test "the mixed LLVM ABI module lowers and dumps for the outside judge" {
     let m: BirModule = xt_mixed_wire().module
+    let memo = abi_memo(m); let res_ty = (m.types.len() - 1).to_u32()
+    assert return_abi(m, mut memo, res_ty) is RetAbi.Coerced
+    assert param_abi(m, mut memo, res_ty, ParamConvention.Move) is ParamAbi.Coerced
     let img: ObjImage = lower_x64_image(move m, [0u32, 1u32], xt_mixed_syms())?
     let obj = elf64_object(img)?
     assert obj.len() > 200
     provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemEnv } {
         let dir: str = provide { std.sys.SystemEnv } { std.sys.Env.var("BIR_X64_DUMP") } ?? ""
         if dir.len == 0 { return }
-        let m2: BirModule = xt_mixed_wire().module
-        let img2: ObjImage = lower_x64_image(move m2, [0u32, 1u32], xt_mixed_syms())?
-        let bytes = elf64_object(img2)?
-        std.sys.Fs.write("$dir/mixed_native.o", bytes)?
+        std.sys.Fs.write("$dir/mixed_native.o", obj)?
     }
 }
 
@@ -1387,7 +1387,15 @@ fn xt_coerced(m: BirModule, bytes: u64, align: u64, words: u64) needs { std.test
 /// word; a sixteen-byte enum is two of each. Reading the two counts from one type is what keeps
 /// the boundary from widening a cell and clobbering its neighbour.
 test "a Coerced enum's boundary words never widen its own cell" {
-    xt_coerced(xt_fails8_wire().module, 8, 4, 1)?
+    let m8_def = xt_fails8_wire().module
+    let memo8 = abi_memo(m8_def)
+    let ty8 = (m8_def.types.len() - 1).to_u32()
+    let s8 = native_return(return_abi(m8_def, mut memo8, ty8), ty8, 8)?
+    assert s8.n == 1 && s8.fp == 0 && !s8.sret && s8.left(0) == 8
+
+    let m8_tag = xt_fails8_wire().module
+    m8_tag.enums[0].repr = BirRepr.Tag { tag: BirScalar.U8 }
+    xt_coerced(m8_tag, 8, 4, 1)?
     xt_coerced(xt_fails_wire().module, 16, 8, 2)?
 }
 
@@ -1395,8 +1403,18 @@ test "a Coerced enum's boundary words never widen its own cell" {
 /// is padding and the exact-word load and store must keep 3 and 6 bytes rather than the 2 or 4 a
 /// \`left >= 2\` / \`left >= 4\` ladder leaves behind.
 test "a three- and a six-byte Coerced result keep every byte of one cell" {
-    xt_coerced(xt_fails3_wire().module, 3, 1, 1)?
-    xt_coerced(xt_fails6_wire().module, 6, 2, 1)?
+    for (m_def, sz, al) in [
+        (xt_fails3_wire().module, 3u64, 1u64),
+        (xt_fails6_wire().module, 6u64, 2u64),
+    ] {
+        let memo = abi_memo(m_def)
+        let ty = (m_def.types.len() - 1).to_u32()
+        let s = native_return(return_abi(m_def, mut memo, ty), ty, sz)?
+        assert s.n == 1 && s.fp == 0 && !s.sret && s.is_words && s.left(0) == sz
+        let m_tag = m_def
+        m_tag.enums[0].repr = BirRepr.Tag { tag: BirScalar.U8 }
+        xt_coerced(m_tag, sz, al, 1)?
+    }
 }
 
 test "every fixture lowers to a structurally valid object" {
@@ -1791,7 +1809,7 @@ priv fn xt_switch_f32_gap_wire() -> BirWire {
 priv fn xt_store_is(base: Reg64, disp: i32, src: Reg64, want: [u8]) -> bool {
     let a: X64Asm = x64_new()
     x64_store_sized(mut a, base, disp, src, 1)
-    let got = a.bytes.view()
+    let got = a.bytes.view_of()
     if got.len != want.len { return false }
     for i in 0..want.len {
         if got[i] != want[i] { return false }

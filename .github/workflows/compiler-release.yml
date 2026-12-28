@@ -11,7 +11,8 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && inputs.publish && for
 #   workflow_dispatch            publish=false (default) builds and gates artifacts only;
 #                                publish=true with tag=v<BLOOD_VERSION> on dev/production publishes
 #                                the immutable GitHub release and optionally opens ci/seed-v<version>.
-#                                Pass include_windows=false to omit blood-<ver>-windows-x86_64.zip.
+#                                Pass include_windows=false (with open_seed_pr=false when publishing)
+#                                to omit blood-<ver>-windows-x86_64.zip.
 #
 # Build jobs run repository code with read-only permissions (contents: read; plan also takes
 # actions: read to inspect prior BINSEC/Rel receipts) and no
@@ -26,6 +27,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
+      - .github/actions/build-bdev/**
       - .github/release/compiler-*.sh
       - .github/release/lib.sh
       - .github/release/seed.json
@@ -33,16 +35,20 @@ on:
       - .github/workflows/compiler-release.yml
       - .github/workflows/windows.yml
       - apps/bdev/package.blood
+      - apps/bdev/main.blood
+      - apps/bdev/main/**
+      - apps/bdev/release/**
       - compiler/drive_core/link_policy.blood
       - compiler/ir/version.blood
       - compiler/llvm/crypto/**
       - "!compiler/llvm/crypto/**/*_tests.blood"
+      - pkg/binfmt/**
+      - pkg/tar/**
       - releases/pending/**
       - tools/bootstrap-members.txt
+      - tools/build-bdev.sh
       - tools/build-linux-compiler-release.sh
       - tools/check-packaged-std.sh
-      - tools/check-release-tarball.sh
-      - tools/check-release-tarball-test.sh
       - tools/install/package-windows.ps1
       - tools/linux-glibc228-compat.c
       - tools/prepare-almalinux8-sysroot.sh
@@ -593,8 +599,6 @@ jobs:
             "tools:build-linux-compiler-release.sh"
             "tools:linux-glibc228-compat.c"
             "tools:prepare-almalinux8-sysroot.sh"
-            "tools:check-release-tarball.sh"
-            "tools:check-release-tarball-test.sh"
             "tools:smoke-linux-compiler-release.sh"
             "tools:smoke-real-pkg.sh"
             "tools:check-packaged-std.sh"
@@ -666,10 +670,8 @@ jobs:
           ref: ${{ needs.plan.outputs.release_sha }}
           persist-credentials: false
 
-      - name: Exercise the archive gate controls
-        run: |
-          sh tools/check-release-tarball-test.sh
-          sh tools/stage-compiler-share-test.sh
+      - name: Exercise compiler share staging and Windows baseline controls
+        run: sh tools/stage-compiler-share-test.sh
 
       - name: Prepare pinned AlmaLinux 8 glibc 2.28 sysroot
         run: |
@@ -765,45 +767,10 @@ jobs:
       # The packaged blood, unpacked outside the checkout, drives a real package (pkg/toml) through
       # check, show --sig, map --sig, lint and cold/warm test plus a VM smoke against a fresh store;
       # the warm loop must answer from the verdict cache under loose wall and peak-RSS ceilings.
-      - name: Restore LLVM 23 apt cache (same-repo PRs)
-        id: restore-apt
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        continue-on-error: true
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.cache/blood-apt
-          key: blood-apt-llvm23-ubuntu2404-v2
       - name: Install clang-23 (native comptime)
-        env:
-          APT_OUTCOME: ${{ steps.restore-apt.outcome }}
-          APT_KEY: ${{ steps.restore-apt.outputs.cache-matched-key }}
-        run: |
-          set -euo pipefail
-          installed() { for p in "$@"; do dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null | grep -qx 'install ok installed' || return 1; done; }
-          if installed clang-23; then
-            clang-23 --version | head -1
-            exit 0
-          fi
-          if [ "$APT_OUTCOME" != success ] || [ -z "$APT_KEY" ]; then
-            rm -rf -- "$HOME/.cache/blood-apt"
-          fi
-          dpkg_ok=1
-          if [ "$APT_OUTCOME" = success ] && [ -n "$APT_KEY" ] && [ -d "$HOME/.cache/blood-apt/archives" ]; then
-            debs=()
-            for d in "$HOME"/.cache/blood-apt/archives/*.deb; do
-              if [ -f "$d" ] && ! installed "$(dpkg-deb -f "$d" Package)"; then debs+=("$d"); fi
-            done
-            if [ "${#debs[@]}" -gt 0 ] && ! sudo dpkg -i "${debs[@]}"; then dpkg_ok=0; fi
-          fi
-          if [ "$dpkg_ok" -ne 1 ] || ! installed clang-23; then
-            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
-              sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
-            echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" |
-              sudo tee /etc/apt/sources.list.d/apt-llvm-23.list >/dev/null
-            sudo apt-get update -qq
-            sudo apt-get install -f -yqq --no-install-recommends clang-23
-          fi
-          clang-23 --version | head -1
+        uses: ./.github/actions/install-clang-23
+        with:
+          use-cache: 'false'
       - name: Real-package gate (pkg/toml) on the packaged blood
         run: |
           set -euo pipefail
@@ -1226,7 +1193,6 @@ jobs:
           test "$version" = "$EXPECTED_VERSION"
           (cd "$boot_ws" && BLOOD_STD_STORE=0 "$stage/blood" build --std-store "$stage/std-store")
           test -s "$stage/std-store/sysroot.k2"
-          chmod -R u+rwX,go+rX,go-w "$stage/std-store"
           cp -R std "$bdev_src/std"
           cp -R pkg/binfmt pkg/tar "$bdev_src/pkg/"
           cp -R apps/bdev "$bdev_src/apps/bdev"
@@ -1252,7 +1218,7 @@ jobs:
           archive="blood-$version-macos-arm64.tar.gz"
           tar --format=pax --owner=0 --group=0 --numeric-owner --no-xattrs -czf "$RUNNER_TEMP/dist/$archive" \
             -C "$stage" blood blood-dev std-store share LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt
-          sh tools/check-release-tarball.sh --strict --name blood --target macos-arm64 "$RUNNER_TEMP/dist/$archive"
+          "$stage/blood-dev" release-check --strict --name blood --target macos-arm64 "$RUNNER_TEMP/dist/$archive"
           cd "$RUNNER_TEMP/dist"
           shasum -a 256 "$archive" > SHA256SUMS.txt
       - name: Extract and run outside the source checkout
@@ -1360,9 +1326,6 @@ jobs:
           rm -rf "$unpack"
           mkdir -p "$unpack"
           tar -xzf "$dir/$archive" -C "$unpack"
-          if [ -d "$unpack/std-store" ] && [ ! -L "$unpack/std-store" ]; then
-            chmod -R u+rwX "$unpack/std-store"
-          fi
           [ -f "$unpack/blood" ] && [ ! -L "$unpack/blood" ] || die "Archive did not unpack a regular blood binary."
           chmod +x "$unpack/blood"
       - name: Provision clang and lld
@@ -1776,9 +1739,6 @@ jobs:
           rm -rf "$unpack"
           mkdir -p "$unpack"
           tar --no-same-owner -xzf "$dir/$archive" -C "$unpack"
-          if [ -d "$unpack/std-store" ] && [ ! -L "$unpack/std-store" ]; then
-            chmod -R u+rwX "$unpack/std-store"
-          fi
           [ -f "$unpack/blood" ] && [ ! -L "$unpack/blood" ] || die "Archive did not unpack a regular blood binary."
           chmod +x "$unpack/blood"
       - name: Install toolchain
@@ -1865,9 +1825,6 @@ jobs:
           rm -rf "$unpack"
           mkdir -p "$unpack"
           tar --no-same-owner -xzf "$dir/$archive" -C "$unpack"
-          if [ -d "$unpack/std-store" ] && [ ! -L "$unpack/std-store" ]; then
-            chmod -R u+rwX "$unpack/std-store"
-          fi
           [ -f "$unpack/blood" ] && [ ! -L "$unpack/blood" ] || die "Archive did not unpack a regular blood binary."
           chmod +x "$unpack/blood"
       - name: Provision clang and lld
@@ -1962,9 +1919,6 @@ jobs:
           rm -rf "$unpack"
           mkdir -p "$unpack"
           tar --no-same-owner -xzf "$dir/$archive" -C "$unpack"
-          if [ -d "$unpack/std-store" ] && [ ! -L "$unpack/std-store" ]; then
-            chmod -R u+rwX "$unpack/std-store"
-          fi
           [ -f "$unpack/blood" ] && [ ! -L "$unpack/blood" ] || die "Archive did not unpack a regular blood binary."
           chmod +x "$unpack/blood"
       - name: Provision clang and lld
@@ -2034,14 +1988,18 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.include_windows == 'true'
     uses: ./.github/workflows/windows.yml
+    # Caller permission ceiling for the reusable workflow; windows.yml defaults to
+    # contents: read and grants id-token: write solely to its isolated sign-windows job.
     permissions:
       contents: read
+      id-token: write
     with:
       release_sha: ${{ needs.plan.outputs.release_sha }}
       version: ${{ needs.plan.outputs.version }}
       prev_tag: ${{ needs.plan.outputs.prev_tag }}
       publish: ${{ needs.plan.outputs.publish == 'true' }}
       initial_release: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_release }}
+      sign: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/production') && inputs.publish && !inputs.initial_release && needs.plan.outputs.publish == 'true' }}
 
   # All staged archives and one SHA256SUMS.txt covering them, exactly what the GitHub Release carries.
   # Each job's manifest and archive digests are checked against its job outputs before joining.
@@ -2216,6 +2174,17 @@ jobs:
         with:
           name: blood-compiler-release
           path: ${{ runner.temp }}/in
+      - name: Require signed Windows archive when WINDOWS_SIGNING is enabled
+        if: needs.plan.outputs.include_windows == 'true'
+        env:
+          WINDOWS_SIGNING: ${{ vars.WINDOWS_SIGNING }}
+          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
+        run: |
+          set -euo pipefail
+          if [ "$WINDOWS_SIGNING" = "true" ] && [ "$WINDOWS_SIGNED" != "true" ]; then
+            echo "::error::WINDOWS_SIGNING=true but the Windows archive was not signed (signed='$WINDOWS_SIGNED')." >&2
+            exit 1
+          fi
       - id: publish
         name: Verify artifact handoff and publish release
         env:
@@ -2243,7 +2212,7 @@ jobs:
 
   seed-pr:
     name: Open seed-bump PR
-    needs: [plan, build, linux-arm64, macos, publish]
+    needs: [plan, build, linux-arm64, macos, windows, publish]
     if: >-
       !cancelled() &&
       github.event_name == 'workflow_dispatch' &&
@@ -2257,6 +2226,9 @@ jobs:
         (!inputs.include_linux_arm64 && needs.plan.outputs.include_linux_arm64 == 'false' && needs.linux-arm64.result == 'skipped')
       ) &&
       needs.macos.result == 'success' &&
+      inputs.include_windows &&
+      needs.plan.outputs.include_windows == 'true' &&
+      needs.windows.result == 'success' &&
       needs.publish.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -2283,6 +2255,7 @@ jobs:
           INCLUDE_LINUX_ARM64: ${{ needs.plan.outputs.include_linux_arm64 }}
           LINUX_ARM64_SHA256: ${{ needs.linux-arm64.outputs.archive_sha256 }}
           MACOS_SHA256: ${{ needs.macos.outputs.archive_sha256 }}
+          WINDOWS_SHA256: ${{ needs.windows.outputs.archive_sha256 }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: .github/release/compiler-seed-pr.sh
 
@@ -2372,6 +2345,28 @@ jobs:
           TAG: ${{ inputs.mirror_tag != '' && inputs.mirror_tag || needs.plan.outputs.tag }}
           CHANNEL: ${{ needs.release-head-check.outputs.channel }}
         run: .github/release/compiler-release-head.sh "$GH_REPO" "$TAG"
+
+  # The released commit still has its notes under releases/pending/ (compiler-seed-pr.sh
+  # archives releases/<tag>.md to dev later, not to production), so deploy-site overlays
+  # the just-published GitHub Release via CHANGELOG_GITHUB_JSON right after publish succeeds.
+  site:
+    name: Deploy website changelog
+    needs: [plan, publish]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/production') &&
+      github.repository == 'anomalyco/blood' &&
+      toJSON(github.event.repository.private) == 'false' &&
+      inputs.publish &&
+      needs.publish.result == 'success' &&
+      !contains(needs.plan.outputs.tag, '-')
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-site.yml
+    with:
+      expected_tag: ${{ needs.plan.outputs.tag }}
 
   publish-guard:
     name: Verify requested publish executed

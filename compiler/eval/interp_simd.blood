@@ -69,6 +69,10 @@ priv fn lane_arg(args: Vec<u32>, i: u64, what: str) -> u32 fails { Gap } {
 /// direct, viewed, or diffed entry fails with `Gap` instead of trapping or walking forever.
 priv fn simd_checked_buffer(h: Heap, v: Val) fails { Gap } {
     if v is Val.Str { .. } { return }
+    if v is .StrRef { id, start, len, .. } {
+        let _ = heap_str_ref_bank(h, id, start, len)?
+        return
+    }
     let cid = heap_check_id(h, heap_id(v)?)?
     let limit = h.cells.len()
     loop (at: CellId = cid, hops: u64 = 0u64) {
@@ -110,6 +114,14 @@ priv fn simd_read_vals(h: Heap, v: Val, start: u64, count: u64) -> Vec<Val> fail
         if start + count > s.len { fail Gap { what: "buffer index outside prefix" } }
         let out: Vec<Val> = Vec.with_capacity(count)
         for i in start..(start + count) { out.push(Val.Bits { bits: s.byte(i).to_u64() }) }
+        return out
+    }
+    if v is .StrRef { id, start: base, len: slen, .. } {
+        let bk = heap_str_ref_bank(h, id, base, slen)?
+        if start + count > slen { fail Gap { what: "buffer index outside prefix" } }
+        let bs = h.bytes[bk]
+        let out: Vec<Val> = Vec.with_capacity(count)
+        for i in start..(start + count) { out.push(.Bits(bs[base + i].to_u64())) }
         return out
     }
     let cid = heap_check_id(h, heap_id(v)?)?
@@ -305,6 +317,18 @@ priv fn eval_lane_op(m: compiler.BirModule, dst: Option<u32>, ty: u32, kind: com
             let bits: u64 = 0
             for i in 0..width { if scalar_bool(fs[i])? { bits = bits | (1u64 << i) } }
             eval_put(mut f, di, Val.Bits { bits })
+        }
+        compiler.LaneOpKind.FromBitmask => {
+            let .Some(d) = dst else { fail Gap { what: "lane from_bitmask missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Bool { width } = lane_shape(m, ty)? else { fail Gap { what: "lane from_bitmask expects bool lanes" } }
+            if !blood.intrinsics.simd_from_bitmask_width_ok(width) { fail Gap { what: "lane from_bitmask expects simd<bool, 2|4|8|16|32|64>" } }
+            let mr = lane_arg(args, 0, "lane from_bitmask")?
+            if args.len() != 1 { fail Gap { what: "lane from_bitmask expects 1 arg" } }
+            let bits = eval_bits(eval_reg(f, mr)?)?
+            lane_reserve_check(clk, f, width)?
+            let out: Vec<Val> = [.Bool(((bits >> i) & 1) == 1) for i in 0..width]
+            eval_put(mut f, di, move heap_own(mut h, move .Record(out), mut clk, f)?)
         }
         compiler.LaneOpKind.Select => {
             let Option.Some(d) = dst else { fail Gap { what: "lane select missing dst" } }
@@ -541,8 +565,9 @@ priv fn eval_lane_op(m: compiler.BirModule, dst: Option<u32>, ty: u32, kind: com
         compiler.LaneOpKind.Compress => {
             let Option.Some(d) = dst else { fail Gap { what: "lane compress missing dst" } }
             let di = eval_at(f, d)?
-            let LaneShape.Scalar { scalar: compiler.BirScalar.U8, width } = lane_shape(m, ty)? else { fail Gap { what: "lane compress expects simd<u8, 16|32|64>" } }
-            if !(width == 16 || width == 32 || width == 64) { fail Gap { what: "lane compress expects simd<u8, 16|32|64>" } }
+            let LaneShape.Scalar { scalar, width } = lane_shape(m, ty)? else { fail Gap { what: "lane compress expects simd<u8, 16|32|64>, simd<u32, 4|8|16>, or simd<u64, 2|4|8>" } }
+            if !compiler.simd_compress_shape_ok(scalar, width) { fail Gap { what: "lane compress expects simd<u8, 16|32|64>, simd<u32, 4|8|16>, or simd<u64, 2|4|8>" } }
+            let lane_mask = scalar_mask(scalar)
             let vr = lane_arg(args, 0, "lane compress")?; let mr = lane_arg(args, 1, "lane compress")?
             let vv = eval_reg(f, vr)?; let mv = eval_reg(f, mr)?
             lane_reserve_check(clk, f, width)?
@@ -550,12 +575,53 @@ priv fn eval_lane_op(m: compiler.BirModule, dst: Option<u32>, ty: u32, kind: com
             let mf = lane_fields(mv, width, h)?
             let out: Vec<Val> = Vec.with_capacity(width)
             for i in 0..width {
-                let b = eval_bits(vf[i])? & 0xff
+                let b = eval_bits(vf[i])? & lane_mask
                 if scalar_bool(mf[i])? { out.push(Val.Bits { bits: b }) }
             }
             out.reserve(width - out.len())
             while out.len() < width { out.push(Val.Bits { bits: 0 }) }
             eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
+        compiler.LaneOpKind.Bitcast => {
+            let .Some(d) = dst else { fail Gap { what: "lane bitcast missing dst" } }
+            let di = eval_at(f, d)?
+            let LaneShape.Scalar { scalar: dst_sc, width: dst_w } = lane_shape(m, ty)? else { fail Gap { what: "lane bitcast expects numeric vector" } }
+            let sr = lane_arg(args, 0, "lane bitcast")?
+            if args.len() != 1 { fail Gap { what: "lane bitcast expects 1 arg" } }
+            let .Some(src_ty) = eval_reg_type_of(m, f.func, sr) else { fail Gap { what: "lane bitcast missing source type" } }
+            let LaneShape.Scalar { scalar: src_sc, width: src_w } = lane_shape(m, src_ty)? else { fail Gap { what: "lane bitcast expects numeric vector" } }
+            let src_bits = compiler.bit_width(src_sc)
+            let dst_bits = compiler.bit_width(dst_sc)
+            if !blood.intrinsics.simd_bitcast_shape_ok(src_bits, src_w, dst_bits, dst_w) {
+                fail Gap { what: "lane bitcast expects equal-width power-of-two numeric vectors" }
+            }
+            let sv = eval_reg(f, sr)?
+            lane_reserve_check(clk, f, dst_w)?
+            let fs = lane_fields(sv, src_w, h)?
+            let src_mask = scalar_mask(src_sc)
+            let dst_mask = scalar_mask(dst_sc)
+            let out: Vec<Val> = Vec.with_capacity(dst_w)
+            if src_bits == dst_bits {
+                for i in 0..dst_w {
+                    out.push(.Bits(eval_bits(fs[i])? & dst_mask))
+                }
+            } else if src_bits < dst_bits {
+                let k = dst_bits / src_bits
+                for i in 0..dst_w {
+                    let acc: u64 = 0
+                    for j in 0..k {
+                        acc = acc | ((eval_bits(fs[i * k + j])? & src_mask) << (j * src_bits))
+                    }
+                    out.push(.Bits(acc))
+                }
+            } else {
+                let k = src_bits / dst_bits
+                for i in 0..dst_w {
+                    let word = eval_bits(fs[i / k])?
+                    out.push(.Bits((word >> ((i % k) * dst_bits)) & dst_mask))
+                }
+            }
+            eval_put(mut f, di, move heap_own(mut h, move .Record(out), mut clk, f)?)
         }
     }
 }

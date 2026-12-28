@@ -9,6 +9,10 @@ pub extern service TelEnv {
     fn setenv(name: str, value: str, overwrite: i32) -> i32 = "setenv";
 }
 
+priv extern service TelPosixCwd {
+    @target(os: "linux", os: "macos") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir"
+}
+
 priv fn tel_set(name: str, value: str) {
     provide { TelEnv } {
         let _rc: i32 = TelEnv.setenv(name, value, 1)
@@ -79,6 +83,7 @@ test "telemetry: a load appends one record naming its verb, exit, wall and count
 
 test "telemetry: BLOOD_CALLS=off appends nothing" {
     provide { std.os.Libc, std.sys.SystemFs } {
+        if std.os.target() is .Windows | .Wasm { return }
         let dir = std.os.temp_dir("/tmp", "b2-call-off")?
         let calls = "$dir/calls.jsonl"
         let proj = "$dir/proj"
@@ -95,6 +100,9 @@ test "telemetry: BLOOD_CALLS=off appends nothing" {
         blood.drive.b2b_put(proj, "src/ok.blood", tel_ok_src())
         let disk = blood.drive_core.system_disk()
         let id = tel_id()?
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        defer { let _ = try { provide { TelPosixCwd } { TelPosixCwd.chdir(saved_cwd)? } } }
+        provide { TelPosixCwd } { let _ = TelPosixCwd.chdir(proj)? }
         tel_set("BLOOD_CALLS", calls)
         let first = blood.drive.drive_run_default(mut disk, ["--db", db.clone(), "load", proj], db.clone(), id.clone())
         assert first.code == 0u8
@@ -410,7 +418,7 @@ test "telemetry: a refused std-store records std_store_refused" {
         }
         tel_set("BLOOD_CALLS", "$dir/calls.jsonl")
         let tel = CallTelemetry.begin(["check"], "check", "st", "main", false)
-        let refused = blood.drive_core.BackingRefused { dir: "/opt/std-store", fault: blood.drive_core.BackingFault.Unreadable { what: "missing K2 sysroot manifest", at: 0 } }
+        let refused = blood.drive_core.BackingRefused { dir: "/opt/std-store", fault: blood.drive_core.Corrupt { what: "missing K2 sysroot manifest", at: 0 } }
         let out = CallTelemetry.fail_store(mut tel, StoreError.StdStoreRefused { refused }, RenderFormat.Compact)
         assert out.code == 2u8 && out.text.starts_with("error: std-store /opt/std-store cannot be read by this compiler")
         assert tel_fault_json(tel.faults).contains("\"faults\":{\"std_store_refused\":1}")

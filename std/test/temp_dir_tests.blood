@@ -10,6 +10,16 @@ priv extern service TempDirLinkSys {
     fn symlink(target: str, link: str) -> i32 fails { std.os.Errno } = "symlink";
 }
 
+priv fn new_in_error(base: str, prefix: str) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    let d = std.r#test.TempDir.new_in(base, prefix) catch { e => return .Some(e) }
+    std.r#test.TempDir.close_quiet(move d)
+    .None
+}
+
+priv fn expect_join_invalid(d: std.r#test.TempDir, rel: str) needs { std.r#test.Asserts } {
+    assert (try std.r#test.TempDir.join(d, rel)) is .Err(std.sys.IoError { kind: .Invalid, .. })
+}
+
 test "TempDir.new creates a unique canonical directory under the resolved TMPDIR root" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let root: str = std.r#test.tmp_root()?
@@ -19,26 +29,15 @@ test "TempDir.new creates a unique canonical directory under the resolved TMPDIR
         let canon: bool = try { std.sys.Fs.resolve(pa)? == pa } catch { std.sys.IoError { .. } => false }
         assert canon
         // Scratch directories in shared /tmp must be private (0o700 = 448), never world-readable.
-        let st_ok: bool = try {
-            let st: std.sys.Stat = std.sys.Fs.lstat(pa)?
-            if !(st.kind is std.sys.FileKind.Dir) {
-                false
-            } else if std.os.target_os() >= 2u8 {
-                true
-            } else {
-                (st.mode & 511u16) == 448u16
-            }
-        } catch { std.sys.IoError { .. } => false }
-        assert st_ok
+        let assert .Ok(st) = try std.sys.Fs.lstat(pa)
+        assert st.kind is .Dir
+        if std.os.target_os() < 2u8 { assert (st.mode & 511u16) == 448u16 }
         assert std.path.is_abs_in(std.path.host_flavor(), pa)
         assert pa.starts_with(root)
-        match std.path.file_name_view_in(std.path.host_flavor(), pa) {
-            Option.Some(value) => {
-                let leaf: str = value.to_owned()
-                assert leaf.len > 0 && leaf.byte(0) == 46 && leaf.contains(".blood-tmp-")
-            },
-            Option.None => assert false,
-        }
+        let assert .Some(leaf) = std.path.file_name_view_in(std.path.host_flavor(), pa)
+        assert leaf.len() > 0
+        assert leaf.byte(0) == 46
+        assert leaf.contains(".blood-tmp-")
         let kept: str = std.r#test.TempDir.keep(move a)
         assert kept == pa
         // A second directory made beside the one this test kept cannot take its name.
@@ -56,13 +55,8 @@ test "TempDir.with_prefix names the directory after the prefix the caller gave" 
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("case")?
         let p: str = std.r#test.TempDir.path(d)
-        match std.path.file_name_view_in(std.path.host_flavor(), p) {
-            Option.Some(value) => {
-                let leaf: str = value.to_owned()
-                assert leaf.starts_with(".case.blood-tmp-")
-            },
-            Option.None => assert false,
-        }
+        let assert .Some(leaf) = std.path.file_name_view_in(std.path.host_flavor(), p)
+        assert leaf.starts_with(".case.blood-tmp-")
         std.r#test.TempDir.close(move d)?
         assert !std.sys.Fs.exists(p)?
     }
@@ -99,11 +93,8 @@ test "MemFs and Env.Test answer TempDir like the machine layers: root, unique na
         assert std.r#test.tmp_root()? == "/tmp"
         let a: std.r#test.TempDir = std.r#test.TempDir.new()?
         assert std.r#test.TempDir.path(a) == "/tmp/.tmp.blood-tmp-0-0"
-        let nested: bool = try {
-            std.sys.Fs.make_dir_all(std.r#test.TempDir.join(a, "deep/leaf")?)?
-            true
-        } catch { std.sys.IoError { .. } => false }
-        assert nested
+        let assert .Ok(deep) = try std.r#test.TempDir.join(a, "deep/leaf")
+        assert (try std.sys.Fs.make_dir_all(deep)) is .Ok
         std.r#test.TempDir.close(move a)?
         assert !std.sys.Fs.exists("/tmp/.tmp.blood-tmp-0-0")?
         let b: std.r#test.TempDir = std.r#test.TempDir.with_prefix("case")?
@@ -124,16 +115,8 @@ test "MemFs and Env.Test answer TempDir like the machine layers: root, unique na
 test "TempDir.new_in refuses an empty base and a base that is not a directory" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/file", [1u8])?
-        assert try {
-            let d: std.r#test.TempDir = std.r#test.TempDir.new_in("", "x")?
-            std.r#test.TempDir.close_quiet(move d)
-            false
-        } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.NotFound }
-        assert try {
-            let d: std.r#test.TempDir = std.r#test.TempDir.new_in("/file", "x")?
-            std.r#test.TempDir.close_quiet(move d)
-            false
-        } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.NotDir }
+        assert new_in_error("", "x") is .Some(std.sys.IoError { kind: .NotFound, .. })
+        assert new_in_error("/file", "x") is .Some(std.sys.IoError { kind: .NotDir, .. })
     }
 }
 
@@ -141,14 +124,7 @@ test "TempDir.new_in refuses an empty, slash, backslash, dot or NUL prefix" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/tmp")?
         for prefix in ["", "a/b", "a\\b", ".", "..", "bad\0p"] {
-            let kind: std.sys.IoKind = try {
-                let d: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", prefix)?
-                std.r#test.TempDir.close_quiet(move d)
-                std.sys.IoKind.Denied
-            } catch {
-                std.sys.IoError { kind, .. } => kind,
-            }
-            assert kind == std.sys.IoKind.Invalid
+            assert new_in_error("/tmp", prefix) is .Some(std.sys.IoError { kind: .Invalid, .. })
         }
     }
 }
@@ -159,16 +135,13 @@ test "TempDir.join builds a child path and refuses empty, absolute, parent and N
         std.sys.Fs.make_dir_all("/tmp")?
         let d: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "join")?
         let p: str = std.r#test.TempDir.path(d)
-        let built: bool = try {
-            std.r#test.TempDir.join(d, "a/b")? == std.path.join(p, "a/b")
-                && std.r#test.TempDir.join(d, "leaf.txt")? == std.path.join(p, "leaf.txt")
-        } catch { std.sys.IoError { .. } => false }
-        assert built
-        assert try { let _ = std.r#test.TempDir.join(d, "")?; false } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
-        assert try { let _ = std.r#test.TempDir.join(d, "/etc/passwd")?; false } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
-        assert try { let _ = std.r#test.TempDir.join(d, "..")?; false } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
-        assert try { let _ = std.r#test.TempDir.join(d, "a/../b")?; false } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
-        assert try { let _ = std.r#test.TempDir.join(d, "bad\0p")?; false } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
+        for good in ["a/b", "leaf.txt"] {
+            let assert .Ok(joined) = try std.r#test.TempDir.join(d, good)
+            assert joined == std.path.join(p, good)
+        }
+        for bad in ["", "/etc/passwd", "..", "a/../b", "bad\0p"] {
+            expect_join_invalid(d, bad)
+        }
         std.r#test.TempDir.close(move d)?
         assert !std.sys.Fs.exists(p)?
     }
@@ -223,18 +196,13 @@ test "TempDir.close treats an already removed directory as done and refuses a pa
         std.sys.Fs.make_dir_all("/tmp")?
         let gone: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "gone")?
         let p: str = std.r#test.TempDir.path(gone)
-        let removed: bool = try { std.sys.Fs.remove_tree(p)?; true } catch { std.sys.IoError { .. } => false }
-        assert removed
+        assert (try std.sys.Fs.remove_tree(p)) is .Ok
         std.r#test.TempDir.close(move gone)?
         assert !std.sys.Fs.exists(p)?
         let swapped: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "swapped")?
         let q: str = std.r#test.TempDir.path(swapped)
-        let planted: bool = try {
-            std.sys.Fs.remove_tree(q)?
-            std.sys.Fs.write(q, [1u8])?
-            true
-        } catch { std.sys.IoError { .. } => false }
-        assert planted
+        assert (try std.sys.Fs.remove_tree(q)) is .Ok
+        assert (try std.sys.Fs.write(q, [1])) is .Ok
         assert try { std.r#test.TempDir.close(move swapped)?; false } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Denied }
         assert std.sys.Fs.stat(q)?.kind is std.sys.FileKind.File
     }
@@ -250,19 +218,12 @@ test "TempDir.close refuses a directory swapped for a symlink and leaves the lin
         let sentinel: str = std.path.join(target, "keep.txt")
         let d: std.r#test.TempDir = std.r#test.TempDir.new_in(root, "swap")?
         let p: str = std.r#test.TempDir.path(d)
-        let prepared: bool = try {
-            std.sys.Fs.create_dir(target)?
-            std.sys.Fs.write_atomic(sentinel, "sentinel")?
-            std.sys.Fs.remove_tree(p)?
-            let _ = TempDirLinkSys.symlink(target, p)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-            std.os.Errno { .. } => false,
-        }
-        let linked: bool = try { std.sys.Fs.stat(p)?.kind is std.sys.FileKind.Symlink } catch { std.sys.IoError { .. } => false }
-        assert prepared
-        assert linked
+        assert (try std.sys.Fs.create_dir(target)) is .Ok
+        assert (try std.sys.Fs.write_atomic(sentinel, "sentinel")) is .Ok
+        assert (try std.sys.Fs.remove_tree(p)) is .Ok
+        assert (try TempDirLinkSys.symlink(target, p)) is .Ok
+        let assert .Ok(st) = try std.sys.Fs.stat(p)
+        assert st.kind is .Symlink
         assert try { std.r#test.TempDir.close(move d)?; false } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Denied }
         assert std.sys.Fs.read_text(sentinel)? == "sentinel"
         assert std.sys.Fs.stat(target)?.kind is std.sys.FileKind.Dir
@@ -278,16 +239,11 @@ test "TempDir.join refuses every escape and accepts names that merely hold dots"
         let d: std.r#test.TempDir = std.r#test.TempDir.new_in("/tmp", "join2")?
         let p: str = std.r#test.TempDir.path(d)
         for bad in ["", "/abs", "/abs/x", "..", "../a", "a/..", "a/../b", "a/b/../../c", "bad\0p"] {
-            assert try {
-                let _ = std.r#test.TempDir.join(d, bad)?
-                false
-            } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
+            expect_join_invalid(d, bad)
         }
         for good in ["a..b", "dir/file..txt", ".hidden", "a/b/c", "...", "a.../b"] {
-            let built: bool = try {
-                std.r#test.TempDir.join(d, good)? == std.path.join(p, good)
-            } catch { std.sys.IoError { .. } => false }
-            assert built
+            let assert .Ok(joined) = try std.r#test.TempDir.join(d, good)
+            assert joined == std.path.join(p, good)
         }
         std.r#test.TempDir.close(move d)?
         assert !std.sys.Fs.exists(p)?
@@ -307,14 +263,8 @@ test "a deferred TempDir.close_quiet removes the tree when the body exits early 
     if std.os.target_os() == 2u8 { return }
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/tmp")?
-        let bailed: bool = try {
-            let _ = fail_after_creating("/tmp")?
-            false
-        } catch {
-            NotFound {} => true,
-            std.sys.IoError { .. } => false,
-        }
-        assert bailed
+        assert try { let _ = fail_after_creating("/tmp")?; false }
+            catch { NotFound {} => true, std.sys.IoError => false }
         assert !std.sys.Fs.exists("/tmp/.bail.blood-tmp-0-0")?
         assert std.sys.Fs.stat("/tmp")?.kind is std.sys.FileKind.Dir
         assert std.sys.Fs.list("/tmp")?.len() == 0u64
@@ -324,47 +274,27 @@ test "a deferred TempDir.close_quiet removes the tree when the body exits early 
 test "tmp_root and TempDir.new_in reject relative TMPDIR on both SystemFs and MemFs" {
     provide { std.sys.SystemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("TMPDIR", "scratch")
-        let host_refused: bool = try {
-            let _ = std.r#test.tmp_root()?
-            false
-        } catch {
-            std.sys.IoError { kind, path } => kind is std.sys.IoKind.Invalid && path == "scratch",
-        }
-        assert host_refused
-        let host_in_refused: bool = try {
-            let d: std.r#test.TempDir = std.r#test.TempDir.new_in("rel_base", "case")?
-            std.r#test.TempDir.close_quiet(move d)
-            false
-        } catch {
-            std.sys.IoError { kind, path } => kind is std.sys.IoKind.Invalid && path == "rel_base",
-        }
-        assert host_in_refused
+        let assert .Err(host_error) = try std.r#test.tmp_root()
+        assert host_error.kind is .Invalid
+        assert host_error.path == "scratch"
+        let assert .Some(host_in_error) = new_in_error("rel_base", "case")
+        assert host_in_error.kind is .Invalid
+        assert host_in_error.path == "rel_base"
     }
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("TMPDIR", "scratch")
-        let mem_refused: bool = try {
-            let _ = std.r#test.tmp_root()?
-            false
-        } catch {
-            std.sys.IoError { kind, path } => kind is std.sys.IoKind.Invalid && path == "scratch",
-        }
-        assert mem_refused
+        let assert .Err(mem_error) = try std.r#test.tmp_root()
+        assert mem_error.kind is .Invalid
+        assert mem_error.path == "scratch"
     }
 }
 
-priv fn check_temp_dir_backslash_traversal(d: std.r#test.TempDir) {
+priv fn check_temp_dir_backslash_traversal(d: std.r#test.TempDir) needs { std.r#test.Asserts } {
     for bad in ["a\\..\\b", "..\\a", "a\\..", "a/..\\b", "a\\../b"] {
-        assert try {
-            let _ = std.r#test.TempDir.join(d, bad)?
-            false
-        } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
+        expect_join_invalid(d, bad)
     }
     for good in ["a\\b\\c", "a\\file..txt"] {
-        let ok: bool = try {
-            let _ = std.r#test.TempDir.join(d, good)?
-            true
-        } catch { std.sys.IoError { .. } => false }
-        assert ok
+        assert (try std.r#test.TempDir.join(d, good)) is .Ok
     }
 }
 
@@ -474,6 +404,12 @@ priv extern service TempDirAdoptLinkSys {
     fn symlink(target: str, link: str) -> i32 fails { std.os.Errno } = "symlink";
 }
 
+priv fn adopt_is_denied(candidate: str, root: str) -> bool needs { std.sys.Fs } {
+    let d = tempdir_adopt(candidate, root.clone()) catch { e => return e.kind is .Denied }
+    TempDir.close_quiet(move d)
+    false
+}
+
 test "tempdir_adopt refuses a link standing at the name and leaves the link and its target intact" {
     if std.os.target_os() >= 2u8 { return }
     provide { std.sys.SystemFs, std.sys.SystemEnv, TempDirAdoptLinkSys } {
@@ -485,25 +421,13 @@ test "tempdir_adopt refuses a link standing at the name and leaves the link and 
         let target: str = std.path.join(victim, leaf)
         let sentinel: str = std.path.join(target, "keep.txt")
         let candidate: str = std.path.join(root, leaf)
-        let prepared: bool = try {
-            std.sys.Fs.make_dir_all(target)?
-            std.sys.Fs.write_atomic(sentinel, "sentinel")?
-            let _ = TempDirAdoptLinkSys.symlink(std.path.join("victim_sub", leaf), candidate)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-            std.os.Errno { .. } => false,
-        }
-        assert prepared
-        let linked: bool = try { std.sys.Fs.stat(candidate)?.kind is std.sys.FileKind.Symlink } catch { std.sys.IoError { .. } => false }
-        assert linked
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.Fs.write_atomic(sentinel, "sentinel")?
+        let _ = TempDirAdoptLinkSys.symlink(std.path.join("victim_sub", leaf), candidate)?
+        assert std.sys.Fs.stat(candidate)?.kind is .Symlink
         // The link names a same-leaf directory under the root, the shape a leaf-only check takes
         // for this process's own directory: adopting it would have handed close its target.
-        let refused: bool = try {
-            TempDir.close_quiet(tempdir_adopt(candidate, root.clone())?)
-            false
-        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Denied }
-        assert refused
+        assert adopt_is_denied(candidate, root)
         // A refused adopt is side-effect free: the link and the tree it reaches both still stand.
         assert std.sys.Fs.stat(candidate)?.kind is std.sys.FileKind.Symlink
         assert std.sys.Fs.read_text(sentinel)? == "sentinel"
@@ -524,26 +448,15 @@ test "tempdir_adopt refuses a path reached through an ancestor link and deletes 
         let target: str = std.path.join(victim, leaf)
         let sentinel: str = std.path.join(target, "keep.txt")
         let sub_link: str = std.path.join(root, "sub_link")
-        let prepared: bool = try {
-            std.sys.Fs.make_dir_all(target)?
-            std.sys.Fs.write_atomic(sentinel, "sentinel")?
-            let _ = TempDirAdoptLinkSys.symlink("victim_sub", sub_link)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-            std.os.Errno { .. } => false,
-        }
-        assert prepared
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.Fs.write_atomic(sentinel, "sentinel")?
+        let _ = TempDirAdoptLinkSys.symlink("victim_sub", sub_link)?
         let candidate: str = std.path.join(sub_link, leaf)
         // `stat` is `lstat` only for the final component, so this name reads as a real directory
         // and only the canonical answer can refuse it. A refusal that cleaned up after itself
         // would `remove_tree` through `sub_link` and delete `victim_sub`'s contents.
         assert std.sys.Fs.stat(candidate)?.kind is std.sys.FileKind.Dir
-        let refused: bool = try {
-            TempDir.close_quiet(tempdir_adopt(candidate, root.clone())?)
-            false
-        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Denied }
-        assert refused
+        assert adopt_is_denied(candidate, root)
         assert std.sys.Fs.read_text(sentinel)? == "sentinel"
         assert std.sys.Fs.stat(target)?.kind is std.sys.FileKind.Dir
         assert std.sys.Fs.list(target)?.len() == 1u64
@@ -561,11 +474,7 @@ test "tempdir_adopt refuses a directory this module never named and deletes noth
         let sentinel: str = std.path.join(candidate, "keep.txt")
         std.sys.Fs.create_dir(candidate)?
         std.sys.Fs.write_atomic(sentinel, "sentinel")?
-        let refused: bool = try {
-            TempDir.close_quiet(tempdir_adopt(candidate, root.clone())?)
-            false
-        } catch { std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Denied }
-        assert refused
+        assert adopt_is_denied(candidate, root)
         assert std.sys.Fs.read_text(sentinel)? == "sentinel"
         assert std.sys.Fs.stat(candidate)?.kind is std.sys.FileKind.Dir
         std.sys.Fs.remove_tree(root)?
@@ -579,7 +488,7 @@ priv struct ScopedFailBoom {}
 test "with_temp_dir removes its directory immediately when the callback fails with ?" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let seen: str = ""
-        let caught: bool = try {
+        assert try {
             let _ = std.r#test.with_temp_dir("fail_err") { p => {
                 seen = p.clone()
                 std.sys.Fs.make_dir_all(std.path.join(p, "a/b"))?
@@ -587,11 +496,7 @@ test "with_temp_dir removes its directory immediately when the callback fails wi
                 fail ScopedFailBoom {}
             } }?
             false
-        } catch {
-            ScopedFailBoom {} => true,
-            std.sys.IoError { .. } => false,
-        }
-        assert caught
+        } catch { ScopedFailBoom {} => true, std.sys.IoError => false }
         assert seen != ""
         assert !std.sys.Fs.exists(seen)?
     }
@@ -601,18 +506,14 @@ test "with_temp_dir_in removes its directory immediately when the callback fails
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let base: str = std.r#test.tmp_root()?
         let seen: str = ""
-        let caught: bool = try {
+        assert try {
             let _ = std.r#test.with_temp_dir_in(base, "fail_in") { p => {
                 seen = p.clone()
                 std.sys.write_text(std.path.join(p, "data.txt"), "x")?
                 fail ScopedFailBoom {}
             } }?
             false
-        } catch {
-            ScopedFailBoom {} => true,
-            std.sys.IoError { .. } => false,
-        }
-        assert caught
+        } catch { ScopedFailBoom {} => true, std.sys.IoError => false }
         assert seen != ""
         assert !std.sys.Fs.exists(seen)?
         assert std.sys.Fs.stat(base)?.kind is std.sys.FileKind.Dir
@@ -644,7 +545,7 @@ test "nested with_temp_dir and with_temp_dir_in remove nested files and subdirec
 
         let outer_err: str = ""
         let inner_err: str = ""
-        let caught: bool = try {
+        assert try {
             let _ = std.r#test.with_temp_dir("nest_err_outer") { outer => {
                 outer_err = outer.clone()
                 std.sys.write_text(std.path.join(outer, "top.txt"), "top")?
@@ -656,11 +557,7 @@ test "nested with_temp_dir and with_temp_dir_in remove nested files and subdirec
                 } }?
             } }?
             false
-        } catch {
-            ScopedFailBoom {} => true,
-            std.sys.IoError { .. } => false,
-        }
-        assert caught
+        } catch { ScopedFailBoom {} => true, std.sys.IoError => false }
         assert outer_err != "" && inner_err != ""
         assert !std.sys.Fs.exists(inner_err)?
         assert !std.sys.Fs.exists(outer_err)?
@@ -669,14 +566,8 @@ test "nested with_temp_dir and with_temp_dir_in remove nested files and subdirec
 
 test "with_temp_dir_in under Fs.Empty stays pure and VM-runnable" {
     provide { std.sys.Fs.Empty } {
-        let denied: bool = try {
-            let _ = std.r#test.with_temp_dir_in("/", "pure", |_p: str| -> u64 { 1u64 })?
-            false
-        } catch {
-            std.sys.IoError { kind: std.sys.IoKind.Denied, .. } => true,
-            std.sys.IoError { .. } => false,
-        }
-        assert denied
+        let res = try std.r#test.with_temp_dir_in("/", "pure") { _p => 1u64 }
+        assert res is .Err(std.sys.IoError { kind: .Denied, .. })
     }
 }
 
@@ -704,13 +595,9 @@ test "TempDir.new_in fails Exists after sixty-four names are taken" {
         for n in 0..64 {
             std.sys.Fs.create_dir("/tmp/${tempdir_leaf("full", 0, n)}")?
         }
-        let kind = try {
-            let d = TempDir.new_in("/tmp", "full")?
-            TempDir.close_quiet(move d)
-            std.sys.IoKind.Invalid
-        } catch {
-            std.sys.IoError { kind, .. } => kind
-        }
-        assert kind == .Exists
+        assert try {
+            TempDir.close_quiet(TempDir.new_in("/tmp", "full")?)
+            false
+        } catch { std.sys.IoError { kind, .. } => kind == .Exists }
     }
 }

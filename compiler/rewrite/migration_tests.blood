@@ -90,7 +90,7 @@ priv fn run_plan_fixture(
     external: Set<str> = Set.new(),
 ) -> (str, Vec<Migration.Note>, Vec<Migration.Note>) fails { Error } {
     let plan = make_plan_fixture(mig_src, names, origins, external)?
-    let session: Option<blood.resolve.Session> = .None
+    let session = Migration.Session {}
     let unit = test_unit("src/app.blood")
     let fp = plan.scan_file(src, unit, mut session) { surf => project_names(names, surf) }?
     let blocked = plan.blocked.clone()
@@ -147,7 +147,9 @@ test "migration parse accepts valid schema, defaults schema_version, and reports
     assert rep_raw.needs_resolve() && rep_raw.rules == [want_rep.clone()] && rep_esc.rules == [want_rep]
     let ld_only = Migration.parse("Migration { rules: [.Pass { name: \"leading-dot\" }] }")?
     assert ld_only.needs_resolve() && ld_only.rules[0] is .Pass { pass: .LeadingDot, from_before: .None }
-    assert Pass.all().len() == 6
+    let db_only = Migration.parse("Migration { rules: [.Pass { name: \"drop-batches\" }] }")?
+    assert !db_only.needs_resolve() && db_only.rules[0] is .Pass { pass: .DropBatches, from_before: .None }
+    assert Pass.all().len() == 7
 
     // Syntax and schema errors preserve `Error.at` and parser diagnostic text (not "at byte").
     let syn_err = try Migration.parse("Migration {\n  rules: [\n")
@@ -468,7 +470,7 @@ test "migration rename blocks local moves atomically on shadows, captures, dot c
     }?
     assert alias_plan.blocked.len() == 0
     let alias_src = "namespace t\npub fn AliasA() -> u64 { 1 }\npub fn call() -> u64 { AliasA() }\n"
-    let alias_session: Option<blood.resolve.Session> = .None
+    let alias_session = Migration.Session {}
     let alias_fp = alias_plan.scan_file(alias_src, test_unit("t.blood"), mut alias_session) { surf => project_names(names, surf) }?
     let (ap_names, ap_remap) = post_names_fixture(names, alias_plan)
     alias_plan.verify_file(alias_src, test_unit("t.blood"), mut alias_fp, ap_remap, mut alias_session) { surf => project_names(ap_names, surf) }?
@@ -566,13 +568,13 @@ test "migration rename guards path-growth capture, dot owners, bad spans, and pr
     let bad_tree = parse_unit(bad_src, test_unit("a.blood"))?
     let bad_item = bad_tree.items[0].clone()
     bad_item.name_span = blood.TextSpan { lo: 5, hi: 5 }
-    let st = ScanState { orig_expr_count: 0, orig_pat_count: 0 }
+    let st = ScanState { orig_expr_count: 0 }
     collect_decl_candidate(bad_plan, bad_src, bad_item, 0, "t", .Some(bad_h), mut st)
     assert st.candidates.len() == 0 && st.decl_sites.len() == 1
     assert st.sink.blocked.len() == 1 && st.sink.blocked[0].message.contains("could not isolate")
 
     // Misaligned `self_targets` fails closed with `Error.Kind.Resolve` in both phases.
-    let session: Option<blood.resolve.Session> = .None
+    let session = Migration.Session {}
     let init_fail = try bad_plan.scan_file(bad_src, test_unit("a.blood"), mut session) { _ => (bad_names.clone(), []) }
     assert init_fail is .Err(Error { kind: .Resolve, .. })
     let fp = bad_plan.scan_file(bad_src, test_unit("a.blood"), mut session) { surf => project_names(bad_names, surf) }?
@@ -582,7 +584,7 @@ test "migration rename guards path-growth capture, dot owners, bad spans, and pr
 
 test "migration rename guards dot companions, bindings, reverse owners, observe-only, shorthand, and captures" {
     let origins: Map<str, Migration.Origin> = Map.new()
-    let session: Option<blood.resolve.Session> = .None
+    let session = Migration.Session {}
 
     // Shared-destination diagnostic distinguishes a moving occupant from an absent name.
     let sd_names = test_names(["t.A", "t.B", "t.C"])
@@ -615,7 +617,7 @@ test "migration rename guards dot companions, bindings, reverse owners, observe-
     let _ = min_ext.insert("ext.Box"); let _ = min_ext.insert("ext.box_norm")
     let min_src = "namespace app\npub fn use_it() -> u64 { ext.get_box().norm() }\n"
     let min_unit = test_unit("src/min.blood")
-    let min_sess: Option<blood.resolve.Session> = .None
+    let min_sess = Migration.Session {}
     let min_stay = make_plan_fixture("Migration { rules: [.Rename { from: \"ext.box_norm\", to: \"ext.Box.norm\" }] }", min_all, origins, min_ext)?
     let min_fp = min_stay.scan_file(min_src, min_unit, mut min_sess) { surf => project_names(min_post, surf) }?
     min_stay.verify_file(min_src, min_unit, mut min_fp, Map.new(), mut min_sess) { surf => project_names(min_post, surf) }?
@@ -696,7 +698,7 @@ test "migration rename guards dot companions, bindings, reverse owners, observe-
     assert ta_blk.len() == 0 && ta_notes.len() == 0
     assert ta_out == "namespace app\npub fn call() -> u64 { std.test.Bar() + std.test.Bar() }\n"
 
-    // Shorthand struct initializer & pattern fields (from `Surface*Field.shorthand`).
+    // Shorthand struct initializer fields (from `SurfaceExprField.shorthand`); pattern shorthand binds.
     let sh_names = test_names(["app.Row", "app.Outer", "app.old", "app.Tag", "app.OLD"])
     let sh_src = """
         namespace app
@@ -721,7 +723,8 @@ test "migration rename guards dot companions, bindings, reverse owners, observe-
         pub fn make_shadow(fresh: u64) -> Row { let _ = fresh; Row { old } }
         pub struct Tag { OLD: u64 = 0, NEW: u64 = 0 }
         pub const OLD: u64 = 3
-        pub fn check_tag(t: Tag) -> u64 { match t { Tag { OLD, .. } => 1, _ => 0 } }
+        pub fn check_tag(t: Tag) -> u64 { match t { Tag { OLD, .. } => OLD } }
+        pub fn check_tag_explicit(t: Tag) -> u64 { match t { Tag { OLD: OLD, .. } => 1, _ => 0 } }
     """
     let (sh_out, sh_notes, sh_blk) = run_plan_fixture(
         "Migration { rules: [.Rename { from: \"app.old\", to: \"app.fresh\" }, .Rename { from: \"app.OLD\", to: \"app.NEW\" }] }",
@@ -734,6 +737,7 @@ test "migration rename guards dot companions, bindings, reverse owners, observe-
     assert sh_out.contains("fresh: 1 // trailing comment before newline-separated shorthand\n            old: fresh")
     assert sh_out.contains("Outer { inner: Row { old: fresh }, old: fresh }")
     assert sh_out.contains("Row { old: app.fresh }")
+    assert sh_out.contains("Tag { OLD, .. } => OLD")
     assert sh_out.contains("Tag { OLD: NEW, .. }")
 
     // Builtin `dbg(x)`, parenthesized `(dbg)`, and parenthesized `(target)` capture blocks.
@@ -796,7 +800,7 @@ test "migration rename guards dot companions, bindings, reverse owners, observe-
 
 test "migration overlay skips unqual_key, syncs by_hash, and drains 3+ rejected sites" {
     let origins: Map<str, Migration.Origin> = Map.new()
-    let session: Option<blood.resolve.Session> = .None
+    let session = Migration.Session {}
     let unit = test_unit("src/app.blood")
 
     // Blocked `full` without `unqual_key` must not be shadowed by a synthesized `unqual_key`.

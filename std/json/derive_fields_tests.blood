@@ -116,6 +116,161 @@ test "JSON derive decode errors show qualified Owner.Name without changing wire 
     assert refusal<Server>("1") is .Some(b) && b.expected == "Server"
 }
 
+priv fn default_zero() -> u32 { 0 }
+
+@derive(std.Json, Copy)
+priv struct TwoPass { priv id: u32, priv extra: u32 = default_zero() }
+
+@derive(std.Json, Copy)
+@std.Json(tag: "kind")
+priv enum Tagged { Open, Closed }
+
+priv fn expect_bad_at<T: std.Json>(
+    text: str,
+    want_at: u64,
+    want_found: std.json.Token,
+) needs { std.test.Asserts } {
+    let .Some(bad) = refusal<T>(text) else {
+        assert false
+        return
+    }
+    assert bad.at == want_at
+    assert bad.found == want_found
+}
+
+priv fn expect_depth_cursor<T: std.Json>(
+    text: str,
+    depth: u64,
+    want_at: u64,
+    want_cursor: u64,
+) needs { std.test.Asserts } {
+    let at: u64 = 0
+    let .Err(bad) = (try std.Json.from_json_at<T>(text, mut at, depth)) else {
+        assert false
+        return
+    }
+    assert bad.at == want_at
+    assert bad.found is .Open
+    assert at == want_cursor
+}
+
+test "derived struct and enum errors report the offset after leading whitespace" {
+    expect_bad_at<Note>(r#"{"id":{"value":1},"kind": "Blue"}"#, 26, .Str)
+    expect_bad_at<Note>(r#"{"id": 123,"kind":"Open"}"#, 7, .Number)
+    expect_bad_at<Note>(r#"{"id": {},"kind":"Open"}"#, 7, .Missing)
+
+    expect_bad_at<Note.Kind>(" \t\r\n\"Blue\"", 4, .Str)
+    expect_bad_at<Note.Kind>(" \t\r\n123", 4, .Number)
+    expect_bad_at<Note.Kind>(" \t\r\n{\"Blue\":{}}", 4, .Str)
+    expect_bad_at<Shape>(" \t\r\n{\"Pair\":{}}", 4, .Missing)
+    expect_bad_at<Server>(" \t\r\n{}", 4, .Missing)
+    expect_bad_at<Server>(" \t\r\n123", 4, .Number)
+    expect_bad_at<TwoPass>(" \t\r\n{}", 4, .Missing)
+    expect_bad_at<TwoPass>(" \t\r\n123", 4, .Number)
+    expect_bad_at<Tagged>(" \t\r\n{}", 4, .Missing)
+    expect_bad_at<Tagged>(" \t\r\n123", 4, .Number)
+    expect_bad_at<Shape>(r#"{"Dot": []}"#, 8, .OpenList)
+    expect_bad_at<Shape>(r#"{"Pair": []}"#, 9, .OpenList)
+
+    expect_bad_at<Server>("", 0, .End)
+    expect_bad_at<Server>(" \t\r\n", 4, .End)
+    assert std.json.decode<Note.Kind>(" \t\"Open\"\r\n ")? == .Open
+    expect_bad_at<Note.Kind>(" \"Open\" 1", 8, .Number)
+
+    // Depth refusals report the `{` offset while keeping the caller's incoming cursor.
+    let max_d = std.json.MAX_DEPTH
+    expect_depth_cursor<Server>("  {}", max_d, 2, 0)
+    expect_depth_cursor<TwoPass>("  {}", max_d, 2, 0)
+    expect_depth_cursor<Note.Kind>(r#"  {"Open":{}}"#, max_d, 2, 0)
+    expect_depth_cursor<Tagged>("  {}", max_d, 2, 0)
+    expect_depth_cursor<Shape>(r#"{"Dot": {}}"#, max_d - 1, 8, 7)
+    expect_depth_cursor<Shape>(r#"{"Pair": {}}"#, max_d - 1, 9, 8)
+
+    let doc = r#"{"host":"a","a\nb":1}"#
+    let .Some(bad) = refusal<Strict>(doc) else {
+        assert false
+        return
+    }
+    assert bad.format() == r"field `a\nb`: expected a known field, found Token.Str at byte 12"
+    let want_in = r"field `a\nb`: expected a known field, found Token.Str at 1:13 (byte 12)"
+    assert bad.format_in(doc) == want_in
+}
+
+@derive(std.Json)
+priv struct Paint { priv name: str, priv coats: u32 }
+
+@derive(std.Json)
+priv struct PaintTwoPass { priv name: str, priv coats: u32 = default_zero() }
+
+test "derived punctuation and skip_unit_variant errors report post-whitespace offsets" {
+    let paint_cases: Vec<(str, u64, std.json.Token)> = [
+        (r#"{"name"  "x"}"#, 9, .Str),
+        (r#"{"name": "x"  "coats": 1}"#, 14, .Str),
+        (r#"{"name" : "x"  "coats": 1}"#, 15, .Str),
+        (r#"{"name": "x", "coats": 1  ]"#, 26, .CloseList),
+        (r#"{  ,}"#, 3, .Comma),
+        (r#"{"name"  "#, 9, .End),
+        (r#"{"name": "x"  "#, 14, .End),
+        (r#"{"name": "x",  "#, 15, .End),
+        (r#"{"name": "x",  1: 2}"#, 15, .Other),
+    ]
+    for (text, want_at, want_found) in paint_cases {
+        expect_bad_at<Paint>(text, want_at, want_found)
+        expect_bad_at<PaintTwoPass>(text, want_at, want_found)
+    }
+
+    let shape_cases: Vec<(str, u64, std.json.Token)> = [
+        (r#"{"Dot"  {}}"#, 8, .Open),
+        (r#"{"Pair":{"0":1,"1":2}  ]"#, 23, .CloseList),
+        (r#"{"Pair":{"0":1,"1":2}  "#, 23, .End),
+        (r#"{"Dot":{}  ]"#, 11, .CloseList),
+        (r#"{"Dot":{}  "#, 11, .End),
+        (r#"{"Dot":{"a"  1}}"#, 13, .Number),
+        (r#"{"Dot":{"a":1  "b":2}}"#, 15, .Str),
+        (r#"{"Dot":{"a":1  ]}"#, 15, .CloseList),
+        (r#"{"Dot":{  ,}}"#, 10, .Comma),
+        (r#"{"Dot":{"a":1  "#, 15, .End),
+    ]
+    for (text, want_at, want_found) in shape_cases {
+        expect_bad_at<Shape>(text, want_at, want_found)
+    }
+
+    let unit_cases: Vec<(str, u64, std.json.Token, str)> = [
+        (" []", 1, .OpenList, "Shape"),
+        ("  ", 2, .End, "a JSON value"),
+        (r#"{  ,}"#, 3, .Comma, "a key or `}`"),
+        (r#"{"a"  1}}"#, 6, .Number, "`:`"),
+        (r#"{"a":1  "b":2}}"#, 8, .Str, "a key or `}`"),
+        (r#"{"a":1  ]}"#, 8, .CloseList, "a key or `}`"),
+        (r#"{}  ]"#, 4, .CloseList, "`}`"),
+        (r#"{}  "#, 4, .End, "a JSON value"),
+    ]
+    for (text, want_at, want_found, want_exp) in unit_cases {
+        let at: u64 = 0
+        let .Err(bad) = (try std.json.skip_unit_variant(text, mut at, 0, "Shape")) else {
+            assert false
+            return
+        }
+        assert bad.at == want_at
+        assert bad.found == want_found
+        assert bad.expected == want_exp
+    }
+
+    let max_d = std.json.MAX_DEPTH
+    let unit_at: u64 = 0
+    let .Err(unit_bad) = (try std.json.skip_unit_variant("  {}", mut unit_at, max_d - 1, "Shape"))
+        else {
+            assert false
+            return
+        }
+    assert unit_bad.at == 2
+    assert unit_bad.found is .Open
+    assert unit_at == 0
+    expect_depth_cursor<Paint>("  {}", max_d, 2, 0)
+    expect_depth_cursor<PaintTwoPass>("  {}", max_d, 2, 0)
+    expect_depth_cursor<Shape>(r#"  {"Pair":{}}"#, max_d - 1, 10, 0)
+}
+
 namespace std
 
 test "JSON derive refusal diagnostics format Owner.Name across policy, encode, and schema" {

@@ -118,3 +118,342 @@ test "oneof option statements validate option names and preserve valid forms" {
         let _ = expect_syntax_err(wrap_field("oneof choice { ${opt} string s = 1; }"), needle)
     }
 }
+
+test "standard field and enum value options accept valid values and repeated forms" {
+    for opt in [
+        "debug_redact = true", "debug_redact = false",
+        "ctype = STRING", "ctype = CORD", "ctype = STRING_PIECE",
+        "retention = RETENTION_UNKNOWN", "retention = RETENTION_RUNTIME",
+        "retention = RETENTION_SOURCE",
+        "targets = TARGET_TYPE_UNKNOWN", "targets = TARGET_TYPE_FILE",
+        "targets = TARGET_TYPE_EXTENSION_RANGE", "targets = TARGET_TYPE_MESSAGE",
+        "targets = TARGET_TYPE_FIELD", "targets = TARGET_TYPE_ONEOF",
+        "targets = TARGET_TYPE_ENUM", "targets = TARGET_TYPE_ENUM_ENTRY",
+        "targets = TARGET_TYPE_SERVICE", "targets = TARGET_TYPE_METHOD",
+        "targets = TARGET_TYPE_FIELD, targets = TARGET_TYPE_MESSAGE",
+        "features = {}", "features = { field_presence: IMPLICIT }",
+        "features = { sub < a: [1, 2] >, s: \"a)b}c>d\" }",
+        "features.field_presence = IMPLICIT, features.utf8_validation = NONE",
+        "features.(pb.cpp).string_type = VIEW",
+        "feature_support = { edition_introduced: EDITION_2023 }",
+        "feature_support.edition_introduced = EDITION_2023",
+        "(my.ext) = 1, (my.ext) = 2",
+    ] {
+        expect_valid(wrap_field("string s = 1 [${opt}];"))
+    }
+    for opt in [
+        "lazy = true", "lazy = false",
+        "unverified_lazy = true", "unverified_lazy = false",
+        "weak = true", "weak = false",
+    ] {
+        expect_valid(wrap_field("message Sub {} Sub s = 1 [${opt}];"))
+    }
+    for opt in ["jstype = JS_NORMAL", "jstype = JS_STRING", "jstype = JS_NUMBER"] {
+        expect_valid(wrap_field("int64 n = 1 [${opt}];"))
+    }
+    let ed = "edition_defaults = { edition: EDITION_LEGACY, value: \"A\" }"
+    let ed2 = "edition_defaults = { edition: EDITION_PROTO3, value: \"B\" }"
+    expect_valid(wrap_field("string s = 1 [${ed}, ${ed2}];"))
+    let ev = "debug_redact = true, features = { enum_type: OPEN }"
+    let ev2 = "feature_support.edition_introduced = EDITION_2023"
+    expect_valid("syntax = \"proto3\"; enum E { ZERO = 0 [${ev}, ${ev2}]; }")
+}
+
+test "standard field options reject invalid, empty, dotted scalar, and non-aggregate values" {
+    let bad: Vec<(str, str)> = [
+        ("debug_redact = 1", "expected true or false for debug_redact"),
+        ("lazy = yes", "expected true or false for lazy"),
+        ("unverified_lazy = \"true\"", "expected true or false for unverified_lazy"),
+        ("weak = ", "expected true or false for weak"),
+        ("ctype = BOGUS", "invalid value for ctype"),
+        ("ctype = \"STRING\"", "invalid value for ctype"),
+        ("ctype = 0", "invalid value for ctype"),
+        ("ctype = ", "invalid value for ctype"),
+        ("jstype = JS_BIGINT", "invalid value for jstype"),
+        ("retention = RETENTION_NONE", "invalid value for retention"),
+        ("targets = TARGET_TYPE_BOGUS", "invalid value for targets"),
+        ("targets = [TARGET_TYPE_FIELD]", "invalid value for targets"),
+        ("ctype = STRING extra", "expected ']' after field options"),
+        ("lazy.foo = true", "expected '=' after option name"),
+        ("ctype.foo = STRING", "expected '=' after option name"),
+        ("targets.foo = TARGET_TYPE_FIELD", "expected '=' after option name"),
+        ("edition_defaults.edition = EDITION_2023", "expected '=' after option name"),
+        ("deprecated.foo = true", "expected '=' after option name"),
+        ("json_name.foo = \"x\"", "expected '=' after json_name"),
+        ("features = true", "expected '{' aggregate value for features"),
+        ("features = ", "expected '{' aggregate value for features"),
+        ("features = <a: 1>", "expected '{' aggregate value for features"),
+        ("features = { ) }", "unexpected ')' in field options"),
+        ("features = { [1 }", "unexpected '}' in field options"),
+        ("features = { a: 1 ]", "unexpected ']' in field options"),
+        ("features = {} extra", "expected ']' after field options"),
+        ("features.field_presence = ", "expected option value"),
+        ("features.field_presence = , deprecated = true", "expected option value"),
+        ("feature_support = \"x\"", "expected '{' aggregate value for feature_support"),
+        ("feature_support = { > }", "unexpected '>' in field options"),
+        ("edition_defaults = 1", "expected '{' aggregate value for edition_defaults"),
+        ("edition_defaults = { ) }", "unexpected ')' in field options"),
+        ("(my.ext) = ", "expected option value"),
+    ]
+    for (opt, needle) in bad {
+        let _ = expect_syntax_err(wrap_field("string s = 1 [${opt}];"), needle)
+    }
+    let uninterp = one_diag("opts.proto", wrap_field("string s = 1 [uninterpreted_option = {}];"))
+    assert uninterp.code is .IllegalTypeOrLabel
+    assert uninterp.message.contains("unknown field option 'uninterpreted_option'")
+    let _ = expect_syntax_err(
+        "syntax = \"proto3\"; enum E { ZERO = 0 [debug_redact = 1]; }",
+        "expected true or false for debug_redact",
+    )
+    let _ = expect_syntax_err(
+        "syntax = \"proto3\"; enum E { ZERO = 0 [features = 1]; }",
+        "expected '{' aggregate value for features",
+    )
+    let _ = expect_syntax_err(
+        "syntax = \"proto3\"; message M { string s = 1 [features = { a: 1",
+        "unclosed '{' in features",
+    )
+}
+
+test "non-repeated standard field and enum value options reject duplicates" {
+    let dups: Vec<(str, str, str)> = [
+        ("repeated int32 a = 1", "deprecated = true, deprecated = false", "deprecated"),
+        ("repeated int32 a = 1", "packed = true, packed = false", "packed"),
+        ("string a = 1", "json_name = \"a\", json_name = \"b\"", "json_name"),
+        ("string a = 1", "debug_redact = true, debug_redact = false", "debug_redact"),
+        ("message Sub {} Sub a = 1", "lazy = true, lazy = false", "lazy"),
+        ("message Sub {} Sub a = 1", "unverified_lazy = true, unverified_lazy = false",
+            "unverified_lazy"),
+        ("message Sub {} Sub a = 1", "weak = true, weak = false", "weak"),
+        ("string a = 1", "ctype = STRING, ctype = CORD", "ctype"),
+        ("int64 a = 1", "jstype = JS_NORMAL, jstype = JS_STRING", "jstype"),
+        ("string a = 1", "retention = RETENTION_RUNTIME, retention = RETENTION_SOURCE",
+            "retention"),
+        ("string a = 1", "features = {}, features = {}", "features"),
+        ("string a = 1", "features.field_presence = IMPLICIT, features = {}", "features"),
+        ("string a = 1", "feature_support = {}, feature_support = {}", "feature_support"),
+        ("string a = 1",
+            "feature_support.edition_introduced = EDITION_2023, feature_support = {}",
+            "feature_support"),
+    ]
+    for (decl, opts, name) in dups {
+        let d = one_diag("opts.proto", wrap_field("${decl} [${opts}];"))
+        assert d.code is .IllegalTypeOrLabel
+        assert d.message.contains("duplicate option '${name}'")
+    }
+    expect_valid(wrap_field(
+        "string a = 1 [feature_support = {}, feature_support.edition_introduced = EDITION_2023];",
+    ))
+    let ev = one_diag(
+        "opts.proto",
+        "syntax = \"proto3\"; enum E { ZERO = 0 [debug_redact = true, debug_redact = false]; }",
+    )
+    assert ev.code is .IllegalTypeOrLabel
+    assert ev.message.contains("duplicate option 'debug_redact'")
+}
+
+test "messages reject explicit source-level map_entry options" {
+    let first = one_diag("opts.proto", wrap_field("option map_entry = true;"))
+    assert first.code is .IllegalTypeOrLabel
+    assert first.span.line == 3
+    assert first.span.col == 20
+    assert first.message.contains("map_entry")
+    for body in [
+        "option map_entry = false;",
+        "option map_entry.foo = true;",
+        "message Entry { option map_entry = true; string key = 1; int32 value = 2; }",
+    ] {
+        let d = one_diag("opts.proto", wrap_field(body))
+        assert d.code is .IllegalTypeOrLabel
+        assert d.message.contains("map_entry")
+    }
+    let both = build_one(
+        "opts.proto",
+        wrap_field("option map_entry = true; option map_entry = false;"),
+    )
+    assert both.schema is .None
+    assert both.diagnostics.len() == 2
+    for ok in [
+        "option (custom).map_entry = true;",
+        "option (map_entry) = true;",
+        "map<string, int32> items = 1;",
+    ] {
+        expect_valid(wrap_field(ok))
+    }
+}
+
+priv fn wrap_with_types(body: str) -> str {
+    let hdr = "syntax = \"proto3\";\npackage p;\nmessage Sub {}\nenum E { E_ZERO = 0; }\n"
+    "${hdr}message M { ${body} }\n"
+}
+
+test "jstype restricts JS_STRING and JS_NUMBER to 64-bit integer fields" {
+    for decl in [
+        "int32 x = 1", "string x = 1", "bool x = 1", "double x = 1",
+        "E x = 1", "Sub x = 1", "map<string, int32> x = 1",
+    ] {
+        expect_valid(wrap_with_types("${decl} [jstype = JS_NORMAL];"))
+    }
+    expect_valid(wrap_with_types("oneof c { string x = 1 [jstype = JS_NORMAL]; }"))
+    for jst in ["JS_STRING", "JS_NUMBER"] {
+        for ty in ["int64", "uint64", "sint64", "fixed64", "sfixed64"] {
+            expect_valid(wrap_with_types("${ty} x = 1 [jstype = ${jst}];"))
+        }
+        for body in [
+            "repeated int64 x = 1 [jstype = ${jst}];",
+            "optional uint64 x = 1 [jstype = ${jst}];",
+            "oneof c { sint64 x = 1 [jstype = ${jst}]; }",
+        ] {
+            expect_valid(wrap_with_types(body))
+        }
+        for ty in [
+            "int32", "uint32", "sint32", "fixed32", "sfixed32",
+            "string", "bytes", "bool", "float", "double", "E", "Sub",
+        ] {
+            let d = one_diag("opts.proto", wrap_with_types("${ty} x = 1 [jstype = ${jst}];"))
+            assert d.code is .IllegalTypeOrLabel
+            assert d.message.contains("jstype")
+        }
+        for body in [
+            "map<int64, int64> x = 1 [jstype = ${jst}];",
+            "oneof c { int32 x = 1 [jstype = ${jst}]; }",
+            "oneof c { E x = 1 [jstype = ${jst}]; }",
+        ] {
+            let d = one_diag("opts.proto", wrap_with_types(body))
+            assert d.code is .IllegalTypeOrLabel
+            assert d.message.contains("jstype")
+        }
+    }
+    let span_d = one_diag("opts.proto", wrap_field("int32 x = 1 [jstype = JS_STRING];"))
+    assert span_d.span.line == 3
+    assert span_d.span.col == 26
+}
+
+test "lazy, unverified_lazy, and weak enforce resolved message type and label" {
+    for opt in ["lazy = false", "unverified_lazy = false", "weak = false"] {
+        for decl in ["int32 x = 1", "E x = 1", "repeated Sub x = 1", "map<string, Sub> x = 1"] {
+            expect_valid(wrap_with_types("${decl} [${opt}];"))
+        }
+    }
+    for name in ["lazy", "unverified_lazy"] {
+        for body in [
+            "Sub x = 1 [${name} = true];",
+            "optional Sub x = 1 [${name} = true];",
+            "repeated Sub x = 1 [${name} = true];",
+            "oneof c { Sub x = 1 [${name} = true]; }",
+            "map<string, int32> x = 1 [${name} = true];",
+            "map<string, Sub> x = 1 [${name} = true];",
+        ] {
+            expect_valid(wrap_with_types(body))
+        }
+        for body in [
+            "int32 x = 1 [${name} = true];",
+            "string x = 1 [${name} = true];",
+            "E x = 1 [${name} = true];",
+            "oneof c { int32 x = 1 [${name} = true]; }",
+            "oneof c { E x = 1 [${name} = true]; }",
+        ] {
+            let d = one_diag("opts.proto", wrap_with_types(body))
+            assert d.code is .IllegalTypeOrLabel
+            assert d.message.contains("${name} = true")
+        }
+    }
+    for body in [
+        "Sub x = 1 [weak = true];",
+        "optional Sub x = 1 [weak = true];",
+        "oneof c { Sub x = 1 [weak = true]; }",
+    ] {
+        expect_valid(wrap_with_types(body))
+    }
+    for body in [
+        "int32 x = 1 [weak = true];",
+        "E x = 1 [weak = true];",
+        "repeated Sub x = 1 [weak = true];",
+        "map<string, Sub> x = 1 [weak = true];",
+        "oneof c { int32 x = 1 [weak = true]; }",
+        "oneof c { E x = 1 [weak = true]; }",
+    ] {
+        let d = one_diag("opts.proto", wrap_with_types(body))
+        assert d.code is .IllegalTypeOrLabel
+        assert d.message.contains("weak = true")
+    }
+}
+
+test "field option checks stay aligned across nested messages, multi-option, and multi-file" {
+    let inner = "message Inner { int32 bad = 1 [lazy = true]; Sub ok = 2 [weak = true]; }"
+    let nested = wrap_with_types(
+        "int64 ok = 1 [jstype = JS_STRING]; ${inner} Sub tail = 2 [lazy = true];",
+    )
+    let nd = one_diag("opts.proto", nested)
+    assert nd.code is .IllegalTypeOrLabel
+    assert nd.message.contains("lazy = true")
+
+    let multi = build_one(
+        "opts.proto",
+        wrap_field("int32 x = 1 [jstype = JS_STRING, lazy = true, weak = true];"),
+    )
+    assert multi.schema is .None
+    assert multi.diagnostics.len() == 3
+    assert multi.diagnostics[0].message.contains("jstype")
+    assert multi.diagnostics[1].message.contains("lazy = true")
+    assert multi.diagnostics[2].message.contains("weak = true")
+
+    // Unresolved field type should not emit a cascading option diagnostic.
+    let missing = one_diag("opts.proto", wrap_field("Missing x = 1 [lazy = true];"))
+    assert missing.message.contains("unknown type 'Missing'")
+
+    // Unsorted files with fields at identical byte offsets must not cross-talk.
+    let same_off = build_schema_grpc([
+        SourceFile {
+            path: "b.proto",
+            source: "syntax = \"proto3\";\nmessage B { int32 x = 1; }\n",
+        },
+        SourceFile {
+            path: "a.proto",
+            source: "syntax = \"proto3\";\nmessage A { int64 x = 1 [jstype = JS_STRING]; }\n",
+        },
+    ])
+    assert same_off.diagnostics.len() == 0
+    assert same_off.schema is .Some
+
+    let use_body = "message U { DepMsg ok = 1 [weak = true]; DepEnum bad = 2 [lazy = true]; }"
+    let imported = build_schema([
+        SourceFile {
+            path: "use.proto",
+            source: "syntax = \"proto3\";\nimport \"dep.proto\";\n${use_body}\n",
+        },
+        SourceFile {
+            path: "dep.proto",
+            source: "syntax = \"proto3\";\nmessage DepMsg {}\nenum DepEnum { DEP_ZERO = 0; }\n",
+        },
+    ])
+    assert imported.schema is .None
+    assert imported.diagnostics.len() == 1
+    assert imported.diagnostics[0].file == "use.proto"
+    assert imported.diagnostics[0].message.contains("lazy = true")
+}
+
+test "field and enum value options reject empty entries and stray commas" {
+    let bad = [
+        "[]", "[   ]", "[,]", "[, deprecated = true]",
+        "[deprecated = true, , debug_redact = false]", "[deprecated = true,]",
+    ]
+    for opts in bad {
+        let _ = expect_syntax_err(wrap_field("string s = 1 ${opts};"), "expected option name")
+        let _ = expect_syntax_err(
+            wrap_field("map<string, int32> m = 1 ${opts};"), "expected option name",
+        )
+        let _ = expect_syntax_err(
+            wrap_field("oneof c { string s = 1 ${opts}; }"), "expected option name",
+        )
+        let _ = expect_syntax_err(
+            "syntax = \"proto3\"; enum E { ZERO = 0 ${opts}; }", "expected option name",
+        )
+    }
+    let _ = expect_syntax_err(
+        "syntax = \"proto3\"; message M { string s = 1 [", "expected option name",
+    )
+    let _ = expect_syntax_err(
+        "syntax = \"proto3\"; message M { string s = 1 [deprecated = true,", "expected option name",
+    )
+}

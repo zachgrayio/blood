@@ -1,0 +1,715 @@
+/// Model checking exhibit: an airlock whose two doors must never both be open. A bug/fixed pair of
+/// tabs, the chamber on `#cv-verify`, a timeline to play, drag or step through, and the test itself.
+namespace bl_app
+
+priv const VERIFY_REQ_CANVAS: u32 = 1u32
+priv const VERIFY_REQ_SEEN: u32 = 2u32
+priv const VERIFY_REQ_REDUCED: u32 = 3u32
+priv const VERIFY_REQ_HIDDEN: u32 = 4u32
+priv const VERIFY_REQ_NARROW: u32 = 5u32
+priv const VERIFY_REQ_DEMO: u32 = 6u32
+priv const VERIFY_REQ_SPOT: u32 = 7u32
+priv const VERIFY_REQ_WINDOW: u32 = 8u32
+priv const VERIFY_REQ_FONTS: u32 = 9u32
+priv const VERIFY_REQ_FRAME: u32 = 10u32
+/// Playback timers count up from here, so an answer to a superseded one is ignored.
+priv const VERIFY_REQ_PLAY: u32 = 100u32
+priv const VERIFY_TABS_SEL: str = "#verify .bs-chart-tabs"
+priv const VERIFY_LAST: u32 = 4u32
+/// Width of one timeline stop; the line runs from the first stop's centre to the last one's.
+priv const VERIFY_STOP: f32 = 28.0
+/// How long an action keeps the chamber audible: the last move of a replay starts at 4.9 s.
+priv const VERIFY_ARM_MS: f64 = 5400.0
+priv const VERIFY_RUSH_SECS: f64 = 3.8
+
+pub struct VerifyState {
+    pub mode: u32, pub step: u32, pub playing: bool, pub play_gen: u32,
+    pub scrub: f32, pub scrubbing: bool, pub held: bool, pub drag_id: u32, pub drag_from: f32,
+    pub w: f32, pub dpr: f32, pub narrow: bool, pub ready: bool, pub geo: VerifyGeo,
+    pub seen: bool, pub demo_seen: bool, pub hidden: bool, pub reduced: bool, pub raf_on: bool,
+    pub rem: f32, pub sim: VerifySim, pub plates: u32, pub depth: Vec<f32>, pub light: Vec<f32>,
+    pub muted: bool, pub kawaii: bool, pub dance: DanceClock, pub df: DanceFrame,
+    pub spot: TabSpot, pub word: WordRoll, pub width: MotTravel, pub progress: MotTravel,
+    pub chant: u8, pub chant_bar: i32,
+    pub arm: bool, pub audible_until: f64, pub rush_until: f64, pub cue_at: [f64; 5],
+}
+
+@derive(Copy, Eq, Show)
+pub enum VerifyMsg {
+    Tab(u32)
+    TabScroll
+    Replay
+    Seek(u32)
+    Down
+    Move
+    Release
+    Key
+}
+
+pub fn verify_new(init: str) -> VerifyState {
+    let key = init.trim()
+    let mode: u32 = if key == "fixed" || key == "1" { 1u32 } else { 0u32 }
+    let geo: VerifyGeo = verify_geo(false)
+    let s = VerifyState {
+        mode: mode, step: VERIFY_LAST, playing: false, play_gen: 0u32,
+        scrub: 0.0, scrubbing: false, held: false, drag_id: 0u32, drag_from: 0.0,
+        w: 858.0, dpr: 1.0, narrow: false, ready: false, geo: geo,
+        seen: false, demo_seen: false, hidden: false, reduced: false, raf_on: false,
+        rem: 0.0, sim: verify_sim_new(geo), plates: 0u32, depth: [], light: [],
+        muted: false, kawaii: false, dance: DanceClock.new(), df: kw_rest_frame(),
+        spot: TabSpot.new(mode), word: WordRoll.new(2u64, mode),
+        width: MotTravel.new(verify_word_width(mode), 0.37, false),
+        progress: MotTravel.new(VERIFY_LAST.to_f32(), 0.3, false),
+        chant: 0u8, chant_bar: 0i32,
+        arm: false, audible_until: 0.0, rush_until: 0.0, cue_at: [0.0f64; 5],
+    }
+    verify_aim(mut s)
+    s
+}
+
+pub fn verify_init(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    // Plates live on the canvas, so a new canvas has none.
+    s.plates = 0u32
+    s.ready = false
+    s.raf_on = false
+    cmds.match_media(VERIFY_REQ_REDUCED, "(prefers-reduced-motion: reduce)")
+    cmds.observe_resize(VERIFY_REQ_CANVAS, "#cv-verify")
+    cmds.match_media(VERIFY_REQ_NARROW, "(max-width: 640px)")
+    cmds.observe_visible(VERIFY_REQ_SEEN, "#cv-verify")
+    cmds.observe_visible(VERIFY_REQ_DEMO, "#verify .air-demo")
+    cmds.subscribe(VERIFY_REQ_HIDDEN, "visibility")
+    cmds.subscribe(VERIFY_REQ_WINDOW, "resize")
+    cmds.fonts_ready(VERIFY_REQ_FONTS)
+    s.spot.request_measure(VERIFY_REQ_SPOT, VERIFY_TABS_SEL, mut cmds)
+    sfx_load_airlock(mut cmds)
+}
+
+pub fn verify_on(mut s: VerifyState, move msg: VerifyMsg, ev: web.Event, mut cmds: web.Cmds<VerifyMsg>) -> bool {
+    match msg {
+        .Tab(m) => {
+            cmds.broadcast_sticky("section_active", "verify")
+            verify_select(mut s, m, mut cmds)
+        }
+        .TabScroll => s.spot.on_scroll(web.ScrollEvent.parse(ev.value)),
+        .Replay => {
+            verify_arm(mut s, mut cmds)
+            if s.step == VERIFY_LAST {
+                s.playing = true
+                verify_show(mut s, 0u32, mut cmds)
+            } else {
+                s.playing = !s.playing
+                verify_schedule(mut s, mut cmds)
+            }
+            true
+        }
+        .Seek(i) => verify_go(mut s, i, mut cmds),
+        .Down => {
+            let pe = web.PointerEvent.parse(ev.value)
+            if s.held || pe.buttons > 1u32 { return false }
+            s.held = true
+            s.drag_id = pe.pointer_id
+            s.drag_from = pe.client_x.to_f32()
+            cmds.pointer_capture_sel("#verify .air-steps", pe.pointer_id, true)
+            verify_go(mut s, verify_round(verify_point(pe)).to_u32(), mut cmds)
+        }
+        .Move => {
+            let pe = web.PointerEvent.parse(ev.value)
+            if !s.held || pe.pointer_id != s.drag_id { return false }
+            if !s.scrubbing && std.f32.abs(pe.client_x.to_f32() - s.drag_from) < 4.0 { return false }
+            let at: f32 = verify_point(pe)
+            s.scrub = at
+            s.scrubbing = true
+            verify_go(mut s, verify_round(at).to_u32(), mut cmds)
+        }
+        .Release => {
+            let pe = web.PointerEvent.parse(ev.value)
+            if !s.held || pe.pointer_id != s.drag_id { return false }
+            cmds.pointer_capture_sel("#verify .air-steps", s.drag_id, false)
+            s.held = false
+            if !s.scrubbing { return false }
+            s.scrubbing = false
+            let now: u32 = s.step
+            verify_show(mut s, now, mut cmds)
+            true
+        }
+        .Key => {
+            let ke = web.KeyEvent.parse(ev.value)
+            let at: u32 = s.step
+            let next: u32 = if ke.key == "ArrowLeft" { if at > 0u32 { at - 1u32 } else { 0u32 } }
+                else if ke.key == "ArrowRight" { std.num.min(VERIFY_LAST, at + 1u32) }
+                else if ke.key == "Home" { 0u32 }
+                else if ke.key == "End" { VERIFY_LAST }
+                else { 99u32 }
+            if next > VERIFY_LAST { return false }
+            cmds.prevent_default()
+            cmds.stop_propagation()
+            let _ = verify_go(mut s, next, mut cmds)
+            cmds.focus_sel_no_scroll("#verify .air-steps button:nth-of-type(${next + 1u32})")
+            true
+        }
+    }
+}
+
+pub fn verify_notify(mut s: VerifyState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<VerifyMsg>) -> bool {
+    if kind == web.HOST_RAF.to_u32() { return verify_frame(mut s, payload, mut cmds) }
+    if kind == web.HOST_TIMEOUT.to_u32() {
+        if !s.playing || req_id != VERIFY_REQ_PLAY + s.play_gen || s.step >= VERIFY_LAST { return false }
+        let next: u32 = s.step + 1u32
+        if next == VERIFY_LAST { s.playing = false }
+        verify_show(mut s, next, mut cmds)
+        return true
+    }
+    if kind == web.HOST_RESIZE.to_u32() {
+        let r = web.ResizeEvent.parse(payload)
+        if r.width <= 0.0 { return false }
+        s.w = r.width.to_f32()
+        s.dpr = std.f32.max(0.5, r.dpr.to_f32())
+        s.spot.request_measure(VERIFY_REQ_SPOT, VERIFY_TABS_SEL, mut cmds)
+        verify_paint(mut s, mut cmds)
+        return false
+    }
+    if kind == web.HOST_WINDOW_RESIZE.to_u32() || kind == web.HOST_FONTS_READY.to_u32() {
+        s.spot.request_measure(VERIFY_REQ_SPOT, VERIFY_TABS_SEL, mut cmds)
+        return false
+    }
+    if kind == web.HOST_MEASURE_ALL.to_u32() && req_id == VERIFY_REQ_SPOT {
+        let mode: u32 = s.mode
+        let redraw = s.spot.apply_measure(payload, mode)
+        verify_wake(mut s, mut cmds)
+        return redraw
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let on: bool = web.VisibleEvent.parse(payload).visible
+        if req_id == VERIFY_REQ_DEMO {
+            if on != s.demo_seen {
+                s.demo_seen = on
+                verify_schedule(mut s, mut cmds)
+            }
+            return false
+        }
+        if on != s.seen {
+            s.seen = on
+            verify_resume(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        verify_schedule(mut s, mut cmds)
+        verify_resume(mut s, mut cmds)
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() { return verify_media(mut s, req_id, payload.trim() == "1", mut cmds) }
+    if kind == web.HOST_CUSTOM.to_u32() { return verify_heard(mut s, web.BroadcastMsg.parse(payload), mut cmds) }
+    false
+}
+
+priv fn verify_media(mut s: VerifyState, req_id: u32, on: bool, mut cmds: web.Cmds<VerifyMsg>) -> bool {
+    if req_id == VERIFY_REQ_NARROW {
+        let first: bool = !s.ready
+        if !first && on == s.narrow { return false }
+        let turned: bool = on != s.narrow
+        s.ready = true
+        s.narrow = on
+        if turned {
+            // The other layout is another chamber: it starts over, already at its place.
+            s.geo = verify_geo(on)
+            s.sim = verify_sim_new(s.geo)
+            s.rem = 0.0
+            verify_aim(mut s)
+            if !first { verify_sim_settle(mut s.sim, s.geo) }
+            s.spot.request_measure(VERIFY_REQ_SPOT, VERIFY_TABS_SEL, mut cmds)
+        }
+        if s.reduced { verify_sim_settle(mut s.sim, s.geo) }
+        verify_paint(mut s, mut cmds)
+        verify_wake(mut s, mut cmds)
+        return turned
+    }
+    if req_id != VERIFY_REQ_REDUCED || on == s.reduced { return false }
+    s.reduced = on
+    if on {
+        s.df = kw_rest_frame()
+        let mode: u32 = s.mode
+        let _ = s.spot.select(mode, true)
+    }
+    verify_resume(mut s, mut cmds)
+    on
+}
+
+priv fn verify_heard(mut s: VerifyState, bm: web.BroadcastMsg, mut cmds: web.Cmds<VerifyMsg>) -> bool {
+    if bm.topic == "mute" {
+        s.muted = bm.data == "1"
+        verify_hush(mut s, mut cmds)
+        return false
+    }
+    if bm.topic == "kawaii" {
+        let on: bool = bm.data == "1"
+        if on == s.kawaii { return false }
+        s.kawaii = on
+        s.dance.on_kawaii(on)
+        s.spot.request_measure(VERIFY_REQ_SPOT, VERIFY_TABS_SEL, mut cmds)
+        verify_paint(mut s, mut cmds)
+        return false
+    }
+    if bm.topic == "groove" {
+        s.dance.on_groove(bm.data)
+        return false
+    }
+    if bm.topic == "chant" {
+        let p = bm.data.split(",")
+        let chant: u8 = if p.len() > 0u64 { (std.num.parse_u64(p[0]) ?? 0u64).to_u8() } else { 0u8 }
+        let bar: i32 = if p.len() > 1u64 { std.num.parse_i32(p[1]) ?? 0i32 } else { 0i32 }
+        let turned: bool = chant != s.chant || (chant == 2u8 && bar % 2i32 != s.chant_bar % 2i32)
+        s.chant = chant
+        s.chant_bar = bar
+        if turned { s.spot.request_measure(VERIFY_REQ_SPOT, VERIFY_TABS_SEL, mut cmds) }
+        return turned
+    }
+    if bm.topic == "tab_step" && (bm.data == "verify,1" || bm.data == "verify,-1") {
+        let other: u32 = 1u32 - s.mode
+        return verify_select(mut s, other, mut cmds)
+    }
+    false
+}
+
+// ── Moving through the trace ─────────────────────────────────────────────────
+
+priv fn verify_select(mut s: VerifyState, mode: u32, mut cmds: web.Cmds<VerifyMsg>) -> bool {
+    if mode == s.mode || mode > 1u32 { return false }
+    sfx_tab(1.0, s.kawaii, s.muted || s.reduced, mut cmds)
+    verify_arm(mut s, mut cmds)
+    s.mode = mode
+    s.playing = false
+    let reduced: bool = s.reduced
+    let _ = s.spot.select(mode, reduced)
+    let _ = s.word.set(mode, reduced)
+    let _ = s.width.set(verify_word_width(mode))
+    let now: u32 = s.step
+    verify_show(mut s, now, mut cmds)
+    true
+}
+
+/// The reader picks a step: playback stops there.
+priv fn verify_go(mut s: VerifyState, i: u32, mut cmds: web.Cmds<VerifyMsg>) -> bool {
+    verify_arm(mut s, mut cmds)
+    s.playing = false
+    verify_show(mut s, std.num.min(i, VERIFY_LAST), mut cmds)
+    true
+}
+
+/// Shows step `i` and sends the chamber and the timeline toward it.
+priv fn verify_show(mut s: VerifyState, i: u32, mut cmds: web.Cmds<VerifyMsg>) {
+    s.step = i
+    if s.scrubbing { s.progress.snap(s.scrub) } else { let _ = s.progress.set(i.to_f32()) }
+    verify_aim(mut s)
+    if s.reduced || !s.seen {
+        verify_hush(mut s, mut cmds)
+        verify_sim_settle(mut s.sim, s.geo)
+        verify_paint(mut s, mut cmds)
+    }
+    verify_schedule(mut s, mut cmds)
+    verify_wake(mut s, mut cmds)
+}
+
+/// Where a pointer lies along the timeline, 0 to 4.
+priv fn verify_point(pe: web.PointerEvent) -> f32 {
+    let w: f32 = pe.width.to_f32()
+    if w <= VERIFY_STOP { return 0.0 }
+    std.f32.clamp((pe.x.to_f32() - VERIFY_STOP / 2.0) / (w - VERIFY_STOP), 0.0, 1.0) * VERIFY_LAST.to_f32()
+}
+
+/// Times the next step of playback. Every change starts the wait again.
+priv fn verify_schedule(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    s.play_gen += 1u32
+    if !s.playing || !s.demo_seen || s.hidden || s.step >= VERIFY_LAST { return }
+    let wait: u32 = if s.step == 0u32 { 850u32 } else if s.step == 2u32 { 1550u32 } else { 1250u32 }
+    cmds.timeout(VERIFY_REQ_PLAY + s.play_gen, wait)
+}
+
+priv fn verify_unit(on: bool) -> f32 { if on { 1.0 } else { 0.0 } }
+
+/// Doors open, controllers signalling and doors held, for one step of the trace.
+priv fn verify_targets(mode: u32, step: u32) -> [f32; 6] {
+    let fi: u32 = verify_frame_inner(step)
+    let fo: u32 = verify_frame_outer(mode, step)
+    let fb: bool = verify_frame_blocked(mode, step)
+    [
+        verify_unit(fi == 2u32), verify_unit(fo == 2u32), verify_unit(fi != 0u32),
+        verify_unit(fo != 0u32), verify_unit(fb && fi != 2u32), verify_unit(fb && fo != 2u32),
+    ]
+}
+
+/// Points the springs at the current step, or between two steps while the timeline is dragged.
+priv fn verify_aim(mut s: VerifyState) {
+    let at: f32 = if s.scrubbing { s.scrub } else { s.step.to_f32() }
+    let a: [f32; 6] = verify_targets(s.mode, std.f32.floor(at).to_u32())
+    let b: [f32; 6] = verify_targets(s.mode, std.f32.ceil(at).to_u32())
+    let part: f32 = at - std.f32.floor(at)
+    for i in 0..6u64 { s.sim.target[i] = verify_mix(a[i], b[i], part) }
+}
+
+// ── Frames ───────────────────────────────────────────────────────────────────
+
+/// A tab window, a rolling word or the timeline is still on its way.
+priv fn verify_gliding(s: VerifyState) -> bool {
+    s.spot.left.moving || s.spot.right.moving || s.word.layers.is_moving() || s.width.moving || s.progress.moving
+}
+
+/// The chamber runs only while someone can see it. Under reduced motion it holds still.
+priv fn verify_running(s: VerifyState) -> bool { s.ready && s.seen && !s.hidden && !s.reduced }
+
+priv fn verify_wake(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    if s.raf_on || s.hidden || !(verify_running(s) || verify_gliding(s)) { return }
+    s.raf_on = true
+    cmds.raf(VERIFY_REQ_FRAME)
+}
+
+priv fn verify_resume(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    if !verify_running(s) { verify_hush(mut s, mut cmds) }
+    if s.reduced {
+        verify_sim_settle(mut s.sim, s.geo)
+        verify_paint(mut s, mut cmds)
+    }
+    verify_wake(mut s, mut cmds)
+}
+
+priv fn verify_frame(mut s: VerifyState, payload: str, mut cmds: web.Cmds<VerifyMsg>) -> bool {
+    s.raf_on = false
+    let fe = web.FrameEvent.parse(payload)
+    let gliding: bool = verify_gliding(s)
+    if gliding {
+        let dt: f32 = mot_dt(fe.dt_ms)
+        let reduced: bool = s.reduced
+        let _ = s.spot.step(dt, reduced)
+        let _ = s.word.step(dt, reduced)
+        let _ = s.width.step(dt, reduced)
+        let _ = s.progress.step(dt, reduced)
+    }
+    if verify_running(s) {
+        if s.arm {
+            s.arm = false
+            s.audible_until = fe.now_ms + VERIFY_ARM_MS
+        }
+        s.df = s.dance.step(fe.now_ms.to_f32(), false)
+        s.rem += std.f32.clamp(fe.dt_ms.to_f32() / 1000.0, 0.0, 0.075)
+        while s.rem + 0.0000001 >= VERIFY_DT {
+            verify_sim_step(mut s.sim, s.geo)
+            s.rem -= VERIFY_DT
+        }
+        verify_play_cues(mut s, fe.now_ms, mut cmds)
+        verify_paint(mut s, mut cmds)
+    }
+    verify_wake(mut s, mut cmds)
+    gliding
+}
+
+/// The slot of a plate, printed the first time it is needed.
+priv fn verify_plate(mut c: web.Canvas2d, mut printed: u32, g: VerifyGeo, narrow: bool, kawaii: bool, moon: bool) -> u32 {
+    let slot: u32 = verify_slot(narrow, kawaii, moon)
+    let bit: u32 = 1u32 << slot
+    if (printed & bit) != 0u32 { return slot }
+    printed |= bit
+    if moon {
+        if kawaii { verify_print_moon_kw(mut c, g, slot) } else { verify_print_moon(mut c, g, slot) }
+    } else if kawaii { verify_print_hull_kw(mut c, g, slot) } else { verify_print_hull(mut c, g, slot) }
+    slot
+}
+
+priv fn verify_paint(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    if !s.ready { return }
+    let g: VerifyGeo = s.geo
+    let d: DanceFrame = s.df
+    let kawaii: bool = s.kawaii
+    let narrow: bool = s.narrow
+    let pw: f32 = std.f32.max(1.0, std.f32.min(3.0 * g.w, verify_round(s.w * s.dpr)))
+    let ph: f32 = verify_round(pw * VERIFY_HEIGHT / g.w)
+    let c = web.Canvas2d.new()
+    let hull: u32 = verify_plate(mut c, mut s.plates, g, narrow, kawaii, false)
+    let moon: u32 = verify_plate(mut c, mut s.plates, g, narrow, kawaii, true)
+    c.size(pw, ph, 1.0)
+    c.save()
+    c.set_transform(pw / g.w, 0.0, 0.0, ph / VERIFY_HEIGHT, 0.0, 0.0)
+    c.clear_rect(0.0, 0.0, g.w, VERIFY_HEIGHT)
+    c.translate(0.0, VERIFY_MID)
+    verify_draw_stars(mut c, g, s.sim.t, d, kawaii)
+    verify_draw_moon(mut c, g, moon, d, kawaii)
+    c.draw_offscreen(hull, 0.0, 0.0 - VERIFY_MID, g.w, VERIFY_HEIGHT)
+    verify_draw_gas(mut c, g, s.sim, d, kawaii)
+
+    let t: f32 = s.sim.t
+    let air: VerifyColumn = s.sim.air
+    let pose: VerifyPose = verify_dance_pose(d)
+    let (x, y, roll) = verify_visual(g, s.sim.body, air.jet, pose, d)
+    verify_draw_tether(mut c, g, air.jet, x, y, roll, d, kawaii)
+    verify_draw_accents(mut c, x, y, d, kawaii)
+    verify_rig(s.sim.body, t, air.jet, pose, mut s.sim.segs)
+    if kawaii {
+        verify_draw_suit_kw(mut c, mut s.sim.segs, t, air.jet, x, y, roll, pose, d)
+    } else {
+        verify_draw_suit(mut c, mut s.depth, mut s.light, s.sim.segs, x, y, roll)
+    }
+    for i in 0..s.sim.bursts.len() { verify_draw_spark(mut c, s.sim.bursts[i], t, kawaii) }
+
+    let q: [f32; 6] = s.sim.x
+    if kawaii {
+        verify_draw_gate_kw(mut c, g.inner, air.inner, q[2], q[4], d)
+        verify_draw_gate_kw(mut c, g.outer, air.outer, q[3], q[5], d)
+    } else {
+        verify_draw_gate(mut c, g.inner, air.inner, q[2], q[4], d)
+        verify_draw_gate(mut c, g.outer, air.outer, q[3], q[5], d)
+    }
+    c.restore()
+    let bytes = c.to_vec()
+    cmds.canvas2d_bytes("#cv-verify", bytes.view_of())
+}
+
+// ── Sound ────────────────────────────────────────────────────────────────────
+
+/// The chamber is silent until the reader acts, and falls silent again when the move is over.
+priv fn verify_arm(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    if s.muted || s.hidden { return }
+    s.arm = true
+    let a = web.AudioBuf.new()
+    a.unlock()
+    let ab = a.to_vec()
+    cmds.audio_bytes(ab.view_of())
+}
+
+priv fn verify_hush(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    s.arm = false
+    if s.audible_until <= 0.0 { return }
+    s.audible_until = 0.0
+    s.rush_until = 0.0
+    let a = web.AudioBuf.new()
+    a.stop(SFX_AIR_RUSH, 0.02)
+    a.stop(SFX_AIR_BUMP, 0.02)
+    let ab = a.to_vec()
+    cmds.audio_bytes(ab.view_of())
+}
+
+/// Voices what the chamber just did, each kind no more often than the ear can tell apart.
+priv fn verify_play_cues(mut s: VerifyState, now: f64, mut cmds: web.Cmds<VerifyMsg>) {
+    for n in 0..s.sim.cues.len() {
+        let q: VerifyCue = s.sim.cues[n]
+        if q.kind == VERIFY_CUE_CALM {
+            if s.rush_until > now { sfx_air_calm(mut cmds) }
+            s.rush_until = 0.0
+            continue
+        }
+        if s.muted || now >= s.audible_until { continue }
+        if q.kind == VERIFY_CUE_RUSH {
+            if s.rush_until > now { continue }
+            s.rush_until = now + VERIFY_RUSH_SECS * 1000.0
+            s.audible_until = s.rush_until
+            sfx_play_at(SFX_AIR_RUSH, SFX_AIR_RUSH, 1.0, 1.0, 0.0, 0.0, false, mut cmds)
+            continue
+        }
+        let bonk: bool = q.kind == VERIFY_CUE_BONK
+        let slot: u64 = if bonk { 4u64 } else { (q.kind * 2u8 + q.door).to_u64() }
+        if now - s.cue_at[slot] < (if bonk { 145.0 } else { 130.0 }) { continue }
+        s.cue_at[slot] = now
+        if bonk {
+            // The sample was struck at 0.8 of full force; pitch and level follow this one's.
+            let k: f32 = std.f32.min(1.0, q.speed / 330.0)
+            sfx_play_at(SFX_AIR_BUMP, SFX_AIR_BUMP, (0.028 + 0.05 * k) / 0.068, (205.0 + 95.0 * k) / 281.0, q.x / s.geo.w - 0.5, 0.0, false, mut cmds)
+        } else {
+            sfx_air_door(q.door.to_u32(), q.opening, q.kind == VERIFY_CUE_SEAT, false, false, mut cmds)
+        }
+    }
+    s.sim.cues.clear()
+}
+
+// ── What the checker found ───────────────────────────────────────────────────
+
+/// Doors along the trace: 0 shut, 1 cleared to open, 2 open. Both versions share the first four
+/// steps; the interlock changes the last one.
+priv fn verify_frame_inner(step: u32) -> u32 {
+    if step == 0u32 { 0u32 } else if step <= 2u32 { 1u32 } else { 2u32 }
+}
+
+priv fn verify_frame_outer(mode: u32, step: u32) -> u32 {
+    if step <= 1u32 { 0u32 } else if step <= 3u32 || mode == 1u32 { 1u32 } else { 2u32 }
+}
+
+priv fn verify_frame_blocked(mode: u32, step: u32) -> bool { mode == 1u32 && step == VERIFY_LAST }
+
+/// The verb, the door and the caption of a step.
+priv fn verify_event(mode: u32, step: u32) -> (str, str, str) {
+    match step {
+        0u32 => ("start", "", "both doors start closed."),
+        1u32 => ("ask", "inner", "the outer door is closed, so the inner door can open."),
+        2u32 => ("ask", "outer", "the controller has cleared both doors to open."),
+        3u32 => ("open", "inner", "the inner door opens. the outer door still has clearance."),
+        _ => if mode == 1u32 {
+            ("block", "outer", "the interlock keeps the outer door closed.")
+        } else {
+            ("open", "outer", "both checks ran before either door opened.")
+        },
+    }
+}
+
+priv fn verify_caption(mode: u32, step: u32) -> str {
+    let (_verb, _door, text) = verify_event(mode, step)
+    if step < VERIFY_LAST { return text }
+    if mode == 0u32 { return "${text} both doors open in 4 steps." }
+    "${text} none of the 8 states has both doors open."
+}
+
+priv fn verify_stamp(mode: u32, step: u32) -> str {
+    if step == VERIFY_LAST { return if mode == 1u32 { "blocked" } else { "both open" } }
+    let (verb, door, _text) = verify_event(mode, step)
+    if door.is_empty() { return verb }
+    "${verb} ${door}"
+}
+
+priv fn verify_status(n: u32, blocked: bool) -> str {
+    if n == 2u32 { "open" } else if blocked { "blocked" } else if n == 1u32 { "ready" } else { "shut" }
+}
+
+// ── View ─────────────────────────────────────────────────────────────────────
+
+pub fn verify_draw(s: VerifyState, mut v: web.View<VerifyMsg>) {
+    let replay: str = if s.step == VERIFY_LAST { "replay" } else if s.playing { "pause" } else { "play" }
+    v.section { v =>
+        v.id("verify"); v.class("bs-band")
+        v.div { v =>
+            v.class("bs-rail")
+            v.h2 { v => v.text("model checking") }
+            v.p { v => v.text("the checker explores the states a model can reach. if a rule breaks, it shows the shortest path there.") }
+        }
+        v.div { v =>
+            v.class("bs-body bs-explain")
+            v.div { v =>
+                v.class("bs-charts-head bs-charts-head-only")
+                v.div { v =>
+                    v.class("bs-chart-tabs"); v.role("tablist"); v.aria_label("Airlock controller")
+                    s.spot.list_attrs(mut v)
+                    v.on_scroll(.TabScroll)
+                    verify_tab(s, 0u32, "bug", mut v)
+                    verify_tab(s, 1u32, "fixed", mut v)
+                    s.spot.draw_anchor(mut v)
+                }
+                v.button { v =>
+                    v.type_attr("button"); v.class("sim-replay"); v.on_click(.Replay); v.text(replay)
+                }
+            }
+            v.p { v =>
+                v.class("try")
+                v.text("an airlock. its doors must never both be open. ")
+                v.span { v => v.class("try-act"); v.text("compare the two versions.") }
+            }
+            v.div { v =>
+                v.class("air-demo")
+                v.div { v =>
+                    verify_chamber(s, mut v)
+                    verify_timeline(s, mut v)
+                    v.div { v =>
+                        v.class("air-caption"); v.role("status")
+                        v.span { v => v.class("bs-stamp"); v.text(verify_stamp(s.mode, s.step)) }
+                        v.text(" ")
+                        v.text(verify_caption(s.mode, s.step))
+                    }
+                }
+            }
+            verify_source(s, mut v)
+        }
+    }
+}
+
+priv fn verify_tab(s: VerifyState, i: u32, label: str, mut v: web.View<VerifyMsg>) {
+    let on: bool = s.mode == i
+    v.button { v =>
+        v.type_attr("button"); v.role("tab")
+        v.tabindex(if on { "0" } else { "-1" })
+        v.aria("selected", if on { "true" } else { "false" })
+        if on { v.attr("data-current", "") }
+        v.style_attr(s.spot.tab_style(i, s.mode))
+        v.on_click(.Tab(i))
+        v.text(bench_chant_word(s.chant, s.chant_bar, i, 2u32, label))
+    }
+}
+
+priv fn verify_chamber(s: VerifyState, mut v: web.View<VerifyMsg>) {
+    let blocked: bool = verify_frame_blocked(s.mode, s.step)
+    let inner: u32 = verify_frame_inner(s.step)
+    let outer: u32 = verify_frame_outer(s.mode, s.step)
+    let aria: str = "Cabin, airlock, space. Inner door ${verify_status(inner, blocked)}. Outer door ${verify_status(outer, blocked)}."
+    let ratio: str = if s.narrow { "aspect-ratio:400/268" } else { "aspect-ratio:760/268" }
+    v.div { v =>
+        v.class("lock-art"); v.role("img"); v.aria_label(aria)
+        v.canvas { v => v.id("cv-verify"); v.style_attr(ratio); v.aria_hidden() }
+        verify_door_label("inner", s.geo.inner / s.geo.w, inner, blocked, mut v)
+        verify_door_label("outer", s.geo.outer / s.geo.w, outer, blocked, mut v)
+    }
+}
+
+priv fn verify_door_label(door: str, at: f32, n: u32, blocked: bool, mut v: web.View<VerifyMsg>) {
+    v.span { v =>
+        v.class("lock-door"); v.style_attr("left:${mot_num(at * 100.0)}%")
+        v.text("${door}: ")
+        v.span { v =>
+            if n != 0u32 { v.attr("data-lit", "") }
+            v.text(verify_status(n, blocked))
+        }
+    }
+}
+
+priv fn verify_timeline(s: VerifyState, mut v: web.View<VerifyMsg>) {
+    v.div { v =>
+        v.class("air-steps"); v.role("group"); v.aria_label("Replay steps")
+        v.on_pointer_down(.Down)
+        v.on_pointer_move(.Move)
+        v.on_pointer_up(.Release)
+        v.on_pointer_cancel(.Release)
+        v.on_lost_pointer_capture(.Release)
+        v.on_keydown(.Key)
+        v.span { v =>
+            v.aria_hidden(); v.class("air-progress")
+            v.style_attr("transform:scaleX(${mot_num(s.progress.x / VERIFY_LAST.to_f32())})")
+        }
+        for k in 0..5u64 {
+            let i: u32 = k.to_u32()
+            let (verb, door, _text) = verify_event(s.mode, i)
+            let on: bool = i == s.step
+            v.button { v =>
+                v.type_attr("button")
+                if on { v.attr("aria-current", "step") }
+                v.tabindex(if on { "0" } else { "-1" })
+                if i < s.step { v.attr("data-past", "") }
+                v.aria_label("step ${i}: ${verb} ${door}")
+                v.on_click(.Seek(i))
+            }
+        }
+    }
+}
+
+priv fn verify_word_width(mode: u32) -> f32 { if mode == 1u32 { 4.0 } else { 5.0 } }
+
+/// The line under test. `false` and `true` roll past each other while the ink fits the word.
+priv fn verify_lock_html(s: VerifyState) -> str {
+    let w: f32 = s.width.x
+    let words: str = "<span${s.word.word_html(0u64)}>false</span><span${s.word.word_html(1u64)}>true</span>"
+    "<span>    <span class='tk-k'>let</span> lock <span class='tk-p'>=</span> <span class='tk-t'>Airlock</span> <span class='tk-p'>{</span> interlock<span class='tk-p'>:</span> </span><span class='source-stamp' style='padding-right:2ch'><span class='source-ink' style='${mot_stamp_ink(w)}'></span><span class='source-words' style='${mot_stamp_words(w)}'>${words}</span><span class='source-end tk-p' style='${mot_stamp_end(w)}'> }</span></span>"
+}
+
+priv fn verify_row(html: str, mut v: web.View<VerifyMsg>) {
+    v.span { v =>
+        v.class("source-row")
+        v.code { v => v.class("source-text"); v.raw_html(web.SafeHtml.raw_trusted(html.clone())) }
+    }
+}
+
+priv fn verify_source(s: VerifyState, mut v: web.View<VerifyMsg>) {
+    v.div { v =>
+        v.class("home-source")
+        v.div { v =>
+            v.class("source-lines"); v.style_attr("min-height:6lh")
+            verify_row("<span><span class='tk-k'>test</span> <span class='tk-s'>\"both doors must never be open together\"</span> <span class='tk-p'>{</span></span>", mut v)
+            verify_row(verify_lock_html(s), mut v)
+            verify_row("<span>    <span class='tk-k'>let</span> model <span class='tk-p'>=</span> verify<span class='tk-p'>.</span>spec<span class='tk-p'>&lt;</span><span class='tk-t'>Airlock</span><span class='tk-p'>,</span> <span class='tk-t'>State</span><span class='tk-p'>,</span> <span class='tk-t'>Action</span><span class='tk-p'>&gt;(</span>lock<span class='tk-p'>)</span></span>", mut v)
+            verify_row("<span>    <span class='tk-k'>let</span> report <span class='tk-p'>=</span> model<span class='tk-p'>.</span><span class='tk-f'>try_explore</span><span class='tk-p'>(.{</span> name<span class='tk-p'>:</span> <span class='tk-s'>\"airlock\"</span> <span class='tk-p'>})</span></span>", mut v)
+            verify_row("<span>    <span class='tk-k'>assert</span> report<span class='tk-p'>.</span>verdict <span class='tk-k'>is</span> verify<span class='tk-p'>.</span><span class='tk-t'>Proof</span><span class='tk-p'>.</span><span class='tk-t'>Proved</span> <span class='tk-p'>{ .. }</span></span>", mut v)
+            verify_row("<span><span class='tk-p'>}</span></span>", mut v)
+        }
+    }
+}

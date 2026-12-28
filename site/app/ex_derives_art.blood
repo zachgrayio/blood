@@ -1,0 +1,724 @@
+/// The halftone cosmos of the #meta exhibit: Mimas, Saturn, the galaxy and the star globe.
+/// One scene is laid out from four live camera views, exposed on a 360x256 staggered screen
+/// of ink and light, and handed to a fragment shader that prints it at the canvas's own size.
+namespace bl_app
+
+priv const DERIVES_CELLS: u64 = 92160u64
+priv const DERIVES_TAU: f32 = 6.2831855
+/// Radians between two neighbouring charts on the globe.
+priv const DERIVES_CHART_ANGLE: f32 = 2.0943952
+priv const DERIVES_TILT_COS: f32 = 0.9736664
+priv const DERIVES_TILT_SIN: f32 = 0.22797752
+priv const DERIVES_MOONS: [f32; 15] = [318.0, 29.0, 8.5, 331.0, 190.0, 16.0, 84.0, 220.0, 9.0, 182.0, 21.0, 7.0, 37.0, 125.0, 6.0]
+priv const DERIVES_STAR_SIZE: [f32; 5] = [0.8, 0.95, 1.1, 0.88, 0.7]
+priv struct DerivesRng { pub s: u32 }
+priv fn derives_rng_new(seed: u32) -> DerivesRng { DerivesRng { s: seed } }
+priv fn derives_rng_next(mut r: DerivesRng) -> f32 {
+    let v: u32 = (r.s.to_u64() * 16807u64).to_u32()
+    r.s = v
+    v.to_f32() / 4294967296.0
+}
+priv fn derives_sq(x: f32) -> f32 { x * x }
+priv fn derives_abs(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+priv fn derives_unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+priv fn derives_smooth(x: f32) -> f32 { let u = derives_unit(x); u * u * (3.0 - 2.0 * u) }
+priv fn derives_round_f(x: f32) -> f32 { std.f32.floor(x + 0.5) }
+priv fn derives_wave(x: f32) -> f32 {
+    let t = x * 0.15915494 + 0.5; let p = t - std.f32.floor(t) - 0.5; let y = p * (8.0 - 16.0 * derives_abs(p))
+    y * (0.775 + 0.225 * derives_abs(y))
+}
+priv fn derives_noise(grid: [f32], x: f32, y: f32) -> f32 {
+    let u = std.f32.floor(x); let v = std.f32.floor(y); let i = (u + 32768.0).to_u64() & 255u64; let j = (v + 32768.0).to_u64() & 255u64; let a = derives_smooth(x - u); let b = derives_smooth(y - v); let l = i + j * 257u64; let top = grid[l] + a * (grid[l + 1u64] - grid[l]); let bottom = grid[l + 257u64] + a * (grid[l + 258u64] - grid[l + 257u64])
+    top + b * (bottom - top)
+}
+priv fn derives_spiral(grid: [f32], x: f32, y: f32, scale: f32) -> f32 {
+    if scale >= 16.0 { return 0.0 }
+    let u = 0.94 * x - 0.342 * y; let v = 0.342 * x + 0.94 * y; let d = derives_sq(u / 177.0) + derives_sq(v / 64.0)
+    if d >= 1.21 { return 0.0 }
+    let r = std.f32.sqrt(d + 0.000001); let t = (r - 0.82) / (r + 1.18); let a = 5.44 * t * (1.0 + derives_sq(t) * (0.333 + 0.31 * derives_sq(t))); let s = derives_wave(a); let c = derives_wave(a + 1.570796); let i = (u * c / 177.0 - v * s / 64.0) / r; let j = (u * s / 177.0 + v * c / 64.0) / r; let mist = derives_noise(grid, r * 6.0 + i, j * 3.5); let gas = derives_noise(grid, r * 14.0 + i * 3.0, j * 11.0) * derives_smooth(scale * 5.0 - 0.4); let knots = derives_noise(grid, u * 0.31, v * 0.47) * derives_smooth(scale * 2.0 - 0.55); let dust = if scale > 1.0 { derives_noise(grid, u, v * 1.5) * derives_smooth(scale - 1.0) } else { 0.0 }; let fine = if scale > 3.0 { derives_noise(grid, 2.1 * u, 3.5 * v) * derives_smooth((scale - 3.0) / 3.0) } else { 0.0 }; let ridge = derives_unit(derives_sq(i) - i * j * (0.38 * mist + 0.14 * gas)); let branch = j * (4.0 * derives_sq(i) - 1.0) * derives_wave(r * 5.0 + 1.57) + i * (1.0 - 4.0 * derives_sq(j)) * derives_wave(r * 5.0); let arm = ridge * ridge * ridge + 0.34 * derives_sq(branch); let clouds = 0.26 * mist + 0.21 * gas + 0.28 * knots + 0.29 * dust + 0.2 * fine; let disk = (0.22 + 0.56 * arm + clouds) * (1.0 - 0.42 * r); let core = 0.84 / derives_sq(1.0 + derives_sq(u / 39.0) + derives_sq(v / 17.0)) + 0.325 / derives_sq(1.0 + 3.0 * d); let shadow = 3.3 * i * j * (derives_sq(i) - derives_sq(j)) - 0.565 * (1.0 - 8.0 * derives_sq(i * j)); let lane = derives_sq(0.5 + 0.5 * shadow) * (0.485 + 0.22 * mist) * derives_unit(v / 14.0 + 0.45); let footprint = 1.0 / (1.0 + derives_sq((scale - 1.0) * 0.48))
+    (disk + core - lane) * derives_smooth((1.1 - r) * 3.1) * footprint * derives_smooth((16.0 - scale) * 0.25)
+}
+priv fn derives_ring_cover(r: f32, scale: f32, rings: f32) -> f32 {
+    if r < 82.0 || r > 167.0 || rings <= 0.0 { return 0.0 }
+    let gap = derives_unit((derives_abs(r - 134.5) - 3.5) * scale + 0.5) * derives_unit((derives_abs(r - 153.0) - 1.0) * scale + 0.5); let edge = derives_unit((r - 83.0) * scale + 0.5) * derives_unit((166.0 - r) * scale + 0.5)
+    gap * edge * derives_smooth((82.0 + 96.0 * rings - r) / 12.0)
+}
+priv fn derives_bands(r: f32, scale: f32) -> f32 {
+    let b = if r < 101.0 { 0.126 } else if r < 131.0 { 0.84 } else if r < 152.0 { 0.66 } else { 0.42 }; let fine = 0.09 * derives_wave(r * 1.41) * derives_smooth(scale) + 0.11 * derives_wave(r * 3.6) * derives_smooth(scale * 0.47)
+    b + fine + 0.09 * derives_wave(r * 0.35)
+}
+priv fn derives_saturn(grid: [f32], x: f32, y: f32, scale: f32, rings: f32, sky: f32) -> f32 {
+    let u = 0.94765 * x - 0.31931 * y; let v = 0.94765 * y + 0.31931 * x; let h = 5329.0 - u * u - v * v; let z = if h > 0.0 { std.f32.sqrt(h) } else { 0.0 }; let depth = v * 2.7028; let cover = 0.0f32; let ring = 0.0f32
+    if (h < 0.0 || depth > z) && derives_abs(v) < 58.0 {
+        let r = std.f32.sqrt(u * u + derives_sq(v / 0.347))
+        cover = derives_ring_cover(r, scale, rings)
+        if cover > 0.0 {
+            let sun = -0.51 * u - 0.56 * v + 0.652 * depth; let shade = if sun < 0.0 { derives_unit((r * r - sun * sun - 5329.0) / 820.0) } else { 1.0 }
+            ring = derives_bands(r, scale) * (0.15 + 0.85 * shade)
+            if cover >= 1.0 { return ring }
+        }
+    }
+    if h <= 0.0 { return sky + cover * (ring - sky) }
+    let lat = v * 0.938 - z * 0.347; let light = (-0.51 * u - 0.56 * v + 0.652 * z) / 73.0; let w = lat + derives_noise(grid, u * 0.07, lat * 0.35) * 1.65; let stripes = 0.751 + 0.109 * derives_wave(w * 0.38) + 0.041 * derives_wave(w * 1.69) * derives_smooth(scale) + 0.096 * derives_wave(w * 0.15 + 1.57); let shade = 1.0
+    if lat > 0.0 && rings > 0.0 {
+        let t = lat / 0.7515; let r = std.f32.sqrt(derives_sq(u - t * 0.51) + derives_sq((v - t * 0.56) / 0.347))
+        shade -= 0.87 * derives_ring_cover(r, scale, rings) * derives_bands(r, scale)
+    }
+    let body = (0.15 + derives_unit(light * 1.06) * stripes + 0.085 * derives_sq(1.0 - z / 73.0)) * shade
+    body + cover * (ring - body)
+}
+priv fn derives_moon(grid: [f32], x: f32, y: f32, radius: f32, sky: f32) -> f32 {
+    let d = x * x + y * y
+    if d >= 1.0 { return sky }
+    let sun = 0.74 * std.f32.sqrt(1.0 - d) - 0.54 * x - 0.35 * y; let plain = derives_wave(x * 7.58) + derives_wave((y + x * 0.32) * 9.8 + 1.57) + derives_wave((x - y) * 5.35); let rock = derives_noise(grid, x * 11.0, y * 11.0) + derives_noise(grid, x * 42.0, y * 42.0) * derives_smooth(radius / 85.0); let light = sun * 0.81 + 0.19 + rock * 0.19 - derives_smooth(plain * 2.0 - 1.0) * 0.21; let surface = 0.125 + 0.9 * derives_unit(light - 0.057)
+    sky + (surface - sky) * derives_smooth((1.0 - d) * radius * 0.42)
+}
+priv fn derives_pit(x: f32, y: f32, r: f32, peak: f32, relief: f32, light: f32) -> f32 {
+    let d = std.f32.sqrt(x * x + y * y); let slope = (x + y) * 0.707; let steep = r / (1.4 + r * (0.32 - 0.22 * relief)); let bowl = derives_smooth((0.85 - d) * steep + 0.5); let rim = derives_smooth((1.17 - d) * steep + 0.5) - bowl; let wall = derives_smooth(d * 1.8); let floor = light * (1.0 - relief * bowl * (0.48 - slope * (0.38 + 0.64 * wall))); let lip = rim * (0.39 - 0.24 * slope) * relief; let summit = peak * derives_smooth(1.0 - d * 4.0) * (0.85 - 0.3 * slope)
+    light + (0.09 + derives_unit(floor + lip + summit - 0.09) - light) * derives_smooth(r * 1.2 - 0.6)
+}
+priv fn derives_globe_f(x: f32, y: f32, r: f32, background: f32) -> f32 {
+    let d = (x * x + y * y) / derives_sq(r); let edge = derives_unit(1.15 - derives_abs(std.f32.sqrt(d) - 1.0) * r)
+    if d > 1.0 { return background + edge * 0.82 }
+    let z = std.f32.sqrt(1.0 - d); let sun = 0.36 * z - (0.7 * x + 0.64 * y) / r
+    (0.138 + 0.258 * derives_unit(sun) + 0.44 * derives_sq(1.0 - z)) * (102.0 / r) + edge * 0.82
+}
+priv fn derives_linef(x: f32, y: f32, dx: f32, dy: f32, width: f32, ink: f32, sky: f32) -> f32 {
+    let t = 2.0 * derives_unit(0.5 + 0.5 * (x * dx + y * dy) / (0.00001 + derives_sq(dx) + derives_sq(dy))) - 1.0; let distance = std.f32.sqrt(derives_sq(x - t * dx) + derives_sq(y - t * dy)); let strength = if ink < 0.0 { derives_unit(0.56 + (width - distance) * 0.31) } else { derives_unit(0.8 + width - distance) }
+    if ink == 0.0 { return sky * (1.0 - strength) }
+    let value = ink * strength
+    if (ink < 0.0 && value < sky && strength > 0.0) || (ink > 0.0 && value > sky && sky >= 0.0) { value } else { sky }
+}
+priv fn derives_glare(x: f32, y: f32, size: f32, power: f32) -> f32 {
+    let d = std.f32.sqrt(derives_sq(x) + derives_sq(y)) / size; let ray = if derives_abs(x) < derives_abs(y) { derives_abs(x) } else { derives_abs(y) }; let halo = 1.92 / derives_sq(1.0 + derives_sq(d * 0.187)) + 0.32 / (1.0 + derives_sq(d * 0.064)); let spike = 1.48 * derives_unit(1.0 - d / 28.0) * derives_unit(1.0 - ray / 1.6)
+    (halo + spike) * derives_smooth(2.0 - d / 15.0) * power
+}
+priv fn derives_shade(g0: f32, kind: u32, grid: [f32], x: f32, y: f32, a: f32, b: f32, c: f32, d: f32, sky: f32) -> (f32, f32) {
+    let g: f32 = g0
+    if kind == 0u32 {
+        let r = if sky < 0.0 { sky } else { sky + b * derives_sq(derives_unit(1.0 - (x * x + y * y) * a)) }
+        return (r, g)
+    }
+    if kind == 1u32 {
+        if d > 0.0 {
+            g = derives_linef(x, y, a, b, c, d, g)
+            return (sky, g)
+        }
+        if d == 0.0 { g = derives_linef(x, y, a, b, c, d, g) }
+        return (derives_linef(x, y, a, b, c, d, sky), g)
+    }
+    if kind == 2u32 { return (derives_globe_f(x, y, a, sky), g) }
+    if kind == 3u32 {
+        let light = derives_spiral(grid, x / a, y / a, a)
+        return (sky + 1.3 * derives_unit(light / 1.3), g)
+    }
+    if kind == 4u32 {
+        let planet = derives_saturn(grid, x / a, y / a, a, b, sky)
+        if planet != sky { g = 0.0 }
+        return (planet, g)
+    }
+    if kind == 5u32 {
+        if x * x + y * y < a * a { g = 0.0 }
+        return (derives_moon(grid, x / a, y / a, a, sky), g)
+    }
+    if kind == 6u32 { return (derives_pit(x / a, y / a, a, b, c, sky), g) }
+    let star = derives_glare(x, y, a, b); let flare = star * derives_smooth((a - 0.16) * 7.0)
+    if flare > g { g = flare }
+    let ink = if star > derives_abs(sky) { star } else { sky }
+    (ink, g)
+}
+priv struct DerivesScene { pub d: Vec<f32> }
+priv fn derives_scene_new() -> DerivesScene { DerivesScene { d: Vec.with_capacity<f32>(9u64 * 12288u64) } }
+priv fn DerivesScene.add(mut s: DerivesScene, kind: u32, x: f32, y: f32, w: f32, h: f32, a: f32, b: f32, c: f32, d: f32) {
+    if x + w < -70.0 || y + h < -70.0 || x - w > 470.0 || y - h > 314.0 { return }
+    s.d.push(kind.to_f32()); s.d.push(x); s.d.push(y); s.d.push(w); s.d.push(h)
+    s.d.push(a); s.d.push(b); s.d.push(c); s.d.push(d)
+}
+priv fn DerivesScene.dot(mut s: DerivesScene, x: f32, y: f32, r: f32, power: f32) {
+    s.add(0u32, x, y, r, r, 1.0 / (r * r), power, 0.0, 0.0)
+}
+priv fn DerivesScene.line(mut s: DerivesScene, fx: f32, fy: f32, tx: f32, ty: f32, width: f32, ink: f32) {
+    let hx = (tx - fx) * 0.5; let hy = (ty - fy) * 0.5
+    s.add(1u32, fx + hx, fy + hy, derives_abs(hx) + 3.0, derives_abs(hy) + 3.0, hx, hy, width, ink)
+}
+priv fn DerivesScene.star(mut s: DerivesScene, x: f32, y: f32, size: f32, power: f32) {
+    if power > 0.0 { s.add(7u32, x, y, 30.0 * size, 30.0 * size, size, power, 0.0, 0.0) }
+}
+
+/// Everything in the sky that never changes: craters, star fields, galaxy arms, globe dust,
+/// the noise grid, the paper grain, and the pastel stars. Filled once, on the first paint.
+pub struct DerivesWorld {
+    pub ready: bool
+    /// x, y, radius, relief of each crater.
+    pub pits: Vec<f32>
+    /// Four layers of 1100 stars: x, y, depth, size.
+    pub skies: Vec<f32>
+    /// x, y, radius.
+    pub arms: Vec<f32>
+    /// x, y, z, size on the globe's sphere.
+    pub dust: Vec<f32>
+    pub grid: Vec<f32>
+    /// The soft edge of the paper, then its grain.
+    pub grain: Vec<f32>
+    /// x, y, radius, phase, speed, colour, sparkle.
+    pub kw_sky: Vec<f32>
+    /// x, y, radius, colour, kind, phase.
+    pub kw_knots: Vec<f32>
+}
+
+priv fn derives_world_empty() -> DerivesWorld {
+    DerivesWorld { ready: false, pits: [], skies: [], arms: [], dust: [], grid: [], grain: [], kw_sky: [], kw_knots: [] }
+}
+
+priv fn derives_world_make() -> DerivesWorld {
+    let rng = derives_rng_new(792u32)
+    let pits = derives_world_pits(mut rng)
+    let skies = derives_world_skies(mut rng)
+    let arms = derives_world_arms(mut rng)
+    let (grid, grain) = derives_art_grid_grain()
+    let soft = derives_rng_new(4219u32)
+    let kw_sky = derives_kw_sky_new(mut soft)
+    let kw_knots = derives_kw_knots_new(mut soft)
+    DerivesWorld {
+        ready: true, pits: move pits, skies: move skies, arms: move arms, dust: derives_world_dust(),
+        grid: move grid, grain: move grain, kw_sky: move kw_sky, kw_knots: move kw_knots,
+    }
+}
+
+priv fn derives_world_pits(mut rng: DerivesRng) -> Vec<f32> {
+    let raw: Vec<f32> = Vec.with_capacity<f32>(360u64)
+    raw.push(164.0); raw.push(99.0); raw.push(23.0)
+    raw.push(185.0); raw.push(184.0); raw.push(10.0)
+    raw.push(265.0); raw.push(140.0); raw.push(8.0)
+    for _i in 0..104u64 {
+        let px = 93.0 + derives_rng_next(mut rng) * 214.0
+        let py = 15.0 + derives_rng_next(mut rng) * 214.0
+        let u = derives_rng_next(mut rng)
+        let r = 1.0 + 8.0 * u * u * u
+        if std.f32.sqrt(derives_sq(px - 200.0) + derives_sq(py - 122.0)) + r * 1.2 < 101.0 {
+            raw.push(px); raw.push(py); raw.push(r)
+        }
+    }
+    let pits: Vec<f32> = Vec.with_capacity<f32>(480u64)
+    let n = raw.len() / 3u64
+    for i in 0..n {
+        let relief: f32 = if i < 3u64 { 1.0 } else { 0.32 + 0.63 * derives_rng_next(mut rng) }
+        pits.push(raw[3u64 * i]); pits.push(raw[3u64 * i + 1u64]); pits.push(raw[3u64 * i + 2u64]); pits.push(relief)
+    }
+    pits
+}
+
+priv fn derives_world_skies(mut rng: DerivesRng) -> Vec<f32> {
+    let skies: Vec<f32> = Vec.with_capacity<f32>(17600u64)
+    for _i in 0..4400u64 {
+        let x = derives_rng_next(mut rng) * 700.0 - 350.0
+        let y = derives_rng_next(mut rng) * 490.0 - 245.0
+        let depth = 0.37 + derives_rng_next(mut rng) * 0.63
+        let size = 0.42 + 1.74 * std.f32.pow(derives_rng_next(mut rng), 5.0)
+        skies.push(x); skies.push(y); skies.push(depth); skies.push(size)
+    }
+    skies
+}
+
+priv fn derives_world_arms(mut rng: DerivesRng) -> Vec<f32> {
+    let arms: Vec<f32> = Vec.with_capacity<f32>(22320u64)
+    for j in 0..620u64 {
+        let r = 0.06 + 0.99 * derives_rng_next(mut rng)
+        let t = (r - 0.82) / (r + 1.18)
+        let na = derives_rng_next(mut rng)
+        let nb = derives_rng_next(mut rng)
+        let turn: f32 = (j % 2u64).to_f32() * std.f32.PI
+        let angle = turn - 5.44 * t * (1.0 + t * t * (0.333 + 0.31 * t * t)) + (na + nb - 1.0) * 0.68
+        let ax = 177.0 * r * std.f32.cos(angle)
+        let ay = 64.0 * r * std.f32.sin(angle)
+        for _m in 0..12u64 {
+            let ua = derives_rng_next(mut rng)
+            let ub = derives_rng_next(mut rng)
+            let va = derives_rng_next(mut rng)
+            let vb = derives_rng_next(mut rng)
+            let u = ax + 12.0 * (ua + ub - 1.0)
+            let v = ay + 7.0 * (va + vb - 1.0)
+            let size = 0.16 + 0.86 * std.f32.pow(derives_rng_next(mut rng), 4.0)
+            arms.push(0.94 * u + 0.342 * v); arms.push(0.94 * v - 0.342 * u); arms.push(size)
+        }
+    }
+    arms
+}
+
+priv fn derives_world_dust() -> Vec<f32> {
+    let rng = derives_rng_new(91u32)
+    let dust: Vec<f32> = Vec.with_capacity<f32>(15200u64)
+    for i in 0..3800u64 {
+        let a = derives_rng_next(mut rng) * DERIVES_TAU
+        let y: f32 = 0.0
+        if i < 760u64 {
+            y = 2.0 * derives_rng_next(mut rng) - 1.0
+        } else {
+            let da = derives_rng_next(mut rng)
+            let db = derives_rng_next(mut rng)
+            let dc = derives_rng_next(mut rng)
+            y = 0.38 * std.f32.sin(a + 0.8) + 0.4 * (da + db + dc - 1.5)
+        }
+        let w = std.f32.sqrt(std.f32.max(0.0, 1.0 - y * y)) * 102.0
+        let size = std.f32.pow(derives_rng_next(mut rng), 6.0)
+        dust.push(w * std.f32.sin(a)); dust.push(y * 102.0); dust.push(w * std.f32.cos(a)); dust.push(size)
+    }
+    dust
+}
+priv fn derives_art_bound(n: f32, end: u64) -> u64 {
+    if n <= 0.0 { 0u64 } else if n >= end.to_f32() { end } else { n.to_u64() }
+}
+priv fn derives_art_grid_grain() -> (Vec<f32>, Vec<f32>) {
+    let rng = derives_rng_new(314159u32); let grid: Vec<f32> = Vec.filled<f32>(66049u64, 0.0)
+    for i in 0..66049u64 {
+        if i % 257u64 == 256u64 { grid[i] = grid[i - 256u64] }
+        else if i >= 257u64 * 256u64 { grid[i] = grid[i % 257u64] }
+        else { grid[i] = derives_rng_next(mut rng) - 0.5 }
+    }
+    let grain: Vec<f32> = Vec.filled<f32>(184320u64, 0.0)
+    for i in 0..92160u64 {
+        let row = i / 360u64; let x = ((i % 360u64).to_f32() + 0.5 * (row & 1u64).to_f32() - 180.0) * 1.5 / 242.0; let y = (row.to_f32() - 128.0) * 1.5 / 151.0; let edge = derives_smooth((1.0 - derives_sq(derives_sq(x)) - derives_sq(derives_sq(y))) * 1.27)
+        grain[i] = edge
+        grain[i + 92160u64] = (derives_rng_next(mut rng) - 0.5) * 0.28
+    }
+    (grid, grain)
+}
+
+/// Each primitive visits only its screen bounds. A cell holds ink (negative for red lines) and
+/// continuous light, for diffraction and the fine graticule.
+priv fn derives_art_expose(mut cells: Vec<f32>, grain: Vec<f32>, grid: Vec<f32>, scene: Vec<f32>) {
+    let sn = scene.len(); let idx = 0u64
+    let gv: [f32] = grid.view_of()
+    while idx + 9u64 <= sn {
+        let kind = scene[idx].to_u32(); let cx = scene[idx + 1u64] + 70.0; let cy = scene[idx + 2u64] + 70.0; let w = scene[idx + 3u64]; let h = scene[idx + 4u64]; let a = scene[idx + 5u64]; let b = scene[idx + 6u64]; let c = scene[idx + 7u64]; let d = scene[idx + 8u64]; let left = derives_art_bound((cx - w) / 1.5 - 0.5, 360u64); let right = derives_art_bound((cx + w) / 1.5 + 1.0, 360u64); let top = derives_art_bound((cy - h) / 1.5, 256u64); let bottom = derives_art_bound((cy + h) / 1.5 + 1.0, 256u64)
+        for row in top..bottom {
+            let x0 = (row & 1u64).to_f32() * 0.75 - cx; let yy = row.to_f32() * 1.5 - cy
+            for col in left..right {
+                let j = row * 360u64 + col
+                if grain[j] == 0.0 { continue }
+                let xx = col.to_f32() * 1.5 + x0; let sky = cells[2u64 * j]; let glow = cells[2u64 * j + 1u64]; let (light, glow2) = derives_shade(glow, kind, gv, xx, yy, a, b, c, d, sky)
+                // Saturn's uninterrupted cloud deck has finer grain than rock.
+                let cloud = if kind == 4u32 && light != sky { grain[j + 92160u64] * 0.4 * derives_unit(light * 2.9) } else { 0.0 }
+                cells[2u64 * j] = light - cloud
+                cells[2u64 * j + 1u64] = glow2
+            }
+        }
+        idx += 9u64
+    }
+}
+
+/// Leaves the shutter open while the camera zooms about (cx, cy): averages the light along each
+/// cell's path. The grain offsets the samples, so a streak breaks into dots instead of bands.
+/// Red lines and white light stay apart.
+priv fn derives_art_smear(mut cells: Vec<f32>, light: Vec<f32>, grain: Vec<f32>, cx: f32, cy: f32, reach: f32) {
+    for j in 0..DERIVES_CELLS {
+        if grain[j] == 0.0 { continue }
+        let row = j / 360u64
+        let x = (j % 360u64).to_f32() + (row & 1u64).to_f32() * 0.5 - cx
+        let y = row.to_f32() - cy
+        let start = grain[j + 92160u64] * 0.2976 - 0.4583
+        let white: f32 = 0.0
+        let red: f32 = 0.0
+        let glow: f32 = 0.0
+        let peak: f32 = 0.0
+        let n: f32 = 0.0
+        for k in 0..12u64 {
+            let u = reach * (start + k.to_f32() * 0.0833)
+            let zoom = 1.0 + u * (1.0 + u * (0.5 + u * 0.1667))
+            let v = cy + y * zoom + 0.5
+            if v < 0.0 || v >= 256.0 { continue }
+            let to = v.to_u64()
+            let h = cx + x * zoom - (to & 1u64).to_f32() * 0.5 + 0.5
+            if h < 0.0 || h >= 360.0 { continue }
+            let i = 2u64 * (to * 360u64 + h.to_u64())
+            let ink = light[i]
+            if ink < 0.0 { red -= ink } else { white += ink }
+            if ink > peak { peak = ink }
+            glow += light[i + 1u64]
+            n += 1.0
+        }
+        if n == 0.0 { continue }
+        // A bright point keeps some of its core, or its trail is too faint to print.
+        let mean = white / n
+        let ink = mean + (peak - mean) * 0.22
+        cells[2u64 * j] = if red / n > ink { 0.0 - red / n } else { ink }
+        cells[2u64 * j + 1u64] = glow / n
+    }
+}
+
+/// Fades the sheet to its soft edge and roughens the white ink with the paper's grain.
+priv fn derives_art_finish(mut cells: Vec<f32>, grain: Vec<f32>) {
+    for j in 0..DERIVES_CELLS {
+        let edge = grain[j]
+        let value = cells[2u64 * j]
+        cells[2u64 * j + 1u64] = cells[2u64 * j + 1u64] * edge
+        if value > 0.0 {
+            let side = value + grain[j + 92160u64] * derives_unit(value * 2.9)
+            cells[2u64 * j] = derives_unit(side * edge)
+        } else if value < 0.0 {
+            cells[2u64 * j] = 0.0 - derives_unit(0.0 - value * edge)
+        }
+    }
+}
+
+/// Exposes a scene. With `reach` above zero the shutter stays open through a zoom about
+/// (x, y), given in scene units.
+priv fn derives_art_cells(sc: DerivesScene, w: DerivesWorld, x: f32, y: f32, reach: f32) -> Vec<f32> {
+    let cells: Vec<f32> = Vec.filled<f32>(2u64 * DERIVES_CELLS, 0.0)
+    derives_art_expose(mut cells, w.grain, w.grid, sc.d)
+    if reach > 0.0 {
+        let light = cells.clone()
+        derives_art_smear(mut cells, light, w.grain, (x + 70.0) / 1.5, (y + 70.0) / 1.5, reach)
+    }
+    derives_art_finish(mut cells, w.grain)
+    cells
+}
+
+/// Packs each cell into one RGBA texel: signed ink in the first two bytes, light in the last two.
+priv fn derives_art_texels(cells: Vec<f32>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(4u64 * DERIVES_CELLS, 0u8)
+    for j in 0..DERIVES_CELLS {
+        let ink = std.f32.clamp(cells[2u64 * j], -1.0, 1.0)
+        let glow = std.f32.clamp(cells[2u64 * j + 1u64], 0.0, 4.0)
+        let a = std.f32.floor(ink * 32767.0 + 32768.5).to_u32()
+        let b = std.f32.floor(glow * 16383.75 + 0.5).to_u32()
+        out[4u64 * j] = ((a >> 8u32) & 255u32).to_u8()
+        out[4u64 * j + 1u64] = (a & 255u32).to_u8()
+        out[4u64 * j + 2u64] = ((b >> 8u32) & 255u32).to_u8()
+        out[4u64 * j + 3u64] = (b & 255u32).to_u8()
+    }
+    out
+}
+
+/// Prints one square per cell, sized by its ink, with red lines and light drawn smooth.
+priv fn derives_art_glsl() -> str {
+    """
+    #version 300 es
+    precision highp float;
+    uniform highp sampler2D cells;
+    in vec2 v_uv;
+    out vec4 color;
+    vec2 cellAt(ivec2 at) {
+      vec4 p = floor(texelFetch(cells, at, 0) * 255.0 + 0.5);
+      return vec2((p.r * 256.0 + p.g - 32768.0) / 32767.0, (p.b * 256.0 + p.a) / 16383.75);
+    }
+    vec2 rowAt(float x, float y) {
+      float i = x - mod(y, 2.0) * 0.5;
+      ivec2 start = ivec2(i, y);
+      return mix(cellAt(start), cellAt(start + ivec2(1, 0)), fract(i));
+    }
+    void main() {
+      vec2 xy = vec2(v_uv.x * 360.0, (1.0 - v_uv.y) * 256.0);
+      vec2 aa = fwidth(xy);
+      if (any(lessThan(xy, vec2(1.0))) || any(greaterThanEqual(xy, vec2(358.0, 255.0)))) { color = vec4(0.0); return; }
+      float row = floor(xy.y + 0.5);
+      vec2 p = xy - vec2(mod(row, 2.0) * 0.5, 0.0);
+      vec2 at = floor(p + 0.5);
+      float ink = cellAt(ivec2(at)).x;
+      vec2 coverage = clamp((0.5 * abs(ink) - abs(p - at)) / aa + 0.5, vec2(0.0), min(vec2(1.0), abs(ink) / aa));
+      float y = floor(p.y);
+      vec2 light = mix(rowAt(xy.x, y), rowAt(xy.x, y + 1.0), fract(p.y));
+      float red = smoothstep(0.39, 0.62, -light.x);
+      float dotInk = mix(coverage.x * coverage.y, 1.0, smoothstep(0.96, 1.0, ink));
+      float white = max(ink < 0.0 ? 0.0 : dotInk, clamp(light.y, 0.0, 1.0));
+      color = vec4(1.0, 49.0 / 255.0, 71.0 / 255.0, 1.0) * red * (1.0 - white) + vec4(mix(vec3(0.94, 0.935, 0.915), vec3(1.0), white), 1.0) * white;
+    }
+    """
+}
+/// The three charts, as front views lifted onto the globe: x, y and brightness of each star.
+priv fn derives_dot_count(ci: u32) -> u64 { if ci == 0u32 { 7u64 } else if ci == 1u32 { 6u64 } else { 10u64 } }
+priv fn derives_dot_beacon(ci: u32) -> u64 { if ci == 0u32 { 6u64 } else if ci == 1u32 { 0u64 } else { 7u64 } }
+priv fn derives_dots(ci: u32) -> Vec<f32> {
+    let d: Vec<f32> = Vec.with_capacity<f32>(30u64)
+    if ci == 0u32 {
+        d.push(-79.0); d.push(-34.0); d.push(0.77)
+        d.push(-58.0); d.push(-32.0); d.push(0.86)
+        d.push(-41.0); d.push(-14.0); d.push(1.0)
+        d.push(-17.0); d.push(-4.0); d.push(0.66)
+        d.push(-4.0); d.push(36.0); d.push(0.85)
+        d.push(56.0); d.push(40.0); d.push(0.81)
+        d.push(75.0); d.push(-6.0); d.push(1.12)
+    } else if ci == 1u32 {
+        d.push(-53.0); d.push(-51.0); d.push(1.35)
+        d.push(-6.0); d.push(-60.0); d.push(0.58)
+        d.push(-24.0); d.push(-22.0); d.push(0.73)
+        d.push(20.0); d.push(-35.0); d.push(0.67)
+        d.push(58.0); d.push(27.0); d.push(0.82)
+        d.push(15.0); d.push(47.0); d.push(0.92)
+    } else {
+        d.push(-7.0); d.push(-74.0); d.push(0.59)
+        d.push(-49.0); d.push(-54.0); d.push(1.1)
+        d.push(42.0); d.push(-45.0); d.push(0.93)
+        d.push(-22.0); d.push(5.0); d.push(0.78)
+        d.push(-3.0); d.push(0.0); d.push(0.83)
+        d.push(16.0); d.push(-7.0); d.push(0.76)
+        d.push(-41.0); d.push(67.0); d.push(0.92)
+        d.push(46.0); d.push(59.0); d.push(1.25)
+        d.push(-2.0); d.push(22.0); d.push(0.58)
+        d.push(1.0); d.push(33.0); d.push(0.45)
+    }
+    d
+}
+priv fn derives_edges(ci: u32) -> Vec<u32> {
+    let e: Vec<u32> = Vec.with_capacity<u32>(24u64)
+    if ci == 0u32 {
+        e.push(0u32); e.push(1u32); e.push(1u32); e.push(2u32); e.push(2u32); e.push(3u32)
+        e.push(3u32); e.push(4u32); e.push(4u32); e.push(5u32); e.push(5u32); e.push(6u32); e.push(6u32); e.push(3u32)
+    } else if ci == 1u32 {
+        e.push(0u32); e.push(1u32); e.push(1u32); e.push(2u32); e.push(2u32); e.push(0u32)
+        e.push(2u32); e.push(3u32); e.push(3u32); e.push(4u32); e.push(4u32); e.push(5u32); e.push(5u32); e.push(2u32)
+    } else {
+        e.push(0u32); e.push(1u32); e.push(1u32); e.push(3u32); e.push(3u32); e.push(4u32)
+        e.push(4u32); e.push(5u32); e.push(5u32); e.push(2u32); e.push(2u32); e.push(0u32)
+        e.push(3u32); e.push(6u32); e.push(6u32); e.push(7u32); e.push(7u32); e.push(5u32)
+        e.push(4u32); e.push(8u32); e.push(8u32); e.push(9u32)
+    }
+    e
+}
+
+/// Chart `ci`'s stars on the sphere with the globe turned by `step` charts: x, y, z each.
+priv fn derives_chart_points(ci: u32, step: f32) -> Vec<f32> {
+    let dots = derives_dots(ci)
+    let n = derives_dot_count(ci)
+    let rot = (step - ci.to_f32()) * DERIVES_CHART_ANGLE
+    let sine = std.f32.sin(rot)
+    let cosine = std.f32.cos(rot)
+    let out: Vec<f32> = Vec.with_capacity<f32>(3u64 * n)
+    for i in 0..n {
+        let x = dots[3u64 * i]
+        let y = dots[3u64 * i + 1u64]
+        let z = std.f32.sqrt(10404.0 - x * x - y * y)
+        out.push(x * cosine - z * sine); out.push(y); out.push(z * cosine + x * sine)
+    }
+    out
+}
+
+priv fn derives_tilt(x: f32, y: f32) -> (f32, f32) {
+    (x * DERIVES_TILT_COS + y * DERIVES_TILT_SIN, y * DERIVES_TILT_COS - x * DERIVES_TILT_SIN)
+}
+
+/// The end of a link at `a`, or where the link meets the limb when `a` is behind the globe.
+priv fn derives_horizon(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> (f32, f32) {
+    if az >= 0.0 { return (ax, ay) }
+    let t = az / (az - bz)
+    let x = ax + (bx - ax) * t
+    let y = ay + (by - ay) * t
+    let s = 102.0 / std.f32.max(0.0001, std.f32.sqrt(x * x + y * y))
+    (x * s, y * s)
+}
+
+/// The catalogue entry of `chart` that opens onto the galaxy: its place on the plate, and its
+/// depth, above zero while it faces the reader.
+priv fn derives_art_beacon(step: f32, chart: u32) -> (f32, f32, f32) {
+    let pts = derives_chart_points(chart, step)
+    let b = derives_dot_beacon(chart)
+    let (x, y) = derives_tilt(pts[3u64 * b], pts[3u64 * b + 1u64])
+    (200.0 + x, 122.0 + y, pts[3u64 * b + 2u64])
+}
+
+/// How strongly chart `ci` shows with the globe turned by `step`.
+priv fn derives_chart_opacity(ci: u32, step: f32) -> f32 {
+    derives_unit((std.f32.cos((step - ci.to_f32()) * DERIVES_CHART_ANGLE) + 0.28) * 1.65)
+}
+
+priv fn derives_art_globe(mut sc: DerivesScene, dust: Vec<f32>, px: f32, py: f32, ps: f32, step: f32, disk_scale: f32) {
+    let map_angle = step * DERIVES_CHART_ANGLE
+    let r = 102.0 * ps
+    sc.add(2u32, px, py, r + 2.0, r + 2.0, r, 0.0, 0.0, 0.0)
+    let detail = 1.0 / (std.f32.pow(ps, 0.54) * (1.0 + derives_sq(derives_sq(ps / 10.0))))
+    for j in 0..120u64 {
+        let a = j.to_f32() * DERIVES_TAU / 120.0
+        let tick: f32 = if j % 10u64 == 0u64 { 11.0 } else if j % 5u64 == 0u64 { 8.0 } else { 5.0 }
+        let sa = std.f32.sin(a); let ca = std.f32.cos(a)
+        sc.line(px + (r + 3.0 * ps) * sa, py + (r + 3.0 * ps) * ca, px + (r + tick * ps) * sa, py + (r + tick * ps) * ca, 0.42, 0.52)
+    }
+    for i in 1u64..8u64 {
+        let a = i.to_f32() * DERIVES_TAU / 16.0
+        let y = 102.0 * std.f32.cos(a); let dx = 102.0 * std.f32.sin(a)
+        let (ux, uy) = derives_tilt(0.0 - dx, y)
+        let (vx, vy) = derives_tilt(dx, y)
+        sc.line(px + ps * ux, py + ps * uy, px + ps * vx, py + ps * vy, 0.34, 0.27 * detail)
+    }
+    for i in 0..16u64 {
+        let a = i.to_f32() * DERIVES_TAU / 16.0 - map_angle
+        if std.f32.cos(a) < 0.0 { continue }
+        let w = 102.0 * std.f32.sin(a)
+        let (tx, ty) = derives_tilt(0.0, -102.0)
+        let from_x = px + ps * tx; let from_y = py + ps * ty
+        for j in 1u64..73u64 {
+            let t = j.to_f32() * DERIVES_TAU / 144.0
+            let (qx, qy) = derives_tilt(w * std.f32.sin(t), 0.0 - 102.0 * std.f32.cos(t))
+            let to_x = px + ps * qx; let to_y = py + ps * qy
+            sc.line(from_x, from_y, to_x, to_y, 0.34, 0.27 * detail)
+            from_x = to_x
+            from_y = to_y
+        }
+    }
+    let sine = std.f32.sin(map_angle); let cosine = std.f32.cos(map_angle)
+    for i in 0..dust.len() / 4u64 {
+        let sx = dust[4u64 * i]; let sz = dust[4u64 * i + 2u64]
+        let z = sz * cosine + sx * sine
+        if z <= 0.0 { continue }
+        let size = dust[4u64 * i + 3u64]
+        let (qx, qy) = derives_tilt(sx * cosine - sz * sine, dust[4u64 * i + 1u64])
+        sc.dot(px + ps * qx, py + ps * qy, 1.12 + size * 0.71, (0.255 + size * 0.225) * derives_unit(z / 42.0) * detail)
+    }
+    for ci in 0..3u64 { derives_art_chart(mut sc, ci.to_u32(), px, py, ps, step, disk_scale) }
+}
+
+/// A ring around the catalogue entry is also the boundary of the magnified field.
+priv fn derives_art_reticle(mut sc: DerivesScene, x: f32, y: f32, reach: f32, ps: f32, ink: f32) {
+    for j in 0..144u64 {
+        let a0 = j.to_f32() * DERIVES_TAU / 144.0; let a1 = (j + 1u64).to_f32() * DERIVES_TAU / 144.0
+        let c0 = std.f32.cos(a0); let s0 = std.f32.sin(a0)
+        sc.line(x + reach * c0, y + reach * s0, x + reach * std.f32.cos(a1), y + reach * std.f32.sin(a1), 0.37, ink)
+        let tick: f32 = if j % 36u64 == 0u64 { 1.6 } else if j % 9u64 == 0u64 { 0.85 } else { 0.32 }
+        let far = reach + tick * ps
+        sc.line(x + reach * c0, y + reach * s0, x + far * c0, y + far * s0, 0.3, ink)
+    }
+}
+
+/// One chart: its reticle, its links, which end on the reticle at every scale, and its stars.
+priv fn derives_art_chart(mut sc: DerivesScene, ci: u32, px: f32, py: f32, ps: f32, step: f32, disk_scale: f32) {
+    let opacity = derives_chart_opacity(ci, step)
+    if opacity <= 0.0 { return }
+    let reach = 9.8 * ps
+    let dots = derives_dots(ci)
+    let pts = derives_chart_points(ci, step)
+    let beacon = derives_dot_beacon(ci)
+    let mark_z = pts[3u64 * beacon + 2u64]
+    if mark_z > 0.0 {
+        let (mx, my) = derives_tilt(pts[3u64 * beacon], pts[3u64 * beacon + 1u64])
+        derives_art_reticle(mut sc, px + ps * mx, py + ps * my, reach, ps, 0.48 * opacity * derives_unit(mark_z / 32.0))
+    }
+    let edges = derives_edges(ci)
+    for pass in 0..2u64 {
+        for ei in 0..edges.len() / 2u64 {
+            let ia = edges[2u64 * ei].to_u64(); let ib = edges[2u64 * ei + 1u64].to_u64()
+            let ax = pts[3u64 * ia]; let ay = pts[3u64 * ia + 1u64]; let az = pts[3u64 * ia + 2u64]
+            let bx = pts[3u64 * ib]; let by = pts[3u64 * ib + 1u64]; let bz = pts[3u64 * ib + 2u64]
+            if az <= 0.0 && bz <= 0.0 { continue }
+            let strength = opacity * derives_unit(std.f32.max(az, bz) / 16.0)
+            if strength <= 0.01 { continue }
+            let (hx, hy) = derives_horizon(ax, ay, az, bx, by, bz)
+            let (kx, ky) = derives_horizon(bx, by, bz, ax, ay, az)
+            let (ux0, uy0) = derives_tilt(hx, hy)
+            let (vx0, vy0) = derives_tilt(kx, ky)
+            let ux = px + ps * ux0; let uy = py + ps * uy0; let vx = px + ps * vx0; let vy = py + ps * vy0
+            let gap = std.f32.sqrt(derives_sq(vx - ux) + derives_sq(vy - uy))
+            let t = std.f32.min(0.49, reach / (gap + 0.00001))
+            let fx = ux; let fy = uy; let gx = vx; let gy = vy
+            if ia == beacon { fx = ux + (vx - ux) * t; fy = uy + (vy - uy) * t }
+            if ib == beacon { gx = vx + (ux - vx) * t; gy = vy + (uy - vy) * t }
+            if pass == 0u64 { sc.line(fx, fy, gx, gy, 2.5 * strength, 0.0) }
+            else { sc.line(fx, fy, gx, gy, 1.12 * strength, 0.0 - strength) }
+        }
+    }
+    for di in 0..pts.len() / 3u64 {
+        let z = pts[3u64 * di + 2u64]
+        if z <= 0.0 { continue }
+        let (qx, qy) = derives_tilt(pts[3u64 * di], pts[3u64 * di + 1u64])
+        let light = opacity * derives_unit(z / 32.0)
+        let size = dots[3u64 * di + 2u64] * 0.7
+        if di == beacon {
+            sc.star(px + ps * qx, py + ps * qy, size * 0.85, light / (1.0 + derives_sq(derives_sq(disk_scale * 12.0))))
+        } else {
+            sc.star(px + ps * qx, py + ps * qy, size, light)
+        }
+    }
+}
+priv fn derives_art_field(mut sc: DerivesScene, views: [f32; 12], skies: Vec<f32>) {
+    for si in 0..4u64 {
+        let s = views[3u64 * si + 2u64]
+        if s < 0.07 { continue }
+        let vx = views[3u64 * si]; let vy = views[3u64 * si + 1u64]; let base = si * 1100u64 * 4u64
+        for k in 0..1100u64 {
+            let st = base + 4u64 * k; let depth = skies[st + 2u64]; let z = 1.0 + (1.0 / s - 1.0) / depth
+            if z <= 0.0 { continue }
+            let a = 200.0 + ((vx - 200.0) / s + skies[st]) / z; let b = 122.0 + ((vy - 122.0) / s + skies[st + 1u64]) / z
+            if a < -50.0 || b < -40.0 || a > 450.0 || b > 284.0 { continue }
+            let r = std.f32.min(2.65, skies[st + 3u64] / z)
+            if r > 0.16 { sc.dot(a, b, r + 1.0, 0.8 * derives_unit((r - 0.16) / 1.6)) }
+        }
+    }
+}
+
+priv fn derives_art_galaxy(mut sc: DerivesScene, px: f32, py: f32, ps: f32, arms: Vec<f32>, stars: [f32; 10], selected: u32, d: DanceFrame) {
+    if ps < 16.0 { sc.add(3u32, px, py, 191.0 * ps, 96.0 * ps, ps, 0.0, 0.0, 0.0) }
+    if ps > 0.17 {
+        for k in 0..arms.len() / 3u64 {
+            let r = arms[3u64 * k + 2u64] * ps
+            if r <= 0.18 { continue }
+            let a = px + arms[3u64 * k] * ps; let b = py + arms[3u64 * k + 1u64] * ps
+            if a < -50.0 || b < -40.0 || a > 450.0 || b > 284.0 { continue }
+            sc.dot(a, b, 1.0 + std.f32.min(1.8, r * 0.47), 0.78 * derives_unit((r - 0.18) * 0.47))
+        }
+    }
+    for k in 0..5u64 {
+        if k == selected.to_u64() { continue }
+        let mul: f32 = 1.0
+        if d.active {
+            mul += (d.kick * 0.34 + std.f32.max(0.0, std.f32.sin(d.beat_pos * std.f32.PI + k.to_f32() * 1.25)) * 0.42 + d.hat * 0.25) * d.gain
+        }
+        let size = DERIVES_STAR_SIZE[k] * mul * std.f32.min(1.0, std.f32.pow(ps, 0.68))
+        sc.star(px + (stars[2u64 * k] - 200.0) * ps, py + (stars[2u64 * k + 1u64] - 122.0) * ps, size, derives_unit(ps * 4.0))
+    }
+}
+
+/// Where Saturn's moon `i` stands, `t` of the way in from the side: x, y and radius.
+priv fn derives_moon_place(i: u64, t: f32, x: f32, y: f32, s: f32, d: DanceFrame) -> (f32, f32, f32) {
+    let mx: f32 = DERIVES_MOONS[3u64 * i]
+    let my: f32 = DERIVES_MOONS[3u64 * i + 1u64]
+    let r: f32 = DERIVES_MOONS[3u64 * i + 2u64]
+    let n = i.to_f32()
+    let side: f32 = if mx < 200.0 { 0.26 } else { -0.26 }
+    let angle = (1.0 - t) * side
+    let reach: f32 = 1.0
+    let hop: f32 = 0.0
+    let size: f32 = 1.0
+    if d.active {
+        let g = d.gain
+        angle += std.f32.sin(d.beat_pos * std.f32.PI * 0.5 + n * 1.45) * (0.08 + 0.34 * g)
+        reach += d.kick * (0.06 + 0.22 * g) + std.f32.cos(d.beat_pos * std.f32.PI + n * 1.15) * (0.03 + 0.1 * g)
+        hop = 0.0 - std.f32.abs(std.f32.sin(d.beat_pos * std.f32.PI + n * 0.92)) * (2.5 + 10.5 * g) * s
+        size += d.kick * (0.05 + 0.2 * g)
+    }
+    let c = s * reach * std.f32.cos(angle)
+    let e = s * reach * std.f32.sin(angle)
+    (x + (mx - 200.0) * c - (my - 122.0) * e, y + (mx - 200.0) * e + (my - 122.0) * c + hop, r * s * t * size)
+}
+
+priv fn derives_art_system(mut sc: DerivesScene, v: [f32; 12], count: f32, rings: f32, pits: Vec<f32>, d: DanceFrame) {
+    let x = v[3]; let y = v[4]; let s = v[5]
+    sc.add(4u32, x, y, 166.0 * s, 83.0 * s, s, rings, 0.0, 0.0)
+    for i in 0..5u64 {
+        let t = derives_unit(count - i.to_f32() - 1.0)
+        if t <= 0.0 { continue }
+        let (mx, my, mr) = derives_moon_place(i, t, x, y, s, d)
+        sc.add(5u32, mx, my, mr, mr, mr, 0.0, 0.0, 0.0)
+    }
+    let mnx = v[0]; let mny = v[1]; let mns = v[2]
+    let r = 101.0 * mns
+    sc.add(5u32, mnx, mny, r, r, r, 0.0, 0.0, 0.0)
+    for i in 0..pits.len() / 4u64 {
+        let pr = pits[4u64 * i + 2u64]; let size = pr * mns
+        if size <= 0.5 { continue }
+        let peak: f32 = if pr > 20.0 { 1.0 } else { 0.0 }
+        sc.add(6u32, mnx + (pits[4u64 * i] - 200.0) * mns, mny + (pits[4u64 * i + 1u64] - 122.0) * mns, size * 1.2 + 1.0, size * 1.2 + 1.0, size, peak, pits[4u64 * i + 3u64], 0.0)
+    }
+}
+
+/// The whole sky from the four camera views (x, y, scale each: Mimas, Saturn, galaxy, globe).
+/// `inner` is false while the globe hides everything inside its catalogue entry.
+priv fn derives_art_scene(w: DerivesWorld, v: [f32; 12], step: f32, inner: bool, stars: [f32; 10], selected: u32, count: f32, rings: f32, d: DanceFrame) -> DerivesScene {
+    let sc = derives_scene_new()
+    if v[11] < 48.0 { derives_art_globe(mut sc, w.dust, v[9], v[10], v[11], step, v[8]) }
+    derives_art_field(mut sc, v, w.skies)
+    if inner {
+        derives_art_galaxy(mut sc, v[6], v[7], v[8], w.arms, stars, selected, d)
+        derives_art_system(mut sc, v, count, rings, w.pits, d)
+        let size = DERIVES_STAR_SIZE[selected.to_u64()] * std.f32.min(1.0, std.f32.pow(v[8], 0.68))
+        sc.star(v[3], v[4], size, derives_unit(v[8] * 4.0) / (1.0 + derives_sq(derives_sq(v[5] * 11.0))))
+    }
+    sc
+}

@@ -1,0 +1,207 @@
+/// Tests for `foreign_type_name` and targeted `parse_foreign` hints.
+namespace blood
+
+
+priv struct ForeignHintStack<T> { priv items: Vec<T> }
+
+priv fn ForeignHintStack.len<T>(s: ForeignHintStack<T>) -> u64 { s.items.len() }
+
+test "foreign_type_name matches foreign_name for type-only rows only" {
+    for name in [
+        "usize", "uint", "size_t", "uint64", "uint64_t",
+        "isize", "int", "Int", "long", "int64", "int64_t",
+        "float", "double", "number", "float64", "Float", "float32",
+        "byte", "uint8", "char", "rune",
+        "string", "String", "std.string.String",
+        "boolean", "Bool",
+        "void", "Void", "unit",
+    ] {
+        let ty = foreign_type_name(name)
+        assert ty != ""
+        assert ty == foreign_name(name)
+    }
+    for name in [
+        "None", "Some", "Ok", "Err", "True", "False",
+        "len", "print", "set", "map", "list", "HashMap", "BTreeMap",
+        "usize.MAX", "usize.MIN", "isize.MAX", "isize.MIN",
+        "super.x", "crate.x", "self.x", "Self.x",
+        "foo", "u64", "f64", "str", "",
+    ] {
+        assert foreign_type_name(name) == ""
+    }
+}
+
+test "foreign_syntax: turbofish keeps type and call arguments" {
+    let cases = [
+        ("fn f() { let n = std.mem.size_of::<u8>() }", "`std.mem.size_of<u8>()`"),
+        ("fn f() { let n = foo::<u8>(x, y) }", "`foo<u8>(x, y)`"),
+        ("fn f() { let n = foo::<u8> }", "`foo<u8>`"),
+        ("fn f() { let n = foo::<Vec<Option<u8>>>(a) }", "`foo<Vec<Option<u8>>>(a)`"),
+        ("fn f() { let n = foo::<[u8; 4]>() }", "`foo<[u8; 4]>()`"),
+        ("fn f() { let n = foo::<[u8; 8 >> 1]>() }", "`foo<[u8; 8 >> 1]>()`"),
+        ("fn f() { let n = foo::<(a > b)>() }", "`foo<(a > b)>()`"),
+        ("fn f() { let n = foo::<(u8>() }", "`foo<T>`"),
+        ("fn f() { let n = foo::<[u8; 1 << 4]>() }", "`foo<[u8; 1 << 4]>()`"),
+        ("fn f() { let n = foo::<fn(u8) -> u8>() }", "`foo<fn(u8) -> u8>()`"),
+        ("fn f() { let n = foo::<str>(\"a)b\", ')') }", "`foo<str>(\"a)b\", ')')`"),
+        ("fn f() { let n = foo::<str>(\"a\\u{00e9}\") }", "`foo<str>(\"a\\u{00e9}\")`"),
+        ("fn f() { let n = foo::<u8>(x,\n y) }", "`foo<u8>(..)`"),
+        ("fn f() { let n = foo::<u8>(x", "`foo<u8>(..)`"),
+        ("fn f() { let n = foo::<u8", "`foo<T>`"),
+        ("fn f() { let n = (foo::<u8) > 1 }", "`foo<T>`"),
+        ("fn f() { let n = foo::<>() }", "`foo<T>()`"),
+        ("fn f() { return ::<u8>() }", "`f<u8>()`"),
+    ]
+    for (src, want) in cases {
+        let got = ft_word(src)
+        assert got == "type arguments follow the name directly: $want"
+    }
+    let utf8_src = "foo::<str>(\"caf\u{00e9}\")"
+    assert foreign_syntax(utf8_src, 3).contains("`foo<str>(\"caf\u{00e9}\")`")
+    assert foreign_syntax("foo::<str>(r#\"a\"b)c\"#)", 3).contains("`foo<str>(r#\"a\"b)c\"#)`")
+    assert foreign_syntax("foo::<str>(r\"a\\\")", 3).contains("`foo<str>(r\"a\\\")`")
+    let interp = "foo::<str>(\"$${f(\")\")}\", y)"
+    assert foreign_syntax(interp, 3).contains("`foo<str>(\"$${f(\")\")}\", y)`")
+    for tag in ["r#r", "r#b", "r#c"] {
+        let tagged = "foo::<str>($tag\"$${f(\")\")}\", y)"
+        assert foreign_syntax(tagged, 3).contains("`foo<str>($tag\"$${f(\")\")}\", y)`")
+    }
+    assert foreign_syntax("foo::<str>(\"a\nb\")", 3).contains("`foo<str>(..)`")
+    assert foreign_syntax("foo::<u8>(x // )\n)", 3).contains("`foo<u8>(..)`")
+}
+
+test "foreign_name: char and rune point to u32 while byte stays u8" {
+    for name in ["char", "rune"] {
+        let got = foreign_type_name(name)
+        assert got.contains("`u32`")
+        assert got.contains("std.text.chars")
+        assert !got.contains("`u8`")
+    }
+    for name in ["byte", "uint8"] {
+        let got = foreign_type_name(name)
+        assert got.contains("`u8`")
+    }
+}
+
+test "foreign_name: usize and isize bounds map to std.u64 and std.i64" {
+    let cases = [
+        ("usize::MAX", "usize.MAX", "`std.u64.MAX`"),
+        ("usize::MIN", "usize.MIN", "`std.u64.MIN`"),
+        ("isize::MAX", "isize.MAX", "`std.i64.MAX`"),
+        ("isize::MIN", "isize.MIN", "`std.i64.MIN`"),
+    ]
+    for (colon, dotted, want) in cases {
+        let parsed = ft_word("fn f() { let x = $colon }")
+        assert parsed.contains(want)
+        assert !parsed.contains("a path uses dots")
+        assert foreign_name(dotted).contains(want)
+        let acc = blood.resolve.near_bound_new(dotted, "app/main.blood", "app", .None, "")
+        blood.resolve.near_bound_offer(mut acc, "std.f32.MAX")
+        blood.resolve.near_bound_offer(mut acc, "std.i16.MAX")
+        blood.resolve.near_bound_offer(mut acc, "std.f32.MIN")
+        blood.resolve.near_bound_offer(mut acc, "std.i16.MIN")
+        assert blood.resolve.near_bound_finish(move acc) == ""
+    }
+}
+
+test "foreign_syntax: Kotlin elvis suggests ?? and keeps C ternary hint" {
+    for (src, want) in [
+        ("fn f(o: Option<u64>) -> u64 { o ?: 8080 }", "`o ?? fallback`"),
+        ("fn f(o: Option<u64>) -> u64 { o?: 8080 }", "`o ?? fallback`"),
+        ("fn f() -> u64 { get() ?: 8080 }", "`opt ?? fallback`"),
+        ("fn f() { let x = a ? 1 : 2 }", "if cond { a } else { b }"),
+        ("fn f() { let x = a ? : 2 }", "if cond { a } else { b }"),
+    ] {
+        assert ft_word(src).contains(want)
+    }
+    assert foreign_syntax("?: 1", 0).contains("`opt ?? fallback`")
+    assert ft_word("fn f(x: u64 = o ?: 8080) {}").contains("`o ?? fallback`")
+    assert !ft_word("fn f(a?: u64) {}").contains("`??`")
+    assert !ft_word("fn f(x: u64, a?: u64) {}").contains("`??`")
+    assert !ft_word("fn f(r#mut?: u64) {}").contains("`??`")
+    let raw_elvis = ft_word("fn f(r#let: Option<u64>) -> u64 { r#let ?: 8080 }")
+    assert raw_elvis.contains("`r#let ?? fallback`")
+    assert !foreign_syntax("struct S { a?: u64 }", 12).contains("`??`")
+    assert !foreign_syntax("o??: 1", 3).contains("`??`")
+}
+
+test "foreign_syntax: generic inherent impl suggests generic method form" {
+    for (src, want) in [
+        ("impl<T> Stack<T> { fn len(s: Stack<T>) -> u64 { 0 } }",
+            "`fn Stack.name<T>(p: Stack<T>) { .. }`"),
+        ("impl<K, V> Map<K, V> {}",
+            "`fn Map.name<K, V>(p: Map<K, V>) { .. }`"),
+        ("impl<T: Eq> Stack<T> {}",
+            "`fn Stack.name<T: Eq>(p: Stack<T>) { .. }`"),
+        ("impl<T> Format<T> {}",
+            "`fn Format.name<T>(p: Format<T>) { .. }`"),
+        ("impl<T> [T] {}",
+            "`fn Type.name<T>(p: Type<T>) { .. }`"),
+    ] {
+        let got = ft_word(src)
+        assert got.contains("`impl` is only for traits")
+        assert got.contains(want)
+    }
+    assert !foreign_syntax("impl<T> Show for Stack<T {", 25).contains("only for traits")
+    assert !foreign_syntax("impl<T> Show<T>for Stack<T {", 27).contains("only for traits")
+    assert !ft_word("impl<T> Stack<T {}").contains("only for traits")
+    assert ft_word("impl<T> Show for Stack<T> {}") == ""
+}
+
+test "foreign_syntax: relative Rust module prefixes are not rewritten to dots" {
+    for (src, prefix, rest) in [
+        ("fn f() { super::x() }", "`super`", "`x`"),
+        ("fn f() { super::super::x() }", "`super`", "`x`"),
+        ("fn f() { crate::a::b() }", "`crate`", "`a.b`"),
+        ("fn f() { self::x() }", "`self`", "`x`"),
+        ("fn f() { super::self::x() }", "`super`", "`x`"),
+        ("fn f() { crate::self::x() }", "`crate`", "`x`"),
+        ("fn f() { super::crate::self::x() }", "`super`", "`x`"),
+        ("fn f() -> super::Item { loop {} }", "`super`", "`Item`"),
+        ("fn f() -> crate::Item { loop {} }", "`crate`", "`Item`"),
+        ("fn f() -> self::Item { loop {} }", "`self`", "`Item`"),
+    ] {
+        let got = ft_word(src)
+        assert got.contains(prefix)
+        assert got.contains(rest)
+        assert !got.contains("super.")
+        assert !got.contains("crate.")
+        assert !got.contains("self.")
+    }
+    assert ft_word("fn f() { Self::new() }") == "a path uses dots: `Self.new`"
+    assert ft_word("fn f() { super_mod::x() }") == "a path uses dots: `super_mod.x`"
+    assert ft_word("fn f() { super::super() }").contains("full namespace path")
+    assert ft_word("fn Point.get(p: Point) -> u64 { self.x }") == ""
+    let no_names = blood.drive_core.slot_names_of(.None)
+    for dotted in [
+        "super.x", "crate.x", "self.x", "self.a.b", "Self.x",
+        "super.crate.self.x", "super.super",
+    ] {
+        assert foreign_name(dotted) == ""
+        let d = blood.Diag {
+            code: .UnboundName,
+            site: .Whole,
+            args: [.Word { text: dotted.clone() }],
+        }
+        assert blood.diag.diag_hint(d, no_names) == ""
+    }
+    let acc = blood.resolve.near_bound_new("self.trim", "app/main.blood", "app", .None, "")
+    blood.resolve.near_bound_offer(mut acc, "std.text.trim")
+    assert blood.resolve.near_bound_finish(move acc).contains("std.text.trim")
+}
+
+test "foreign_answers: newly suggested Blood forms compile and run" {
+    assert std.mem.size_of<u8>() == 1
+    assert std.u64.MIN == 0
+    assert std.u64.MAX > std.u64.MIN
+    assert std.i64.MIN < 0
+    assert std.i64.MAX > 0
+    let o: Option<u64> = .None
+    assert (o ?? 8080) == 8080
+    let scalars: Vec<u32> = []
+    for c: u32 in std.text.chars("a\u{0165}") { scalars.push(c) }
+    assert scalars.len() == 2
+    assert scalars[1] == 0x0165
+    let st = ForeignHintStack<u64> { items: [1, 2, 3] }
+    assert st.len() == 3
+}

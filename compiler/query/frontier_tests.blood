@@ -797,7 +797,7 @@ test "a Contract hints the slot headers of a Check that checks a body, never of 
 
 /// The app member named `label` (store writer 7), found by its binding.
 fn ahead_id(mut cs: QuerySession, label: str) -> blood_core.DefId needs { std.sys.Fs } fails { NotFound } {
-    let limit: u64 = 16
+    let limit: u64 = 64
     for lo in 1..limit {
         let id = blood_core.DefId { hi: 7, lo }
         if cs.binding(id) is .Some(name) && name.label == label { return id }
@@ -825,11 +825,11 @@ fn ahead_slots(types: FrontTypesAnswer) -> Vec<Option<blood.ingest.Lineage>> {
 fn ahead_wants(answers: [ProductAnswer], id: blood_core.DefId, strip_outer: bool) -> Vec<blood_core.DefId> fails { blood_core.ReadFault, NotFound } {
     let core = ahead_ready(answers, member_product(id, .Check), .TypedCore) ?? fail NotFound {}
     let types: FrontTypesAnswer = match decode_answer<CheckCore>(core)?.types {
-        .Checked { cfg, ops, closing, closing_lineages, slot_lineages, slot_hashes, body_kind, walk, provides, step_cfg, impl_written_ops } if strip_outer => {
+        .Checked { cfg, ops, closing, closing_lineages, slot_lineages, slot_hashes, body_kind, walk, provides, step_cfg, impl_written_ops, witness_impls } if strip_outer => {
             assert cfg.closures.rows.len() != 0
             let inner = cfg
             inner.ops = blood.Column.new<blood.cfg.OpId, blood.cfg.Op>()
-            .Checked { cfg: inner, ops, closing, closing_lineages, slot_lineages, slot_hashes, body_kind, walk, provides, step_cfg, impl_written_ops }
+            .Checked { cfg: inner, ops, closing, closing_lineages, slot_lineages, slot_hashes, body_kind, walk, provides, step_cfg, impl_written_ops, witness_impls }
         }
         other => other
     }
@@ -952,12 +952,12 @@ test "a Check's header, body and rejected typed cores keep their published shape
             for id in [plain, fine] {
                 let core = ahead_ready(good.result.answers.view_of(), member_product(id, .Check), .TypedCore) ?? fail NotFound {}
                 let header = decode_answer<CheckCore>(core)?
-                assert header.law is .None && header.types is .Header { sig_hash } && qt_header_core(sig_hash) is .Ready(again) && again == core
+                assert header.law is .None && header.types is .Header { sig_hash, witness_impls } && witness_impls.len() == 0 && qt_header_core(sig_hash, []) is .Ready(again) && again == core
                 assert qt_shape_is(good.result.answers.view_of(), id, .Diagnostics, clean)
             }
             let core = ahead_ready(good.result.answers.view_of(), member_product(body, .Check), .TypedCore) ?? fail NotFound {}
             let full = decode_answer<CheckCore>(core)?
-            assert full.types is .Checked { body_kind: .Fn, .. } && full.law is .Some(_)
+            assert full.types is .Checked { body_kind: .Fn, witness_impls, .. } && witness_impls.len() == 0 && full.law is .Some(_)
             assert qt_shape_is(good.result.answers.view_of(), body, .Diagnostics, clean)
             good.close()
             let bad = real_check("struct Broken { value: u64 = \"no\" }\nfn wrong() -> u64 { \"no\" }\n", cutoff_request())?
@@ -972,6 +972,50 @@ test "a Check's header, body and rejected typed cores keep their published shape
                 assert (fault.item == "app.Broken" || fault.item == "app.wrong") && fault.why is .Rejected { .. }
             }
             bad.close()
+            // Bounded headers (plain and default-bearing) and checked bodies publish the exact
+            // sorted, deduplicated witness impl lineages, excluding unrelated impls.
+            let bounded_src = "pub trait Mark {}\npub struct First {}\npub struct Second {}\npub struct Unused {}\nimpl Mark for First {}\nimpl Mark for Second {}\nimpl Mark for Unused {}\npub struct Vault<T: Mark> { pub item: T }\npub struct Holder { pub b: Vault<Second>, pub a: Vault<First> }\npub struct HolderDef { pub b: Vault<Second>, pub a: Vault<First>, pub n: u64 = 1 }\npub fn use_both() -> u64 {\n    let _ = Vault { item: Second {} }\n    let _ = Vault { item: First {} }\n    let _ = Vault { item: Second {} }\n    0u64\n}\n"
+            let bounded = real_check(bounded_src, cutoff_request())?
+            assert bounded.is_clean()
+            let impl_first = as_lineage(ahead_id(mut bounded, "Mark_for_First")?)
+            let impl_second = as_lineage(ahead_id(mut bounded, "Mark_for_Second")?)
+            let impl_unused = as_lineage(ahead_id(mut bounded, "Mark_for_Unused")?)
+            let want_witnesses: Vec<blood.ingest.Lineage> =
+                if impl_first.hi < impl_second.hi || (impl_first.hi == impl_second.hi && impl_first.lo < impl_second.lo) {
+                    [impl_first, impl_second]
+                } else {
+                    [impl_second, impl_first]
+                }
+            assert impl_first != impl_second
+            assert !want_witnesses.contains(impl_unused)
+            for label in ["Holder", "HolderDef"] {
+                let id = ahead_id(mut bounded, label)?
+                let b_core = ahead_ready(bounded.result.answers.view_of(), member_product(id, .Check), .TypedCore) ?? fail NotFound {}
+                let b_hdr = decode_answer<CheckCore>(b_core)?
+                assert b_hdr.law is .None
+                let .Header { sig_hash, witness_impls } = move b_hdr.types else {
+                    assert false
+                    return
+                }
+                assert witness_impls == want_witnesses
+                let .Ready(again) = qt_header_core(sig_hash, move witness_impls) else {
+                    assert false
+                    return
+                }
+                assert again == b_core
+            }
+            let use_id = ahead_id(mut bounded, "use_both")?
+            let u_core = ahead_ready(bounded.result.answers.view_of(), member_product(use_id, .Check), .TypedCore) ?? fail NotFound {}
+            let u_dec = decode_answer<CheckCore>(u_core)?
+            let u_repacked = blood_core.packed(u_dec)
+            assert u_repacked == u_core
+            let u_again = decode_answer<CheckCore>(u_repacked)?
+            let .Checked { witness_impls: u_witnesses, .. } = move u_again.types else {
+                assert false
+                return
+            }
+            assert u_witnesses == want_witnesses
+            bounded.close()
         }
     }
 }
@@ -1833,10 +1877,10 @@ test "a DAG epoch lends pooled signatures from sealed chunks under the owned rea
     assert v.env.sig_view(0).hash == a_row.sig.hash && v.env.sig_view(1).hash == c_row.sig.hash && v.env.sig_view(2).hash == b_fields.sig.hash
 
     // Settling `a` and `b` again while a packet is still in flight forces publication of their
-    // removals from both `SigPool` and `FieldPool`; `e`, settled while staged, never seals.
-    assert ebr_with<blood_core.DefId, DagSigRef, u32>(dag_table(second, .SigPool), a, |r: DagSigRef| -> u32 { r.idx }) is .Some(_)
-    assert ebr_with<blood_core.DefId, DagSigRef, u32>(dag_table(second, .SigPool), b, |r: DagSigRef| -> u32 { r.idx }) is .Some(_)
-    assert ebr_with<blood_core.DefId, DagSigRef, u32>(dag_table(second, .FieldPool), b, |r: DagSigRef| -> u32 { r.idx }) is .Some(_)
+    // removals (along with their stamped pool slots); `e`, settled while staged, never seals.
+    assert ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>, Option<DagSigRef>>(dag_table(second, .Signatures), a, |p: DagPooled<(blood_core.Read, SigShellRow)>| -> Option<DagSigRef> { dag_pooled_ref(p) }) is .Some(.Some(_))
+    assert ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>, Option<DagSigRef>>(dag_table(second, .Signatures), b, |p: DagPooled<(blood_core.Read, SigShellRow)>| -> Option<DagSigRef> { dag_pooled_ref(p) }) is .Some(.Some(_))
+    assert ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>, Option<DagSigRef>>(dag_table(second, .Fields), b, |p: DagPooled<(blood_core.Read, FrontSigRow)>| -> Option<DagSigRef> { dag_pooled_ref(p) }) is .Some(.Some(_))
     let late = FrontMemo { epoch: 4 }
     let e_row = spine_row(as_lineage(e), .Test { params: [] })
     let e_fields = dsr_struct(e)
@@ -1856,11 +1900,12 @@ test "a DAG epoch lends pooled signatures from sealed chunks under the owned rea
     assert state.sig_chunks.raws.len() == 2 && state.sig_buf.len() == 0
     assert horizon_signature(0, retired, a) is .None && horizon_signature(0, retired, b) is .None && horizon_signature(0, retired, e) is .None
     assert dag_shared_row(retired, a, .Signature) is .None && dag_shared_row(retired, b, .Layout) is .None && dag_shared_row(retired, e, .Signature) is .None
-    assert ebr_with<blood_core.DefId, DagSigRef, u32>(dag_table(retired, .SigPool), a, |r: DagSigRef| -> u32 { r.idx }) is .None
-    assert ebr_with<blood_core.DefId, DagSigRef, u32>(dag_table(retired, .SigPool), b, |r: DagSigRef| -> u32 { r.idx }) is .None
-    assert ebr_with<blood_core.DefId, DagSigRef, u32>(dag_table(retired, .FieldPool), b, |r: DagSigRef| -> u32 { r.idx }) is .None
-    assert ebr_with<blood_core.DefId, DagSigRef, u32>(dag_table(retired, .SigPool), e, |r: DagSigRef| -> u32 { r.idx }) is .None
-    assert ebr_with<blood_core.DefId, DagSigRef, u32>(dag_table(retired, .FieldPool), e, |r: DagSigRef| -> u32 { r.idx }) is .None
+    assert ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>, Option<DagSigRef>>(dag_table(retired, .Signatures), a, |p: DagPooled<(blood_core.Read, SigShellRow)>| -> Option<DagSigRef> { dag_pooled_ref(p) }) is .None
+    assert ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>, Option<DagSigRef>>(dag_table(retired, .Signatures), b, |p: DagPooled<(blood_core.Read, SigShellRow)>| -> Option<DagSigRef> { dag_pooled_ref(p) }) is .None
+    assert ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>, Option<DagSigRef>>(dag_table(retired, .Fields), b, |p: DagPooled<(blood_core.Read, FrontSigRow)>| -> Option<DagSigRef> { dag_pooled_ref(p) }) is .None
+    assert ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, SigShellRow)>, Option<DagSigRef>>(dag_table(retired, .Signatures), e, |p: DagPooled<(blood_core.Read, SigShellRow)>| -> Option<DagSigRef> { dag_pooled_ref(p) }) is .None
+    assert ebr_with<blood_core.DefId, DagPooled<(blood_core.Read, FrontSigRow)>, Option<DagSigRef>>(dag_table(retired, .Fields), e, |p: DagPooled<(blood_core.Read, FrontSigRow)>| -> Option<DagSigRef> { dag_pooled_ref(p) }) is .None
+    assert dag_shared_row(unsealed, a, .Signature) is .None
     // An older epoch keeps its own snapshot, and every chunk stays lent until the wave closes.
     if lends { assert dag_shared_row(second, a, .Signature) is .Some(_) && dag_shared_row(second, b, .Layout) is .Some(_) && dag_shared_row(retired, c, .Signature) is .Some(_) }
 }
@@ -2669,7 +2714,7 @@ test "a DAG packet a trapped task held stays whole in its rack place and its sco
             let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
             assert jobs.send(1u64) is .Ok(_)
             let t = fork { dag_abandon(jobs, worked, rack_addr) }
-            let live_addr = std.tasks.Task.id<(), std.tasks.NoError>(t)
+            let live_addr = std.rt.task_live_addr(t)
             match std.rt.pool_task_try_reap(move t) {
                 .Some(running) => handles.push(move running)
                 .None => ()

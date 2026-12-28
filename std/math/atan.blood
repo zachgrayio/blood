@@ -316,7 +316,26 @@ pub fn std.f32.acos(x: f32) -> f32 {
     std.f64.acos(x.to_f64()).to_f32()
 }
 
-/// `hypot(x, y)` at `f32` width: exact `f64` sum of squares, rounded once (0.5 `f32` ulp, no overflow/underflow).
+/// Resolves exact `f32` rounding when `r = sqrt(x2 + y2)` lands on a normal `f32` midpoint.
+@cold
+priv fn hypot32_midpoint(x2: f64, y2: f64, r: f64, rb: u64) -> f32 {
+    // By monotonicity of RN64 and sqrt, `r` can only misround when `r == m` for an `f32`
+    // midpoint `m` (subnormal midpoints are unreachable). For normal `m` (including overflow),
+    // `r` and `max(|x|, |y|)` share a `2^(e-24)` grid, so `r * r - hi` is exact in `f64`.
+    // Outside `[2^-126, 2^128)`, `rb - 1`, `rb`, and `rb + 1` all round to the same `f32`.
+    let (hi, lo) = if x2 >= y2 { (x2, y2) } else { (y2, x2) }
+    let diff: f64 = r * r - hi
+    if lo > diff {
+        std.f64.from_bits(rb + 1u64).to_f32()
+    } else if lo < diff {
+        std.f64.from_bits(rb - 1u64).to_f32()
+    } else {
+        r.to_f32()
+    }
+}
+
+/// `hypot(x, y)` at `f32` width: exact `f64` squares with exact midpoint tie-breaking, rounded
+/// once (0.5 `f32` ulp, no overflow/underflow).
 @inline
 pub fn std.f32.hypot(x: f32, y: f32) -> f32 {
     if x.is_infinite() || y.is_infinite() {
@@ -325,8 +344,16 @@ pub fn std.f32.hypot(x: f32, y: f32) -> f32 {
         std.f32.NAN
     } else {
         let dx: f64 = x.to_f64()
-        let dy: f64 = y.to_f64();
-        (dx * dx + dy * dy).sqrt().to_f32()
+        let dy: f64 = y.to_f64()
+        let x2: f64 = dx * dx
+        let y2: f64 = dy * dy
+        let r: f64 = (x2 + y2).sqrt()
+        let rb: u64 = r.to_bits()
+        if (rb & 0x1fff_ffffu64) == 0x1000_0000u64 {
+            hypot32_midpoint(x2, y2, r, rb)
+        } else {
+            r.to_f32()
+        }
     }
 }
 

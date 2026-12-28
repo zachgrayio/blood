@@ -1,12 +1,11 @@
 /// JSON cursor/pointer/`$ref` resolution, schema union, and const/string DFA lowering.
 namespace grammar;
 
-priv fn push_json_field_raw(mut body: Vec<u8>, mut any: bool, ks: str, raw: [u8]) {
-    if any { body.push(',') };
-    push_json_escaped_quoted(mut body, ks);
-    body.push(':');
-    for bb in raw { body.push(bb) };
-    any = true;
+priv fn push_json_field_raw(mut body: Vec<u8>, ks: str, raw: [u8]) {
+    if body.len() > 0 { body.push(',') }
+    push_json_escaped_quoted(mut body, ks)
+    body.push(':')
+    body.push_bytes(raw)
 }
 
 @inline
@@ -14,17 +13,6 @@ priv fn emit_xgrammar_compact_json(mut b: Builder, cur: std.json.Cursor, next_pc
     let q: Vec<u8> = [];
     if !push_compact_json_value(mut q, cur) { return .None };
     .Some(emit_lit_bytes(mut b, q.view_of(), next_pc))
-}
-
-/// Byte-exact prefix test over UTF-8 bytes (no allocation, no ownership transfer).
-priv fn str_has_byte_prefix(k: str, p: str) -> bool {
-    let kb: [u8] = k;
-    let pb: [u8] = p;
-    if kb.len < pb.len { return false };
-    for i in 0..pb.len {
-        if kb[i] != pb[i] { return false };
-    };
-    true
 }
 
 /// Pure annotation/metadata keywords in JSON Schema Draft-04/07 / 2020-12 / OpenAPI 3.1 and the
@@ -65,14 +53,20 @@ priv fn is_annotation_only_keyword(k: str) -> bool {
         || k == "campfire" || k == "flowdock" || k == "hipchat" {
         return true
     };
-    if str_has_byte_prefix(k, "intl_string") { return true };
     // Vendor extensions ("x-anything") are annotations by definition.
-    let kb: [u8] = k;
-    kb.len >= 2u64 && kb[0] == 'x' && kb[1] == '-'
+    std.text.starts_with(k, "intl_string") || std.text.starts_with(k, "x-")
 }
 
 priv fn cursor_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { c } {
     try { .Some(c.field(key)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cursor_opt_str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    try { .Some(c.field(key)?.as_str()?) } catch { std.json.Bad => .None }
+}
+
+priv fn cursor_opt_str(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad => .None }
 }
 
 priv fn cursor_opt_field2(c: std.json.Cursor, k1: str, k2: str) -> Option<std.json.Cursor> from { c } {
@@ -157,209 +151,306 @@ priv fn cursor_array_len(c: std.json.Cursor) -> Option<u64> {
     }
 }
 
-/// Scan a JSON string literal starting at `quote_at` (`doc[quote_at] == '"'`), returning the byte index
-/// immediately after the closing `"` (or `0` if malformed), and comparing unescaped content to `want`!
-priv fn match_json_str_at(doc: [u8], quote_at: u64, end_limit: u64, want: [u8], check_eq: bool) -> (u64, bool) {
-    if quote_at >= end_limit || doc[quote_at] != '"' { return (0u64, false) };
-    let i: u64 = quote_at + 1u64;
-    let wi: u64 = 0u64;
-    let eq: bool = check_eq;
-    while i < end_limit {
-        let c: u8 = doc[i];
-        if c == '"' {
-            let full_eq: bool = eq && wi == want.len;
-            return (i + 1u64, full_eq)
-        };
-        if c == '\\' {
-            i += 1u64;
-            if i >= end_limit { return (0u64, false) };
-            let esc: u8 = doc[i];
-            i += 1u64;
-            if esc == 'u' {
-                if i + 4u64 > end_limit { return (0u64, false) };
-                let h0: i32 = hex_val(doc[i]);
-                let h1: i32 = hex_val(doc[i + 1u64]);
-                let h2: i32 = hex_val(doc[i + 2u64]);
-                let h3: i32 = hex_val(doc[i + 3u64]);
-                if h0 < 0i32 || h1 < 0i32 || h2 < 0i32 || h3 < 0i32 { return (0u64, false) };
-                i += 4u64;
-                let cp: u32 = (((h0 * 16i32 + h1) * 16i32 + h2) * 16i32 + h3).to_u32();
-                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
-                    if i + 6u64 > end_limit || doc[i] != '\\' || doc[i + 1u64] != 'u' { return (0u64, false) };
-                    let l0: i32 = hex_val(doc[i + 2u64]);
-                    let l1: i32 = hex_val(doc[i + 3u64]);
-                    let l2: i32 = hex_val(doc[i + 4u64]);
-                    let l3: i32 = hex_val(doc[i + 5u64]);
-                    if l0 < 0i32 || l1 < 0i32 || l2 < 0i32 || l3 < 0i32 { return (0u64, false) };
-                    let lo: u32 = (((l0 * 16i32 + l1) * 16i32 + l2) * 16i32 + l3).to_u32();
-                    if lo < 0xDC00u32 || lo > 0xDFFFu32 { return (0u64, false) };
-                    i += 6u64;
-                    cp = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo - 0xDC00u32);
-                } else if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
-                    return (0u64, false)
-                };
-                if eq {
-                    if cp < 0x80u32 {
-                        if wi >= want.len || want[wi] != cp.to_u8() { eq = false; } else { wi += 1u64; };
-                    } else if cp < 0x800u32 {
-                        if wi + 2u64 > want.len || want[wi] != (0xC0u32 | (cp >> 6u32)).to_u8() || want[wi + 1u64] != (0x80u32 | (cp & 0x3Fu32)).to_u8() { eq = false; } else { wi += 2u64; };
-                    } else if cp < 0x10000u32 {
-                        if wi + 3u64 > want.len || want[wi] != (0xE0u32 | (cp >> 12u32)).to_u8() || want[wi + 1u64] != (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8() || want[wi + 2u64] != (0x80u32 | (cp & 0x3Fu32)).to_u8() { eq = false; } else { wi += 3u64; };
-                    } else {
-                        if wi + 4u64 > want.len || want[wi] != (0xF0u32 | (cp >> 18u32)).to_u8() || want[wi + 1u64] != (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8() || want[wi + 2u64] != (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8() || want[wi + 3u64] != (0x80u32 | (cp & 0x3Fu32)).to_u8() { eq = false; } else { wi += 4u64; };
-                    };
-                };
-            } else {
-                let dec: u8 = if esc == '"' { '"' }
-                    else if esc == '\\' { '\\' }
-                    else if esc == '/' { '/' }
-                    else if esc == 'b' { '\x08' }
-                    else if esc == 'f' { '\x0c' }
-                    else if esc == 'n' { '\n' }
-                    else if esc == 'r' { '\r' }
-                    else if esc == 't' { '\t' }
-                    else { return (0u64, false) };
-                if eq {
-                    if wi >= want.len || want[wi] != dec { eq = false; } else { wi += 1u64; };
-                };
-            };
-        } else {
-            if eq {
-                if wi >= want.len || want[wi] != c { eq = false; } else { wi += 1u64; };
-            };
-            i += 1u64;
-        };
-    };
-    (0u64, false)
+priv const APP_BIT_ANY_OF: u8 = 1
+priv const APP_BIT_ONE_OF: u8 = 2
+priv const APP_BIT_ALL_OF: u8 = 4
+priv const APP_BIT_REF: u8 = 8
+
+/// Returns the shared bitmask flag for `anyOf`/`oneOf`/`allOf`, or `.None` for other keywords.
+priv fn applicator_bit(ks: str) -> Option<u8> {
+    if ks == "anyOf" {
+        .Some(APP_BIT_ANY_OF)
+    } else if ks == "oneOf" {
+        .Some(APP_BIT_ONE_OF)
+    } else if ks == "allOf" {
+        .Some(APP_BIT_ALL_OF)
+    } else {
+        .None
+    }
 }
 
-/// Pure `u64`-offset RFC 6901 local JSON Pointer resolver over `doc: [u8]` -> returns `(val_start, val_end)`!
-priv fn find_json_pointer_span(doc: [u8], ptr_str: str) -> Option<(u64, u64)> {
-    let raw: [u8] = ptr_str;
-    if raw.len == 0u64 || raw[0] != '#' { return .None };
-    let cur_s: u64 = std.json.skip_ws(doc, 0u64);
-    let cur_e: u64 = cur_s;
-    let ok0: bool = try { std.json.skip_value(doc, mut cur_e)?; true } catch { std.json.Bad { .. } => false };
-    if !ok0 { return .None };
-    if raw.len == 1u64 { return .Some((cur_s, cur_e)) };
-    if raw[1] != '/' { return .None };
+/// Validates a non-empty, non-duplicate `anyOf`/`oneOf`/`allOf` array field and sets its bit.
+priv fn record_applicator(ks: str, val: std.json.Cursor, mut seen: u8) -> bool {
+    let .Some(bit) = applicator_bit(ks) else { return false }
+    let .Some(n) = cursor_array_len(val) else { return false }
+    if n == 0 || (seen & bit) != 0 { return false }
+    seen = seen | bit
+    true
+}
 
-    let p: u64 = 2u64;
-    while p <= raw.len {
-        let seg_end: u64 = p;
-        while seg_end < raw.len && raw[seg_end] != '/' {
-            seg_end += 1u64;
-        };
-        let unesc: Vec<u8> = Vec.with_capacity<u8>(seg_end - p);
-        let k: u64 = p;
-        while k < seg_end {
-            if raw[k] == '~' && k + 1u64 < seg_end {
-                if raw[k + 1u64] == '1' { unesc.push('/'); k += 2u64; }
-                else if raw[k + 1u64] == '0' { unesc.push('~'); k += 2u64; }
-                else { unesc.push(raw[k]); k += 1u64; };
-            } else {
-                unesc.push(raw[k]);
-                k += 1u64;
-            };
-        };
+priv const MAX_CACHED_POINTERS: u64 = 4096
 
-        let c0: u8 = doc[cur_s];
+@derive(Copy)
+priv enum DefsSection { Defs, Definitions }
+
+@derive(Copy)
+priv enum ObjectIndexState { Unscanned, Active, Absent, NonObject }
+
+@derive(Copy)
+priv enum SectionLookup { Hit(u64, u64), Miss, Fallback }
+
+/// Incremental first-key-wins member-span index for one JSON object inside a bounded root slice.
+priv struct ObjectSpanIndex {
+    priv state: ObjectIndexState,
+    priv pos: u64,
+    priv end: u64,
+    priv entries: std.BTreeMap<str, (u64, u64)>,
+}
+
+/// Per-schema-root JSON Pointer lookup index. Allocates nothing until the first `$$ref` lookup;
+/// callers must scope each instance to one bounded root document.
+priv struct JsonPointerIndex {
+    priv defs: ObjectSpanIndex,
+    priv definitions: ObjectSpanIndex,
+    priv other: std.BTreeMap<str, (u64, u64)>,
+}
+
+priv fn new_object_span_index() -> ObjectSpanIndex {
+    ObjectSpanIndex { state: .Unscanned, pos: 0, end: 0, entries: std.BTreeMap.new() }
+}
+
+priv fn new_json_pointer_index() -> JsonPointerIndex {
+    JsonPointerIndex {
+        defs: new_object_span_index(),
+        definitions: new_object_span_index(),
+        other: std.BTreeMap.new(),
+    }
+}
+
+/// Bounds `root_it` to one validated JSON value so later `raw()` calls are O(1).
+@inline
+priv fn bound_root_cursor(mut root_it: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { root_it.next_doc()? } catch { std.json.Bad => .None }
+}
+
+/// Installs a fresh pointer index and validates `bounded`, returning the previous index to restore.
+priv fn enter_schema_root(bounded: std.json.Cursor, mut b: Builder) -> Option<JsonPointerIndex> {
+    let saved = std.mem.replace(mut b.ptr_index, new_json_pointer_index())
+    if !validate_schema_tree(bounded, mut b) { b.ptr_index = move saved; return .None }
+    .Some(move saved)
+}
+
+/// Decodes one RFC 6901 token (`~1` -> `/`, `~0` -> `~`), skipping the scratch buffer without `~`.
+priv fn decode_pointer_segment(seg: [u8]) -> Option<str> {
+    if std.bytes.find_byte_opt(seg, '~') is .None {
+        return try { .Some(std.text.from_utf8_slice(seg)?) } catch { std.Malformed => .None }
+    }
+    let unesc: Vec<u8> = Vec.with_capacity<u8>(seg.len())
+    let k: u64 = 0
+    while k < seg.len() {
+        if seg[k] == '~' && k + 1 < seg.len() {
+            if seg[k + 1] == '1' { unesc.push('/'); k += 2 }
+            else if seg[k + 1] == '0' { unesc.push('~'); k += 2 }
+            else { unesc.push(seg[k]); k += 1 }
+        } else {
+            unesc.push(seg[k])
+            k += 1
+        }
+    }
+    try { .Some(std.text.from_utf8_slice(unesc.view_of())?) } catch { std.Malformed => .None }
+}
+
+/// Scans one JSON object member at `pos` inside `doc[0..obj_end]`, returning
+/// `(key_start, key_end, val_start, val_end, next_pos)` with `next_pos == obj_end` at the end.
+priv fn scan_object_member(doc: [u8], pos: u64, obj_end: u64) -> Option<(u64, u64, u64, u64, u64)> {
+    let sp = std.json.scan_string_span(doc[0..obj_end], pos, .Reject)?
+    let col = std.json.skip_ws(doc, sp.end)
+    if col >= obj_end || doc[col] != ':' { return .None }
+    let vs = std.json.skip_ws(doc, col + 1)
+    let ve = vs
+    let ok_v = try { std.json.skip_value(doc, mut ve)?; true } catch { std.json.Bad => false }
+    if !ok_v || ve > obj_end { return .None }
+    let after = std.json.skip_ws(doc, ve)
+    let next_pos = if after < obj_end && doc[after] == ',' {
+        std.json.skip_ws(doc, after + 1)
+    } else {
+        obj_end
+    }
+    .Some((pos + 1, sp.end - 1, vs, ve, next_pos))
+}
+
+/// Finds the first member matching `want` inside the JSON object at `doc[obj_s..obj_e]`.
+priv fn find_object_member_span(
+    doc: [u8], obj_s: u64, obj_e: u64, want: str,
+) -> Option<(u64, u64)> {
+    let pos = std.json.skip_ws(doc, obj_s + 1)
+    while pos < obj_e && doc[pos] != '}' {
+        let (ks, ke, vs, ve, next_pos) = scan_object_member(doc, pos, obj_e)?
+        if std.json.key_eq(doc[ks..ke], want) { return .Some((vs, ve)) }
+        pos = next_pos
+    }
+    .None
+}
+
+/// Looks up `key` inside the root object's `section` member, scanning incrementally at most once.
+priv fn ObjectSpanIndex.lookup(
+    mut idx: ObjectSpanIndex, doc: [u8], section: DefsSection, key: str,
+) -> SectionLookup {
+    if idx.state is .Unscanned {
+        let name = match section { .Defs => "$$defs", .Definitions => "definitions" }
+        if doc[0] != '{' { idx.state = .Absent; return .Miss }
+        let .Some((ds, de)) = find_object_member_span(doc, 0, doc.len(), name) else {
+            idx.state = .Absent
+            return .Miss
+        }
+        if doc[ds] != '{' { idx.state = .NonObject; return .Fallback }
+        idx.state = .Active
+        idx.pos = std.json.skip_ws(doc, ds + 1)
+        idx.end = de
+    }
+    match idx.state {
+        .Absent => return .Miss,
+        .NonObject => return .Fallback,
+        .Unscanned | .Active => (),
+    }
+    if idx.entries.get_view(key) is .Some(sp) { return .Hit(sp.0, sp.1) }
+    while idx.pos < idx.end && doc[idx.pos] != '}' {
+        let .Some((ks, ke, vs, ve, next_pos)) = scan_object_member(doc, idx.pos, idx.end) else {
+            // Stop at the first rejected key so later members stay unreachable, matching a scan.
+            idx.pos = idx.end
+            return .Miss
+        }
+        idx.pos = next_pos
+        let k = try { std.json.key_str(doc[ks..ke])? } catch {
+            std.json.Bad => { idx.pos = idx.end; return .Miss }
+        }
+        let matched = k == key
+        if !idx.entries.contains(k) { idx.entries.insert(move k, (vs, ve)) }
+        if matched { return .Hit(vs, ve) }
+    }
+    idx.pos = idx.end
+    .Miss
+}
+
+/// Walks slash-separated RFC 6901 tokens in `raw[start_p..]` starting from `doc[start_s..start_e]`.
+priv fn walk_json_pointer_from(
+    doc: [u8], start_s: u64, start_e: u64, raw: [u8], start_p: u64,
+) -> Option<(u64, u64)> {
+    let cur_s = start_s
+    let cur_e = start_e
+    let p = start_p
+    while p <= raw.len() {
+        let seg_end = std.bytes.find_byte(raw, p, raw.len(), '/')
+        let want_s = decode_pointer_segment(raw[p..seg_end])?
+        let c0 = doc[cur_s]
         if c0 == '{' {
-            let pos: u64 = std.json.skip_ws(doc, cur_s + 1u64);
-            let found: bool = false;
-            while pos < cur_e && doc[pos] != '}' {
-                let (kend, key_matched): (u64, bool) = match_json_str_at(doc, pos, cur_e, unesc.view_of(), true);
-                if kend == 0u64 { return .None };
-                let col: u64 = std.json.skip_ws(doc, kend);
-                if col >= cur_e || doc[col] != ':' { return .None };
-                let vs: u64 = std.json.skip_ws(doc, col + 1u64);
-                let ve: u64 = vs;
-                let ok_v: bool = try { std.json.skip_value(doc, mut ve)?; true } catch { std.json.Bad { .. } => false };
-                if !ok_v { return .None };
-                if key_matched {
-                    cur_s = vs;
-                    cur_e = ve;
-                    found = true;
-                    break
-                };
-                pos = std.json.skip_ws(doc, ve);
-                if pos < cur_e && doc[pos] == ',' {
-                    pos = std.json.skip_ws(doc, pos + 1u64);
-                } else {
-                    break
-                };
-            };
-            if !found { return .None };
+            let (vs, ve) = find_object_member_span(doc, cur_s, cur_e, want_s)?
+            cur_s = vs
+            cur_e = ve
         } else if c0 == '[' {
-            let .Some(target_idx) = parse_u32_slice_checked(unesc.view_of()) else { return .None };
-            let pos: u64 = std.json.skip_ws(doc, cur_s + 1u64);
-            let idx: u32 = 0u32;
-            let found: bool = false;
+            let target_idx = parse_u32_slice_checked(want_s)?
+            let pos = std.json.skip_ws(doc, cur_s + 1)
+            let idx: u32 = 0
+            let found = false
             while pos < cur_e && doc[pos] != ']' {
-                let vs: u64 = pos;
-                let ve: u64 = vs;
-                let ok_v: bool = try { std.json.skip_value(doc, mut ve)?; true } catch { std.json.Bad { .. } => false };
-                if !ok_v { return .None };
-                if idx == target_idx {
-                    cur_s = vs;
-                    cur_e = ve;
-                    found = true;
-                    break
-                };
-                idx += 1u32;
-                pos = std.json.skip_ws(doc, ve);
-                if pos < cur_e && doc[pos] == ',' {
-                    pos = std.json.skip_ws(doc, pos + 1u64);
-                } else {
-                    break
-                };
-            };
-            if !found { return .None };
+                let vs = pos
+                let ve = vs
+                let ok_v = try { std.json.skip_value(doc, mut ve)?; true } catch {
+                    std.json.Bad => false
+                }
+                if !ok_v { return .None }
+                if idx == target_idx { cur_s = vs; cur_e = ve; found = true; break }
+                idx += 1
+                pos = std.json.skip_ws(doc, ve)
+                if pos < cur_e && doc[pos] == ',' { pos = std.json.skip_ws(doc, pos + 1) }
+                else { break }
+            }
+            if !found { return .None }
         } else {
             return .None
-        };
-
-        if seg_end == raw.len { break };
-        p = seg_end + 1u64;
-    };
+        }
+        if seg_end == raw.len() { break }
+        p = seg_end + 1
+    }
     .Some((cur_s, cur_e))
+}
+
+/// Resolves an RFC 6901 local JSON Pointer over `doc`, which must be one validated,
+/// whitespace-trimmed JSON value (as returned by `std.json.Cursor.raw()`).
+priv fn find_json_pointer_span_bounded(doc: [u8], ptr_str: str) -> Option<(u64, u64)> {
+    let raw: [u8] = ptr_str
+    if doc.len() == 0 || raw.len() == 0 || raw[0] != '#' { return .None }
+    if raw.len() == 1 { return .Some((0, doc.len())) }
+    if raw[1] != '/' { return .None }
+    walk_json_pointer_from(doc, 0, doc.len(), raw, 2)
+}
+
+/// Resolves `ptr_str` over the bounded root value `doc` using this root's lazy lookup index.
+priv fn resolve_json_pointer_span(
+    mut idx: JsonPointerIndex, doc: [u8], ptr_str: str,
+) -> Option<(u64, u64)> {
+    let raw: [u8] = ptr_str
+    if doc.len() == 0 || raw.len() == 0 || raw[0] != '#' { return .None }
+    if raw.len() == 1 { return .Some((0, doc.len())) }
+    if raw[1] != '/' { return .None }
+    let sec_opt: Option<(DefsSection, u64)> = if std.text.starts_with(ptr_str, "#/$$defs/") {
+        .Some((.Defs, 8))
+    } else if std.text.starts_with(ptr_str, "#/definitions/") {
+        .Some((.Definitions, 14))
+    } else {
+        .None
+    }
+    if sec_opt is .Some((section, key_p)) {
+        let seg_end = std.bytes.find_byte(raw, key_p, raw.len(), '/')
+        let key = decode_pointer_segment(raw[key_p..seg_end])?
+        let hit = match section {
+            .Defs => idx.defs.lookup(doc, .Defs, key),
+            .Definitions => idx.definitions.lookup(doc, .Definitions, key),
+        }
+        match hit {
+            .Hit(vs, ve) => {
+                if seg_end == raw.len() { return .Some((vs, ve)) }
+                return walk_json_pointer_from(doc, vs, ve, raw, seg_end + 1)
+            }
+            .Miss => return .None,
+            .Fallback => (),
+        }
+    }
+    if idx.other.get_view(ptr_str) is .Some(sp) { return .Some((sp.0, sp.1)) }
+    let span = walk_json_pointer_from(doc, 0, doc.len(), raw, 2)?
+    if idx.other.len() < MAX_CACHED_POINTERS { idx.other.insert(ptr_str.clone(), span) }
+    .Some(span)
 }
 
 priv fn try_resolve_json_pointer(root_cur: std.json.Cursor, ptr_str: str) -> Option<std.json.Cursor> from { root_cur } {
     let root_raw_opt: Option<[u8]> = try { .Some(root_cur.raw()?) } catch { std.json.Bad { .. } => .None };
     let .Some(root_raw) = root_raw_opt else { return .None };
-    let .Some((s_off, e_off)) = find_json_pointer_span(root_raw, ptr_str) else { return .None };
+    let (s_off, e_off) = find_json_pointer_span_bounded(root_raw, ptr_str)?
     .Some(std.json.Cursor.new(root_raw[s_off..e_off]))
 }
 
-/// Inspect `cur` for `"$$ref"` without discarding sibling keywords:
-/// - `.Some(.None)`: non-object or object with no `"$$ref"` key.
-/// - `.Some(.Some(ptr))`: object with exactly one string `"$$ref"` and only annotation siblings.
-/// - `.None`: duplicate/non-string `"$$ref"`, non-annotation sibling beside `"$$ref"`, or parse error.
-priv fn deref_single_pure_ref(cur: std.json.Cursor) -> Option<Option<str>> {
+/// Returns `c.raw()` as an `Option` (O(1) when `c` was bounded by `bound_root_cursor`).
+@inline
+priv fn cursor_opt_raw(c: std.json.Cursor) -> Option<[u8]> {
+    try { .Some(c.raw()?) } catch { std.json.Bad => .None }
+}
+
+/// Inspect `cur` for `"$$ref"` and whether any non-annotation sibling keyword is present.
+/// Returns `.None` on duplicate/non-string `"$$ref"` or parse error.
+priv fn scan_single_ref(cur: std.json.Cursor) -> Option<(Option<str>, bool)> {
     try {
-        if !(cur.kind()? is std.json.Kind.Object) { return .Some(.None) };
-        let ref_cnt: u64 = 0u64;
-        let ref_s: str = "";
-        let has_non_ann: bool = false;
-        let it: std.json.Cursor = cur;
+        if !(cur.kind()? is .Object) { return .Some((.None, false)) }
+        let ref_opt: Option<str> = .None
+        let has_non_ann = false
+        let it = cur
         while it.next_field()? is .Some(f) {
-            let ks: str = f.key_str()?;
+            let ks = f.key_str()?
             if ks == "$$ref" {
-                if !(f.value.kind()? is std.json.Kind.Str) { return .None };
-                ref_cnt += 1u64;
-                if ref_cnt > 1u64 { return .None };
-                ref_s = f.value.as_str()?;
+                if ref_opt is .Some || !(f.value.kind()? is .Str) { return .None }
+                ref_opt = .Some(f.value.as_str()?)
             } else if !is_annotation_only_keyword(ks) {
-                has_non_ann = true;
-            };
-        };
-        if ref_cnt == 0u64 { return .Some(.None) };
-        if has_non_ann { return .None };
-        .Some(.Some(ref_s))
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
+                has_non_ann = true
+            }
+        }
+        .Some((ref_opt, has_non_ann))
+    } catch { std.json.Bad => .None }
+}
+
+/// Inspect `cur` for a standalone `"$$ref"` (rejecting non-annotation siblings).
+priv fn deref_single_pure_ref(cur: std.json.Cursor) -> Option<Option<str>> {
+    let .Some((ref_opt, has_non_ann)) = scan_single_ref(cur) else { return .None }
+    if ref_opt is .Some && has_non_ann { return .None }
+    .Some(ref_opt)
 }
 
 priv fn find_deref_ref_target(root_raw: [u8], move rpath0: str) -> Option<(u64, u64)> {
@@ -367,7 +458,9 @@ priv fn find_deref_ref_target(root_raw: [u8], move rpath0: str) -> Option<(u64, 
     let rpath: str = move rpath0;
     while hops < 32u32 {
         hops += 1u32;
-        let .Some((s_off, e_off)) = find_json_pointer_span(root_raw, rpath) else { return .None };
+        let .Some((s_off, e_off)) = find_json_pointer_span_bounded(root_raw, rpath) else {
+            return .None
+        }
         let c_next: std.json.Cursor = std.json.Cursor.new(root_raw[s_off..e_off]);
         let .Some(next_ref) = deref_single_pure_ref(c_next) else { return .None };
         match next_ref {
@@ -387,58 +480,40 @@ priv fn try_deref_schema_cursor(root_cur: std.json.Cursor, start_cur: std.json.C
     .Some(std.json.Cursor.new(root_raw[s_off..e_off]))
 }
 
-/// True when `c` (a schema object) carries `want` as a direct key.
-priv fn schema_obj_has_key(c: std.json.Cursor, want: str) -> bool {
-    try {
-        let it: std.json.Cursor = c;
-        while it.next_field()? is .Some(f) {
-            if f.key_str()? == want { return true };
-        };
-        false
-    } catch { std.json.Bad { .. } => false }
-}
-
 /// Write `{...a, ...b}` (both schema objects, `$$ref`/annotations handled): the exact conjunction
 /// of a `$$ref` target with the sibling keywords of the referring object. A keyword that both
 /// sides set cannot be merged (only one would survive), so it fails instead of silently dropping
 /// one side; an annotation duplicated on both sides is harmless.
 priv fn push_schema_union(mut dst: Vec<u8>, a_raw: std.json.Cursor, b_raw: std.json.Cursor) -> bool {
-    let ak: Option<std.json.Kind> = try { .Some(a_raw.kind()?) } catch { std.json.Bad { .. } => .None };
-    let .Some(k1) = ak else { return false };
-    let bk: Option<std.json.Kind> = try { .Some(b_raw.kind()?) } catch { std.json.Bad { .. } => .None };
-    let .Some(k2) = bk else { return false };
-    if !(k1 is std.json.Kind.Object) || !(k2 is std.json.Kind.Object) { return false };
-    let body: Vec<u8> = [];
-    let any: bool = false;
-    let ok1: bool = try {
-        let it: std.json.Cursor = a_raw;
-        while it.next_field()? is .Some(f) {
-            let ks: str = f.key_str()?;
-            // Keep a_raw's "$ref" (caller only dereferenced b_raw's "$ref"), so chaining stays intact.
-            if ks != "$$ref" && schema_obj_has_key(b_raw, ks) && !is_annotation_only_keyword(ks) { return false };
-            push_json_field_raw(mut body, mut any, ks, f.value.raw()?);
-        };
-        true
-    } catch { std.json.Bad { .. } => false };
-    if !ok1 { return false };
-    let ok2: bool = try {
-        let it: std.json.Cursor = b_raw;
-        let b_ref_cnt: u64 = 0u64;
-        while it.next_field()? is .Some(f) {
-            let ks: str = f.key_str()?;
+    let body: Vec<u8> = []
+    let ok = try {
+        if !(a_raw.kind()? is .Object) || !(b_raw.kind()? is .Object) { return false }
+        let it_a = a_raw
+        while it_a.next_field()? is .Some(f) {
+            let ks = f.key_str()?
+            // Keep a_raw's "$ref" (caller only dereferenced b_raw's "$ref") so chaining holds.
+            if ks != "$$ref" && cursor_has_field(b_raw, ks) && !is_annotation_only_keyword(ks) {
+                return false
+            }
+            push_json_field_raw(mut body, ks, f.value.raw()?)
+        }
+        let it_b = b_raw
+        let saw_b_ref = false
+        while it_b.next_field()? is .Some(f) {
+            let ks = f.key_str()?
             if ks == "$$ref" {
-                b_ref_cnt += 1u64;
-                if b_ref_cnt > 1u64 { return false };
+                if saw_b_ref { return false }
+                saw_b_ref = true
                 continue
-            };
-            push_json_field_raw(mut body, mut any, ks, f.value.raw()?);
-        };
+            }
+            push_json_field_raw(mut body, ks, f.value.raw()?)
+        }
         true
-    } catch { std.json.Bad { .. } => false };
-    if !ok2 { return false };
-    dst.push('{');
-    for i in 0..body.len() { dst.push(body[i]); };
-    dst.push('}');
+    } catch { std.json.Bad => false }
+    if !ok { return false }
+    dst.push('{')
+    dst.push_bytes(body.view_of())
+    dst.push('}')
     true
 }
 
@@ -446,39 +521,32 @@ priv fn push_schema_union(mut dst: Vec<u8>, a_raw: std.json.Cursor, b_raw: std.j
 /// own `$$ref` already dereferenced by the caller). A keyword set twice on both sides cannot be
 /// merged textually, so this fails instead of silently dropping one side.
 priv fn push_schema_union_all(mut dst: Vec<u8>, root_cur: std.json.Cursor, curs: [std.json.Cursor], mut seen: Vec<str>) -> bool {
-    let body: Vec<u8> = [];
-    for ci in 0..curs.len {
-        let .Some(dc) = try_deref_schema_cursor(root_cur, curs[ci]) else { return false };
-        let k_opt: Option<std.json.Kind> = try { .Some(dc.kind()?) } catch { std.json.Bad { .. } => .None };
-        let .Some(kk) = k_opt else { return false };
-        if kk is std.json.Kind.Bool {
-            let bv: bool = try { dc.as_bool()? } catch { std.json.Bad { .. } => return false };
-            if !bv { return false };
+    let body: Vec<u8> = []
+    for ci in 0..curs.len() {
+        let .Some((dc, kk)) = try_deref_schema_kind(root_cur, curs[ci]) else { return false }
+        if kk is .Bool {
+            let bv = try { dc.as_bool()? } catch { std.json.Bad => return false }
+            if !bv { return false }
             continue
-        };
-        if !(kk is std.json.Kind.Object) { return false };
-        let ok_f: bool = try {
-            let it: std.json.Cursor = dc;
+        }
+        if !(kk is .Object) { return false }
+        let ok_f = try {
+            let it = dc
             while it.next_field()? is .Some(f) {
-                let ks: str = f.key_str()?;
-                if ks == "$$ref" { continue };
-                let dup: bool = for si in 0..seen.len() {
-                    if seen[si] == ks { break true };
-                } else { false };
-                if dup && !is_annotation_only_keyword(ks) { return false };
-                if !dup { seen.push(ks.clone()); };
-                if body.len() > 0u64 { body.push(',') };
-                push_json_escaped_quoted(mut body, ks);
-                body.push(':');
-                for bb in f.value.raw()? { body.push(bb) };
-            };
+                let ks = f.key_str()?
+                if ks == "$$ref" { continue }
+                let dup = seen.contains(ks)
+                if dup && !is_annotation_only_keyword(ks) { return false }
+                if !dup { seen.push(ks.clone()) }
+                push_json_field_raw(mut body, ks, f.value.raw()?)
+            }
             true
-        } catch { std.json.Bad { .. } => false };
-        if !ok_f { return false };
-    };
-    dst.push('{');
-    for i in 0..body.len() { dst.push(body[i]) };
-    dst.push('}');
+        } catch { std.json.Bad => false }
+        if !ok_f { return false }
+    }
+    dst.push('{')
+    dst.push_bytes(body.view_of())
+    dst.push('}')
     true
 }
 
@@ -532,112 +600,201 @@ priv fn push_compact_json_value(mut dst: Vec<u8>, cur: std.json.Cursor) -> bool 
     }
 }
 
-priv fn compile_const_json_value(mut b: Builder, cur: std.json.Cursor, next_pc: u32) -> Option<u32> {
-    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None };
-    match kind {
-        std.json.Kind.Null => .Some(emit_lit_bytes(mut b, b"null", next_pc)),
-        std.json.Kind.Bool => {
-            let bv: bool = try { cur.as_bool()? } catch { std.json.Bad { .. } => return .None };
-            if bv { .Some(emit_lit_bytes(mut b, b"true", next_pc)) }
-            else { .Some(emit_lit_bytes(mut b, b"false", next_pc)) }
-        }
-        std.json.Kind.Number => {
-            let raw_opt: Option<[u8]> = try { .Some(cur.raw()?) } catch { std.json.Bad { .. } => .None };
-            let .Some(raw) = raw_opt else { return .None };
-            .Some(emit_lit_bytes(mut b, raw, next_pc))
-        }
-        std.json.Kind.Str => {
-            let s_opt: Option<str> = try { .Some(cur.as_str()?) } catch { std.json.Bad { .. } => .None };
-            let .Some(s) = s_opt else { return .None };
-            let sb: [u8] = s;
-            if b.dialect == DIALECT_RFC8259 && sb.len <= 64u64 {
-                let nfa: NfaBuilder = nfa_new();
-                let .Some(frag) = nfa_lit_bytes(mut nfa, s) else { return .None };
-                let .Some(dfa0) = nfa_to_byte_dfa(nfa, frag, false, 0u32, NO_BOUND) else { return .None };
-                let dfa: ByteDfa = dfa0;
-                dfa.uses_utf8_transducer = true;
-                return .Some(emit_dfa_inst(mut b, move dfa, true, false, next_pc))
-            };
-            let q: Vec<u8> = [];
-            push_json_escaped_quoted(mut q, s);
-            .Some(emit_lit_bytes(mut b, q.view_of(), next_pc))
-        }
-        std.json.Kind.Array => {
-            if b.dialect == DIALECT_XGRAMMAR { return emit_xgrammar_compact_json(mut b, cur, next_pc) };
-            let raw_opt: Option<[u8]> = try { .Some(cur.raw()?) } catch { std.json.Bad { .. } => .None };
-            let .Some(arr_raw) = raw_opt else { return .None };
-            let arr_s: Vec<u64> = [];
-            let arr_e: Vec<u64> = [];
-            if !collect_array_spans(arr_raw, mut arr_s, mut arr_e) { return .None };
-            let n_el: u64 = arr_s.len();
-            let cur_next: u32 = emit_lit_bytes(mut b, b"]", next_pc);
-            cur_next = emit_ws(mut b, cur_next);
-            let idx: u64 = n_el;
-            while idx > 0u64 {
-                idx -= 1u64;
-                let .Some(el_cur) = span_cursor(arr_raw, arr_s[idx], arr_e[idx]) else { return .None };
-                let .Some(epc) = compile_const_json_value(mut b, el_cur, cur_next) else { return .None };
-                cur_next = epc;
-                if idx > 0u64 {
-                    cur_next = emit_comma_ws(mut b, cur_next);
-                };
-            };
-            cur_next = emit_ws(mut b, cur_next);
-            .Some(emit_lit_bytes(mut b, b"[", cur_next))
-        }
-        std.json.Kind.Object => {
-            if b.dialect == DIALECT_XGRAMMAR { return emit_xgrammar_compact_json(mut b, cur, next_pc) };
-            let raw_opt: Option<[u8]> = try { .Some(cur.raw()?) } catch { std.json.Bad { .. } => .None };
-            let .Some(obj_raw) = raw_opt else { return .None };
-            let keys: Vec<str> = [];
-            let obj_s: Vec<u64> = [];
-            let obj_e: Vec<u64> = [];
-            if !collect_object_spans(obj_raw, mut keys, mut obj_s, mut obj_e) { return .None };
-            let cur_next: u32 = emit_lit_bytes(mut b, b"}", next_pc);
-            cur_next = emit_ws(mut b, cur_next);
-            let idx: u64 = keys.len();
-            while idx > 0u64 {
-                idx -= 1u64;
-                let .Some(vcur) = span_cursor(obj_raw, obj_s[idx], obj_e[idx]) else { return .None };
-                let .Some(vpc) = compile_const_json_value(mut b, vcur, cur_next) else { return .None };
-                cur_next = emit_colon_ws(mut b, vpc);
-                let kq: Vec<u8> = [];
-                push_json_escaped_quoted(mut kq, keys[idx]);
-                cur_next = emit_lit_bytes(mut b, kq.view_of(), cur_next);
-                if idx > 0u64 {
-                    cur_next = emit_comma_ws(mut b, cur_next);
-                };
-            };
-            cur_next = emit_ws(mut b, cur_next);
-            .Some(emit_lit_bytes(mut b, b"{", cur_next))
-        }
+/// Aggregate DFA state cap for RFC 8259 constant string transducers (32 MiB of transition tables).
+priv const MAX_CONST_STR_DFA_STATES: u64 = 65536
+
+/// Emits a quoted UTF-8 transducer DFA for one RFC 8259 constant string, interning by decoded text.
+priv fn emit_rfc_const_str_dfa(mut b: Builder, move s: str, next_pc: u32) -> Option<u32> {
+    let cached: Option<u16> = b.const_str_dfas.get_cloned(s)
+    if cached is .Some(dfa_id) {
+        let pc = emit_inst(mut b, .Dfa {
+            dfa_id, quoted: true, forbid_num_cont: false, next: next_pc,
+        })
+        if b.err_code != 0 { return .None }
+        return .Some(pc)
     }
+    if s.len() >= MAX_DFA_STATES
+        || b.const_str_dfa_states > MAX_CONST_STR_DFA_STATES - (s.len() + 1)
+        || b.dfas.len() >= MAX_DFAS {
+        mark_err(mut b, ERR_LIMIT)
+        return .None
+    }
+    let one: [str; 1] = [s.clone()]
+    let .Some(dfa) = build_str_set_dfa(one, .Utf8Transducer) else {
+        mark_err(mut b, ERR_LIMIT)
+        return .None
+    }
+    let states = dfa.num_states.to_u64()
+    let .Some(dfa_id) = push_dfa(mut b, move dfa) else { return .None }
+    b.const_str_dfa_states += states
+    b.const_str_dfas.insert(move s, dfa_id)
+    let pc = emit_inst(mut b, .Dfa {
+        dfa_id, quoted: true, forbid_num_cont: false, next: next_pc,
+    })
+    if b.err_code != 0 { return .None }
+    .Some(pc)
+}
+
+/// Reports whether every decoded key in `keys` is unique.
+priv fn keys_are_distinct(keys: [str]) -> bool {
+    let seen: std.BTreeMap<str, u8> = std.BTreeMap.new()
+    for i in 0..keys.len() {
+        if seen.contains(keys[i]) { return false }
+        seen.insert(keys[i].clone(), 0)
+    }
+    true
+}
+
+/// Compiles a constant JSON object with distinct decoded keys in any key order.
+priv fn compile_const_object_any_order(
+    mut b: Builder,
+    raw: [u8],
+    keys: [str],
+    starts: [u64],
+    ends: [u64],
+    next_pc: u32,
+) -> Option<u32> {
+    let np = keys.len()
+    if np > 63 {
+        mark_err(mut b, ERR_LIMIT)
+        return .None
+    }
+    let arena: Vec<u8> = []
+    let specs: Vec<BranchSpec> = Vec.with_capacity<BranchSpec>(np)
+    let req_mask: u64 = 0
+    for k in 0..np {
+        let .Some(vcur) = span_cursor(raw, starts[k], ends[k]) else { return .None }
+        let .Some(val_pc) = compile_const_json_value(mut b, vcur, PC_END) else { return .None }
+        let entry_after_key = emit_colon_ws(mut b, val_pc)
+        let off = arena.len().to_u32()
+        push_json_escaped_quoted(mut arena, keys[k])
+        let blen = arena.len().to_u32() - off
+        specs.push(BranchSpec {
+            off, len: blen, prop_idx: k.to_i16(), target_pc: entry_after_key.to_i32(),
+        })
+        req_mask = req_mask | (1u64 << k)
+    }
+    let named_trie_root = build_choice_trie(mut b, arena.view_of(), specs.view_of()).to_i32()
+    if b.dyn_objs.len() >= 65536 {
+        mark_err(mut b, ERR_LIMIT)
+        return .None
+    }
+    let obj_id = b.dyn_objs.len().to_u16()
+    let dyn_after_body = emit_inst(mut b, .DynObjAfter { obj_id })
+    let dyn_after_ws = emit_ws(mut b, dyn_after_body)
+    let dyn_key_pc = emit_inst(mut b, .DynObjKey { obj_id })
+    let after_comma_pc = emit_ws_or_space(mut b, dyn_key_pc)
+    let count = np.to_u32()
+    b.dyn_objs.push(DynObjTable {
+        num_named: np.to_u16(),
+        any_order: true,
+        large_ordered: false,
+        req_mask,
+        num_req: count,
+        min_props: count,
+        max_props: count,
+        named_trie_root,
+        after_comma_pc,
+        after_ws_pc: dyn_after_ws,
+        close_next: next_pc,
+    })
+    let dyn_open_pc = emit_inst(mut b, .DynObjOpen { obj_id })
+    let ws_open = emit_ws(mut b, dyn_open_pc)
+    if b.err_code != 0 { return .None }
+    .Some(emit_lit_bytes(mut b, b"{", ws_open))
+}
+
+priv fn compile_const_json_value(mut b: Builder, cur: std.json.Cursor, next_pc: u32) -> Option<u32> {
+    try {
+        let kind = cur.kind()?
+        match kind {
+            .Null => .Some(emit_lit_bytes(mut b, b"null", next_pc)),
+            .Bool => {
+                let lit: [u8] = if cur.as_bool()? { b"true" } else { b"false" }
+                .Some(emit_lit_bytes(mut b, lit, next_pc))
+            }
+            .Number => .Some(emit_lit_bytes(mut b, cur.raw()?, next_pc)),
+            .Str => {
+                let s = cur.as_str()?
+                if b.dialect == DIALECT_RFC8259 {
+                    return emit_rfc_const_str_dfa(mut b, move s, next_pc)
+                }
+                let q: Vec<u8> = []
+                push_json_escaped_quoted(mut q, s)
+                .Some(emit_lit_bytes(mut b, q.view_of(), next_pc))
+            }
+            .Array | .Object => {
+                if b.dialect == DIALECT_XGRAMMAR {
+                    return emit_xgrammar_compact_json(mut b, cur, next_pc)
+                }
+                let is_obj = kind is .Object
+                let raw = cur.raw()?
+                let keys: Vec<str> = []
+                let starts: Vec<u64> = []
+                let ends: Vec<u64> = []
+                let ok = if is_obj {
+                    collect_object_spans(raw, mut keys, mut starts, mut ends)
+                } else {
+                    collect_array_spans(raw, mut starts, mut ends)
+                }
+                if !ok { return .None }
+                if is_obj && b.any_order && keys.len() > 1 && keys_are_distinct(keys.view_of()) {
+                    return compile_const_object_any_order(
+                        mut b, raw, keys.view_of(), starts.view_of(), ends.view_of(), next_pc,
+                    )
+                }
+                let close_b: [u8] = if is_obj { b"}" } else { b"]" }
+                let open_b: [u8] = if is_obj { b"{" } else { b"[" }
+                let close_pc = emit_lit_bytes(mut b, close_b, next_pc)
+                let cur_next = emit_ws(mut b, close_pc)
+                let idx = starts.len()
+                while idx > 0 {
+                    idx -= 1
+                    let .Some(vcur) = span_cursor(raw, starts[idx], ends[idx]) else {
+                        return .None
+                    }
+                    let .Some(vpc) = compile_const_json_value(mut b, vcur, cur_next) else {
+                        return .None
+                    }
+                    cur_next = vpc
+                    if is_obj {
+                        cur_next = emit_colon_ws(mut b, cur_next)
+                        let kq: Vec<u8> = []
+                        push_json_escaped_quoted(mut kq, keys[idx])
+                        cur_next = emit_lit_bytes(mut b, kq.view_of(), cur_next)
+                    }
+                    if idx > 0 { cur_next = emit_comma_ws(mut b, cur_next) }
+                }
+                cur_next = emit_ws(mut b, cur_next)
+                .Some(emit_lit_bytes(mut b, open_b, cur_next))
+            }
+        }
+    } catch { std.json.Bad => .None }
 }
 
 priv fn parse_int_bound_from_cursor(cur: std.json.Cursor, is_lower: bool, exclusive: bool) -> Option<i64> {
-    let raw_opt: Option<[u8]> = try { .Some(cur.raw()?) } catch { std.json.Bad { .. } => .None };
-    let .Some(raw) = raw_opt else { return .None };
-    let .Some(dec) = parse_raw_decimal(raw) else { return .None };
-    if dec.int_val > 0x3fff_ffff_ffff_ffffu64 { return .None };
-    let has_frac: bool = dec.frac.len() > 0u64;
-    let base_mag: i64 = dec.int_val.to_i64();
-
-    if !has_frac {
-        let val: i64 = if dec.neg { 0i64 - base_mag } else { base_mag };
-        if exclusive {
-            return .Some(if is_lower { val + 1i64 } else { val - 1i64 })
-        };
-        return .Some(val)
-    };
-    let ceil_v: i64 = if dec.neg { 0i64 - base_mag } else { base_mag + 1i64 };
-    let floor_v: i64 = if dec.neg { 0i64 - base_mag - 1i64 } else { base_mag };
-    .Some(if is_lower { ceil_v } else { floor_v })
+    let raw = try { cur.raw()? } catch { std.json.Bad => return .None }
+    let .Some(dec) = parse_raw_decimal(raw) else { return .None }
+    let side: NumBoundSide = if is_lower { .Lower } else { .Upper }
+    let kind: NumBoundKind = if exclusive { .Exclusive } else { .Inclusive }
+    round_dec_to_i64(dec, side, kind)
 }
 
-priv fn intersect_opt_dfa_checked(acc: Option<ByteDfa>, move next: ByteDfa) -> DfaProduct {
-    match acc {
-        .None => .Ok(move next),
+/// Intersects `next` into `acc` unless `is_empty` is already set. Returns `false` only on `.Limit`.
+priv fn intersect_opt_dfa_into(
+    mut acc: Option<ByteDfa>,
+    mut is_empty: bool,
+    move next: ByteDfa,
+) -> bool {
+    if is_empty { return true }
+    let prod = match acc {
+        .None => DfaProduct.Ok(move next),
         .Some(prev) => intersect_byte_dfas_checked(prev, next),
+    }
+    match prod {
+        .Ok(d) => { acc = .Some(d); true }
+        .Empty => { acc = .None; is_empty = true; true }
+        .Limit => false
     }
 }
 
@@ -726,84 +883,37 @@ priv fn compile_string_schema_to_dfa_checked(root_cur: std.json.Cursor, cur_in: 
     if !ok { return .Unsupported };
     if min_l == 0u32 && max_l == NO_BOUND { has_b = false; };
 
-    let acc: Option<ByteDfa> = .None;
-    let is_empty: bool = min_l > max_l;
+    let acc: Option<ByteDfa> = .None
+    let is_empty = min_l > max_l
+    let str_mode: StrDfaMode = if dialect == DIALECT_RFC8259 {
+        .Utf8Transducer
+    } else {
+        .WireEscaped
+    }
     if has_const {
-        let nfa: NfaBuilder = nfa_new();
-        let cd: ByteDfa = if dialect == DIALECT_RFC8259 {
-            let .Some(frag) = nfa_lit_bytes(mut nfa, const_s) else { return .Limit };
-            let .Some(d0) = nfa_to_byte_dfa(nfa, frag, false, 0u32, NO_BOUND) else { return .Limit };
-            let d: ByteDfa = d0;
-            d.uses_utf8_transducer = true;
-            d
-        } else {
-            let tmp: Vec<u8> = [];
-            push_json_wire_unescaped_inner(mut tmp, const_s);
-            let .Some(f0) = nfa_lit_bytes(mut nfa, tmp.view_of()) else { return .Limit };
-            let .Some(d0) = nfa_to_byte_dfa(nfa, f0, false, 0u32, NO_BOUND) else { return .Limit };
-            d0
-        };
-        acc = .Some(cd);
-    };
-
+        let one: [str; 1] = [const_s]
+        let .Some(cd) = build_str_set_dfa(one, str_mode) else { return .Limit }
+        acc = .Some(cd)
+    }
     if has_enum {
-        let nfa: NfaBuilder = nfa_new();
-        let eacc: Option<NfaFrag> = .None;
-        for ei in 0..enum_strs.len() {
-            let tmp: Vec<u8> = [];
-            if dialect == DIALECT_RFC8259 {
-                let raw_e: [u8] = enum_strs[ei];
-                for rb in raw_e { tmp.push(rb); };
-            } else {
-                push_json_wire_unescaped_inner(mut tmp, enum_strs[ei]);
-            };
-            let .Some(fe) = nfa_lit_bytes(mut nfa, tmp.view_of()) else { return .Limit };
-            if eacc is .Some(p) {
-                let .Some(joined) = nfa_alt(mut nfa, p, fe) else { return .Limit };
-                eacc = .Some(joined);
-            } else {
-                eacc = .Some(fe);
-            };
-        };
-        let .Some(root) = eacc else { return .Unsupported };
-        let .Some(d0) = nfa_to_byte_dfa(nfa, root, false, 0u32, NO_BOUND) else { return .Limit };
-        let ed: ByteDfa = d0;
-        ed.uses_utf8_transducer = dialect == DIALECT_RFC8259;
-        if !is_empty {
-            match intersect_opt_dfa_checked(acc, move ed) {
-                .Ok(next_acc) => { acc = .Some(next_acc); }
-                .Empty => { is_empty = true; }
-                .Limit => return .Limit,
-            };
-        };
-    };
-
+        let .Some(ed) = build_str_set_dfa(enum_strs.view_of(), str_mode) else { return .Limit }
+        if !intersect_opt_dfa_into(mut acc, mut is_empty, move ed) { return .Limit }
+    }
     if has_pat {
-        let .Some(pd) = compile_json_regex_dfa(pat_s, dialect, false, 0u32, NO_BOUND) else { return .Unsupported };
-        if !is_empty {
-            match intersect_opt_dfa_checked(acc, move pd) {
-                .Ok(next_acc) => { acc = .Some(next_acc); }
-                .Empty => { is_empty = true; }
-                .Limit => return .Limit,
-            };
-        };
-    };
-
+        let .Some(pd) = compile_json_regex_dfa(pat_s, dialect, false, 0, NO_BOUND) else {
+            return .Unsupported
+        }
+        if !intersect_opt_dfa_into(mut acc, mut is_empty, move pd) { return .Limit }
+    }
     if has_fmt {
-        match compile_format_dfa(fmt_s, dialect, false, 0u32, NO_BOUND) {
+        match compile_format_dfa(fmt_s, dialect, false, 0, NO_BOUND) {
             .Ok(fd) => {
-                if !is_empty {
-                    match intersect_opt_dfa_checked(acc, move fd) {
-                        .Ok(next_acc) => { acc = .Some(next_acc); }
-                        .Empty => { is_empty = true; }
-                        .Limit => return .Limit,
-                    };
-                };
+                if !intersect_opt_dfa_into(mut acc, mut is_empty, move fd) { return .Limit }
             }
             .Unknown => ()
-            .Limit => return .Limit,
-        };
-    };
+            .Limit => return .Limit
+        }
+    }
 
     if is_empty { return .Empty };
 

@@ -498,6 +498,8 @@ priv struct TriNatLoop {
 }
 
 priv const TRI_PLAIN_TY_MAX_DEPTH: u32 = 16u32
+/// Per-query visit budget so shared struct/enum type DAGs fail closed in constant work.
+priv const TRI_PLAIN_TY_MAX_STEPS: u32 = 512u32
 
 priv fn tri_is_unit_ty(m: BirModule, ty: u32) -> bool {
     ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Unit
@@ -505,16 +507,28 @@ priv fn tri_is_unit_ty(m: BirModule, ty: u32) -> bool {
 
 /// Fail-closed recursive check that `ty` is a pure value type containing zero pointers, views,
 /// slices, heap buffers, strings, closures, runtime cells, `@repr(C, union)` records, or
-/// `@interior_mut` definitions.
+/// `@interior_mut` definitions, bounded by [[TRI_PLAIN_TY_MAX_DEPTH]] and
+/// [[TRI_PLAIN_TY_MAX_STEPS]].
 priv fn tri_plain_value_ty(m: BirModule, mut abi: AbiMemo, ty: u32, depth: u32) -> bool {
-    if depth > TRI_PLAIN_TY_MAX_DEPTH || ty.to_u64() >= m.types.len() { return false }
-    if has_interior_mut(m, abi, ty) || owns_buf_or_unknown(m, ty, mut abi) { return false }
+    let steps = TRI_PLAIN_TY_MAX_STEPS
+    tri_plain_value_ty_in(m, mut abi, ty, depth, mut steps)
+}
+
+priv fn tri_plain_value_ty_in(
+    m: BirModule, mut abi: AbiMemo, ty: u32, depth: u32, mut steps: u32,
+) -> bool {
+    if steps == 0u32 || depth > TRI_PLAIN_TY_MAX_DEPTH || ty.to_u64() >= m.types.len() {
+        return false
+    }
+    steps -= 1u32
+    if m.types[ty.to_u64()] is .Unit | .Bool | .Scalar | .Simd { return true }
+    if interior_mut(m, mut abi, ty) || owns_buf_or_unknown(m, ty, mut abi) { return false }
     match m.types[ty.to_u64()] {
         BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. } => true,
-        BirTypeNode.Array { elem, .. } => tri_plain_value_ty(m, mut abi, elem, depth + 1u32),
+        BirTypeNode.Array { elem, .. } => tri_plain_value_ty_in(m, mut abi, elem, depth + 1u32, mut steps),
         BirTypeNode.Tuple { items } => {
             for it in items {
-                if !tri_plain_value_ty(m, mut abi, it, depth + 1u32) { return false }
+                if !tri_plain_value_ty_in(m, mut abi, it, depth + 1u32, mut steps) { return false }
             }
             true
         }
@@ -523,7 +537,7 @@ priv fn tri_plain_value_ty(m: BirModule, mut abi: AbiMemo, ty: u32, depth: u32) 
             let sd = m.structs[row.to_u64()]
             if sd.interior_mut || !(sd.repr is BirRepr.Default | BirRepr.C | BirRepr.Transparent) { return false }
             for fld in sd.fields {
-                if !tri_plain_value_ty(m, mut abi, fld.ty, depth + 1u32) { return false }
+                if !tri_plain_value_ty_in(m, mut abi, fld.ty, depth + 1u32, mut steps) { return false }
             }
             true
         }
@@ -532,8 +546,10 @@ priv fn tri_plain_value_ty(m: BirModule, mut abi: AbiMemo, ty: u32, depth: u32) 
             let ed = m.enums[row.to_u64()]
             if ed.group.len() != 0u64 { return false }
             for v in ed.variants {
+                if steps == 0u32 { return false }
+                steps -= 1u32
                 for fld in v.fields {
-                    if !tri_plain_value_ty(m, mut abi, fld.ty, depth + 1u32) { return false }
+                    if !tri_plain_value_ty_in(m, mut abi, fld.ty, depth + 1u32, mut steps) { return false }
                 }
             }
             true
@@ -752,7 +768,7 @@ priv enum SliceOrigin.RootKind {
 
 /// Whether a `BufSlice` or slice-element access may mutate the backing buffer.
 @derive(Copy, Eq)
-priv enum SliceOrigin.Access { ReadOnly, Writable }
+priv enum LoopBufAccess { ReadOnly, Writable }
 
 /// Validated `BufSlice` initializer feeding one local `Slice` slot before a loop.
 priv struct SliceOrigin {
@@ -761,7 +777,7 @@ priv struct SliceOrigin {
     priv root_kind: SliceOrigin.RootKind,
     priv fields: Vec<u64>,
     priv elem_ty: u32,
-    priv access: SliceOrigin.Access,
+    priv access: LoopBufAccess,
     priv slice_pos: u64,
     priv store_pos: u64,
 }
@@ -796,7 +812,7 @@ priv struct SliceChain {
 priv struct SliceLoopUse {
     priv flat: u64,
     priv origin_idx: u64,
-    priv access: SliceOrigin.Access,
+    priv access: LoopBufAccess,
 }
 
 /// Validated slice origins and candidate element accesses collected from one loop body.
@@ -854,6 +870,9 @@ priv fn loop_pure_value_op_ok(
         .Const | .Unary | .Binary | .MathUnary | .CarryArith | .Cast
         | .LaneSplat | .LaneBinary | .LaneGet
         | .ContractBegin | .ContractEnd | .TraceFail => iown is .None
+        .LoadConstDef { dst, .. } =>
+            iown is .None && dst.to_u64() < nr
+                && idiom_is_unit_bool_scalar(m, f.reg_types[dst.to_u64()])
         .Copy { dst, src } =>
             idiom_copy_own_ok(inst, dst, src) && dst.to_u64() < nr
                 && tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0)
@@ -921,7 +940,7 @@ priv fn slice_plain_store_own_ok(own: Option<OwnershipOp>, src: u32, place: BirP
 priv fn slice_private_access_ok(
     f: BirFunction, m: BirModule, mut abi: AbiMemo, env: SliceNoaliasEnv,
     slot_homes: Vec<SlotHome>, frame: ValueFrame, place: BirPlace,
-    own: Option<OwnershipOp>, reg: u32, access: SliceOrigin.Access,
+    own: Option<OwnershipOp>, reg: u32, access: LoopBufAccess,
 ) -> bool {
     if !tri_private_local_place_ok(
         f, m, mut abi, env.plain_locals, env.plain_params, slot_homes, frame, place, .None,
@@ -939,7 +958,7 @@ priv fn slice_private_access_ok(
 /// (`reads_by_value` views), shared/aliased homes, and roots not `SlotState.Init` at `header`.
 priv fn classify_slice_buf_root(
     c: FnCtx, frame: ValueFrame, slot_homes: Vec<SlotHome>, param_of: buf<u64>,
-    header: u64, root: u32, access: SliceOrigin.Access,
+    header: u64, root: u32, access: LoopBufAccess,
 ) -> Option<SliceOrigin.RootKind> {
     let f = c.f
     let ru = root.to_u64()
@@ -972,16 +991,16 @@ priv fn classify_slice_buf_root(
     }
 }
 
-/// Validates a non-union, non-`interior_mut` struct/tuple field path from `root_ty` to a
-/// `buf<elem_ty>` holding a non-ZST plain value type, reusing [[field_ty_at_in]].
-priv fn walk_slice_buf_fields(
-    m: BirModule, mut abi: AbiMemo, root_ty: u32, place: BirPlace, want_elem: u32,
-) -> Option<Vec<u64>> {
-    if place.projections.len() > SLICE_BUF_MAX_FIELDS { return .None }
-    let fields: Vec<u64> = Vec.with_capacity(place.projections.len())
+/// Validates a non-union, non-`interior_mut` struct/tuple `Field`-only prefix `place[0..upto]`
+/// from `root_ty` to a `buf<elem>` holding a non-ZST plain value type, reusing [[field_ty_at_in]].
+priv fn walk_buf_field_prefix(
+    m: BirModule, mut abi: AbiMemo, root_ty: u32, place: BirPlace, upto: u64,
+) -> Option<(Vec<u64>, u32)> {
+    if upto > SLICE_BUF_MAX_FIELDS || upto > place.projections.len() { return .None }
+    let fields: Vec<u64> = Vec.with_capacity(upto)
     let cur_ty = root_ty
-    for proj in place.projections {
-        let .Field { field_idx, field_ty } = proj else { return .None }
+    for k in 0..upto {
+        let .Field { field_idx, field_ty } = place.projections[k] else { return .None }
         if field_ty_at_in(m, abi, cur_ty, field_idx)? != field_ty { return .None }
         if m.types[cur_ty.to_u64()] is .Struct(def) {
             let row = memo_struct_row(abi, def)?
@@ -993,11 +1012,10 @@ priv fn walk_slice_buf_fields(
     }
     if cur_ty.to_u64() >= m.types.len() { return .None }
     let .Buf(elem) = m.types[cur_ty.to_u64()] else { return .None }
-    if elem != want_elem || type_size_align(m, mut abi, elem).size == 0
-        || !tri_plain_value_ty(m, mut abi, elem, 0) {
+    if type_size_align(m, mut abi, elem).size == 0 || !tri_plain_value_ty(m, mut abi, elem, 0) {
         return .None
     }
-    .Some(fields)
+    .Some((fields, elem))
 }
 
 /// Whether `slot` is a direct, unguarded local/temp `Slice` alloca (never `IndirectPtr`/`Join`).
@@ -1040,34 +1058,38 @@ priv fn slice_origins_disjoint(a: SliceOrigin, b: SliceOrigin, frame: ValueFrame
     na.len() > 0 && nb.len() > 0 && na != nb
 }
 
-/// Whether `place` is a direct `slice_slot[idx]` (with optional plain inline `Field`/array-`Index`
-/// tail projections) on a validated `SliceOrigin` element type `elem_ty`.
-priv fn slice_elem_place_ok(
-    m: BirModule, mut abi: AbiMemo, place: BirPlace, elem_ty: u32,
-) -> bool {
+/// Validates `place.projections[idx_pos..]` as an `Index` into `elem_ty` followed only by plain
+/// inline `Field` or matching-element fixed-array `Index` projections, returning the leaf type.
+priv fn buf_elem_tail_ty(
+    m: BirModule, mut abi: AbiMemo, place: BirPlace, idx_pos: u64, elem_ty: u32,
+) -> Option<u32> {
     let np = place.projections.len()
-    if np == 0 { return false }
-    let .Index { elem_ty: idx_elem, .. } = place.projections[0] else { return false }
-    if idx_elem != elem_ty { return false }
+    if idx_pos >= np { return .None }
+    let .Index { elem_ty: idx_elem, .. } = place.projections[idx_pos] else { return .None }
+    if idx_elem != elem_ty { return .None }
     let tail_ty = elem_ty
-    for ti in 1..np {
+    for ti in (idx_pos + 1)..np {
         match place.projections[ti] {
-            .Field { field_ty, .. } => {
-                if !tri_plain_value_ty(m, mut abi, field_ty, 0) { return false }
+            .Field { field_idx, field_ty } => {
+                if field_ty_at_in(m, abi, tail_ty, field_idx)? != field_ty
+                    || !tri_plain_value_ty(m, mut abi, field_ty, 0)
+                {
+                    return .None
+                }
                 tail_ty = field_ty
             }
             .Index { elem_ty: sub_elem, .. } => {
-                if tail_ty.to_u64() >= m.types.len()
-                    || !(m.types[tail_ty.to_u64()] is .Array)
-                    || !tri_plain_value_ty(m, mut abi, sub_elem, 0) {
-                    return false
+                if tail_ty.to_u64() >= m.types.len() { return .None }
+                let .Array { elem: arr_elem, .. } = m.types[tail_ty.to_u64()] else { return .None }
+                if arr_elem != sub_elem || !tri_plain_value_ty(m, mut abi, sub_elem, 0) {
+                    return .None
                 }
                 tail_ty = sub_elem
             }
-            _ => return false
+            _ => return .None
         }
     }
-    true
+    .Some(tail_ty)
 }
 
 /// Walks backward from `preheader` across single-predecessor blocks outside `body` (stopping at
@@ -1178,13 +1200,15 @@ priv fn find_slice_origin_in_chain(
                 return .None
             }
             if elem_ty != slot_elem { return .None }
-            let access: SliceOrigin.Access = if writable { .Writable } else { .ReadOnly }
+            let access: LoopBufAccess = if writable { .Writable } else { .ReadOnly }
             let root_kind = classify_slice_buf_root(
                 c, frame, slot_homes, env.param_of, header, buf_place.root, access,
             )?
-            let fields = walk_slice_buf_fields(
-                m, mut abi, f.slots[buf_place.root.to_u64()].ty, buf_place, elem_ty,
+            let (fields, got_elem) = walk_buf_field_prefix(
+                m, mut abi, f.slots[buf_place.root.to_u64()].ty, buf_place,
+                buf_place.projections.len(),
             )?
+            if got_elem != elem_ty { return .None }
             return .Some(SliceOrigin {
                 slice_slot: slot, buf_root: buf_place.root, root_kind, fields,
                 elem_ty, access, slice_pos, store_pos: idx,
@@ -1372,7 +1396,7 @@ priv fn record_slice_body_access(
     c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
     slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, chain: SliceChain,
     header: u64, flat: u64, place: BirPlace, own: Option<OwnershipOp>,
-    reg: u32, access: SliceOrigin.Access, mut scan: SliceBodyScan, mut scan_rem: u64,
+    reg: u32, access: LoopBufAccess, mut scan: SliceBodyScan, mut scan_rem: u64,
 ) -> bool {
     let f = c.f
     let ru = reg.to_u64()
@@ -1385,7 +1409,7 @@ priv fn record_slice_body_access(
         c, m, mut abi, ops, frame, slot_homes, env, chain, header, place.root,
         mut scan, mut scan_rem,
     ) else { return false }
-    if !slice_elem_place_ok(m, mut abi, place, scan.origins[oi].elem_ty) { return false }
+    if buf_elem_tail_ty(m, mut abi, place, 0, scan.origins[oi].elem_ty) is .None { return false }
     let access_ok = match access {
         .ReadOnly =>
             tri_place_read_own_ok(own, reg, place)
@@ -1406,11 +1430,19 @@ priv fn record_slice_body_access(
     true
 }
 
+/// Which loop-access classifiers [[append_loop_noalias]] runs in its single candidate traversal.
+@derive(Copy, Eq)
+priv enum NoaliasPassSet { SliceOnly, SiblingOnly, Both }
+
+/// Per-attempt access classifier for [[scan_noalias_loop_body]].
+priv enum NoaliasScanMode { Slice { chain: SliceChain }, Sibling }
+
 /// Scans every block of `body` (rejecting overlap with `claimed_block`, calls, owning kills, and
-/// non-whitelisted ops) and returns its resolved [[SliceBodyScan]].
-priv fn scan_slice_loop_body(
+/// non-whitelisted ops) under one shared budget, delegating non-common ops by `mode`.
+priv fn scan_noalias_loop_body(
     c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, frame: ValueFrame,
-    slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, chain: SliceChain,
+    slot_homes: Vec<SlotHome>, env: SliceNoaliasEnv, mode: NoaliasScanMode,
+    cow_hoists: Vec<CowHoist>, loop_idioms: Vec<LoopIdiom>,
     header: u64, body: buf<bool>, claimed_block: buf<bool>, mut scan_rem: u64,
 ) -> Option<SliceBodyScan> {
     let f = c.f
@@ -1427,16 +1459,22 @@ priv fn scan_slice_loop_body(
             let inst = f.blocks[b].insts[j]
             let op = ops[flat]
             if slice_common_op_ok(f, m, mut abi, slot_homes, op, inst) { continue }
-            let ok = match op {
-                .LoadPlace { dst, place } => record_slice_body_access(
-                    c, m, mut abi, ops, frame, slot_homes, env, chain,
-                    header, flat, place, inst.ownership, dst, .ReadOnly, mut scan, mut scan_rem,
+            let ok = match mode {
+                .Slice { chain } => match op {
+                    .LoadPlace { dst, place } => record_slice_body_access(
+                        c, m, mut abi, ops, frame, slot_homes, env, chain,
+                        header, flat, place, inst.ownership, dst, .ReadOnly, mut scan, mut scan_rem,
+                    )
+                    .StorePlace { place, src } => record_slice_body_access(
+                        c, m, mut abi, ops, frame, slot_homes, env, chain,
+                        header, flat, place, inst.ownership, src, .Writable, mut scan, mut scan_rem,
+                    )
+                    _ => false
+                }
+                .Sibling => sib_classify_loop_op(
+                    c, m, mut abi, frame, slot_homes, env, cow_hoists, loop_idioms,
+                    header, body, b, flat, op, inst.ownership, mut scan,
                 )
-                .StorePlace { place, src } => record_slice_body_access(
-                    c, m, mut abi, ops, frame, slot_homes, env, chain,
-                    header, flat, place, inst.ownership, src, .Writable, mut scan, mut scan_rem,
-                )
-                _ => false
             }
             if !ok { return .None }
         }
@@ -1444,15 +1482,17 @@ priv fn scan_slice_loop_body(
     .Some(scan)
 }
 
-/// Maps `uses` onto `sides`, returning `.Some` only when both scopes and at least one write appear.
-priv fn collect_slice_tags(
-    uses: Vec<SliceLoopUse>, sides: Vec<NoaliasScopeSide>,
+/// Assigns disjoint scope sides to `scan` and maps `scan.uses` onto them, returning `.Some` only
+/// when both scopes and at least one write appear.
+priv fn finish_noalias_scan(
+    scan: SliceBodyScan, frame: ValueFrame,
 ) -> Option<Vec<(u64, NoaliasScopeSide)>> {
-    let tagged: Vec<(u64, NoaliasScopeSide)> = Vec.with_capacity(uses.len())
+    let sides = assign_slice_origin_sides(scan.origins, scan.written, frame)?
+    let tagged: Vec<(u64, NoaliasScopeSide)> = Vec.with_capacity(scan.uses.len())
     let saw_first = false
     let saw_second = false
     let saw_write = false
-    for u in uses {
+    for u in scan.uses {
         let side = sides[u.origin_idx]
         if side is .First { saw_first = true } else { saw_second = true }
         if u.access is .Writable { saw_write = true }
@@ -1461,12 +1501,14 @@ priv fn collect_slice_tags(
     if saw_first && saw_second && saw_write { .Some(tagged) } else { .None }
 }
 
-/// Appends scoped `!alias.scope` / `!noalias` metadata for call-free single-entry loops indexing
-/// disjoint `BufSlice` locals (such as `Vec.slice_mut` paired with `Vec.view_of` or a second
-/// `Vec.slice_mut`). Reuses [[TriangularNoaliasPlan]] and never overlaps already-claimed blocks.
-priv fn append_disjoint_slice_noalias(
+/// Single candidate-order traversal appending scoped `!alias.scope` / `!noalias` metadata for
+/// call-free single-entry loops indexing disjoint `BufSlice` locals or distinct same-root sibling
+/// `buf<T>` fields. Shares one candidate cap, scan budget, and `claimed_block` set.
+priv fn append_loop_noalias(
     c: FnCtx, m: BirModule, ops: Vec<BirOp>, frame: ValueFrame, slot_homes: Vec<SlotHome>,
-    env: SliceNoaliasEnv, cands: Vec<TriNatLoop>, bodies: Vec<buf<bool>>,
+    env: SliceNoaliasEnv, passes: NoaliasPassSet,
+    cow_hoists: Vec<CowHoist>, loop_idioms: Vec<LoopIdiom>,
+    cands: Vec<TriNatLoop>, bodies: Vec<buf<bool>>,
     mut claimed_block: buf<bool>, mut abi: AbiMemo, mut md: ModuleMetadata,
     mut preheaders: Vec<TriPreheaderScope>, mut insts: Vec<TriInstAlias>,
 ) {
@@ -1483,33 +1525,55 @@ priv fn append_disjoint_slice_noalias(
             continue
         }
         if !(f.blocks[b_pre].term is .Jump | .Branch) { continue }
-        let .Some(chain) = collect_slice_chain(f, ops, env, body, b_pre, mut scan_rem) else {
-            continue
+        let tried = false
+        let chosen: Option<Vec<(u64, NoaliasScopeSide)>> = .None
+        if passes is .SliceOnly | .Both {
+            if collect_slice_chain(f, ops, env, body, b_pre, mut scan_rem) is .Some(chain) {
+                tried = true
+                let mode = NoaliasScanMode.Slice { chain }
+                if scan_noalias_loop_body(
+                    c, m, mut abi, ops, frame, slot_homes, env, mode,
+                    cow_hoists, loop_idioms, lp.header, body, claimed_block, mut scan_rem,
+                ) is .Some(scan) {
+                    if finish_noalias_scan(scan, frame) is .Some(tagged)
+                        && mode is .Slice { chain: sc }
+                        && verify_slice_chain_tail(
+                            c, m, mut abi, ops, frame, slot_homes, env, sc,
+                            scan.origins, mut scan_rem,
+                        )
+                    {
+                        chosen = .Some(tagged)
+                    }
+                }
+            }
         }
-        checked_cands += 1
-        let .Some(scan) = scan_slice_loop_body(
-            c, m, mut abi, ops, frame, slot_homes, env, chain, lp.header, body,
-            claimed_block, mut scan_rem,
-        ) else { continue }
-        let .Some(sides) = assign_slice_origin_sides(scan.origins, scan.written, frame) else {
-            continue
+        if chosen is .None && scan_rem > 0 && (passes is .SiblingOnly | .Both)
+            && !sib_has_inner_loop_pre(cow_hoists, loop_idioms, lp.header, body)
+        {
+            tried = true
+            if scan_noalias_loop_body(
+                c, m, mut abi, ops, frame, slot_homes, env, .Sibling,
+                cow_hoists, loop_idioms, lp.header, body, claimed_block, mut scan_rem,
+            ) is .Some(raw_scan) {
+                if sib_filter_single_root(move raw_scan) is .Some(scan) {
+                    chosen = finish_noalias_scan(scan, frame)
+                }
+            }
         }
-        let .Some(tagged) = collect_slice_tags(scan.uses, sides) else { continue }
-        if !verify_slice_chain_tail(
-            c, m, mut abi, ops, frame, slot_homes, env, chain, scan.origins, mut scan_rem,
-        ) {
-            continue
-        }
+        if tried { checked_cands += 1 }
+        let .Some(tagged) = chosen else { continue }
         for b in 0..nb { if body.get(b) { claimed_block.set(b, true) } }
         record_noalias_scope_pair(mut md, b_pre, tagged, mut preheaders, mut insts)
     }
 }
 
 /// Verifier-shaped scoped `noalias` loop analysis: proves disjointness across `BufSlice` locals
-/// (such as `Vec.slice_mut` vs `Vec.view_of`) inside call-free single-entry loops.
-pub fn plan_triangular_noalias(
+/// (such as `Vec.slice_mut` vs `Vec.view_of`) and distinct sibling `buf<T>` fields of the same
+/// exclusively owned struct or tuple root inside call-free single-entry loops.
+priv fn plan_triangular_noalias(
     c: FnCtx, m: BirModule, ops: Vec<BirOp>, frame: ValueFrame,
     slot_homes: Vec<SlotHome>, blocks: Vec<DebugBlock>,
+    cow_hoists: Vec<CowHoist>, loop_idioms: Vec<LoopIdiom>, sib_mode: SiblingBufMode,
     mut abi: AbiMemo, mut md: ModuleMetadata,
 ) -> TriangularNoaliasPlan {
     let empty = TriangularNoaliasPlan {}
@@ -1539,16 +1603,30 @@ pub fn plan_triangular_noalias(
     let slice_eligible = !c.recoverable_handles && c.ownership.slots.len() == ns
     if !slice_eligible { return empty }
     let has_writable_slice = false
+    let has_buf_write = false
     let has_raw_parts = false
+    let has_raw_mem = false
     for op in ops {
         match op {
             .CCall { sig, .. } if is_setjmp_sym(sig.symbol) => return empty
             .BufSlice { writable: true, .. } => has_writable_slice = true
-            .RtBufFromParts | .RtSliceFromParts | .RtBindBorrow => has_raw_parts = true
+            .BufSet { place, .. } if !place.projections.is_empty() => has_buf_write = true
+            .StorePlace { place, .. } if cow_first_index(place) is .Some(ip) && ip > 0 => has_buf_write = true
+            .RtBufFromParts | .RtSliceFromParts | .RtBindBorrow => { has_raw_parts = true; has_raw_mem = true }
+            _ if sibling_buf_is_raw_op(op) => has_raw_mem = true
             _ => ()
         }
     }
-    if !has_writable_slice || has_raw_parts { return empty }
+    let want_slice = has_writable_slice && !has_raw_parts
+    let want_sib = sib_mode is .Enabled && has_buf_write && !has_raw_mem
+        && (!c.never_static.is_empty() || !cow_hoists.is_empty())
+        && sibling_buf_fn_allowed(c)
+    let passes: NoaliasPassSet = match (want_slice, want_sib) {
+        (true, true) => .Both
+        (true, false) => .SliceOnly
+        (false, true) => .SiblingOnly
+        (false, false) => return empty
+    }
     let start = block_starts(f)
     let def_flat = std.buf.filled<u64>(nr, std.u64.MAX)
     let def_cnt = std.buf.filled<u32>(nr, 0u32)
@@ -1621,30 +1699,14 @@ pub fn plan_triangular_noalias(
         start, def_flat, pred_off, pred_from, plain_locals, plain_params,
         param_of: idiom_slot_param_index(f),
     }
-    append_disjoint_slice_noalias(
-        c, m, ops, frame, slot_homes, slice_env, cands, bodies,
+    append_loop_noalias(
+        c, m, ops, frame, slot_homes, slice_env, passes, cow_hoists, loop_idioms, cands, bodies,
         mut claimed_block, mut abi, mut md, mut preheaders, mut insts,
     )
 
-    // Insertion-sort outputs by block / flat instruction index so single-pass cursors consume them monotonically.
-    for i: u64 in 1u64..preheaders.len() {
-        let cur = preheaders[i]
-        let k = i
-        while k > 0u64 && preheaders[k - 1u64].block_idx > cur.block_idx {
-            preheaders[k] = preheaders[k - 1u64]
-            k -= 1u64
-        }
-        preheaders[k] = cur
-    }
-    for i: u64 in 1u64..insts.len() {
-        let cur_inst = insts[i].inst
-        let cur_md = insts[i].md.clone()
-        let k = i
-        while k > 0u64 && insts[k - 1u64].inst > cur_inst {
-            insts[k] = TriInstAlias { inst: insts[k - 1u64].inst, md: insts[k - 1u64].md.clone() }
-            k -= 1u64
-        }
-        insts[k] = TriInstAlias { inst: cur_inst, md: cur_md }
-    }
+    // Stable O(n log n) indexed merge sort (zero string clones; O(n) when already ordered) so
+    // single-pass emission cursors consume outputs monotonically.
+    preheaders.sort_by(|a: TriPreheaderScope, b: TriPreheaderScope| -> Ordering { a.block_idx.cmp(b.block_idx) })
+    insts.sort_by(|a: TriInstAlias, b: TriInstAlias| -> Ordering { a.inst.cmp(b.inst) })
     TriangularNoaliasPlan { preheaders, insts }
 }

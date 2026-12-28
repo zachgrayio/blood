@@ -1,4 +1,4 @@
-/// `FnShard` wave dispatch helpers (`emit_direct_run_fn_specs_*`, `direct_emit_is_optimized`)
+/// `FnShard` wave dispatch helpers (`emit_direct_run_fn_specs_*`)
 /// and object-receipt fencing, atomic move, batch publishing, and host-cache guards for `direct.blood`.
 namespace blood.emit;
 
@@ -94,11 +94,6 @@ priv fn direct_emit_opt_mode(cc: CcIdentity) -> DirectOptimizationMode {
     else { .Speed }
 }
 
-/// Whether `cc` compiles emitted LLVM IR with optimization enabled (including `-Os`/`-Oz`).
-priv fn direct_emit_is_optimized(cc: CcIdentity) -> bool {
-    direct_emit_opt_level(cc) > 0
-}
-
 /// Lower missed `FnShard`s in one shared-context wave while keeping `fn_units`, `release_leaves`
 /// and `table` intact for cold fallback: one context pruned from `table`, one decoded leaf pool,
 /// and each lane clones only the members of the bucket it claims.
@@ -158,11 +153,13 @@ priv fn emit_direct_run_fn_specs_take(
     built
 }
 
-/// Receipt header without its glue bundle key: `obj_receipt_fence_ok` inspects only `obj_name` and `obj_len`.
+/// Receipt header without `glue_blob`, keeping `obj_stat` and `obj_cas` so
+/// `obj_receipt_fence_ok_with` re-hashes any stat-hit object whose live stat moved mid-compile.
 priv fn emit_receipt_fence_stub(r: ObjReceipt) -> ObjReceipt {
     ObjReceipt {
         scope: r.scope, kind: r.kind, bucket: r.bucket, spec_digest: r.spec_digest,
         name: r.name.clone(), obj_name: r.obj_name.clone(), obj_len: r.obj_len, obj_cas: r.obj_cas,
+        obj_stat: r.obj_stat.clone(),
     }
 }
 
@@ -341,6 +338,35 @@ priv struct ReceiptMoveDone {
     priv pgo: Option<PgoNote> = Option<PgoNote>.None
 }
 
+/// Read back and hash a direct-published host object at `src`, checking it against `known` when
+/// the compile already supplied `(len, cas)`.
+priv fn emit_receipt_read_host_moved(
+    src: str,
+    unit_name: str,
+    known: Option<(u64, blood.Hash)>,
+    move pgo_done: Option<PgoNote>,
+) -> ReceiptMoveDone needs { std.os.Libc } fails { EmitFault } {
+    let .Some(bytes) = emit_read_host_obj(src) else {
+        fail EmitFault.BodyGap {
+            item: unit_name.clone(),
+            reason: "host object missing or unreadable after compile",
+        }
+    }
+    let cas = emit_obj_cas_digest(bytes.view_of())
+    if known is .Some((klen, kcas)) && (bytes.len() != klen || !cas.eq(kcas)) {
+        fail EmitFault.BodyGap {
+            item: unit_name.clone(),
+            reason: "host object changed after compile",
+        }
+    }
+    ReceiptMoveDone {
+        len: bytes.len(),
+        cas,
+        renamed: true,
+        pgo: pgo_done,
+    }
+}
+
 /// Move one freshly compiled object from private `src` (under this build's scratch directory, on
 /// the object directory's filesystem) to `dst` and answer the length and CAS digest its receipt
 /// binds, and whether `src` was renamed into place (so a later shard naming the same bytes reuses
@@ -383,18 +409,7 @@ priv fn emit_receipt_move_one_with(
             && klen > 0u64 && klen <= EMIT_MAX_OBJ_BYTES {
             return ReceiptMoveDone { len: klen, cas: kcas, renamed: true, pgo: pgo_done }
         }
-        let .Some(bytes) = emit_read_host_obj(src) else {
-            fail EmitFault.BodyGap {
-                item: unit_name.clone(),
-                reason: "host object missing or unreadable after compile",
-            }
-        }
-        return ReceiptMoveDone {
-            len: bytes.len(),
-            cas: emit_obj_cas_digest(bytes.view_of()),
-            renamed: true,
-            pgo: pgo_done,
-        }
+        return emit_receipt_read_host_moved(src, unit_name, known, move pgo_done)?
     }
     match pgo_note {
         Option.Some { value: (pgo_src, pgo_dst, pk) } => {

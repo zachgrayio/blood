@@ -133,10 +133,12 @@ pub fn bir_copy_fieldless_enum(e: BirEnumDef) -> bool {
     true
 }
 
-/// Marker range stamped onto `std.Box<T>`'s private `slot: buf<T>` field by `nominal_struct_def_origin`
-/// when `origin == blood.STD_BOX_ORIGIN` (a `buf<T>` field never carries a scalar `WrappingRange`
-/// otherwise). Keeps `BirStructDef` / `WIRE_VERSION` unchanged while authenticating `std.Box<T>`
-/// across layout hashing, ABI, native emission, and comptime wire tables.
+/// Marker range stamped onto `std.Box<T>`'s private `slot: buf<T>` field by
+/// `nominal_struct_def_origin` when `origin == blood.STD_BOX_ORIGIN`. The only other
+/// `WrappingRange` a `buf<T>` field may carry is `STD_NON_EMPTY_VEC_FIELD_RANGE`, which overlaps as
+/// an interval, so consumers must match both endpoints for exact equality. Keeps `BirStructDef` /
+/// `WIRE_VERSION` unchanged while authenticating `std.Box<T>` across layout hashing, ABI, native
+/// emission, and comptime wire tables.
 pub const STD_BOX_FIELD_RANGE: WrappingRange = WrappingRange { start: 16u64, end: 0xFFFF_FFFF_FFFF_FFFFu64 }
 
 /// Element type id `T` when `(fields, field_ranges)` is a `std.Box<T>` struct definition, else `Option.None`.
@@ -186,8 +188,62 @@ pub fn is_std_ffi_ctx_struct(s: BirStructDef, types: Vec<BirTypeNode>) -> bool {
     fty < types.len() && node_has_scalar(types[fty], .U64)
 }
 
-/// One of the 8 `std.Box<T>` primitive functions in `std/mem/box.blood` that access `priv slot: buf<T>`
-/// and are lowered directly to tagged-pointer LLVM IR instead of 24-byte `buf<T>` operations.
+/// Marker range stamped onto `std.NonEmptyVec<T>`'s private `items: buf<T>` field by
+/// `nominal_struct_def_origin` when `origin == blood.STD_NON_EMPTY_VEC_ORIGIN` and field 0 is a
+/// `buf<T>`. Overlaps `STD_BOX_FIELD_RANGE` as an interval, so every consumer must compare both
+/// `start` and `end` for exact equality via [[is_std_non_empty_vec_struct]]. Keeps `BirStructDef`
+/// and `WIRE_VERSION` unchanged while authenticating `1 <= len < CAP_LIMIT` across layout hashing,
+/// BIR verification, and LLVM emission.
+pub const STD_NON_EMPTY_VEC_FIELD_RANGE: WrappingRange = WrappingRange {
+    start: 1u64,
+    end: CAP_LIMIT - 1u64,
+}
+
+/// Whether `s` is an authenticated `std.NonEmptyVec<T>` struct definition (`BirRepr.Default`,
+/// default-aligned, non-`copy`, non-`linear`, non-`interior_mut`, single private default-aligned
+/// `buf<T>` field stamped with exact `STD_NON_EMPTY_VEC_FIELD_RANGE`). Shared single source of
+/// truth for BIR verification, constant baking, and LLVM emission; any other shape fails closed.
+pub fn is_std_non_empty_vec_struct(s: BirStructDef, types: Vec<BirTypeNode>) -> bool {
+    if !(s.repr is .Default) || s.align != 0 || s.copy || s.linear || s.interior_mut {
+        return false
+    }
+    if s.fields.len() != 1 || s.field_ranges.len() != 1 { return false }
+    let f = s.fields[0]
+    if !f.private || f.align != 0 { return false }
+    let .Some(r) = s.field_ranges[0] else { return false }
+    if r.start != STD_NON_EMPTY_VEC_FIELD_RANGE.start || r.end != STD_NON_EMPTY_VEC_FIELD_RANGE.end {
+        return false
+    }
+    let fty = f.ty.to_u64()
+    fty < types.len() && types[fty] is BirTypeNode.Buf
+}
+
+/// Enclosing struct `def` when `root` + `projs[0..min(upto, projs.len())]` ends in
+/// `BirProj.Field { field_idx: 0, field_ty }` with a direct `BirTypeNode.Buf` field type (never a
+/// `View`/`Mut` of `Buf`), peeling up to 16 `View`/`Mut` wrappers on the enclosing type.
+/// `projs_ranges_bir` requires explicit `Deref` before `Field`, so the bound cannot be bypassed.
+pub fn place_enclosing_field0_buf_def(types: Vec<BirTypeNode>, f: BirFunction, root: u32, projs: Vec<BirProj>, upto: u64) -> Option<u32> {
+    let n = if upto < projs.len() { upto } else { projs.len() }
+    if n == 0 || root.to_u64() >= f.slots.len() { return .None }
+    let .Field { field_idx: 0, field_ty } = projs[n - 1] else { return .None }
+    let ftu = field_ty.to_u64()
+    if ftu >= types.len() || !(types[ftu] is BirTypeNode.Buf) { return .None }
+    let cur = if n == 1 { f.slots[root.to_u64()].ty } else { proj_ty(projs[n - 2]) }
+    for _ in 0..16 {
+        let cu = cur.to_u64()
+        if cu >= types.len() { return .None }
+        match types[cu] {
+            BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => cur = elem
+            BirTypeNode.Struct { def } => return .Some(def)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// A `std.Box<T>` primitive accessing `priv slot: buf<T>` and lowered directly to tagged-pointer
+/// LLVM IR instead of 24-byte `buf<T>` operations: the 8 primitives currently in
+/// `std/mem/box.blood`, plus the staged 9th (`IntoInner`, tracked in #10375).
 @derive(Eq, Copy)
 pub enum StdBoxPrimitive {
     New { box_ty: u32, elem_ty: u32 },
@@ -198,13 +254,25 @@ pub enum StdBoxPrimitive {
     View { box_ty: u32, elem_ty: u32 },
     Set { box_ty: u32, elem_ty: u32 },
     Take { box_ty: u32, elem_ty: u32 },
+    /// Staged for `std.Box.into_inner` (#10375). The pinned `v0.0.25` seed
+    /// (`.github/release/seed.json`) lowers `std.Box<T>` as an 8-byte tagged pointer (4 bytes on
+    /// 32-bit) and only recognizes the 8 existing primitives, so adding `into_inner` to
+    /// `std/mem/box.blood` before the seed includes `IntoInner` passes `check` and the BIR VM but
+    /// miscompiles native calls as 24-byte `buf<T>` ops (`SIGSEGV`).
+    IntoInner { box_ty: u32, elem_ty: u32 },
 }
 
 @derive(Copy)
 priv enum BoxSlotTouch { None, SelfField, SelfElem, OtherBoxSlot }
 
 @derive(Copy)
-priv enum BoxSigKind { New, Set, ViewOfMut, Take, ViewOf, View, IsEmpty, Get, IsEmptyOrGet }
+priv enum BoxSigKind { New, Set, ViewOfMut, Take, IntoInner, ViewOf, View, IsEmpty, Get, IsEmptyOrGet }
+
+@derive(Copy, Eq)
+priv enum BoxIntoInnerOut { Init, Popped { reg: u32 }, Stored { slot: u32 }, Loaded { reg: u32 } }
+
+@derive(Copy, Eq)
+priv enum BoxIntoInnerDrop { Init, Taken { reg: u32 }, Staged { slot: u32 }, Cleared { slot: u32 }, Dropped }
 
 @derive(Copy)
 priv struct BoxSig {
@@ -315,9 +383,14 @@ priv fn box_match_sig(f: BirFunction, types: Vec<BirTypeNode>, box_elem_of_def: 
     }
     match f.params[0].convention {
         .Move => {
-            let .Some((box_def, elem_ty)) = box_ty_struct(types, f.return_type, box_elem_of_def) else { return .None }
-            if !same_ty_idx_or_node(types, f.params[0].ty, elem_ty) { return .None }
-            .Some(BoxSig { kind: .New, box_ty: f.return_type, box_def, elem_ty })
+            if box_ty_struct(types, f.return_type, box_elem_of_def) is .Some((box_def, elem_ty))
+                && same_ty_idx_or_node(types, f.params[0].ty, elem_ty)
+            {
+                return .Some(BoxSig { kind: .New, box_ty: f.return_type, box_def, elem_ty })
+            }
+            let .Some((box_def, elem_ty)) = box_ty_struct(types, f.params[0].ty, box_elem_of_def) else { return .None }
+            if !same_ty_idx_or_node(types, f.return_type, elem_ty) { return .None }
+            .Some(BoxSig { kind: .IntoInner, box_ty: f.params[0].ty, box_def, elem_ty })
         }
         .Inout => {
             let .Some((box_def, elem_ty)) = box_ty_struct(types, f.params[0].ty, box_elem_of_def) else { return .None }
@@ -346,7 +419,100 @@ priv fn box_match_sig(f: BirFunction, types: Vec<BirTypeNode>, box_elem_of_def: 
     }
 }
 
+/// Strict 10-instruction, single-block structural allowlist for staged `std.Box.into_inner`
+/// (#10375): `let out = std.buf.pop<T>(mut b.slot); vec_buf_drop_from<T>(move b.slot, 0u64); out`.
+/// Rejects any other block length up front in O(1), accepts each of the 10 canonical operations
+/// once, and rejects extra control flow, register redefinitions, non-zero `BufDropFrom.start`,
+/// unreturned popped values, and any instruction outside the canonical lowering.
+priv fn box_is_into_inner_body(f: BirFunction, types: Vec<BirTypeNode>, ps: u32, box_elem_of_def: u32 -> Option<u32>) -> bool {
+    if f.blocks.len() != 1 { return false }
+    let blk = f.blocks[0]
+    if blk.insts.len() != 10 { return false }
+    let self_slot: Option<u32> = .Some(ps)
+    let out: BoxIntoInnerOut = .Init
+    let drop: BoxIntoInnerDrop = .Init
+    let out_slot: Option<u32> = .None
+    let stage_slot: Option<u32> = .None
+    let seen_defs: Vec<u32> = Vec.new()
+    let zero_reg: Option<u32> = .None
+    let saw_unit = false
+    let reserve_reg: Option<u32> = .None
+    for inst in blk.insts {
+        let (d0, d1) = op_defs(inst.op)
+        if d0 is .Some(r) { if seen_defs.contains(r) { return false }; seen_defs.push(r) }
+        if d1 is .Some(r) { if seen_defs.contains(r) { return false }; seen_defs.push(r) }
+        match inst.op {
+            .LoadPlace { dst, place } => match box_place_touch(f, types, place, self_slot, box_elem_of_def) {
+                .SelfField => match inst.ownership {
+                    .Some(.Read { dst: od, .. }) if od == dst && reserve_reg is .None => {
+                        reserve_reg = .Some(dst)
+                    }
+                    .Some(.Take { dst: od, .. }) if od == dst && !(out is .Init) && drop is .Init => {
+                        drop = .Taken { reg: dst }
+                    }
+                    _ => return false
+                }
+                .None => {
+                    if !(place.projections.len() == 0 && out is .Stored { slot } && place.root == slot
+                        && inst.ownership is .Some(.Copy { dst: od, .. }) && od == dst) { return false }
+                    out = .Loaded { reg: dst }
+                }
+                .SelfElem | .OtherBoxSlot => return false
+            }
+            .TakeSlot { dst, slot } => {
+                if !(out is .Stored { slot: os } && slot == os
+                    && inst.ownership is .Some(.Take { dst: od, .. }) && od == dst) { return false }
+                out = .Loaded { reg: dst }
+            }
+            .BufPop { dst, place, .. } => {
+                if !(inst.ownership is .None && out is .Init
+                    && box_place_touch(f, types, place, self_slot, box_elem_of_def) is .SelfField) { return false }
+                out = .Popped { reg: dst }
+            }
+            .StorePlace { place, src } => {
+                if place.projections.len() != 0 || place.root == ps { return false }
+                let is_fill = inst.ownership is .Some(.Fill { src: .Consume { reg: cr }, .. }) && cr == src
+                if out is .Popped { reg } && src == reg && (inst.ownership is .None || is_fill) && stage_slot != .Some(place.root) {
+                    out = .Stored { slot: place.root }; out_slot = .Some(place.root)
+                } else if drop is .Taken { reg } && src == reg && is_fill && out_slot != .Some(place.root) {
+                    drop = .Staged { slot: place.root }; stage_slot = .Some(place.root)
+                } else {
+                    return false
+                }
+            }
+            .Const { dst, value } => {
+                if !(inst.ownership is .None) { return false }
+                match value {
+                    .Scalar { scalar: .U64, bits: 0 } if zero_reg is .None => {
+                        zero_reg = .Some(dst)
+                    }
+                    .Unit if !saw_unit => { saw_unit = true }
+                    _ => return false
+                }
+            }
+            .BufDropFrom { place, start } => {
+                if !(inst.ownership is .None && place.projections.len() == 0
+                    && drop is .Staged { slot } && place.root == slot && zero_reg == .Some(start)) { return false }
+                drop = .Cleared { slot: place.root }
+            }
+            .DropSlot { slot } => {
+                if !(drop is .Cleared { slot: ss } && slot == ss
+                    && inst.ownership is .Some(.Drop { access: .Root { at }, .. })
+                    && at.root == ss && at.projections.len() == 0) { return false }
+                drop = .Dropped
+            }
+            _ => return false
+        }
+    }
+    if !(drop is .Dropped && saw_unit && out is .Loaded { reg: ret_reg } && blk.term is .Return { value, .. } && value == ret_reg) {
+        return false
+    }
+    let .Some(rr) = reserve_reg else { return false }
+    !box_any_reg_read(f, [rr])
+}
+
 /// Structurally classifies `f` as one of the 8 `std.Box<T>` primitives in `std/mem/box.blood`
+/// or the staged 9th (`IntoInner`, #10375)
 /// using `box_elem_of_def` (`Some(T)` iff `def` is an `is_std_box_struct` row). Independent of
 /// display labels, so `--strip-blame` and generic monomorphizations classify identically.
 ///
@@ -372,6 +538,10 @@ pub fn classify_std_box_primitive_with(f: BirFunction, types: Vec<BirTypeNode>, 
         let .Some((sd, _)) = box_ty_struct(types, f.slots[psu].ty, box_elem_of_def) else { return .None }
         if sd != box_def { return .None }
         .Some(ps)
+    }
+    if kind is .IntoInner {
+        let .Some(ps) = self_slot else { return .None }
+        return if box_is_into_inner_body(f, types, ps, box_elem_of_def) { .Some(.IntoInner { box_ty, elem_ty }) } else { .None }
     }
     let ops: u8 = 0
     let makes_box = false
@@ -456,6 +626,7 @@ pub fn classify_std_box_primitive_with(f: BirFunction, types: Vec<BirTypeNode>, 
         .Set => if ops == (BOX_OP_PUSH | BOX_OP_SET) { .Some(.Set { box_ty, elem_ty }) } else { .None }
         .ViewOfMut => if ops == BOX_OP_SLICE_MUT || ops == (BOX_OP_LEN | BOX_OP_SLICE_MUT) { .Some(.ViewOfMut { box_ty, elem_ty }) } else { .None }
         .Take => if ops == BOX_OP_POP { .Some(.Take { box_ty, elem_ty }) } else { .None }
+        .IntoInner => .None
         .ViewOf => if ops == BOX_OP_SLICE_RO || ops == (BOX_OP_LEN | BOX_OP_SLICE_RO) { .Some(.ViewOf { box_ty, elem_ty }) } else { .None }
         .View => if ops == BOX_OP_READ { .Some(.View { box_ty, elem_ty }) } else { .None }
         .IsEmpty => if ops == BOX_OP_LEN { .Some(.IsEmpty { box_ty, elem_ty }) } else { .None }
@@ -652,6 +823,23 @@ pub fn trap_code(kind: BirTrapKind) -> u64 {
 pub fn trap_name(kind: BirTrapKind) -> str { TRAPS[trap_code(kind)].name }
 pub fn trap_names() -> Vec<str> { [r.name.clone() for r in TRAPS] }
 
+pub const TRAP_HOOK_PREFIX: str = "__blood_trap_"
+
+/// Resolves an exact runtime trap hook symbol (`__blood_trap_<name>`, including the `bounds` and
+/// `overflow_among` aliases) to its short hook name and optional `BirTrapKind`.
+pub fn trap_hook(sym: str) -> Option<TrapRow> {
+    if !sym.starts_with(TRAP_HOOK_PREFIX) || sym.len() <= TRAP_HOOK_PREFIX.len() { return .None }
+    let short = sym[TRAP_HOOK_PREFIX.len()..sym.len()]
+    if short == "bounds" { return .Some(TrapRow { name: "bounds", kind: .Some(.BoundsCheck) }) }
+    if short == "overflow_among" {
+        return .Some(TrapRow { name: "overflow_among", kind: .Some(.IntegerOverflow) })
+    }
+    for row in TRAPS {
+        if row.name == short { return .Some(TrapRow { name: row.name.clone(), kind: row.kind }) }
+    }
+    .None
+}
+
 @derive(bind.Pack)
 pub struct BirInst { ownership: Option<OwnershipOp> = Option<OwnershipOp>.None, origin: Option<u32>, op: BirOp, body_start: u64, body_len: u64 }
 @derive(bind.Pack)
@@ -693,6 +881,20 @@ pub enum FnMemory { Impure, Reads, ArgRead, None }
 @derive(Eq, bind.Pack, Copy)
 pub struct FnEffect { memory: FnMemory = FnMemory.Impure, willreturn: bool = false }
 
+@derive(Eq, bind.Pack, Copy)
+pub enum ForkHelper { Open, Handoff, Finish, Release }
+
+@derive(Eq, bind.Pack, Copy)
+pub enum ForkRole {
+    Unknown,
+    Ordinary,
+    Worker { payload_ty: u32 },
+    Cleanup { payload_ty: u32 },
+    Sink,
+    JobOnce { param: u32 },
+    Helper { kind: ForkHelper },
+}
+
 @derive(bind.Pack)
 pub struct BirFunction {
     /// Keep field 0: `peek_counted_ownership_slots` reads `counted` ahead of decoding.
@@ -711,6 +913,8 @@ pub struct BirFunction {
     signal_safe: bool = false,
     /// `DefFn.target_features`: CPU feature bits (`TARGET_FEATURE_WORDS`, `0` when absent).
     target_features: u16 = 0u16,
+    /// Typed fork-cleanup protocol role; kept trailing so `counted` stays field 0.
+    pub fork_role: ForkRole = ForkRole.Ordinary,
 }
 
 pub struct BirFunctionEntry { def: u32, function: BirFunction }
@@ -1503,6 +1707,8 @@ pub fn bir_binary_accepts(op: BirBinOp, node: BirTypeNode) -> bool {
             .FloatAdd | .FloatSub | .FloatMul | .FloatDiv | .FloatRem => is_float(scalar)
             .IntMulHigh => is_int(scalar) && !is_signed_int(scalar)
             .Clmul => scalar is .U64
+            .CompressBits | .ExpandBits => scalar is .U32 | .U64
+            .Crc32cRawU64 => scalar is .U64
             .IntAddChecked | .IntSubChecked | .IntMulChecked
             | .IntDivChecked | .IntRemChecked | .IntAddWrap
             | .IntSubWrap | .IntMulWrap | .IntAddNoWrap

@@ -32,8 +32,11 @@ pub fn sv_value(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, expected: Opti
                 Option.None => Option.None
             }
         }
-        std.meta.ExprNode.Buffer { op, elem, args } if op is std.meta.BufOp.New && args.len() == 0 =>
-            Option.Some(blood.SigValue.BufNew { elem: resolve_type_with(d, deps, elem, mut types, mut ix)? })
+        std.meta.ExprNode.Buffer { op, elem, args } if op is std.meta.BufOp.New && args.len() == 0 => {
+            let eid = resolve_type_with(d, deps, elem, mut types, mut ix)?
+            sig_ty_forbid_closure(deps, ix, types, eid)?
+            Option.Some(blood.SigValue.BufNew { elem: eid })
+        }
         _ => Option.None
     }
     match v {
@@ -205,8 +208,14 @@ priv fn sv_elem_expected(deps: blood.Sigs, types: blood.Types, expected: Option<
     let Option.Some(eid) = expected else { return Option<blood.TyId>.None }
     let idx = blood.Ordinal.index(eid)
     if idx >= types.nodes.len() { return Option<blood.TyId>.None }
-    match types.nodes[idx] {
-        .Array { elem, .. } | .Slice { elem } => .Some(elem)
+    let (target, peeled) = if types.nodes[idx] is .View { elem } {
+        let inner = blood.Ordinal.index(elem)
+        if inner >= types.nodes.len() { return .None }
+        (inner, true)
+    } else { (idx, false) }
+    match types.nodes[target] {
+        .Array { elem, .. } => .Some(elem)
+        .Slice { elem } if !peeled => .Some(elem)
         blood.TyNode.Named { slot, args } if allow_vec && args.len() == 1 => {
             let Option.Some(row) = sv_row(deps, slot, mut wants) else { return Option<blood.TyId>.None }
             let sig = deps.sig_view(row.to_u64())
@@ -292,6 +301,19 @@ pub fn sv_const(d: blood.Def, deps: blood.Sigs, target: std.meta.Def) -> Option<
     if sig.node is blood.SigNode.Const { Option.Some(blood.SigValue.Const { path }) } else { Option.None }
 }
 
+/// Peel at most one outer `TyNode.View` from a nominal default's expected type (matching
+/// `nominal_hint_head` and `coerce_view`'s single `T -> view T` lend); out-of-range ids return `None`.
+priv fn sv_peel_view(types: blood.Types, expected: Option<blood.TyId>) -> Option<blood.TyId> {
+    let .Some(eid) = expected else { return .None }
+    let idx = blood.Ordinal.index(eid)
+    if idx >= types.nodes.len() { return .None }
+    if types.nodes[idx] is blood.TyNode.View { elem } {
+        if blood.Ordinal.index(elem) < types.nodes.len() { .Some(elem) } else { .None }
+    } else {
+        .Some(eid)
+    }
+}
+
 /// `.Some(1.5)`: an implicit variant written with a positional payload, closed when the expected
 /// type names the enum and the variant takes exactly those arguments. The named form
 /// (`.Some { value: 1.5 }`) is an `EnumInit` and closes through `sv_make`; this one is a dot
@@ -305,9 +327,8 @@ priv fn sv_implicit(d: blood.Def, deps: blood.Sigs, callee: std.meta.Def, member
     if member.len == 0 { return Option.None }
     let lead = member.byte(0)
     if lead < 'A' || lead > 'Z' { return Option.None }
-    let Option.Some(eid) = expected else { return Option.None }
+    let Option.Some(eid) = sv_peel_view(types, expected) else { return Option.None }
     let idx = blood.Ordinal.index(eid)
-    if idx >= types.nodes.len() { return Option.None }
     let named_owner = !sv_is_open_ref(d, callee)
     let (row, vi): (u64, u64) = match types.nodes[idx] {
         blood.TyNode.Named { slot, .. } => {
@@ -385,11 +406,6 @@ pub fn sv_list(d: blood.Def, deps: blood.Sigs, items: Vec<std.meta.ListItem>, ex
 }
 
 /// Remember a direct function call by callee slot and closed arguments.
-priv fn sv_call(d: blood.Def, deps: blood.Sigs, callee: std.meta.Def, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>, expected: Option<blood.TyId>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64) -> Option<blood.SigValue> fails { blood.Rejected, blood.Unsupported } {
-    let wants: Vec<blood.SlotPath> = []
-    sv_call_wants(d, deps, callee, type_args, args, expected, mut types, mut ix, mut values, depth, mut wants)?
-}
-
 priv fn sv_call_wants(d: blood.Def, deps: blood.Sigs, callee: std.meta.Def, type_args: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>, expected: Option<blood.TyId>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64, mut wants: Vec<blood.SlotPath>) -> Option<blood.SigValue> fails { blood.Rejected, blood.Unsupported } {
     if sv_is_open_ref(d, callee) { return Option.None }
     let path = sig_type_path(d, deps, callee)?
@@ -523,11 +539,6 @@ priv fn sv_wants_expected_at(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, d
     }
 }
 
-priv fn sv_wants_expected(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr) -> bool {
-    let unused_wants: Vec<blood.SlotPath> = []
-    sv_wants_expected_at(d, deps, e, 0, mut unused_wants)
-}
-
 priv fn sv_wants_expected_wants(d: blood.Def, deps: blood.Sigs, e: std.meta.Expr, mut wants: Vec<blood.SlotPath>) -> bool {
     sv_wants_expected_at(d, deps, e, 0, mut wants)
 }
@@ -599,26 +610,25 @@ priv fn sv_make_fields(d: blood.Def, deps: blood.Sigs, sig: blood.Sig, decl: Vec
 
 pub fn sv_make(d: blood.Def, deps: blood.Sigs, ty: std.meta.Def, type_args: Vec<std.meta.Ty>, variant: Option<str>, fields: Vec<std.meta.FieldInit>, expected: Option<blood.TyId>, mut types: blood.Types, mut ix: TypeInterner, mut values: Vec<blood.SigValue>, depth: u64, mut wants: Vec<blood.SlotPath>) -> Option<blood.SigValue> fails { blood.Rejected, blood.Unsupported } {
     let is_open = sv_is_open_ref(d, ty)
+    let peeled_expected = sv_peel_view(types, expected)
     let (path, raw_args): (blood.SlotPath, Vec<blood.TyId>) = if is_open {
         if type_args.len() != 0 { return Option.None }
-        let Option.Some(eid) = expected else { return Option.None }
-        let eidx = blood.Ordinal.index(eid)
-        if eidx >= types.nodes.len() { return Option.None }
-        match types.nodes[eidx] {
+        let Option.Some(eid) = peeled_expected else { return Option.None }
+        match types.nodes[blood.Ordinal.index(eid)] {
             blood.TyNode.Named { slot, args } => (slot.clone(), args.clone())
             _ => return Option.None
         }
     } else {
         let p = sig_type_path(d, deps, ty)?
-        let resolved_args: Vec<blood.TyId> = [resolve_type_with(d, deps, a, mut types, mut ix)? for a in type_args]
+        let resolved_args = sn_args_ix(d, deps, type_args, mut types, mut ix)?
         (p, resolved_args)
     }
     let Option.Some((row, index)) = sv_target_loc(deps, path, variant, mut wants) else { return Option.None }
     let sig = deps.sig_view(row)
     let generic_count = sig.generics.len()
     let args: Vec<blood.TyId> = if !is_open && raw_args.len() == 0 && generic_count != 0 {
-        match expected {
-            Option.Some(eid) if blood.Ordinal.index(eid) < types.nodes.len() => match types.nodes[blood.Ordinal.index(eid)] {
+        match peeled_expected {
+            Option.Some(eid) => match types.nodes[blood.Ordinal.index(eid)] {
                 blood.TyNode.Named { slot: es, args: ea } =>
                     if ea.len() == generic_count && sv_same_row(deps, es, path, mut wants) { ea.clone() } else { raw_args }
                 _ => raw_args
@@ -627,7 +637,7 @@ pub fn sv_make(d: blood.Def, deps: blood.Sigs, ty: std.meta.Def, type_args: Vec<
         }
     } else { raw_args }
     if !is_open && args.len() < generic_count {
-        args = sig_fill_named_args(deps, path, move args, mut types, mut ix)?
+        args = sig_fill_named_slot_args(deps, path.slots.get_cloned(0), move args, mut types, mut ix)?
     }
     let named = sig_type_intern_owned(mut types, mut ix, blood.TyNode.Named { slot: path.clone(), args: args.clone() })?
     let ids_opt: Option<Vec<u32>> = match sig.node {

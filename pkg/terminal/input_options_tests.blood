@@ -1430,3 +1430,53 @@ test "Decoder.needs_compact, TI_SPAN_MAX boundaries, resumed clearing, and defer
     decoder_compact(mut d_rep, mut b_rep)
     assert !d_rep.needs_compact()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn decode_event_no_alloc(raw: [u8], mut d: Decoder) -> Event {
+    next_event_at(raw, mut d, false, 1)
+}
+
+test "SGR mouse requires three non-empty decimal fields and clamps negative coordinates" {
+    let bad: [str; 25] = [
+        "\u{1b}[<M", "\u{1b}[<m", "\u{1b}[<0M", "\u{1b}[<0m", "\u{1b}[<0;1M",
+        "\u{1b}[<0;1m", "\u{1b}[<0;1;2;3M", "\u{1b}[<0;1;2;3m", "\u{1b}[<0;1;1;M", "\u{1b}[<;;M",
+        "\u{1b}[<;1;1M", "\u{1b}[<;1;1m", "\u{1b}[<0;;1M", "\u{1b}[<0;1;M", "\u{1b}[<0:1;1;1M",
+        "\u{1b}[<0:0;1;1M", "\u{1b}[<0;1:0;1M", "\u{1b}[<0;1;1:0M", "\u{1b}[<0;-1:0;1M", "\u{1b}[<-1;5;3M",
+        "\u{1b}[<0;-;1M", "\u{1b}[<0;1;-M", "\u{1b}[<0;--1;1M", "\u{1b}[<0;1;2 M", "\u{1b}[<0;1;2x",
+    ]
+    for raw in bad {
+        let bytes: [u8] = raw
+        let want: Event = .Unknown { span: span_of(0, bytes.len().to_u32()) }
+        let d = decoder()
+        assert decode_event_no_alloc(bytes, mut d) == want
+        assert d.last_raw_protocol == .Some(.Csi) && d.at == bytes.len() && d.form.held_buttons == 0
+        assert next_event_at(bytes, mut d, true, 1) == .None
+        let ds = decoder()
+        for n in 1..bytes.len() { assert decode_event_no_alloc(bytes[0..n], mut ds) == .None }
+        assert decode_event_no_alloc(bytes, mut ds) == want && ds.at == bytes.len()
+    }
+    let dt = decoder()
+    dt.form.held_buttons = 1
+    assert decode_event_no_alloc(b"\x1b[<0;1mq", mut dt) == .Unknown { span: span_of(0, 7) }
+    assert dt.form.held_buttons == 1 && decode_event_no_alloc(b"\x1b[<0;1mq", mut dt) == ti_typed('q', 0)
+
+    let good: [(str, Event); 8] = [
+        ("\u{1b}[<0;10;5M", .Mouse { kind: MOUSE_PRESS, button: 0, col: 9, row: 4, mods: 0 }),
+        ("\u{1b}[<0;10;5m", .Mouse { kind: MOUSE_RELEASE, button: 0, col: 9, row: 4, mods: 0 }),
+        ("\u{1b}[<35;7;2M", .Mouse { kind: MOUSE_MOVE, button: 3, col: 6, row: 1, mods: 0 }),
+        ("\u{1b}[<64;3;4M", .Mouse { kind: MOUSE_SCROLL_UP, button: 0, col: 2, row: 3, mods: 0 }),
+        ("\u{1b}[<0;0;0M", .Mouse { kind: MOUSE_PRESS, button: 0, col: 0, row: 0, mods: 0 }),
+        ("\u{1b}[<32;-5;-2M", .Mouse { kind: MOUSE_DRAG, button: 0, col: 0, row: 0, mods: 0 }),
+        ("\u{1b}[<0;-0;-0M", .Mouse { kind: MOUSE_PRESS, button: 0, col: 0, row: 0, mods: 0 }),
+        ("\u{1b}[<0;-1;5m", .Mouse { kind: MOUSE_RELEASE, button: 0, col: 0, row: 4, mods: 0 }),
+    ]
+    for (raw, want) in good {
+        let d = decoder()
+        assert decode_event_no_alloc(raw, mut d) == want && d.at == raw.len()
+    }
+    let dp = decoder()
+    dp.form = InputForm { pixels: true, w: 10, h: 20 }
+    let px: [u8] = b"\x1b[<32;-5;-2M\x1b[<0;-1;5m"
+    assert decode_event_no_alloc(px, mut dp) == .Mouse { kind: MOUSE_DRAG, button: 0, col: 0, row: 0, mods: 0, sub_x: 0, sub_y: 0 }
+    assert decode_event_no_alloc(px, mut dp) == .Mouse { kind: MOUSE_RELEASE, button: 0, col: 0, row: 0, mods: 0, sub_x: 0, sub_y: 51 } && dp.at == px.len()
+}

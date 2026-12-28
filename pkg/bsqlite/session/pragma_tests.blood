@@ -2,22 +2,14 @@ namespace bsqlite
 
 priv fn pt_read_threads(mut db: Database, sql: str) -> (str, i64) needs { std.sys.Fs } fails { Error } {
     let st = db.prepare(sql)?
-    let res = try {
-        if st.column_count() != 1 { fail Error.Corrupt }
-        let label = (std.text.from_utf8_slice(st.column_name(0)?) ?? "").clone()
-        if st.step(mut db)? != .Row { fail Error.Corrupt }
-        let v = st.column(0)?.to_owned()
-        if st.step(mut db)? != .Done { fail Error.Corrupt }
-        match v {
-            .Int(n) => (label, n),
-            _ => fail Error.Corrupt,
-        }
-    }
-    checked_finish(move st, mut db)?
-    match res {
-        .Ok(v) => v,
-        .Err(e) => fail e,
-    }
+    defer checked_finish(move st, mut db)?
+    if st.column_count() != 1 { fail Error.Corrupt }
+    let label = (std.text.from_utf8_slice(st.column_name(0)?) ?? "").clone()
+    if st.step(mut db)? != .Row { fail Error.Corrupt }
+    let v = st.column(0)?.to_owned()
+    if st.step(mut db)? != .Done { fail Error.Corrupt }
+    let .Int(n) = v else { fail Error.Corrupt }
+    (label, n)
 }
 
 test "PRAGMA threads returns zero without reading or writing pages" {
@@ -68,30 +60,16 @@ test "PRAGMA threads returns zero without reading or writing pages" {
         assert (try db.exec("PRAGMA temp.threads")) is .Err(.Unsupported)
 
         // Pre-prepared PRAGMA steps cleanly while a SELECT cursor is active.
-        let pt = db.prepare("PRAGMA threads=0")?
-        let active = try {
-            let sel = db.prepare("SELECT id FROM t")?
-            let inner = try {
+        with_prepared(mut db, "PRAGMA threads=0") { mut pt, mut db =>
+            with_prepared(mut db, "SELECT id FROM t") { mut sel, mut db =>
                 if sel.step(mut db)? != .Row { fail Error.Corrupt }
                 if pt.step(mut db)? != .Row { fail Error.Corrupt }
                 let v = pt.column(0)?.to_owned()
                 if pt.step(mut db)? != .Done { fail Error.Corrupt }
-                match v {
-                    .Int(n) => n,
-                    _ => fail Error.Corrupt,
-                }
-            }
-            checked_finish(move sel, mut db)?
-            match inner {
-                .Ok(n) => n,
-                .Err(e) => fail e,
-            }
-        }
-        checked_finish(move pt, mut db)?
-        match active {
-            .Ok(n) => assert n == 0,
-            .Err(e) => fail e,
-        }
+                let .Int(n) = v else { fail Error.Corrupt }
+                assert n == 0
+            }?
+        }?
     }
 }
 
@@ -163,14 +141,8 @@ test "PRAGMA integrity_check validates primary trees and distinguishes table vs 
             assert std.text.from_utf8_slice(out.buf.view_of())? == "ok\n"
             assert db.session.pager.work.bits.chunks.len() == 0 && db.session.pager.work.bits.blocks.len() == 0
             for pair in [("plain_r", 0u64), ("plain_w", 1u64), ("ov_t", 2u64), ("both_t", 3u64), ("both_ix", 4u64)] {
-                let st = db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='${pair.0}'")?
-                let got = try {
-                    assert st.step(mut db)? == .Row
-                    let .Int(rp) = st.column(0)?.to_owned() else { fail Error.Corrupt }
-                    rp
-                }
-                checked_finish(move st, mut db)?
-                let .Ok(rp) = got else { fail Error.Corrupt }
+                let rp = connection_int(mut db,
+                    "SELECT rootpage FROM sqlite_schema WHERE name='${pair.0}'")?
                 if pair.1 == 0u64 { r_plain = rp }
                 else if pair.1 == 1u64 { r_wr = rp }
                 else if pair.1 == 2u64 { r_ov = rp }
@@ -450,8 +422,8 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
                      CREATE INDEX by_active ON fruit(price) WHERE active = 1;"
                 )?
                 let _ = db.exec("BEGIN;")?
-                let st = db.prepare("INSERT INTO fruit VALUES(?1, ?2, ?3, ?4, ?5)")?
-                let ins = try {
+                with_prepared(mut db,
+                    "INSERT INTO fruit VALUES(?1, ?2, ?3, ?4, ?5)") { mut st, mut db =>
                     for i in 1..=n {
                         let price = (i * 7919) % 10007
                         st.reset(mut db)?
@@ -462,9 +434,7 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
                         st.bind(5, .Int(if i % 3 == 0 { 0 } else { 1 }))?
                         assert st.step(mut db)? == .Done
                     }
-                }
-                checked_finish(move st, mut db)?
-                if ins is .Err(e) { fail e }
+                }?
                 let _ = db.exec("COMMIT;")?
                 assert pt_integrity(mut db)? == "ok\n"
                 assert db.session.pager.work.bits.chunks.len() == 0
@@ -516,17 +486,14 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
                 )?
                 let _ = db.exec("BEGIN;")?
                 let pad = std.text.repeat("x", 3000)
-                let st = db.prepare("INSERT INTO wide VALUES(?1, ?2)")?
-                let ins = try {
+                with_prepared(mut db, "INSERT INTO wide VALUES(?1, ?2)") { mut st, mut db =>
                     for i in 1i64..=30 {
                         st.reset(mut db)?
                         st.bind(1, .Int(i))?
                         st.bind(2, ss_text("${31 - i}-$pad"))?
                         assert st.step(mut db)? == .Done
                     }
-                }
-                checked_finish(move st, mut db)?
-                if ins is .Err(e) { fail e }
+                }?
                 let _ = db.exec("COMMIT;")?
             }
             let raw = try { std.sys.Fs.read(path)? } catch { _ => fail Error.Io }
@@ -548,8 +515,7 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
                      CREATE INDEX wr_k_nc ON wr(k COLLATE NOCASE);"
                 )?
                 let _ = db.exec("BEGIN;")?
-                let st = db.prepare("INSERT INTO wr VALUES(?1, ?2)")?
-                let ins = try {
+                with_prepared(mut db, "INSERT INTO wr VALUES(?1, ?2)") { mut st, mut db =>
                     for i in 1i64..=2049 {
                         st.reset(mut db)?
                         let key = if i % 2 == 0 { "a${i / 2}" } else { "A${i / 2}" }
@@ -557,9 +523,7 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
                         st.bind(2, .Int((i * 7919) % 10007))?
                         assert st.step(mut db)? == .Done
                     }
-                }
-                checked_finish(move st, mut db)?
-                if ins is .Err(e) { fail e }
+                }?
                 let _ = db.exec("COMMIT;")?
             }
             let ro = Database.open(path)?
@@ -579,8 +543,7 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
                      CREATE INDEX c_active ON c(price) WHERE active = 1;"
                 )?
                 let _ = db.exec("BEGIN;")?
-                let st = db.prepare("INSERT INTO c VALUES(?1, ?2, ?3, ?4)")?
-                let ins = try {
+                with_prepared(mut db, "INSERT INTO c VALUES(?1, ?2, ?3, ?4)") { mut st, mut db =>
                     for i in 1i64..=2049 {
                         st.reset(mut db)?
                         st.bind(1, .Int(i))?
@@ -597,9 +560,7 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
                         }
                         assert st.step(mut db)? == .Done
                     }
-                }
-                checked_finish(move st, mut db)?
-                if ins is .Err(e) { fail e }
+                }?
                 let _ = db.exec("COMMIT;")?
             }
             let base = try { std.sys.Fs.read(path)? } catch { _ => fail Error.Io }

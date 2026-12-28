@@ -1,4 +1,5 @@
-/// Silero VAD v6.2.3 probability-to-segment hysteresis state machine plus a zero-allocation
+/// Silero VAD v6.2.3 probability-to-segment hysteresis state machine (matching Silero without
+/// splits; `max_speech_ms` splits intentionally preserve active speech), plus a zero-allocation
 /// [[LiveVadEndpoint]] streaming detector for real-time release-tail endpointing.
 namespace audio
 
@@ -46,8 +47,13 @@ priv fn vad_floor_div2(x: i64) -> i64 {
 
 /// Converts per-frame speech probabilities `probs` (each covering `frame_samples` at 16 kHz)
 /// into padded `[start_sample, end_sample]` pairs written into `out_starts` and `out_ends`.
-/// Returns the number of segments written (`<= min(out_starts.len(), out_ends.len())`), or
-/// `-3` on invalid parameters.
+/// A `max_speech_ms` split at a candidate silence gap resumes where speech closed that gap
+/// (including on the split frame), or stops when `use_max_possible_silence == 0` and that gap is
+/// still open. Otherwise a hard split ends at the split frame and resumes there unless a silence
+/// dip is open or begins there (including an open gap with no closed candidate when
+/// `use_max_possible_silence != 0`). Returns the number of segments written
+/// (`<= min(out_starts.len(), out_ends.len())`), or `-3` on invalid parameters; `probs.len()`
+/// slots in each output slice always suffice, even for tiny `max_speech_ms`.
 pub fn vad_probs_to_segments(
     probs: [f32],
     n_samples: i64,
@@ -113,52 +119,35 @@ pub fn vad_probs_to_segments(
         }
 
         if triggered && has_max && (cur_sample - cur_start).to_f64() > max_speech_samples {
-            if use_max_sil && possible.len() > 0 {
+            let (split_end, resume): (i64, Option<i64>) = if use_max_sil && possible.len() > 0 {
                 let best: u64 = 0
                 for k in 1..possible.len() {
                     if possible[k].dur > possible[best].dur { best = k }
                 }
-                prev_end = possible[best].end
-                let dur = possible[best].dur
-                starts.push(cur_start)
-                ends.push(prev_end)
-                cur_has = false
-                next_start = prev_end + dur
-                if next_start < cur_sample {
-                    cur_start = next_start
-                    cur_has = true
-                } else {
-                    triggered = false
-                }
-                prev_end = 0
-                next_start = 0
-                temp_end = 0
-                possible.clear()
+                let end = possible[best].end
+                // Every recorded gap closed on a `prob >= thr` frame at or before `cur_sample`.
+                (end, .Some(end + possible[best].dur))
             } else if prev_end != 0 {
-                starts.push(cur_start)
-                ends.push(prev_end)
-                cur_has = false
-                if next_start < prev_end {
-                    triggered = false
-                } else {
-                    cur_start = next_start
-                    cur_has = true
-                }
-                prev_end = 0
-                next_start = 0
-                temp_end = 0
-                possible.clear()
+                (prev_end, if next_start < prev_end { .None } else { .Some(next_start) })
             } else {
-                starts.push(cur_start)
-                ends.push(cur_sample)
-                cur_has = false
-                prev_end = 0
-                next_start = 0
-                temp_end = 0
-                triggered = false
-                possible.clear()
-                continue
+                // Keep the split frame unless a silence dip is open or begins here; matching
+                // `prob < neg` below lets NaN hold the active state as on non-split frames.
+                (cur_sample, if temp_end != 0 || prob < neg { .None } else { .Some(cur_sample) })
             }
+            starts.push(cur_start)
+            ends.push(split_end)
+            if resume is .Some(next) {
+                cur_start = next
+                cur_has = true
+                // Keep `temp_end`: any still-open dip started after `next`.
+            } else {
+                cur_has = false
+                triggered = false
+                temp_end = 0
+            }
+            prev_end = 0
+            next_start = 0
+            possible.clear()
         }
 
         if prob < neg && triggered {

@@ -82,12 +82,16 @@ priv enum PushSourceKind { Derived, MainView }
 priv enum PushMode { Always, UncontestedSeek, SeekOnly }
 
 /// Source shape of a candidate `SELECT` arm before `run_query` consumes `q.ctes`.
+/// `TvfJoin` covers filtered multi-source TVF joins without an FTS5 source
+/// (whose prefix guards can hoist an appended equality ahead of a later-source
+/// `WHERE` conjunct); it is checked unbound before `run_query` binds `.Name`.
 /// `FilterGuarded` covers `sqlite_schema`/`sqlite_master` (scanned at root 1),
-/// FTS5 sources (whose `rowid` predicates are extracted ahead of `WHERE`), and
-/// any non-view/unresolved/over-budget single-source name so fallible inner
-/// filters always fail closed.
+/// FTS5 sources (whose `rowid` predicates are extracted ahead of `WHERE`, and
+/// whose `MATCH` conjuncts `fts_prepare_query` rewrites to `.Truth(true)`
+/// before `snapshot_arm_meta`), and any non-view/unresolved/over-budget source
+/// so fallible inner filters always fail closed.
 @derive(Copy, Eq)
-priv enum ArmSource { Other, Base(u64), FilterGuarded }
+priv enum ArmSource { Other, Base(u64), TvfJoin, FilterGuarded }
 
 @derive(Copy, Eq)
 priv enum ProjSafety { Infallible, RowFallible, ConstFallible }
@@ -119,7 +123,6 @@ priv struct PushColMeta {
     priv raw_name: str,
     priv affinity: Affinity,
     priv coll: Collation,
-    priv has_coll: bool,
     priv set_coll: Option<Collation>,
     priv local_col: bool,
     priv base_col: Option<u32>,
@@ -154,15 +157,6 @@ priv struct PushArmMeta {
     priv hits: Vec<ArmPushHit> = [],
 }
 
-/// Saved state for an optional pushdown probe. `MAX_SPEC_WORK` and
-/// `MAX_TOTAL_SPEC_WORK` stay enforced during the probe, then the probe's
-/// delta moves into `Scope.push_work` so mandatory admission is unaffected.
-priv struct PushProbeGuard {
-    priv desc: SpecDescribeGuard,
-    priv saved_spec: u64,
-    priv saved_total: u64,
-}
-
 /// Mutable state shared while walking outer `WHERE` and `JOIN ... ON` clauses.
 priv struct CollectState {
     priv spare: u64,
@@ -185,28 +179,7 @@ priv fn push_budget_exhausted(env: Scope, depth: u64) -> bool {
     depth > 16 || env.statements >= 128 || env.push_work >= MAX_PUSH_WORK || spec_work_exhausted(env)
 }
 
-priv fn enter_push_probe(mut env: Scope) -> PushProbeGuard {
-    let saved_spec = env.spec_work
-    let saved_total = env.total_spec_work
-    let rem = MAX_PUSH_WORK.saturating_sub(env.push_work)
-    if rem < MAX_SPEC_WORK {
-        env.spec_work = std.num.max(env.spec_work, MAX_SPEC_WORK - rem)
-    }
-    let desc = enter_spec_describe(mut env)
-    PushProbeGuard { desc, saved_spec, saved_total }
-}
-
-priv fn leave_push_probe(mut env: Scope, move guard: PushProbeGuard) {
-    let saved_spec = guard.saved_spec
-    let saved_total = guard.saved_total
-    leave_spec_describe(mut env, move guard.desc)
-    let delta = env.total_spec_work.saturating_sub(saved_total)
-    env.spec_work = saved_spec
-    env.total_spec_work = saved_total
-    env.push_work = env.push_work.saturating_add(delta)
-}
-
-priv fn push_probe_exhausted(env: Scope, guard: PushProbeGuard) -> bool {
+priv fn push_probe_exhausted(env: Scope, guard: IsolatedProbeGuard) -> bool {
     let used_stmts = env.statements.saturating_sub(guard.desc.snap.statements)
     let spec_delta = env.total_spec_work.saturating_sub(guard.saved_total)
     let spent = spec_delta.saturating_add(used_stmts)
@@ -229,8 +202,8 @@ priv fn source_cte_match(env: Scope, q: Query, src: Source, mut budget: u64) -> 
 }
 
 /// Classify whether `q` can hoist an appended `WHERE` equality ahead of its
-/// existing filter (single base table or any FTS5 source). Call before
-/// `run_query` consumes `q.ctes`.
+/// existing filter (single base table, multi-source TVF join, or any FTS5
+/// source). Call before `run_query` consumes `q.ctes`.
 priv fn classify_arm_source(s: Schema, env: Scope, q: Query) -> ArmSource {
     let budget = MAX_PUSH_SCAN_STEPS
     if q.sources.len() == 1 {
@@ -242,7 +215,7 @@ priv fn classify_arm_source(s: Schema, env: Scope, q: Query) -> ArmSource {
             .Yes => return .Other,
             .No => (),
         }
-        if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
+        if is_schema_table(src.name) {
             return .FilterGuarded
         }
         if !spend_push_step(mut budget, s.tables.len()) { return .FilterGuarded }
@@ -255,10 +228,12 @@ priv fn classify_arm_source(s: Schema, env: Scope, q: Query) -> ArmSource {
         }
         return .Other
     }
-    if s.fts.len() == 0 || q.filter is .None { return .Other }
+    if q.filter is .None { return .Other }
+    let has_tvf = false
     for src in q.sources {
         if !spend_push_step(mut budget, 1) { return .FilterGuarded }
-        if src.sql.len() > 0 || !(src.tvf_kind is .None) { continue }
+        if !(src.tvf_kind is .None) { has_tvf = true; continue }
+        if s.fts.len() == 0 || src.sql.len() > 0 { continue }
         if src.name.len() > MAX_PUSH_IDENT_BYTES { return .FilterGuarded }
         match source_cte_match(env, q, src, mut budget) {
             .Unknown => return .FilterGuarded,
@@ -269,7 +244,7 @@ priv fn classify_arm_source(s: Schema, env: Scope, q: Query) -> ArmSource {
             return .FilterGuarded
         }
     }
-    .Other
+    if has_tvf { .TvfJoin } else { .Other }
 }
 
 /// Classify whether `src` is a derived table or persisted view eligible for
@@ -445,8 +420,9 @@ priv fn scan_args_safe(
 }
 
 /// Single-pass, budgeted check that an expression `e` cannot raise a runtime
-/// error on its own. Mirrors `expr_may_fail` (plus `coalesce`/`ifnull`, which
-/// only evaluates its arguments and returns the first non-NULL) and
+/// error on its own. Reuses `lit_node_may_fail` and
+/// `expr_op_is_infallible(..., .Coalesce)` (`coalesce`/`ifnull` only evaluates
+/// its arguments and returns the first non-NULL) and
 /// conservatively rejects all subquery-bearing nodes via `PUSH_SUB_HINTS` and
 /// binary-searched `find_sub_by_target`. Under `.Collect(tg)`, references to
 /// the target source are recorded as ordered `PushItem.Guard` entries; under
@@ -463,7 +439,7 @@ priv fn scan_conj_safe(
     if find_sub_by_target(q, e) is .Some { return false }
     let next = depth + 1
     match node.kind {
-        .Lit(v) => !((node.json_lit is .Tvf | .Fn) && (v is .LitText)),
+        .Lit(v) => !lit_node_may_fail(node.json_lit, v),
         .Truth(_) | .Rowid => true,
         .Name(span) => match mode {
             .Unbound => scan_name_safe(s, env, q, node, span, .None, mut st),
@@ -478,6 +454,7 @@ priv fn scan_conj_safe(
             .BoundBase(ti) => !(x.coll is .Unknown) && bound_col_safe(s.tables[ti], x.col),
             _ => false,
         },
+        _ if !expr_op_is_infallible(node.kind, .Coalesce) => false,
         .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) =>
             scan_conj_safe(s, env, q, x, mode, next, mut st),
         .IsNull(x) => scan_conj_safe(s, env, q, x.operand, mode, next, mut st),
@@ -485,7 +462,6 @@ priv fn scan_conj_safe(
             scan_conj_safe(s, env, q, a, mode, next, mut st) &&
             scan_conj_safe(s, env, q, b, mode, next, mut st),
         .Bin(x) =>
-            x.op != OP_CONCAT && x.op != OP_ARROW && x.op != OP_ARROW2 &&
             scan_conj_safe(s, env, q, x.lhs, mode, next, mut st) &&
             scan_conj_safe(s, env, q, x.rhs, mode, next, mut st),
         .Between(x) =>
@@ -495,7 +471,7 @@ priv fn scan_conj_safe(
         .InList(x) =>
             scan_conj_safe(s, env, q, x.operand, mode, next, mut st) &&
             scan_args_safe(s, env, q, x.first, x.count, mode, next, mut st),
-        .Call(c) if c.func is .Coalesce =>
+        .Call(c) =>
             scan_args_safe(s, env, q, c.first, c.count, mode, next, mut st),
         _ => false,
     }
@@ -651,6 +627,15 @@ priv fn has_fallible_join_on(s: Schema, env: Scope, q: Query) -> bool {
         }
     }
     false
+}
+
+/// True when a `.TvfJoin` arm's unbound `WHERE` filter may fail at
+/// runtime. Call before `run_query`/`run_compound_arm` binds `.Name` to
+/// `.Col`/`.CmpCol` and consumes `q.ctes`.
+priv fn has_fallible_unbound_filter(s: Schema, env: Scope, q: Query) -> bool {
+    let .Some(fe) = q.filter else { return false }
+    let st = CollectState { spare: 0, budget: MAX_PUSH_SCAN_STEPS }
+    !scan_conj_safe(s, env, q, fe, .Unbound, 0, mut st)
 }
 
 priv fn can_push_select_shape(s: Schema, q: Query) -> bool {
@@ -927,7 +912,7 @@ priv fn classify_proj_safety(
         return .ConstFallible
     }
     match node.kind {
-        .Lit(v) => if (node.json_lit is .Tvf | .Fn) && (v is .LitText) { .ConstFallible } else { .Infallible },
+        .Lit(v) => if lit_node_may_fail(node.json_lit, v) { .ConstFallible } else { .Infallible },
         .Truth(_) | .Rowid => .Infallible,
         .Col(ci) if !node.from_outer => {
             if base_tref is .Some(tref) && fast_col_safe(tref, ci) { .Infallible } else { .ConstFallible }
@@ -1002,8 +987,10 @@ priv fn snapshot_arm_meta(
     let filter_safe = if can_push && probe.filter is .Some(fe) {
         match arm_src {
             .Base(ti) => scan_conj_safe(s, env, probe, fe, .BoundBase(ti), 0, mut st),
+            // Checked post-describe so fts_prepare_query has already rewritten MATCH to .Truth(true).
             .FilterGuarded => scan_conj_safe(s, env, probe, fe, .Unbound, 0, mut st),
-            .Other => true,
+            // .TvfJoin arms are checked unbound before run_query/run_compound_arm binds .Name.
+            .TvfJoin | .Other => true,
         }
     } else {
         true
@@ -1037,7 +1024,9 @@ priv fn snapshot_arm_meta(
     let cols: Vec<PushColMeta> = Vec.with_capacity(rel.cols.len())
     for k in 0..rel.cols.len() {
         let c = rel.cols[k]
-        let sc: Option<Collation> = if k < rel.set_coll.len() { rel.set_coll[k] } else { .None }
+        let sc: Option<Collation> = if k < rel.set_coll.len() {
+            rel.set_coll[k]
+        } else if c.has_coll { .Some(c.coll) } else { .None }
         let (local_col, base_col, safety): (bool, Option<u32>, ProjSafety) = if k < probe.cols.len() {
             let pe = probe.cols[k].expr
             if pe.raw.to_u64() < probe.exprs.len() {
@@ -1067,7 +1056,6 @@ priv fn snapshot_arm_meta(
             raw_name: c.name.clone(),
             affinity: c.affinity,
             coll: c.coll,
-            has_coll: c.has_coll,
             set_coll: sc,
             local_col,
             base_col,
@@ -1108,7 +1096,7 @@ priv fn lead_competes(keys: [IndexKey], ci: u32, eff_coll: Collation, used: [boo
 
 /// True when `col = pred.val` is guaranteed to win index selection in both
 /// `bsqlite` and SQLite 3.55.0:
-/// - IPK/`rowid` with `BINARY` collation and `INTEGER` comparison affinity.
+/// - IPK/`rowid` with any known collation and `INTEGER` comparison affinity.
 /// - Non-IPK `SeekOnly`: 1-column non-partial `UNIQUE` index or 1-column
 ///   `WITHOUT ROWID` clustered PK, no `rowid` reference, and no competing
 ///   unique key whose full layout omits `(col, eff_coll)` and is referenced in
@@ -1125,8 +1113,7 @@ priv fn can_seek_eq(
     let table = s.tables[seek.table_idx]
     let is_ipk = !table.without_rowid && (ci == ROWID_COL || table.rowid_alias == .Some(ci))
     if is_ipk {
-        let decl: Option<Collation> = if ci == ROWID_COL { .None } else { .Some(table.cols[ci].coll) }
-        return effective_push_coll(decl, pred) is .Binary &&
+        return !(effective_push_coll(.None, pred) is .Unknown) &&
             folded_comparison_affinity(.Integer, pred.lit_aff) == .Some(.Integer)
     }
     if ci == ROWID_COL || ci.to_u64() >= table.cols.len() { return false }
@@ -1230,10 +1217,16 @@ priv fn resolve_arm_hits(
                     if mc.affinity is .Real || mc.coll is .Unknown { continue }
                     let m_set: Collation = if k < msc.len() { msc[k] ?? .Binary } else { .Binary }
                     if m_set is .Unknown { continue }
-                    let a_set = ac.set_coll ?? .Binary
-                    if ac.affinity != mc.affinity || ac.coll != mc.coll ||
-                        ac.has_coll != mc.has_coll || a_set != m_set {
-                        continue
+                    // Local cols with set_coll == .None are integer/NULL rowids, invariant to
+                    // known collations; outer FROM binds mc.coll (m_set only sorts UNION ALL).
+                    if ac.affinity != mc.affinity { continue }
+                    if ac.set_coll is .Some(a_set) {
+                        if a_set is .Unknown { continue }
+                        let a_eff = effective_push_coll(.Some(ac.coll), pred)
+                        if a_eff is .Unknown ||
+                            a_eff != effective_push_coll(.Some(mc.coll), pred) {
+                            continue
+                        }
                     }
                 }
                 if !(mode is .Always) {
@@ -1353,7 +1346,11 @@ priv fn push_into_select(
         return
     }
     let arm_src = classify_arm_source(s, env, child)
-    let guard = enter_push_probe(mut env)
+    if arm_src is .TvfJoin && has_fallible_unbound_filter(s, env, child) {
+        env.push_work = env.push_work.saturating_add(1)
+        return
+    }
+    let guard = enter_isolated_probe(mut env, .Pushdown)
     charge_spec_work(mut env, 1)
     let described: Result<(PushArmMeta, Vec<ColSpec>), Error> = try {
         let probe = child.clone()
@@ -1372,7 +1369,7 @@ priv fn push_into_select(
         name_relation(mut rel, col_names, env.hash_key)?
         (move meta, move rel.cols)
     }
-    leave_push_probe(mut env, move guard)
+    leave_isolated_probe(mut env, move guard)
     let .Ok((meta, named_cols)) = move described else { return }
     if resolve_arm_hits(s, named_cols.view_of(), .None, items, mut meta) {
         apply_arm_hits(s, env, mut child, meta, items)
@@ -1391,7 +1388,7 @@ priv fn plan_compound_pushdown(
     if !can_push_compound(q) { return [] }
     let n_arms = q.arms.len()
     if n_arms > (MAX_PUSH_WORK - env.push_work) / 2 { return [] }
-    let guard = enter_push_probe(mut env)
+    let guard = enter_isolated_probe(mut env, .Pushdown)
     let described: Result<(Vec<PushArmMeta>, Relation), Error> = try {
         let arms: Vec<PushArmMeta> = Vec.with_capacity(n_arms)
         let merged = relation()
@@ -1404,6 +1401,9 @@ priv fn plan_compound_pushdown(
             if q.derived && ai == 0 { probe.derived = true }
             let can_push = can_push_select_shape(s, probe) && !has_fallible_join_on(s, env, probe)
             let arm_src: ArmSource = if can_push { classify_arm_source(s, env, probe) } else { .Other }
+            if arm_src is .TvfJoin && has_fallible_unbound_filter(s, env, probe) {
+                can_push = false
+            }
             let (co, ce, ob) = if q.outer is .Some {
                 charge_clone_outer_pair(mut env.retained, q.outer, q.outer_extra.view_of(), depth)?
             } else {
@@ -1425,7 +1425,7 @@ priv fn plan_compound_pushdown(
         name_relation(mut merged, col_names, env.hash_key)?
         (move arms, move merged)
     }
-    leave_push_probe(mut env, move guard)
+    leave_isolated_probe(mut env, move guard)
     let .Ok((arms, merged)) = move described else { return [] }
     let any_hit = false
     let msc = merged.set_coll.view_of()

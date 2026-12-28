@@ -78,6 +78,7 @@ priv fn eval_concat(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
         if sb.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
         sep_bytes.push_bytes(sb)
     }
+    let rv: std.bytes.Bytes = std.bytes.Bytes.new()
     let any: bool = false
     let i: u64 = first_sep
     while i < args.len {
@@ -85,7 +86,7 @@ priv fn eval_concat(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
         if !(v is .Null) {
             if sep && any { push_bounded(mut out, sep_bytes.view_of())? }
             let buf: Buf = row.buf(q, tmp)
-            let rv: std.bytes.Bytes = std.bytes.Bytes.new()
+            rv.clear()
             let chunk: [u8] = arg_text(v, buf, mut rv)
             push_bounded(mut out, chunk)?
             any = true
@@ -728,6 +729,8 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
     }
     let fmt: [u8] = fmt_owned.view_of()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
     let i: u64 = 0
     let argi: u64 = 1
     while i < fmt.len() {
@@ -824,50 +827,59 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
         let v: Val = arg_at(q, row, args, argi, mut tmp)?
         argi += 1
         let buf: Buf = row.buf(q, tmp)
-        let body: std.bytes.Bytes = std.bytes.Bytes.new()
-        let prefix: std.bytes.Bytes = std.bytes.Bytes.new()
-        if conv == 'd' || conv == 'i' || conv == 'u' {
+        body.clear()
+        scratch.clear()
+        if conv == 'd' || conv == 'i' || conv == 'u' || conv == 'r' {
             let n: i64 = integer_value(v, buf)
-            let neg: bool = (conv == 'd' || conv == 'i') && n < 0
+            let neg: bool = conv != 'u' && n < 0
             let mag: u64 = if neg {
                 (0 - (n + 1)).to_u64() + 1
             } else if conv == 'u' { n.to_u64() } else {
                 if n < 0 { (0 - (n + 1)).to_u64() + 1 } else { n.to_u64() }
             }
-            if neg { prefix.push_byte('-') }
-            else if conv != 'u' && sign is .Some(ch) { prefix.push_byte(ch) }
-            let raw: std.bytes.Bytes = std.bytes.Bytes.new()
-            push_u64_digits(mut raw, mag)
+            let prefix: [u8] = if neg { b"-" }
+                else if conv != 'u' && sign is .Some(ch) { if ch == '+' { b"+" } else { b" " } }
+                else { b"" }
+            push_u64_digits(mut scratch, mag)
+            if conv == 'r' {
+                let suffix: [u8] = if (mag / 10) % 10 == 1 { b"th" }
+                    else if mag % 10 == 1 { b"st" }
+                    else if mag % 10 == 2 { b"nd" }
+                    else if mag % 10 == 3 { b"rd" }
+                    else { b"th" }
+                scratch.push_bytes(suffix)
+            }
             let min_digits: u64 = if has_prec { prec } else { 1 }
             if zero && width > prefix.len() {
                 let zw: u64 = width - prefix.len()
                 if zw > min_digits { min_digits = zw }
             }
-            push_grouped_digits(mut body, raw.view_of(), min_digits, comma, out.len().saturating_add(prefix.len()))?
-            emit_field(mut out, prefix.view_of(), body.view_of(), width, if left { .Left } else { .Right })?
+            push_grouped_digits(
+                mut body, scratch.view_of(), min_digits, comma && conv != 'r',
+                out.len().saturating_add(prefix.len()),
+            )?
+            emit_field(mut out, prefix, body.view_of(), width, if left { .Left } else { .Right })?
         } else if conv == 'x' || conv == 'X' || conv == 'p' || conv == 'o' {
             let n: i64 = integer_value(v, buf)
             let mag: u64 = n.to_u64()
             let base: u64 = if conv == 'o' { 8 } else { 16 }
             let upper_hex: bool = conv == 'X' || conv == 'p'
-            if alt && mag != 0 {
-                prefix.push_byte('0')
-                if conv != 'o' { prefix.push_byte(if conv == 'X' { 'X' } else { 'x' }) }
-            }
+            let prefix: [u8] = if alt && mag != 0 {
+                if conv == 'o' { b"0" } else if conv == 'X' { b"0X" } else { b"0x" }
+            } else { b"" }
             if has_prec {
-                let raw: std.bytes.Bytes = std.bytes.Bytes.new()
-                push_u64_base(mut raw, mag, base, upper_hex)
-                if raw.len() < prec {
+                push_u64_base(mut scratch, mag, base, upper_hex)
+                if scratch.len() < prec {
                     check_tmp_fit(out.len().saturating_add(prefix.len()), prec)?
                     body.reserve(prec)
-                    push_repeat_byte(mut body, '0', prec - raw.len())
+                    push_repeat_byte(mut body, '0', prec - scratch.len())
                 }
-                body.push_bytes(raw.view_of())
+                body.push_bytes(scratch.view_of())
             } else {
                 push_u64_base(mut body, mag, base, upper_hex)
             }
             let pad_mode: FieldPad = if zero { .Zero } else if left { .Left } else { .Right }
-            emit_field(mut out, prefix.view_of(), body.view_of(), width, pad_mode)?
+            emit_field(mut out, prefix, body.view_of(), width, pad_mode)?
         } else if conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' {
             let x = printf_real(v, buf)
             let neg = x < 0.0
@@ -890,21 +902,20 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
                     if group_float_int(body.view_of(), out.len().saturating_add(sign_len))? is .Some(grouped) { body = move grouped }
                 }
             }
-            if neg { prefix.push_byte('-') }
-            else if sign is .Some(ch) { prefix.push_byte(ch) }
+            let prefix: [u8] = if neg { b"-" }
+                else if sign is .Some(ch) { if ch == '+' { b"+" } else { b" " } }
+                else { b"" }
             let pad_mode: FieldPad = if left { .Left } else if zero { .Zero } else { .Right }
-            emit_field(mut out, prefix.view_of(), body.view_of(), width, pad_mode)?
+            emit_field(mut out, prefix, body.view_of(), width, pad_mode)?
         } else if conv == 's' || conv == 'z' {
-            let rv: std.bytes.Bytes = std.bytes.Bytes.new()
-            let s: [u8] = if v is .Null { b"" } else { until_nul(arg_text(v, buf, mut rv)) }
+            let s: [u8] = if v is .Null { b"" } else { until_nul(arg_text(v, buf, mut scratch)) }
             let cut: u64 = printf_slice_end(s, if has_prec { .Some(prec) } else { .None }, alt2)
             let slice: [u8] = s[0..cut]
             let measured: u64 = if alt2 { utf8_noncont_count(slice) } else { slice.len }
             emit_field_measured(mut out, slice, width, measured, left)?
         } else if conv == 'c' {
             let repeat: u64 = if has_prec && prec > 1 { prec } else { 1 }
-            let rv: std.bytes.Bytes = std.bytes.Bytes.new()
-            let s: [u8] = until_nul(arg_text(v, buf, mut rv))
+            let s: [u8] = until_nul(arg_text(v, buf, mut scratch))
             if s.len == 0 {
                 check_tmp_fit(out.len(), repeat)?
                 push_repeat_byte(mut body, 0u8, repeat)
@@ -926,8 +937,7 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
                 let cut: u64 = if has_prec && prec < raw_null.len { prec } else { raw_null.len }
                 body.push_bytes(raw_null[0..cut])
             } else {
-                let rv: std.bytes.Bytes = std.bytes.Bytes.new()
-                let s0: [u8] = until_nul(arg_text(v, buf, mut rv))
+                let s0: [u8] = until_nul(arg_text(v, buf, mut scratch))
                 let cut: u64 = printf_slice_end(s0, if has_prec { .Some(prec) } else { .None }, alt2)
                 let s: [u8] = s0[0..cut]
                 let quote_char: u8 = if conv == 'w' { '"' } else { '\'' }

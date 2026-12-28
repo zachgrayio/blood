@@ -38,11 +38,36 @@ function linToSrgbByte(c) {
   return Math.min(255, Math.max(0, Math.round(255 * s)))
 }
 
-function decodePremulColor(data, off) {
+function decodePremulRgba(data, off) {
   const rawA = decodeHalf(data.getUint16(off + 6, true))
-  if (!(rawA > 0) || !Number.isFinite(rawA)) return 'transparent'
-  const a = Math.min(1, rawA)
-  return `rgba(${linToSrgbByte(decodeHalf(data.getUint16(off, true)) / rawA)},${linToSrgbByte(decodeHalf(data.getUint16(off + 2, true)) / rawA)},${linToSrgbByte(decodeHalf(data.getUint16(off + 4, true)) / rawA)},${a})`
+  if (!(rawA > 0) || !Number.isFinite(rawA)) return null
+  return [
+    linToSrgbByte(decodeHalf(data.getUint16(off, true)) / rawA),
+    linToSrgbByte(decodeHalf(data.getUint16(off + 2, true)) / rawA),
+    linToSrgbByte(decodeHalf(data.getUint16(off + 4, true)) / rawA),
+    Math.min(1, rawA),
+  ]
+}
+
+function formatRgba(c, a = c[3]) {
+  return `rgba(${c[0]},${c[1]},${c[2]},${a})`
+}
+
+function decodePremulColor(data, off) {
+  const c = decodePremulRgba(data, off)
+  return c ? formatRgba(c) : 'transparent'
+}
+
+// Canvas 2D interpolates gradient stops in non-premultiplied sRGB, so a transparent stop must
+// carry the other stop's RGB instead of rgba(0,0,0,0) to avoid fading through grey.
+function decodeGradientStops(data, off0, off1) {
+  const c0 = decodePremulRgba(data, off0)
+  const c1 = decodePremulRgba(data, off1)
+  if (!c0 && !c1) return ['transparent', 'transparent']
+  return [
+    c0 ? formatRgba(c0) : formatRgba(c1, 0),
+    c1 ? formatRgba(c1) : formatRgba(c0, 0),
+  ]
 }
 
 function finiteNonNeg(v) {
@@ -431,8 +456,9 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
         const g = vertical
           ? ctx.createLinearGradient(x, y, x, y + h)
           : ctx.createLinearGradient(x, y, x + w, y)
-        g.addColorStop(0, color(p + QUAD.fill))
-        g.addColorStop(1, color(p + QUAD.secondInk))
+        const [stop0, stop1] = decodeGradientStops(data, p + QUAD.fill, p + QUAD.secondInk)
+        g.addColorStop(0, stop0)
+        g.addColorStop(1, stop1)
         ctx.fillStyle = g
         const rimAlpha = Math.min(1, finiteNonNeg(half(p + QUAD.shadow + 2)))
         if (border > 0 && rimAlpha > 0.001) strokeStyle = `rgba(255,255,255,${rimAlpha})`
@@ -891,7 +917,7 @@ export async function renderer(back, fail, overlay = null) {
         const overlayInk = targets?.overlayInk ?? null
         const showShapes = targets?.showShapes !== false
         const showLabels = targets?.showLabels !== false
-        const prep = passApi.prepare(frame, w, h, scale)
+        const prep = passApi.prepare(frame, w, h, scale, back.width, back.height)
         const { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst } = prep
         const baseShapes = part.baseCount + strokePart.baseCount
         const ovShapes = part.overlayCount + strokePart.overlayCount
@@ -1335,7 +1361,7 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
     runs.push({
       x: x + data.getFloat32(p + RUN.shift, true), y: y + data.getFloat32(p + RUN.shift + 4, true), w, h,
       bounds, radii, band,
-      size: (sizeMilli / 16) * runScale,
+      size: (sizeMilli / 64) * runScale,
       scaleY: runScaleY / runScale,
       face,
       weight: face === 1 ? 500 : face === 2 ? 600 : face === 3 ? 700 : face === 5 ? 300 : 400,
@@ -1374,6 +1400,9 @@ async function shapePass(device, code, format) {
   let quadCap = 128, clipCap = 16, frameIx = 0
   let storage = allocate(quadCap * STRIDE.quad, GPUBufferUsage.STORAGE)
   let clips = allocate(clipCap * STRIDE.clip, GPUBufferUsage.STORAGE)
+  const targetPx = allocate(STRIDE.targetPx, GPUBufferUsage.UNIFORM)
+  const targetPxBuf = new ArrayBuffer(STRIDE.targetPx)
+  const targetPxF32 = new Float32Array(targetPxBuf)
   let staging = new Uint8Array(0)
   const bind = () => device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
@@ -1381,6 +1410,7 @@ async function shapePass(device, code, format) {
       { binding: BINDING.uniforms, resource: { buffer: uniforms } },
       { binding: BINDING.quads, resource: { buffer: storage } },
       { binding: BINDING.clips, resource: { buffer: clips } },
+      { binding: BINDING.targetPx, resource: { buffer: targetPx } },
     ],
   })
   let group = bind()
@@ -1391,10 +1421,11 @@ async function shapePass(device, code, format) {
       { binding: BINDING.uniforms, resource: { buffer: uniforms } },
       { binding: BINDING.clips, resource: { buffer: clips } },
       { binding: BINDING.strokes, resource: { buffer: strokeStorage } },
+      { binding: BINDING.targetPx, resource: { buffer: targetPx } },
     ],
   })
 
-  const prepare = (frame, width, height, scale) => {
+  const prepare = (frame, width, height, scale, pxW, pxH) => {
     const quadCount = validCount(frame.quads, frame.count, STRIDE.quad)
     const strokeCount = validCount(frame.strokes, frame.strokeCount, STRIDE.stroke)
     const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
@@ -1436,6 +1467,9 @@ async function shapePass(device, code, format) {
     uniformF32[2] = scale
     uniformU32[3] = frameIx++ >>> 0
     device.queue.writeBuffer(uniforms, 0, uniformBuf)
+    targetPxF32[0] = pxW
+    targetPxF32[1] = pxH
+    device.queue.writeBuffer(targetPx, 0, targetPxBuf)
 
     const { baseFirst, ovFirst } = buildLayerOffsets(part)
     const { baseFirst: strokeBaseFirst, ovFirst: strokeOvFirst } = buildLayerOffsets(strokePart)
@@ -1533,6 +1567,7 @@ async function shapePass(device, code, format) {
     try { uniforms.destroy?.() } catch {}
     try { storage.destroy?.() } catch {}
     try { clips.destroy?.() } catch {}
+    try { targetPx.destroy?.() } catch {}
     try { strokeStorage?.destroy?.() } catch {}
   }
   return { prepare, encodeLayers, submitLayers, destroy }

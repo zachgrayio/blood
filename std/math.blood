@@ -16,11 +16,11 @@
 /// outputs; on NaN they agree on quiet-NaN equivalence rather than payload or sign bits (the VM
 /// canonicalizes produced NaNs, while LLVM preserves hardware NaN payloads).
 ///
-/// Widths. `f32` `ln`, `log1p`, `log2`, `log10`, `pow`, `cbrt`, `atan2`, `erf` and `erfc` are the
+/// Widths. `f32` `ln`, `log1p`, `log2`, `log10`, `pow`, `cbrt`, `atan2` and `erfc` are the
 /// `f64` ones rounded once,
 /// so they are within half an `f32` ulp of the double result. `f32` `sin`/`cos` reduce any finite
 /// angle, by Cody-Waite below `10^4` and integer Payne-Hanek beyond, so `sin(1e30)` is as good as
-/// `sin(1.0)`; the `f64` twins use 4-part Cody-Waite below `2^26` and 1216-bit integer
+/// `sin(1.0)`; the `f64` twins use compensated Cody-Waite below `2^26` and 1216-bit integer
 /// Payne-Hanek beyond, so every finite `f64` up to `f64.MAX` reduces accurately (within 1 ulp).
 /// `exp` saturates where its type does (`0` and infinity).
 ///
@@ -171,9 +171,13 @@ pub fn std.f64.is_finite(x: f64) -> bool {
 /// sign bits instead of comparing, so the interpreter and LLVM answer with the same bits.
 @inline
 pub fn std.f32.min(a: f32, b: f32) -> f32 {
-    if a.is_nan() { return b }
-    if b.is_nan() { return a }
-    if a < b { a } else if b < a { b } else { std.f32.from_bits(a.to_bits() | b.to_bits()) }
+    // Keep `b != b` directly after the ordered compare so both `return a` branches stay adjacent
+    // and LLVM merges them ahead of `a == b`, preserving AArch64 `f64` loop vectorization for
+    // constant-operand and chained loops while keeping the scalar reduction fast path.
+    if a < b { return a }
+    if b != b { return a }
+    if a == b { return std.f32.from_bits(a.to_bits() | b.to_bits()) }
+    b
 }
 
 /// The larger of `a` and `b` (IEEE-754-2019 `maximumNumber`): a NaN operand loses to the
@@ -181,9 +185,10 @@ pub fn std.f32.min(a: f32, b: f32) -> f32 {
 /// sign bits instead of comparing, so the interpreter and LLVM answer with the same bits.
 @inline
 pub fn std.f32.max(a: f32, b: f32) -> f32 {
-    if a.is_nan() { return b }
-    if b.is_nan() { return a }
-    if a > b { a } else if b > a { b } else { std.f32.from_bits(a.to_bits() & b.to_bits()) }
+    if a > b { return a }
+    if b != b { return a }
+    if a == b { return std.f32.from_bits(a.to_bits() & b.to_bits()) }
+    b
 }
 
 /// The smaller of `a` and `b` (IEEE-754-2019 `minimumNumber`): a NaN operand loses to the
@@ -191,9 +196,10 @@ pub fn std.f32.max(a: f32, b: f32) -> f32 {
 /// sign bits instead of comparing, so the interpreter and LLVM answer with the same bits.
 @inline
 pub fn std.f64.min(a: f64, b: f64) -> f64 {
-    if a.is_nan() { return b }
-    if b.is_nan() { return a }
-    if a < b { a } else if b < a { b } else { std.f64.from_bits(a.to_bits() | b.to_bits()) }
+    if a < b { return a }
+    if b != b { return a }
+    if a == b { return std.f64.from_bits(a.to_bits() | b.to_bits()) }
+    b
 }
 
 /// The larger of `a` and `b` (IEEE-754-2019 `maximumNumber`): a NaN operand loses to the
@@ -201,9 +207,10 @@ pub fn std.f64.min(a: f64, b: f64) -> f64 {
 /// sign bits instead of comparing, so the interpreter and LLVM answer with the same bits.
 @inline
 pub fn std.f64.max(a: f64, b: f64) -> f64 {
-    if a.is_nan() { return b }
-    if b.is_nan() { return a }
-    if a > b { a } else if b > a { b } else { std.f64.from_bits(a.to_bits() & b.to_bits()) }
+    if a > b { return a }
+    if b != b { return a }
+    if a == b { return std.f64.from_bits(a.to_bits() & b.to_bits()) }
+    b
 }
 
 /// The smaller of `a` and `b` (IEEE-754-2019 `minimum`, matching WebAssembly `f32.min`): unlike
@@ -305,16 +312,16 @@ pub fn std.f64.fma(a: f64, b: f64, c: f64) -> f64 {
 /// rounds to `1`, instead of the exact `-2^-60`).
 @inline
 pub fn std.f32.lerp(a: f32, b: f32, t: f32) -> f32 {
-    if a.is_nan() || b.is_nan() || t.is_nan() { return std.f32.NAN }
     let r = std.f64.lerp(a.to_f64(), b.to_f64(), t.to_f64())
     // Near M = 2^128 - 2^103 (0x47ef_ffff_f000_0000), |r - (a + t * (b - a))| < 6 ulp64(M), so
     // only finite results with |r| in [M - 8 ulp64, M + 8 ulp64] can cross the overflow midpoint.
-    let ar = r.abs()
-    if ar >= std.f64.from_bits(0x47ef_ffff_efff_fff8)
-        && ar <= std.f64.from_bits(0x47ef_ffff_f000_0008) {
-        return lerp32_overflow(a, b, t, r)
+    // Ordered `<` also sends NaN (canonicalized to `std.f32.NAN`) and `|r| >= M - 8 ulp64`
+    // (including `+-inf`) to the cold helper, avoiding a duplicate input-NaN check and second
+    // branch on the finite fast path.
+    if r.abs() < std.f64.from_bits(0x47ef_ffff_efff_fff8) {
+        return r.to_f32()
     }
-    r.to_f32()
+    lerp32_overflow(a, b, t, r)
 }
 
 /// Linear interpolation between `a` (at `t = 0`) and `b` (at `t = 1`), extrapolating outside
@@ -326,24 +333,23 @@ pub fn std.f32.lerp(a: f32, b: f32, t: f32) -> f32 {
 /// meet infinite `t` or opposite infinities cancel for finite `t`.
 @inline
 pub fn std.f64.lerp(a: f64, b: f64, t: f64) -> f64 {
-    if a.is_nan() || b.is_nan() || t.is_nan() { return std.f64.NAN }
+    // Ordered `<= MAX` stays in the FP domain (no FP-to-GPR bit moves) and rejects both NaN and
+    // `+-inf` in one pass, keeping the non-finite handling out of line.
+    if !(a.abs() <= std.f64.MAX && b.abs() <= std.f64.MAX && t.abs() <= std.f64.MAX) {
+        return lerp64_nonfinite(a, b, t)
+    }
     if t == 0.0 { return a }
     if t == 1.0 { return b }
-    if t.is_infinite() {
-        return if a == b { std.f64.NAN } else if b > a { t } else { -t }
-    }
-    if a.is_infinite() || b.is_infinite() {
-        let la = if a.is_infinite() { if t < 1.0 { a } else { -a } } else { 0.0 }
-        let lb = if b.is_infinite() { if t > 0.0 { b } else { -b } } else { 0.0 }
-        return if la == -lb { std.f64.NAN } else { la + lb }
-    }
     if a.to_bits() == b.to_bits() { return a }
     if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
         let r = t * b + (1.0 - t) * a
-        return if r.is_infinite() { lerp64_overflow(a, b, t, r) } else { r }
+        // Finite opposite-sign inputs cannot yield NaN (no overflow for `t` in `(0, 1)`; both
+        // products share a sign for `t < 0` or `t > 1`), so `<= MAX` equals `!is_infinite()`.
+        return if r.abs() <= std.f64.MAX { r } else { lerp64_overflow(a, b, t, r) }
     }
     let raw = a + t * (b - a)
-    let x = if raw.is_infinite() { lerp64_overflow(a, b, t, raw) } else { raw }
+    // Finite same-sign `b - a` cannot overflow, so `raw` is finite or `+-inf`, never NaN.
+    let x = if raw.abs() <= std.f64.MAX { raw } else { lerp64_overflow(a, b, t, raw) }
     if (t > 1.0) == (b > a) {
         if b > x { b } else { x }
     } else {
@@ -421,10 +427,28 @@ priv fn round_sum5_64(terms: [f64; 5], sticky: i64) -> f64 {
     hi + nudge_even64(h[r - 2], tail)
 }
 
-/// Resolves the `f32` overflow midpoint `2^128 - 2^103` exactly for finite `a, b, t` when the
-/// widened `f64` result `r` lies within 8 `f64` ulps of `+-M`.
+/// Handles NaN and infinite inputs for [[std.f64.lerp]] (called only when at least one of
+/// `a, b, t` is non-finite).
+@cold
+priv fn lerp64_nonfinite(a: f64, b: f64, t: f64) -> f64 {
+    if a.is_nan() || b.is_nan() || t.is_nan() { return std.f64.NAN }
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    if t.is_infinite() {
+        return if a == b { std.f64.NAN } else if b > a { t } else { -t }
+    }
+    let la = if a.is_infinite() { if t < 1.0 { a } else { -a } } else { 0.0 }
+    let lb = if b.is_infinite() { if t > 0.0 { b } else { -b } } else { 0.0 }
+    if la == -lb { std.f64.NAN } else { la + lb }
+}
+
+/// Cold tail of [[std.f32.lerp]] for NaN, `|r| > M + 8 ulp64` (including `+-inf`), and the `f32`
+/// overflow midpoint `M = 2^128 - 2^103` (resolved exactly when `|r|` lies within 8 `f64` ulps of
+/// `+-M`).
 @cold
 priv fn lerp32_overflow(a: f32, b: f32, t: f32, r: f64) -> f32 {
+    if r.is_nan() { return std.f32.NAN }
+    if r.abs() > std.f64.from_bits(0x47ef_ffff_f000_0008) { return r.to_f32() }
     // Non-finite inputs return NaN, +-inf, or an exact f32 endpoint (|r| <= f32.MAX < M - 8 ulp),
     // so a, b, and t are finite here. Each nonzero input has magnitude in [2^-149, 2^128) and at
     // most 24 significant bits, so t * b and t * a are exact in f64 and nonzero |sum| >= 2^-298.
@@ -510,6 +534,13 @@ pub fn std.f32.smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     } else {
         (x - edge0) / span
     }
+    if t < std.f32.from_bits(0x2000_0000) {
+        if t <= 0.0 { return 0.0 }
+        // 3 * t^2 fits in 50 bits (exact in f64); step down 1 ULP so -2 * t^3 breaks ties down.
+        let d = t.to_f64()
+        let q = d * d * 3.0
+        return std.f64.from_bits(q.to_bits() - 1).to_f32()
+    }
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -538,39 +569,72 @@ pub fn std.f64.smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     } else {
         (x - edge0) / span
     }
+    if t < std.f64.from_bits(0x2000_0000_0000_0000) { return smoothstep64_tiny(t) }
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Evaluates `3t^2 - 2t^3` for `0 <= t < 2^-511` without premature `t * t` underflow or
+/// double-rounding across the subnormal grid.
+@cold
+priv fn smoothstep64_tiny(t: f64) -> f64 {
+    if t < std.f64.from_bits(0x1e30_0000_0000_0000) { return 0.0 }
+    // Scale by 2^537 so 3 * s^2 is in units of 2^-1074 and s^2 = p_hi + p_lo is exact.
+    let s = t * std.f64.from_bits(0x6180_0000_0000_0000)
+    let p_hi = s * s
+    let p_lo = std.f64.fma(s, s, -p_hi)
+    // Add 2^52 while 3 * s^2 <= 2^52 + 0.125 so rounding lands on the integer (subnormal) grid;
+    // at or above 1501199875790165.5, 3 * s^2 > 2^52 is normal and scaling by 2^-1074 is exact.
+    let shift = if p_hi < 1501199875790165.5 { 4503599627370496.0 } else { 0.0 }
+    // Omitted -2 * t * s^2 is negative with magnitude < 2^-458, well below ulp(p_lo) >= 2^-162.
+    let q = round_sum5_64([shift, 2.0 * p_hi, p_hi, 2.0 * p_lo, p_lo], -1) - shift
+    q * std.f64.from_bits(1)
 }
 
 /// The sign of `x` as `1.0` (positive values, `+0.0`, and `+inf`) or `-1.0` (negative values,
 /// `-0.0`, and `-inf`). Any NaN returns [[std.f32.NAN]].
 @inline
 pub fn std.f32.signum(x: f32) -> f32 {
-    if x.is_nan() { std.f32.NAN } else { std.f32.copysign(1.0, x) }
+    // Unordered `x != x` stays in the FP domain (no FP-to-GPR move or branch on LLVM).
+    if x != x { std.f32.NAN } else { std.f32.copysign(1.0, x) }
 }
 
 /// The sign of `x` as `1.0` (positive values, `+0.0`, and `+inf`) or `-1.0` (negative values,
 /// `-0.0`, and `-inf`). Any NaN returns [[std.f64.NAN]].
 @inline
 pub fn std.f64.signum(x: f64) -> f64 {
-    if x.is_nan() { std.f64.NAN } else { std.f64.copysign(1.0, x) }
+    if x != x { std.f64.NAN } else { std.f64.copysign(1.0, x) }
 }
 
 /// Least nonnegative Euclidean remainder of `x` divided by `rhs`: `x % rhs`, shifted by
-/// `rhs.abs()` when negative (`(-7.0f32).rem_euclid(4.0)` is `1.0`). Returns NaN when either
-/// operand is NaN, `x` is infinite, or `rhs` is zero.
+/// `rhs.abs()` when negative (`(-7.0f32).rem_euclid(4.0)` is `1.0`), and wrapped to `0.0` if that
+/// shift rounds up to a finite `rhs.abs()`. Returns NaN when either operand is NaN, `x` is
+/// infinite, or `rhs` is zero.
 @inline
 pub fn std.f32.rem_euclid(x: f32, rhs: f32) -> f32 {
     let r: f32 = x % rhs
-    if r < 0.0 { r + rhs.abs() } else { r }
+    if r < 0.0 {
+        let a = rhs.abs()
+        let s = r + a
+        if s == a && a.is_finite() { 0.0 } else { s }
+    } else {
+        r
+    }
 }
 
 /// Least nonnegative Euclidean remainder of `x` divided by `rhs`: `x % rhs`, shifted by
-/// `rhs.abs()` when negative (`(-7.0).rem_euclid(4.0)` is `1.0`). Returns NaN when either
-/// operand is NaN, `x` is infinite, or `rhs` is zero.
+/// `rhs.abs()` when negative (`(-7.0f64).rem_euclid(4.0)` is `1.0`), and wrapped to `0.0` if that
+/// shift rounds up to a finite `rhs.abs()`. Returns NaN when either operand is NaN, `x` is
+/// infinite, or `rhs` is zero.
 @inline
 pub fn std.f64.rem_euclid(x: f64, rhs: f64) -> f64 {
     let r: f64 = x % rhs
-    if r < 0.0 { r + rhs.abs() } else { r }
+    if r < 0.0 {
+        let a = rhs.abs()
+        let s = r + a
+        if s == a && a.is_finite() { 0.0 } else { s }
+    } else {
+        r
+    }
 }
 
 // Error-free arithmetic and bit primitives every family here builds on.

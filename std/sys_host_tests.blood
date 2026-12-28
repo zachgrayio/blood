@@ -2345,6 +2345,86 @@ test "SystemStdio.write_err_bytes_no_sigpipe survives closed stderr pipe under S
     }
 }
 
+@target(os: "linux", os: "macos")
+test "SystemStdio.eprintln drops a broken stderr pipe under SIG_DFL and restores guard" {
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        let (status, out) = std.r#test.child_report() {
+            let code = provide { std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+                if !reset_sigpipe_default_unblocked() {
+                    24
+                } else {
+                    provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("before") }
+                    let dup_rc = dup_closed_pipe_onto(2)
+                    if dup_rc != 0 {
+                        dup_rc
+                    } else if std.os.target() is .MacOs && !(darwin_get_nosigpipe(2) is .Some(0)) {
+                        23
+                    } else {
+                        provide { std.sys.SystemStdio } {
+                            std.sys.Stdio.eprintln("broken pipe")
+                            std.sys.Stdio.eprintln("")
+                        }
+                        if std.os.target() is .MacOs && !(darwin_get_nosigpipe(2) is .Some(0)) {
+                            27
+                        } else if std.os.target() is .Linux {
+                            if !(posix_sigpipe_blocked() is .Some(false)) {
+                                28
+                            } else if (try tty_sigpipe_pending()).ok() ?? true {
+                                29
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                }
+            }
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert (status & 127) == 0
+        assert ((status >> 8) & 255) == 0
+        assert out == "before\n"
+    }
+}
+
+@target(os: "macos")
+test "SystemStdio.eprintln does not deadlock while WatchedSpawn.hold is active" {
+    provide { std.os.Libc, std.r#test.TrapChild } {
+        // child_report runs in a forked child bounded by TrapChild.alarm(5).
+        let (status, out) = std.r#test.child_report() {
+            let code = provide { std.os.Libc, std.sys.ProcSys, std.r#test.TrapChild } {
+                if !reset_sigpipe_default_unblocked() {
+                    24
+                } else {
+                    let held = std.sys.WatchedSpawn.hold()
+                    defer std.sys.WatchedSpawn.release(move held)
+                    provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("held") }
+                    let dup_rc = dup_closed_pipe_onto(2)
+                    if dup_rc != 0 {
+                        dup_rc
+                    } else if !(darwin_get_nosigpipe(2) is .Some(0)) {
+                        23
+                    } else {
+                        provide { std.sys.SystemStdio } {
+                            std.sys.Stdio.eprintln("broken while held")
+                        }
+                        if !(darwin_get_nosigpipe(2) is .Some(0)) { 27 } else { 0 }
+                    }
+                }
+            }
+            if code != 0 {
+                provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+            }
+        }?
+        assert (status & 127) == 0
+        assert ((status >> 8) & 255) == 0
+        assert out == "held\n"
+    }
+}
+
 test "SystemStdio.write_out_no_sigpipe survives closed stdout pipe and restores guard" {
     if !(std.os.target() is .Linux | .MacOs) { return }
     provide { std.os.Libc, std.r#test.TrapChild } {
@@ -3151,7 +3231,14 @@ test "signal table keeps stdout and stderr nosigpipe slots 8-aligned and disjoin
     assert SIG_TBL_WIN_CONSOLE_OUT_SLOT_BYTES == 16
     assert SIG_TBL_WIN_CONSOLE_OUT_SLOTS == 3
     assert SIG_TBL_WIN_CONSOLE_OUT_BYTES == 48
-    assert SIG_TBL_BYTES == 3568
+    assert SIG_TBL_WIN_OVERLAPPED_DISK_LOCK == 3568
+    assert SIG_TBL_SIGTERM == 3576
+    assert SIG_TBL_SIGTERM % 8 == 0
+    assert SIG_TBL_STDIO_NOSIGPIPE_LOCK == SIG_TBL_SIGTERM + SIG_TBL_SIGTERM_BYTES
+    assert SIG_TBL_STDIO_NOSIGPIPE_LOCK == 3736
+    assert SIG_TBL_STDIO_NOSIGPIPE_LOCK % 8 == 0
+    assert SIG_TBL_STDIO_NOSIGPIPE_LOCK_BYTES == 8
+    assert SIG_TBL_BYTES == 3744
     assert SIG_TBL_BYTES % 8 == 0
     assert SIG_TBL_WORDS * 8 == SIG_TBL_BYTES
 }

@@ -1,0 +1,667 @@
+/// Motion for the #meta exhibit: the camera's flight between the four sights, the globe's turn,
+/// the small springs of the readouts, the dance, and one paint of the sky from all of them.
+namespace bl_app
+
+priv const DERIVES_CV: str = "#cv-derives"
+priv const DERIVES_CV_SOFT: str = "#cv-derives-soft"
+/// 141 is the camera backing away, 142 to 144 closing in over one, two or three tabs.
+priv const DERIVES_SFX_WHOOSH: u32 = 151u32
+
+pub struct DerivesSim {
+    /// The camera in log magnification, its speed, and the stop it is bound for.
+    pub cam_x: f32, pub cam_v: f32, pub cam_goal: f32,
+    pub flight_on: bool, pub flight_t: f32, pub flight_dur: f32,
+    pub fl_to: f32, pub fl_offset: f32, pub fl_decay: f32, pub fl_turn: f32, pub fl_swing: f32,
+    /// 0,1 crater sight; 2 its fade and the JSON field's; 3 the closing brace; 4 the lit column;
+    /// 5 the rings flag's place; 6 the count option's ink; 7 the rings flag's ink; 8 moons;
+    /// 9 ring band; 10,11 star sight.
+    pub tr: [MotTravel; 12],
+    pub gstep_v: f32, pub g_target: f32, pub g_spring: bool,
+    /// The globe under the hand: where the drag began, its filtered speed, and its last sample
+    /// (`g_time` is below zero until the first frame of the drag).
+    pub g_start: f32, pub g_speed: f32, pub g_time: f64, pub g_last: f32,
+    /// Which levels showed in the last paint.
+    pub level_on: [bool; 4],
+}
+
+priv fn derives_travel_new(i: u32) -> MotTravel {
+    if i == 2u32 || i == 6u32 || i == 7u32 { return MotTravel.new(0.0, 0.25, true) }
+    MotTravel.new(0.0, if i == 5u32 { 0.37 } else { 0.4 }, false)
+}
+
+priv fn derives_sim_new() -> DerivesSim {
+    let rest = MotTravel.new(0.0, 0.4, false)
+    let tr: [MotTravel; 12] = [rest; 12]
+    for i in 0..12u64 { tr[i] = derives_travel_new(i.to_u32()) }
+    DerivesSim {
+        cam_x: 0.0, cam_v: 0.0, cam_goal: 0.0,
+        flight_on: false, flight_t: 0.0, flight_dur: 1.0,
+        fl_to: 0.0, fl_offset: 0.0, fl_decay: 1.0, fl_turn: 1.0, fl_swing: 0.0,
+        tr: tr,
+        gstep_v: 0.0, g_target: 0.0, g_spring: false,
+        g_start: 0.0, g_speed: 0.0, g_time: -1.0, g_last: 0.0,
+        level_on: [true; 4],
+    }
+}
+
+// ── The camera ───────────────────────────────────────────────────────────────
+
+priv fn derives_stop(i: u32) -> f32 {
+    if i == 0u32 { 0.0 } else if i == 1u32 { 2.050171136856079 } else if i == 2u32 { 5.515907287597656 } else { 8.981642723083496 }
+}
+
+priv fn derives_ratio(i: u32) -> f32 {
+    if i == 0u32 { 7.769230842590332 } else { 32.0 }
+}
+
+priv fn derives_nearest_stop(x: f32) -> u32 {
+    let k = 0u32
+    let best = std.f32.abs(x - derives_stop(0u32))
+    for i in 1u32..4u32 {
+        let d = std.f32.abs(x - derives_stop(i))
+        if d < best { best = d; k = i }
+    }
+    k
+}
+
+priv fn derives_fixed_val(pin: f32, i: u32, centre: f32) -> f32 {
+    let r = derives_ratio(i)
+    (pin - centre) * r / (r - 1.0)
+}
+
+/// The four views (x, y, scale each) with the camera at `dist`, given the selected star and the
+/// globe's catalogue entry. For a single pair it zooms about the one point that maps the centre
+/// to the pin, and rounds the turn between two such paths.
+priv fn derives_poses(dist: f32, star_x: f32, star_y: f32, entry_x: f32, entry_y: f32) -> [f32; 12] {
+    let k = derives_nearest_stop(dist)
+    let offset = dist - derives_stop(k)
+    let scale = std.f32.exp(0.0 - offset)
+    let pins: [f32; 6] = [63.0, 59.0, star_x, star_y, entry_x, entry_y]
+    let t = std.f32.clamp(0.5 + offset / 1.65, 0.0, 1.0)
+    let sm = t * t * (3.0 - 2.0 * t)
+    let ka: u32 = if k == 0u32 { 0u32 } else { k - 1u32 }
+    let kb: u32 = if k > 2u32 { 2u32 } else { k }
+    let ax0 = derives_fixed_val(pins[2u64 * ka.to_u64()], ka, 200.0)
+    let ax1 = derives_fixed_val(pins[2u64 * kb.to_u64()], kb, 200.0)
+    let ay0 = derives_fixed_val(pins[2u64 * ka.to_u64() + 1u64], ka, 122.0)
+    let ay1 = derives_fixed_val(pins[2u64 * kb.to_u64() + 1u64], kb, 122.0)
+    let r: [f32; 12] = [0.0f32; 12]
+    let at = 3u64 * k.to_u64()
+    r[at] = 200.0 + (ax0 + (ax1 - ax0) * sm) * (1.0 - scale)
+    r[at + 1u64] = 122.0 + (ay0 + (ay1 - ay0) * sm) * (1.0 - scale)
+    r[at + 2u64] = scale
+    let i = k.to_u64()
+    while i > 0u64 {
+        i -= 1u64
+        let from = 3u64 * (i + 1u64)
+        let s = r[from + 2u64]
+        r[3u64 * i] = r[from] + (pins[2u64 * i] - 200.0) * s
+        r[3u64 * i + 1u64] = r[from + 1u64] + (pins[2u64 * i + 1u64] - 122.0) * s
+        r[3u64 * i + 2u64] = s / derives_ratio(i.to_u32())
+    }
+    let j = k.to_u64()
+    while j < 3u64 {
+        let from = 3u64 * j
+        let s = r[from + 2u64] * derives_ratio(j.to_u32())
+        r[from + 3u64] = r[from] - (pins[2u64 * j] - 200.0) * s
+        r[from + 4u64] = r[from + 1u64] - (pins[2u64 * j + 1u64] - 122.0) * s
+        r[from + 5u64] = s
+        j += 1u64
+    }
+    r
+}
+
+/// One spring carries every zoom: a new destination keeps the position and speed, and a long
+/// trip gets a softer spring.
+priv fn derives_flight_start(mut s: DerivesState, to: f32) {
+    let from = s.sim.cam_x
+    let vel = s.sim.cam_v
+    s.sim.cam_goal = to
+    if s.reduced || (from == to && vel == 0.0) {
+        derives_camera_snap(mut s, to)
+        return
+    }
+    let offset = from - to
+    let far = derives_stop(3u32)
+    let near = far - derives_stop(2u32)
+    let rate = 19.0 - 6.0 * derives_unit((std.f32.abs(offset) - near) / (far - near))
+    let damping = 0.86
+    let decay = damping * rate
+    let turn = std.f32.sqrt(1.0 - damping * damping) * rate
+    let swing = (vel + decay * offset) / turn
+    s.sim.fl_to = to
+    s.sim.fl_offset = offset
+    s.sim.fl_decay = decay
+    s.sim.fl_turn = turn
+    s.sim.fl_swing = swing
+    s.sim.flight_dur = std.f32.ln(std.f32.max(1.01, std.f32.hypot(offset, swing) / 0.0012)) / decay
+    s.sim.flight_t = 0.0
+    s.sim.flight_on = true
+}
+
+priv fn derives_camera_snap(mut s: DerivesState, to: f32) {
+    if s.sim.cam_x != to || s.sim.cam_v != 0.0 { s.needs_paint = true }
+    s.sim.cam_goal = to
+    s.sim.cam_x = to
+    s.sim.cam_v = 0.0
+    s.sim.flight_on = false
+    s.sim.flight_t = 0.0
+}
+
+priv fn derives_flight_step(mut s: DerivesState, dt: f32) {
+    if !s.sim.flight_on { return }
+    let t = s.sim.flight_t + dt
+    if t >= s.sim.flight_dur {
+        s.sim.cam_x = s.sim.fl_to
+        s.sim.cam_v = 0.0
+        s.sim.flight_on = false
+        return
+    }
+    s.sim.flight_t = t
+    let a = std.f32.exp(0.0 - s.sim.fl_decay * t)
+    let c = std.f32.cos(s.sim.fl_turn * t)
+    let n = std.f32.sin(s.sim.fl_turn * t)
+    s.sim.cam_x = s.sim.fl_to + a * (s.sim.fl_offset * c + s.sim.fl_swing * n)
+    s.sim.cam_v = a * ((s.sim.fl_swing * s.sim.fl_turn - s.sim.fl_decay * s.sim.fl_offset) * c - (s.sim.fl_offset * s.sim.fl_turn + s.sim.fl_decay * s.sim.fl_swing) * n)
+}
+
+// ── The globe ────────────────────────────────────────────────────────────────
+
+/// Turns the globe to `chart` the short way, keeping whatever speed it has.
+priv fn derives_globe_go(mut s: DerivesState, chart: u32) {
+    s.chart = chart
+    s.needs_paint = true
+    s.sim.g_target = derives_nearest_turn(s.gstep, chart)
+    if s.reduced || (s.gstep == s.sim.g_target && s.sim.gstep_v == 0.0) {
+        s.gstep = s.sim.g_target
+        s.sim.gstep_v = 0.0
+        s.sim.g_spring = false
+        return
+    }
+    s.sim.g_spring = true
+}
+
+/// Lets go of the globe. A short flick can finish a turn, but it stops on the next chart at most.
+priv fn derives_globe_release(mut s: DerivesState, cancelled: bool) {
+    s.globe_on = false
+    let step = s.gstep
+    let travel = step - s.sim.g_start
+    let speed: f32 = 0.0
+    if !cancelled && !s.reduced && s.sim.g_time >= 0.0 {
+        let age = (s.now - s.sim.g_time).to_f32()
+        speed = s.sim.g_speed * std.f32.max(0.0, 1.0 - age / 105.0)
+    }
+    let velocity: f32 = if std.f32.abs(travel) > 0.04 { std.f32.clamp(speed, -5.0, 5.0) } else { 0.0 }
+    let nearest = derives_round_f(step)
+    let pull = std.f32.abs(travel)
+    let nudge: f32 = if travel < 0.0 { -0.18 } else { 0.18 }
+    let goal: f32 = if pull >= 0.32 && pull < 0.5 && std.f32.abs(velocity) < 0.35 {
+        derives_round_f(step + nudge)
+    } else {
+        derives_round_f(step + velocity * 0.16)
+    }
+    s.sim.gstep_v = velocity
+    derives_globe_go(mut s, derives_wrap_f(std.f32.clamp(goal, nearest - 1.0, nearest + 1.0)))
+}
+
+priv fn derives_globe_step(mut s: DerivesState, dt: f32) {
+    if !s.sim.g_spring { return }
+    let goal = s.sim.g_target
+    let (x, v) = mot_glide_step(s.gstep, s.sim.gstep_v, goal, DERIVES_TAU / 0.45, dt)
+    if std.f32.abs(x - goal) < 0.0005 && std.f32.abs(v) < 0.008 {
+        s.gstep = goal
+        s.sim.gstep_v = 0.0
+        s.sim.g_spring = false
+        return
+    }
+    s.gstep = x
+    s.sim.gstep_v = v
+}
+
+// ── Everything on a spring ───────────────────────────────────────────────────
+
+priv fn derives_travel_goal(s: DerivesState, i: u32) -> f32 {
+    let star = s.sel.to_u64()
+    match i {
+        0u32 => if s.crater == 0u32 { 164.0 } else if s.crater == 1u32 { 185.0 } else { 265.0 },
+        1u32 => if s.crater == 0u32 { 99.0 } else if s.crater == 1u32 { 184.0 } else { 140.0 },
+        2u32 => if s.present { 1.0 } else { 0.0 },
+        3u32 => if s.present { 1.0 } else { 0.0 },
+        4u32 => s.sel.to_f32(),
+        5u32 => if s.moons > 1u32 { 1.0 } else { 0.0 },
+        6u32 => if s.moons > 1u32 { 1.0 } else { 0.0 },
+        7u32 => if s.rings { 1.0 } else { 0.0 },
+        8u32 => s.moons.to_f32(),
+        9u32 => if s.rings { 1.0 } else { 0.0 },
+        10u32 => derives_px_f(s.sx[star]),
+        _ => derives_py_f(s.sy[star]),
+    }
+}
+
+/// Points every spring at what the state now says. Reduced motion jumps there, except the fades.
+priv fn derives_sync(mut s: DerivesState) {
+    let reduced = s.reduced
+    let goal = derives_stop(s.tab)
+    if reduced { derives_camera_snap(mut s, goal) }
+    else if s.sim.cam_goal != goal { derives_flight_start(mut s, goal) }
+    if reduced && s.sim.g_spring {
+        let chart = s.chart
+        derives_globe_go(mut s, chart)
+    }
+    for i in 0..12u64 {
+        let to = derives_travel_goal(s, i.to_u32())
+        let t: MotTravel = s.sim.tr[i]
+        if reduced && !t.fade {
+            if t.x != to && (i == 8u64 || i == 9u64) { s.needs_paint = true }
+            t.snap(to)
+        } else {
+            let _ = t.set(to)
+        }
+        s.sim.tr[i] = t
+    }
+    let tab = s.tab
+    let _ = s.spot.select(tab, reduced)
+    let _ = s.pages.set(tab, reduced)
+    let present: u32 = if s.present { 0u32 } else { 1u32 }
+    let crater = s.crater
+    let star = s.sel
+    let rings: u32 = if s.rings { 1u32 } else { 0u32 }
+    let chart = s.chart
+    let moons = s.moons.to_f64()
+    let _ = s.w_present.set(present, reduced)
+    let _ = s.w_crater.set(crater, reduced)
+    let _ = s.w_star.set(star, reduced)
+    let _ = s.w_rings.set(rings, reduced)
+    let _ = s.w_chart.set(chart, reduced)
+    let _ = s.n_moons.set(moons, 0u64, reduced)
+}
+
+/// The state at rest, with nothing left to play.
+priv fn derives_settle(mut s: DerivesState) {
+    let goal = derives_stop(s.tab)
+    derives_camera_snap(mut s, goal)
+    for i in 0..12u64 {
+        let to = derives_travel_goal(s, i.to_u32())
+        let t: MotTravel = s.sim.tr[i]
+        t.snap(to)
+        s.sim.tr[i] = t
+    }
+}
+
+/// Whether anything in the page itself, apart from the canvas, is on its way.
+priv fn derives_page_moving(s: DerivesState) -> bool {
+    for i in 0..12u64 {
+        if i != 8u64 && i != 9u64 && s.sim.tr[i].moving { return true }
+    }
+    s.spot.left.moving || s.spot.right.moving || s.pages.is_moving() || s.w_present.layers.is_moving() || s.w_crater.layers.is_moving() || s.w_star.layers.is_moving() || s.w_rings.layers.is_moving() || s.w_chart.layers.is_moving() || s.n_moons.is_moving()
+}
+
+priv fn derives_sky_moving(s: DerivesState) -> bool {
+    s.sim.flight_on || s.sim.g_spring || s.sim.tr[8].moving || s.sim.tr[9].moving
+}
+
+priv fn derives_step(mut s: DerivesState, dt_ms: f64) {
+    let reduced = s.reduced
+    let glide = mot_dt(dt_ms)
+    let dt: f32 = std.f32.clamp(dt_ms.to_f32(), 0.0, 32.0) / 1000.0
+    derives_flight_step(mut s, dt)
+    derives_globe_step(mut s, dt)
+    for i in 0..12u64 {
+        let t: MotTravel = s.sim.tr[i]
+        if t.moving {
+            let _ = t.step(dt, reduced)
+            s.sim.tr[i] = t
+        }
+    }
+    let _ = s.spot.step(glide, reduced)
+    let _ = s.pages.step(dt, reduced)
+    let _ = s.w_present.step(dt, reduced)
+    let _ = s.w_crater.step(dt, reduced)
+    let _ = s.w_star.step(dt, reduced)
+    let _ = s.w_rings.step(dt, reduced)
+    let _ = s.w_chart.step(dt, reduced)
+    let _ = s.n_moons.step(glide)
+}
+
+// ── The dance ────────────────────────────────────────────────────────────────
+
+priv fn derives_dance_views(raw: [f32; 12], d: DanceFrame) -> [f32; 12] {
+    let v: [f32; 12] = raw
+    if !d.active { return v }
+    let g = d.gain
+    let moon = std.f32.min(1.2, raw[2])
+    let planet = std.f32.min(1.2, raw[5])
+    v[0] = raw[0] + d.sway * (3.0 + 12.0 * g) * moon
+    v[1] = raw[1] - d.bounce * (4.0 + 16.0 * g) * moon
+    v[3] = raw[3] + d.sway * (4.0 + 15.0 * g) * planet
+    v[4] = raw[4] - d.bounce * (4.5 + 18.0 * g) * planet
+    v[7] = raw[7] - d.bounce * (3.0 + 11.0 * g) * std.f32.min(1.2, raw[8])
+    v[10] = raw[10] - d.bounce * (3.0 + 12.0 * g) * std.f32.min(1.2, raw[11])
+    v
+}
+
+/// The turn (degrees) and squash of whichever sight is nearest.
+priv fn derives_dance_squash(nearest: u32, soft: bool, d: DanceFrame) -> (f32, f32, f32) {
+    if !d.active || (soft && nearest != 0u32) { return (0.0, 1.0, 1.0) }
+    let g = d.gain
+    let beat = d.parity.to_f32()
+    if soft {
+        let turn = d.sway * (0.05 + 0.15 * g) + d.kick * beat * (0.02 + 0.07 * g)
+        return (turn * 180.0 / std.f32.PI, 1.0 + d.kick * (0.025 + 0.085 * g), 1.0 - d.kick * (0.02 + 0.06 * g))
+    }
+    if nearest == 0u32 {
+        return (d.sway * (2.4 + 9.5 * g) + d.kick * beat * (1.2 + 3.8 * g), 1.0 + d.kick * (0.02 + 0.065 * g), 1.0 - d.kick * (0.015 + 0.048 * g))
+    }
+    if nearest == 1u32 {
+        return (d.snare * beat * (4.5 + 13.0 * g) + d.sway * (2.0 + 5.5 * g), 1.0 + d.kick * (0.025 + 0.075 * g), 1.0 - d.kick * (0.018 + 0.055 * g))
+    }
+    if nearest == 2u32 {
+        let k = 1.0 + d.kick * (0.025 + 0.08 * g)
+        return (d.sway * (2.5 + 10.0 * g), k, k)
+    }
+    let k = 1.0 + d.kick * (0.02 + 0.065 * g)
+    (d.sway * (2.0 + 8.5 * g) + d.snare * beat * 2.5 * g, k, k)
+}
+
+// ── The hand on the sky ──────────────────────────────────────────────────────
+
+priv fn derives_choose_crater(mut s: DerivesState, j: u32, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    if j > 2u32 { return false }
+    s.present = s.crater != j || !s.present
+    s.crater = j
+    derives_wake(mut s, mut cmds)
+    true
+}
+
+priv fn derives_pick_star(mut s: DerivesState, i: u32, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    if i > 4u32 { return false }
+    if s.sel != i { s.needs_paint = true }
+    s.sel = i
+    derives_wake(mut s, mut cmds)
+    true
+}
+
+priv fn derives_star_key(mut s: DerivesState, i: u32, value: str, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    let ke = web.KeyEvent.parse(value)
+    if i > 4u32 || !ke.key.starts_with("Arrow") { return false }
+    cmds.prevent_default()
+    cmds.stop_propagation()
+    let d: f32 = if (ke.mods & 1u32) == 1u32 { 10.0 } else { 1.0 }
+    let dx: f32 = if ke.key == "ArrowRight" { d } else if ke.key == "ArrowLeft" { 0.0 - d } else { 0.0 }
+    let dy: f32 = if ke.key == "ArrowUp" { d } else if ke.key == "ArrowDown" { 0.0 - d } else { 0.0 }
+    let idx = i.to_u64()
+    s.sx[idx] = std.f32.clamp(derives_point_x(s, idx).to_f32() + dx, 0.0, 255.0)
+    s.sy[idx] = std.f32.clamp(derives_point_y(s, idx).to_f32() + dy, 0.0, 137.0)
+    s.sel = i
+    s.needs_paint = true
+    derives_wake(mut s, mut cmds)
+    true
+}
+
+priv fn derives_star_down(mut s: DerivesState, i: u32, value: str, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    let pe = web.PointerEvent.parse(value)
+    if i > 4u32 || s.star_on || pe.buttons != 1u32 { return false }
+    let idx = i.to_u64()
+    s.grip_scale = 400.0 / (std.f32.max(1.0, s.pw) * 336.0 / 255.0)
+    s.press_x = pe.client_x.to_f32()
+    s.press_y = pe.client_y.to_f32()
+    s.grip_x = s.press_x * s.grip_scale - s.sx[idx]
+    s.grip_y = s.press_y * s.grip_scale + s.sy[idx]
+    s.star_on = true
+    s.star_drag = false
+    s.star_far = false
+    s.star_pid = pe.pointer_id
+    cmds.pointer_capture_sel("#meta .draggable-star:nth-of-type(${i + 1u32})", pe.pointer_id, true)
+    derives_pick_star(mut s, i, mut cmds)
+}
+
+/// The star follows the pointer exactly; its record holds the nearest whole number.
+priv fn derives_star_move(mut s: DerivesState, i: u32, value: str, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    let pe = web.PointerEvent.parse(value)
+    if !s.star_on || i != s.sel || pe.pointer_id != s.star_pid { return false }
+    let cx = pe.client_x.to_f32()
+    let cy = pe.client_y.to_f32()
+    if std.f32.hypot(cx - s.press_x, cy - s.press_y) > 5.0 { s.star_far = true }
+    let idx = i.to_u64()
+    let was_x = derives_px_f(s.sx[idx])
+    let was_y = derives_py_f(s.sy[idx])
+    s.sx[idx] = std.f32.clamp(cx * s.grip_scale - s.grip_x, 0.0, 255.0)
+    s.sy[idx] = std.f32.clamp(s.grip_y - cy * s.grip_scale, 0.0, 137.0)
+    // The sight moves with the star, even while it is still gliding over from another one.
+    derives_sight_shift(mut s, 10u64, derives_px_f(s.sx[idx]) - was_x)
+    derives_sight_shift(mut s, 11u64, derives_py_f(s.sy[idx]) - was_y)
+    s.star_drag = true
+    s.needs_paint = true
+    derives_wake(mut s, mut cmds)
+    true
+}
+
+priv fn derives_sight_shift(mut s: DerivesState, i: u64, by: f32) {
+    let to = derives_travel_goal(s, i.to_u32())
+    let t: MotTravel = s.sim.tr[i]
+    if t.moving { t.x += by } else { t.x = to }
+    t.target = to
+    s.sim.tr[i] = t
+}
+
+priv fn derives_star_up(mut s: DerivesState) -> bool {
+    let shown = s.star_drag
+    s.star_on = false
+    s.star_drag = false
+    shown
+}
+
+priv fn derives_globe_key(mut s: DerivesState, value: str, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    let ke = web.KeyEvent.parse(value)
+    let at = s.chart.to_i32()
+    let next: i32 = if ke.key == "Home" { 0i32 }
+        else if ke.key == "End" { 2i32 }
+        else if ke.key == "ArrowLeft" || ke.key == "ArrowDown" { derives_wrap_i(at - 1i32).to_i32() }
+        else if ke.key == "ArrowRight" || ke.key == "ArrowUp" { derives_wrap_i(at + 1i32).to_i32() }
+        else { -1i32 }
+    if next < 0i32 { return false }
+    cmds.prevent_default()
+    cmds.stop_propagation()
+    if next == at { return false }
+    derives_globe_go(mut s, next.to_u32())
+    derives_wake(mut s, mut cmds)
+    true
+}
+
+priv fn derives_globe_down(mut s: DerivesState, value: str, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    let pe = web.PointerEvent.parse(value)
+    if s.globe_on || pe.buttons != 1u32 { return false }
+    let w = pe.width.to_f32()
+    let h = pe.height.to_f32()
+    if std.f32.hypot(pe.x.to_f32() - w * 0.5, pe.y.to_f32() - h * 0.5) > h * 0.5 { return false }
+    s.globe_on = true
+    s.globe_pid = pe.pointer_id
+    s.globe_x = pe.client_x.to_f32()
+    s.globe_span = std.f32.max(1.0, w * 0.37)
+    s.sim.g_start = s.gstep
+    s.sim.g_last = s.gstep
+    s.sim.g_speed = 0.0
+    s.sim.g_time = -1.0
+    s.sim.gstep_v = 0.0
+    s.sim.g_spring = false
+    cmds.pointer_capture_sel(DERIVES_GLOBE_SEL, pe.pointer_id, true)
+    derives_wake(mut s, mut cmds)
+    false
+}
+
+priv fn derives_globe_move(mut s: DerivesState, value: str, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    let pe = web.PointerEvent.parse(value)
+    if !s.globe_on || pe.pointer_id != s.globe_pid { return false }
+    let next = s.sim.g_start + (s.globe_x - pe.client_x.to_f32()) / s.globe_span
+    let dt = (s.now - s.sim.g_time).to_f32()
+    if s.sim.g_time >= 0.0 && dt > 0.0 {
+        // Filter the noise in the timing without averaging in the original press.
+        let mix = 1.0 - std.f32.exp(0.0 - dt / 32.0)
+        s.sim.g_speed += (1000.0 * (next - s.sim.g_last) / dt - s.sim.g_speed) * mix
+        s.sim.g_time = s.now
+        s.sim.g_last = next
+    }
+    let was = s.chart
+    s.gstep = next
+    s.chart = derives_wrap_f(next)
+    s.needs_paint = true
+    derives_wake(mut s, mut cmds)
+    s.chart != was
+}
+
+priv fn derives_globe_up(mut s: DerivesState, value: str, cancelled: bool, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    let pe = web.PointerEvent.parse(value)
+    if !s.globe_on || pe.pointer_id != s.globe_pid { return false }
+    derives_globe_release(mut s, cancelled)
+    derives_wake(mut s, mut cmds)
+    true
+}
+
+// ── Paint ────────────────────────────────────────────────────────────────────
+
+/// Draws the sky and moves the levels over it, all from one set of views.
+priv fn derives_paint(mut s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
+    if s.pw <= 0.0 { return }
+    s.needs_paint = false
+    if !s.world.ready { s.world = derives_world_make() }
+    let d = s.df
+    let lean: f32 = if s.kawaii { 0.03 + 0.12 * d.gain } else { 0.025 + 0.1 * d.gain }
+    let step: f32 = if d.active { s.gstep + d.sway * lean } else { s.gstep }
+    let (entry_x, entry_y, entry_z) = derives_art_beacon(step, s.chart)
+    let stars: [f32; 10] = [0.0f32; 10]
+    for i in 0..5u64 {
+        stars[2u64 * i] = derives_px_f(s.sx[i])
+        stars[2u64 * i + 1u64] = derives_py_f(s.sy[i])
+    }
+    let sel = s.sel.to_u64()
+    let cam = s.sim.cam_x
+    let nearest = derives_nearest_stop(cam)
+    let raw = derives_poses(cam, stars[2u64 * sel], stars[2u64 * sel + 1u64], entry_x, entry_y)
+    let v = derives_dance_views(raw, d)
+    let (turn, wide, tall) = derives_dance_squash(nearest, s.kawaii, d)
+    let sway: str = if d.active { "rotate(${mot_fix(turn, 2u64)}deg) scale(${mot_fix(wide, 4u64)},${mot_fix(tall, 4u64)})" } else { "" }
+    derives_place_levels(mut s, v, nearest, sway, mut cmds)
+    let inner = entry_z > 0.0 || v[11] >= 2.0
+    let count = s.sim.tr[8].x
+    let band = s.sim.tr[9].x
+    if s.kawaii {
+        let dpr = std.f32.clamp(s.dpr, 1.5, 2.5)
+        let w = std.f32.max(1.0, derives_round_f(s.pw * 1.35 * dpr))
+        let h = std.f32.max(1.0, derives_round_f(w * 384.0 / 540.0))
+        let time: f32 = if s.reduced { 1.2 } else { (s.now * 0.001).to_f32() }
+        let c = web.Canvas2d.new()
+        c.size(w, h, 1.0)
+        c.save()
+        c.set_transform(w / 540.0, 0.0, 0.0, h / 384.0, w / 540.0 * 70.0, h / 384.0 * 70.0)
+        c.clear_rect(-70.0, -70.0, 540.0, 384.0)
+        derives_kw_scene(mut c, s.world, v, step, inner, stars, s.sel, count, band, d, time)
+        c.restore()
+        let cb = c.to_vec()
+        cmds.canvas2d_bytes(DERIVES_CV_SOFT, cb.view_of())
+        return
+    }
+    let lively = std.f32.abs(turn) > 0.02 || std.f32.abs(wide - 1.0) > 0.001
+    derives_sway_canvas(mut s, if lively { sway } else { "" }, mut cmds)
+    let scene = derives_art_scene(s.world, v, step, inner, stars, s.sel, count, band, d)
+    // In flight the shutter stays open about the point the zoom holds still.
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let reach: f32 = std.f32.min(0.7, std.f32.abs(s.sim.cam_v) * 0.011)
+    if reach > 0.006 {
+        let ahead: f32 = if s.sim.cam_v < 0.0 { cam - 0.01 } else { cam + 0.01 }
+        let next = derives_poses(ahead, stars[2u64 * sel], stars[2u64 * sel + 1u64], entry_x, entry_y)
+        let k = 3u64 * nearest.to_u64()
+        let ratio = next[k + 2u64] / raw[k + 2u64]
+        cx = (next[k] - ratio * raw[k]) / (1.0 - ratio)
+        cy = (next[k + 1u64] - ratio * raw[k + 1u64]) / (1.0 - ratio)
+    } else {
+        reach = 0.0
+    }
+    let cells = derives_art_cells(scene, s.world, cx, cy, reach)
+    let texels = derives_art_texels(cells)
+    let w = std.f32.max(1.0, derives_round_f(s.pw * 1.35 * std.f32.clamp(s.dpr, 1.0, 3.0)))
+    let b = web.GpuBuf.new()
+    b.resize(w, derives_round_f(w * 256.0 / 360.0), 1.0)
+    if s.gl_ready {
+        b.update_texture_rgba(1u32, 360u32, 256u32, texels.view_of())
+    } else {
+        b.create_frag_program(1u32, derives_art_glsl())
+        b.create_texture_rgba(1u32, 360u32, 256u32, texels.view_of(), false, false)
+        s.gl_ready = true
+    }
+    b.use_program(1u32)
+    b.set_blend(web.GPU_BLEND_NONE)
+    b.bind_texture(0u32, 1u32, "cells")
+    b.draw_fullscreen()
+    let gb = b.to_vec()
+    cmds.gpu_bytes(DERIVES_CV, gb.view_of())
+}
+
+priv fn derives_sway_canvas(mut s: DerivesState, to: str, mut cmds: web.Cmds<DerivesMsg>) {
+    if s.cv_sway == to { return }
+    s.cv_sway = to.clone()
+    cmds.set_style_sel(DERIVES_CV, "transform", to)
+}
+
+/// The handles and labels of Mimas, the galaxy and the globe move with the camera and only show
+/// near their stop. Saturn has none.
+priv fn derives_place_levels(mut s: DerivesState, v: [f32; 12], nearest: u32, sway: str, mut cmds: web.Cmds<DerivesMsg>) {
+    let settle = derives_smooth(1.0 - std.f32.abs(s.sim.cam_v) / 8.0)
+    for i in 0..4u64 {
+        if i == 1u64 { continue }
+        let level = i.to_u32()
+        let sel = "#derives-level-${level}"
+        let ink = settle * derives_smooth(1.0 - std.f32.abs(s.sim.cam_x - derives_stop(level)) / 0.46)
+        if ink <= 0.0 {
+            if s.sim.level_on[i] {
+                cmds.set_style_sel(sel, "opacity", "0")
+                cmds.set_style_sel(sel, "visibility", "hidden")
+                s.sim.level_on[i] = false
+            }
+            continue
+        }
+        s.sim.level_on[i] = true
+        let dances = if s.kawaii { level == 0u32 } else { level == nearest }
+        let extra: str = if dances && !sway.is_empty() { " ${sway}" } else { "" }
+        let x = mot_num(v[3u64 * i] / 4.0)
+        let y = mot_num(v[3u64 * i + 1u64] / 2.44)
+        cmds.set_style_sel(sel, "opacity", mot_num(ink))
+        cmds.set_style_sel(sel, "visibility", "visible")
+        cmds.set_style_sel(sel, "transform", "translate(${x}%,${y}%) scale(${mot_num(v[3u64 * i + 2u64])})${extra} translate(-50%,-50%)")
+    }
+}
+
+// ── The camera's sound ───────────────────────────────────────────────────────
+
+/// Air and a low tone, down when the camera backs away and up when it closes in.
+priv fn derives_whoosh_pcm(away: bool, tabs: u32) -> Vec<f32> {
+    let far: f32 = 1.0 + 0.3 * (tabs.to_f32() - 1.0)
+    let out = sfx_buf(0.52)
+    if away {
+        sfx_air(mut out, 0.0, 1300.0, 220.0, 1.3, 0.5, 0.09, 0.13, false, 0x51C3A7D9u32, 0.02)
+        sfx_tone(mut out, 0.0, 174.0, 65.0, 0.5, 0.08, 0.1, false, 0.02)
+    } else {
+        sfx_air(mut out, 0.0, 260.0, 1500.0 * far, 1.3, 0.5, 0.09, 0.13, false, 0x51C3A7D9u32, 0.02)
+        sfx_tone(mut out, 0.0, 87.0, 174.0, 0.5, 0.08, 0.1, false, 0.02)
+    }
+    out
+}
+
+priv fn derives_whoosh(mut s: DerivesState, from: u32, to: u32, mut cmds: web.Cmds<DerivesMsg>) {
+    if from == to || s.muted || s.reduced { return }
+    let away = to > from
+    let tabs: u32 = if away { to - from } else { from - to }
+    let kind: u32 = if away { 0u32 } else { tabs }
+    let id = DERIVES_SFX_WHOOSH + kind
+    let a = web.AudioBuf.new()
+    a.unlock()
+    let bit: u32 = 1u32 << kind
+    if (s.whoosh_ready & bit) == 0u32 {
+        let pcm = derives_whoosh_pcm(away, tabs)
+        a.load_pcm_f32(id, 48000u32, 1u16, pcm.view_of())
+        s.whoosh_ready |= bit
+    }
+    a.play(id, id, 1.0, 1.0, 0.0, false, 0.0)
+    let ab = a.to_vec()
+    cmds.audio_bytes(ab.view_of())
+}

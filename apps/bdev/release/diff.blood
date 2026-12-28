@@ -10,11 +10,6 @@ priv const RELEASE_DIFF_USAGE: str = "usage: blood-dev release-diff --old OLD --
 
 priv const DRAFT_TAR_CHUNK_BYTES: u64 = 65_536u64
 priv const DRAFT_TAR_MAX_ENTRIES: u64 = 65_536u64
-priv const DRAFT_VERSION_NAMES: [str; 3] = [
-    "BLOOD_VERSION_MAJOR",
-    "BLOOD_VERSION_MINOR",
-    "BLOOD_VERSION_PATCH",
-]
 
 /// The identity of one signature line: `kind name`, or the whole line for an `impl`.
 pub fn sig_line_key(line: str) -> str {
@@ -82,8 +77,13 @@ priv fn diff_group(texts: [str]) -> Map<str, Vec<str>> {
     groups
 }
 
-/// A rendered `api-diff` between the baseline and candidate signature texts.
-pub fn diff_signatures(old_texts: [str], new_texts: [str]) -> str {
+priv struct SigDiff {
+    priv removed: Vec<str>,
+    priv changed: Vec<(str, str)>,
+    priv added: Vec<str>,
+}
+
+priv fn diff_compute_signatures(old_texts: [str], new_texts: [str]) -> SigDiff {
     let old_groups: Map<str, Vec<str>> = diff_group(old_texts)
     let new_groups: Map<str, Vec<str>> = diff_group(new_texts)
     let keys: Vec<str> = []
@@ -148,22 +148,49 @@ pub fn diff_signatures(old_texts: [str], new_texts: [str]) -> str {
         }
         prev = key.clone()
     }
-    let out: str = "# api-diff: ${removed.len()} removed, ${changed.len()} changed, ${added.len()} added\n"
-    if removed.len() > 0u64 {
-        out.push("\n## Removed (${removed.len()})\n")
-        for line in removed { out.push("- ${line}\n") }
+    SigDiff { removed, changed, added }
+}
+
+priv fn diff_render_signatures(diff: SigDiff) -> str {
+    let out: str = "# api-diff: ${diff.removed.len()} removed, ${diff.changed.len()} changed, ${diff.added.len()} added\n"
+    if diff.removed.len() > 0u64 {
+        out.push("\n## Removed (${diff.removed.len()})\n")
+        for line in diff.removed { out.push("- ${line}\n") }
     }
-    if changed.len() > 0u64 {
-        out.push("\n## Changed (${changed.len()})\n")
-        for pair in changed {
+    if diff.changed.len() > 0u64 {
+        out.push("\n## Changed (${diff.changed.len()})\n")
+        for pair in diff.changed {
             out.push("- ${pair.0}\n+ ${pair.1}\n")
         }
     }
-    if added.len() > 0u64 {
-        out.push("\n## Added (${added.len()})\n")
-        for line in added { out.push("+ ${line}\n") }
+    if diff.added.len() > 0u64 {
+        out.push("\n## Added (${diff.added.len()})\n")
+        for line in diff.added { out.push("+ ${line}\n") }
     }
     out
+}
+
+/// Formats auto-detected API-breaking changes from `diff` as single-line entries for `breaking.txt`:
+/// every removed public item, every changed `pub enum` (noting that added, removed, or changed
+/// variants break exhaustive `match`), and every other changed public signature.
+priv fn draft_render_api_breaking(diff: SigDiff) -> str {
+    let out: str = ""
+    for line in diff.removed {
+        out.push("api-diff Breaking: removed ${line}\n")
+    }
+    for pair in diff.changed {
+        if sig_line_key(pair.0).starts_with("enum ") || sig_line_key(pair.1).starts_with("enum ") {
+            out.push("api-diff Breaking: enum changed (breaks exhaustive match): ${pair.0} -> ${pair.1}\n")
+        } else {
+            out.push("api-diff Breaking: changed ${pair.0} -> ${pair.1}\n")
+        }
+    }
+    out
+}
+
+/// A rendered `api-diff` between the baseline and candidate signature texts.
+pub fn diff_signatures(old_texts: [str], new_texts: [str]) -> str {
+    diff_render_signatures(diff_compute_signatures(old_texts, new_texts))
 }
 
 /// Runs `bdev release-diff`: validates `--check` when given, then diffs `old_paths` against
@@ -253,63 +280,6 @@ pub fn run_release_diff(old_paths: [str], new_paths: [str], out_path: Option<str
         },
         .None => sig_write_out(rendered) ?? 0u8,
     }
-}
-
-/// Parses `BLOOD_VERSION_MAJOR`, `BLOOD_VERSION_MINOR`, and `BLOOD_VERSION_PATCH` from
-/// `compiler/ir/version.blood`, requiring exactly one `pub const ...: u16 = <0..65535>u16`
-/// declaration for each part.
-priv fn draft_parse_blood_version(text: str) -> Result<str, str> {
-    let parts: [Option<u64>; 3] = [.None, .None, .None]
-    for raw in std.text.lines(text) {
-        let tokens: Vec<str> = std.text.split_whitespace(raw)
-        if tokens.len() < 3u64 || tokens[0u64] != "pub" || tokens[1u64] != "const" {
-            continue
-        }
-        let raw_name: str = tokens[2u64]
-        let colon_idx: Option<u64> = std.bytes.find_byte_opt(raw_name, ':')
-        let ident: str = match colon_idx {
-            .Some(idx) => raw_name[0u64..idx].clone(),
-            .None => raw_name.clone(),
-        }
-        let found: Option<u64> = .None
-        for i in 0u64..3u64 {
-            if ident == DRAFT_VERSION_NAMES[i] {
-                found = .Some(i)
-                break
-            }
-        }
-        let .Some(slot) = found else { continue }
-        let name: str = DRAFT_VERSION_NAMES[slot]
-        let exact_name_colon: bool = match colon_idx {
-            .Some(idx) => idx + 1u64 == raw_name.len(),
-            .None => false,
-        }
-        if !exact_name_colon || tokens.len() < 6u64 || tokens[3u64] != "u16" || tokens[4u64] != "=" {
-            return .Err("malformed ${name} declaration")
-        }
-        if tokens.len() > 6u64 && !tokens[6u64].starts_with("//") {
-            return .Err("unexpected trailing token in ${name}")
-        }
-        let val_tok: str = tokens[5u64]
-        if !val_tok.ends_with("u16") {
-            return .Err("${name} must have a u16 suffix ('${val_tok}')")
-        }
-        let digits: str = val_tok[0u64..val_tok.len() - 3u64].clone()
-        let num: u64 = match ci_parse_u64(digits) {
-            .Ok(v) if v <= 65_535u64 => v,
-            .Ok(_) | .Err(_) => return .Err("invalid ${name} value '${val_tok}'"),
-        }
-        if parts[slot] is .Some(_) { return .Err("duplicate ${name} declaration") }
-        parts[slot] = .Some(num)
-    }
-    let vals: [u64; 3] = [0u64, 0u64, 0u64]
-    for i in 0u64..3u64 {
-        let .Some(v) = parts[i] else {
-            return .Err("compiler/ir/version.blood must declare ${DRAFT_VERSION_NAMES[i]}")
-        }
-        vals[i] = v
-    }
-    .Ok("${vals[0u64]}.${vals[1u64]}.${vals[2u64]}")
 }
 
 /// Extracts `Breaking:` lines from NUL-delimited `git log -z --format=%h%n%B` bytes as
@@ -576,25 +546,17 @@ priv fn draft_read_version_text(repo: str) -> Result<str, str> needs { std.sys.F
     }
 }
 
-/// Returns true iff `tag` is a canonical final release tag `v<major>.<minor>.<patch>`
-/// (no prerelease/build suffix and no leading zeros), reusing `binfmt.parse_version`.
-priv fn draft_is_final_release_tag(tag: str) -> bool {
-    let .Some(ver) = (try std.text.strip_prefix(tag, "v")).ok() else { return false }
-    let .Some(parts) = binfmt.parse_version(ver) else { return false }
-    if parts.len() != 3u64 { return false }
-    "${parts[0u64]}.${parts[1u64]}.${parts[2u64]}" == ver
-}
-
 priv fn draft_run_inner(
     from_opt: Option<str>,
     root_opt: Option<str>,
     out_opt: Option<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } fails { DraftError } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { DraftError } {
     let repo: str = try { std.sys.Fs.resolve(root_opt ?? ".")? } catch {
         std.sys.IoError { kind, path } => fail DraftError { msg: "cannot resolve root '${path}': ${kind}" },
     }
     let vtext: str = draft_ok(draft_read_version_text(repo))?
-    let version: str = draft_ok(draft_parse_blood_version(vtext))?
+    let cur_ver: ReleaseVersion = draft_ok(parse_compiler_version(vtext))?
+    let version: str = release_version_text(cur_ver)
 
     let git_env: Vec<str> = ci_git_isolated_env()
     let from_tag: str = match from_opt {
@@ -602,21 +564,12 @@ priv fn draft_run_inner(
         .None => {
             let tags_raw: str = draft_ok(draft_git_ok(
                 repo,
-                ["-c", "versionsort.suffix=-", "tag", "-l", "v*", "--sort=-v:refname"],
+                ["tag", "-l", "v*"],
                 git_env.view_of(),
                 "cannot list git tags",
             ))?
-            let cur_tag: str = "v${version}"
-            let picked: Option<str> = .None
-            for raw in std.text.lines(tags_raw) {
-                let candidate: str = std.text.trim(raw)
-                if candidate != cur_tag && draft_is_final_release_tag(candidate) {
-                    picked = .Some(candidate)
-                    break
-                }
-            }
-            let .Some(tag) = picked else {
-                fail DraftError { msg: "no final v<major>.<minor>.<patch> tag other than ${cur_tag} found; pass --from TAG" }
+            let .Some(tag) = pick_prev_release_tag(tags_raw, cur_ver) else {
+                fail DraftError { msg: "no final v<major>.<minor>.<patch> tag below v${version} found; pass --from TAG" }
             }
             tag
         },
@@ -695,7 +648,8 @@ priv fn draft_run_inner(
     let prev_std: str = draft_ok(draft_render_sig(prev_src, "std", prev_rules.view_of()))?
     let prev_pkg: str = draft_ok(draft_render_sig(prev_src, "pkg", prev_rules.view_of()))?
 
-    let api_diff: str = diff_signatures([prev_std, prev_pkg], [curr_std, curr_pkg])
+    let sig_diff: SigDiff = diff_compute_signatures([prev_std, prev_pkg], [curr_std, curr_pkg])
+    let api_diff: str = diff_render_signatures(sig_diff)
     let api_diff_path: str = "${out_dir}/api-diff.txt"
     draft_ok(release_write(api_diff_path, api_diff))?
 
@@ -718,6 +672,7 @@ priv fn draft_run_inner(
         fail DraftError { msg: "cannot list commits: ${detail}" }
     }
     let breaking: str = draft_extract_breaking(bodies_run.stdout.view_of())
+    breaking.push(draft_render_api_breaking(sig_diff))
     let breaking_path: str = "${out_dir}/breaking.txt"
     draft_ok(release_write(breaking_path, breaking))?
 
@@ -742,7 +697,7 @@ priv fn run_release_diff_draft(
     old_paths: [str],
     new_paths: [str],
     check_path: Option<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if old_paths.len() > 0u64 || new_paths.len() > 0u64 || check_path is .Some(_) {
         std.sys.Stdio.eprintln("blood-dev release-diff: --draft cannot be combined with --old, --new, or --check")
         std.sys.Stdio.eprintln(RELEASE_DIFF_USAGE)

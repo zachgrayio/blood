@@ -30,7 +30,7 @@ pub struct PlanTyState {
     refs: Vec<blood.UnitRef> = []
     mod_refs: Vec<compiler.BirRef> = []
     /// Ref ids by plan_ref_key, so interning a ref compares only inside its own bucket.
-    ref_index: Map<Vec<u32>, Vec<u32>> = Map.new<Vec<u32>, Vec<u32>>()
+    ref_index: Map<u64, Vec<u32>> = Map.new<u64, Vec<u32>>()
     pending: Vec<PlanNomUse> = []
     laid: Set<u32> = Set.new<u32>()
     has_linear: bool = false
@@ -87,11 +87,12 @@ priv enum PlanForeignMemo {
     Done { ty: u32, height: u32, alias_height: u32, call_height: u32 }
 }
 
-/// Per-`(row, idx)` memo entry for `TypeMode.Compact` DAG lowering.
+/// Per-`(row, idx)` completed memo entry for `TypeMode.Compact` DAG lowering; active
+/// ancestors are tracked in [[CallbackCache]]'s `active_nodes` stack.
 @derive(Copy)
-priv enum CompactMemo {
-    Visiting
-    Done { ty: u32, height: u32 }
+priv struct CompactMemo {
+    ty: u32
+    height: u32
 }
 
 /// Cached canonical `CallbackResult` identity and return-type subtree height for one forwarding
@@ -106,9 +107,10 @@ priv enum CallbackCache.Entry {
 priv struct CallbackCache {
     priv entries: Map<(u64, u64), CallbackCache.Entry> = Map.new<(u64, u64), CallbackCache.Entry>()
     priv layouts: Vec<NominalLayout> = []
-    /// Active `(row, idx)` nodes on the current traversal stack, shared across callback scratch
-    /// contexts so cycles through forwarding closures report `BadIndex` even at exact depth 64.
-    priv active_nodes: Set<(u64, u64)> = Set.new<(u64, u64)>()
+    /// Active `(row, idx)` nodes on the current LIFO traversal stack (bounded by
+    /// `MAX_TYPE_DEPTH`), shared across callback scratch contexts so cycles through forwarding
+    /// closures report `BadIndex` even at exact depth 64.
+    priv active_nodes: Vec<(u64, u64)> = []
 }
 
 /// Single `TyNode -> BirTypeNode` translator context shared by `types`, `prepare`, `nominal`, and `plan_unit`.
@@ -431,30 +433,24 @@ priv fn cx_translate_inner(mode: TypeMode, env: blood.Sigs, src: blood.Types, id
         }
         if cacheable {
             if cx.cb_cache.active_nodes.contains(memo_key) { fail link_stop(.BadIndex) }
-            match cx.compact_memo.lookup(memo_key) {
-                .Some(.Visiting) => fail link_stop(.BadIndex)
-                .Some(.Done { ty, height }) => {
-                    if depth >= MAX_TYPE_DEPTH || depth + height >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
-                    if height + 1 > cx.compact_height { cx.compact_height = height + 1 }
-                    return ty
-                }
-                .None => ()
+            if cx.compact_memo.len() != 0 && cx.compact_memo.lookup(memo_key) is .Some(hit) {
+                if depth >= MAX_TYPE_DEPTH || depth + hit.height >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
+                if hit.height + 1 > cx.compact_height { cx.compact_height = hit.height + 1 }
+                return hit.ty
             }
         }
         if depth >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
         let outer_h = cx.compact_height
         cx.compact_height = 0
         if cacheable {
-            cx.compact_memo.insert(memo_key, .Visiting)
-            let _ = cx.cb_cache.active_nodes.insert(memo_key)
+            cx.cb_cache.active_nodes.push(memo_key)
         }
         let ty = try {
             cx_translate_node(mode, env, src, idx, subst, mut cx, depth, collect_cb, named_ids)?
         } catch {
             err => {
                 if cacheable {
-                    let _ = cx.compact_memo.remove(memo_key)
-                    let _ = cx.cb_cache.active_nodes.remove(memo_key)
+                    cx.cb_cache.active_nodes.truncate(cx.cb_cache.active_nodes.len() - 1)
                 }
                 cx.compact_height = outer_h
                 fail err
@@ -462,8 +458,9 @@ priv fn cx_translate_inner(mode: TypeMode, env: blood.Sigs, src: blood.Types, id
         }
         let my_h = cx.compact_height
         if cacheable {
-            let _ = cx.cb_cache.active_nodes.remove(memo_key)
-            cx.compact_memo.insert(memo_key, .Done { ty, height: my_h })
+            cx.cb_cache.active_nodes.truncate(cx.cb_cache.active_nodes.len() - 1)
+            // The next depth-0 Compact call clears compact_memo, so a root entry is never read.
+            if depth > 0 { cx.compact_memo.insert(memo_key, CompactMemo { ty, height: my_h }) }
         }
         cx.compact_height = if my_h + 1 > outer_h { my_h + 1 } else { outer_h }
         return ty

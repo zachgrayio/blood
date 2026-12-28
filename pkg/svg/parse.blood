@@ -99,6 +99,83 @@ priv fn decode_entities_into(data: [u8], s: Span, mut out: std.bytes.Bytes) {
     xml.decode_into(data[s.start..s.end], mut out)
 }
 
+/// Returns true if `data` contains the lowercase ASCII `lower` substring, ignoring ASCII case.
+priv fn has_ascii_needle_lower(data: [u8], lower: str) -> bool {
+    let (n, m) = (data.len(), lower.len())
+    if m == 0 || m > n { return false }
+    let (lo, lim) = (lower.byte(0), n - m + 1)
+    let hi = std.text.ascii_upper(lo)
+    let i: u64 = 0
+    while i < lim {
+        let hit = std.bytes.find_byte2(data, i, lim, lo, hi)
+        if hit >= lim { return false }
+        if span_eq_ascii_lower(data, Span { start: hit, end: hit + m }, lower) { return true }
+        i = hit + 1
+    }
+    false
+}
+
+/// Case-matching mode for a property name (XML attributes exact; CSS ASCII case-insensitive).
+@derive(Copy, Eq)
+priv enum KeyCase { Exact, AsciiInsensitive }
+
+@derive(Copy)
+priv struct PropKey { priv span: Span, priv case_mode: KeyCase }
+
+@inline
+priv fn prop_key_eq(data: [u8], k: PropKey, lower: str) -> bool {
+    match k.case_mode {
+        .Exact => span_eq(data, k.span, lower)
+        .AsciiInsensitive => span_eq_ascii_lower(data, k.span, lower)
+    }
+}
+
+/// Which attribute values `decode_event_attrs` decodes into a copy of the source buffer.
+@derive(Copy, Eq)
+priv enum AttrDecodeScope { All, RootViewport }
+
+/// Decodes XML entities in matching `attrs` values once into a copy of `data`, overwriting each
+/// changed span in place (`xml.decode_into` preserves raw bytes and never lengthens a value).
+/// For `.All`, records each replaced `(index, original_span)` in `saved` so callers restore source
+/// spans before dropping the copy. Returns an empty `Vec` when no matching attribute changes.
+priv fn decode_event_attrs(
+    data: [u8],
+    mut attrs: [XmlAttr],
+    scope: AttrDecodeScope,
+    mut saved: Vec<(u64, Span)>,
+    mut scratch: std.bytes.Bytes,
+) -> Vec<u8> {
+    let norm: Vec<u8> = []
+    if attrs.is_empty() { return norm }
+    if scope is .All && !span_has_entity(data, Span { start: 0, end: data.len() }) { return norm }
+    for i in 0..attrs.len() {
+        let v = attrs[i].val
+        if !span_has_entity(data, v) { continue }
+        if scope is .RootViewport {
+            let k = local_name(data, attrs[i].name)
+            if !span_eq(data, k, "width") && !span_eq(data, k, "height") &&
+               !span_eq(data, k, "viewBox") && !span_eq(data, k, "preserveAspectRatio") {
+                continue
+            }
+        }
+        decode_entities_into(data, v, mut scratch)
+        let dec = scratch.view_of()
+        if dec.len() > v.len() { continue }
+        if dec.len() == v.len() && std.bytes.eq(dec, data[v.start..v.end]) { continue }
+        if norm.is_empty() {
+            norm.reserve(data.len())
+            norm.push_bytes(data)
+        }
+        {
+            let dst = norm.slice_mut(v.start, v.start + dec.len())
+            let _ = std.slice.copy_bytes(mut dst, dec)
+        }
+        if scope is .All { saved.push((i, v)) }
+        attrs[i].val = Span { start: v.start, end: v.start + dec.len() }
+    }
+    norm
+}
+
 @derive(Copy)
 pub struct XmlAttr {
     pub name: Span,
@@ -455,96 +532,36 @@ priv fn parse_style_into(data: [u8], s: Span, mut out: Vec<XmlAttr>) {
     }
 }
 
-/// Fast ASCII float parser for SVG coordinates, lengths, and numbers.
-/// Returns `.Some((value, next_pos))` on valid float starting at `pos`.
+/// Parses an ASCII SVG number prefix starting at `start` within `data[start..end]`.
+/// Returns `.Some((value, next_pos))` for finite values, leaving trailing units or
+/// adjacent packed tokens (such as `-20` in `10-20` or `.5` in `.5.5`) unconsumed.
 @overflow(wrap)
 priv fn parse_f64_at(data: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
     let i = start
     if i >= end { return .None }
-    let b0 = data[i]
-    let neg = b0 == '-'
-    if neg || b0 == '+' { i += 1 }
+    if data[i] == '-' || data[i] == '+' { i += 1 }
     let d_start = i
-    let sig_digits: u64 = 0
-    let mant: u64 = 0
-    let frac_digits: i64 = 0
-    let extra_int: i64 = 0
-    while i < end {
-        let d = data[i] - '0'
-        if d > 9u8 { break }
-        if sig_digits == 0 {
-            if d != 0u8 { mant = d.to_u64(); sig_digits = 1 }
-        } else if sig_digits < 18 {
-            mant = mant * 10 + d.to_u64()
-            sig_digits += 1
-        } else if extra_int < 1_000_000 {
-            extra_int += 1
-        }
-        i += 1
-    }
+    while i < end && (data[i] - '0') <= 9 { i += 1 }
     let has_digits = i > d_start
     if i < end && data[i] == '.' {
         i += 1
         let f_start = i
-        while i < end {
-            let d = data[i] - '0'
-            if d > 9u8 { break }
-            if sig_digits == 0 && d == 0u8 {
-                if frac_digits < 1_000_000 { frac_digits += 1 }
-            } else if sig_digits < 18 {
-                mant = mant * 10 + d.to_u64()
-                sig_digits += 1
-                if frac_digits < 1_000_000 { frac_digits += 1 }
-            }
-            i += 1
-        }
+        while i < end && (data[i] - '0') <= 9 { i += 1 }
         if i > f_start { has_digits = true }
     }
     if !has_digits { return .None }
-    let exp: i64 = extra_int - frac_digits
     if i < end && (data[i] | 32u8) == 'e' {
         let save = i
         i += 1
-        let eneg = false
-        if i < end && (data[i] == '-' || data[i] == '+') {
-            eneg = data[i] == '-'
-            i += 1
-        }
+        if i < end && (data[i] == '-' || data[i] == '+') { i += 1 }
         let e_start = i
-        let eval: i64 = 0
-        while i < end {
-            let d = data[i] - '0'
-            if d > 9u8 { break }
-            if eval < 1_000_000 { eval = eval * 10 + d.to_i64() }
-            i += 1
-        }
-        if i == e_start { i = save } else if eneg { exp -= eval } else { exp += eval }
+        while i < end && (data[i] - '0') <= 9 { i += 1 }
+        if i == e_start { i = save }
     }
-    let v = scale_pow10(mant.to_i64().to_f64(), exp)
+    // Exact round-to-nearest-even (no double-rounding or truncation past 15 digits).
+    let v = std.num.parse_f64_bytes(data[start..i]) catch { std.Malformed { .. } => return .None }
     if !v.is_finite() { return .None }
-    .Some((if neg { -v } else { v }, i))
-}
-
-priv const POW10_POS: [f64; 23] = [
-    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
-    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-]
-
-@cold
-priv fn scale_pow10_slow(v: f64, exp: i64) -> f64 {
-    if exp > 308 { return std.f64.INFINITY }
-    if exp < -342 { return 0.0 }
-    if exp < -308 { return (v / 1e300) * std.f64.pow(10.0, (exp + 300).to_f64()) }
-    v * std.f64.pow(10.0, exp.to_f64())
-}
-
-@inline
-@overflow(wrap)
-priv fn scale_pow10(v: f64, exp: i64) -> f64 {
-    if exp == 0 || v == 0.0 { return v }
-    if exp > 0 && exp <= 22 { return v * POW10_POS[exp.to_u64()] }
-    if exp < 0 && exp >= -22 { return v / POW10_POS[(0 - exp).to_u64()] }
-    scale_pow10_slow(v, exp)
+    .Some((v, i))
 }
 
 @inline
@@ -595,4 +612,23 @@ priv fn parse_f64_span(data: [u8], raw: Span, fallback: f64) -> f64 {
     let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return fallback }
     if pair.1 != s.end { return fallback }
     pair.0
+}
+
+/// Parses an SVG `<alpha-value>` (number or percentage with no space before `%`),
+/// clamped to `[0, 1]`, returning `fallback` if invalid or non-finite.
+priv fn parse_opacity_span(data: [u8], raw: Span, fallback: f64) -> f64 {
+    let s = trim_span(data, raw)
+    let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return fallback }
+    let dot = std.bytes.find_byte(data, s.start, pair.1, '.')
+    if dot < pair.1 && (dot + 1 == pair.1 || data[dot + 1] < '0' || data[dot + 1] > '9') {
+        return fallback
+    }
+    let v = if pair.1 == s.end {
+        pair.0
+    } else if pair.1 + 1 == s.end && data[pair.1] == '%' {
+        pair.0 * 0.01
+    } else {
+        return fallback
+    }
+    clamp_f64(v, 0.0, 1.0)
 }

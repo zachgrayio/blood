@@ -81,32 +81,29 @@ priv fn call_args_meet_indexed(env: Env, mut s: State, generics: Vec<blood.SigGe
     }
     if !need_walk { return }
     // One walk for every argument: `cleared` is shared, so its instance keys stay valid until the cut.
-    let cut = ty_cut(s)
-    let bc = BlockerContext { rule, at, frames: [BlockerFrame { path: blood.SlotPath { slots: [] }, row: Option.None, args: [] }] }
-    for i in 0..args.len() {
-        let is_lin = i < generics.len() && generics[i].linear
-        if is_lin != want_linear { continue }
+    if blocker_walk_selected(env, mut s, generics.view_of(), args.view_of(), want_linear, rule, at)? is .Some((i, blocker)) {
         let t = args[i]
-        let hit = try { blocker_walk(env, mut s, mut bc, 0, t)? } catch { err => { ty_cut_back(mut s, cut); fail err } }
-        if hit is Option.Some(blocker) {
-            ty_cut_back(mut s, cut)
-            let why = copy_blocker_text(blocker)
-            let text = if !want_linear && blocker_has_linear(blocker) {
-                match call_target_name(env, callee_path) {
-                    .Some(name) => call_discard_arg_msg(env, mut s, i, t, name, why, at)?
-                    .None => why
-                }
-            } else { why }
-            fail reject(at, blood.Code.TypeArgument, [scalar_arg(s.b.g.types, t), blood.DiagArg.Word { text }])
-        }
+        let why = copy_blocker_text(blocker)
+        let text = if !want_linear && blocker_has_linear(blocker) {
+            match call_target_name(env, callee_path) {
+                .Some(name) => call_discard_arg_msg(env, mut s, i, t, name, why, at)?
+                .None => why
+            }
+        } else { why }
+        fail reject(at, blood.Code.TypeArgument, [scalar_arg(s.b.g.types, t), blood.DiagArg.Word { text }])
     }
-    ty_cut_back(mut s, cut)
 }
 
 /// Whether a scope may drop a value of type `t` (`t: std.Discard`): `call_args_meet`'s
 /// Discardable walk as an answer in place of a rejection.
 pub fn call_discardable(env: Env, mut s: State, t: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
     call_type_ok(env, mut s, t, CallTypeRule.Discardable, at)?
+}
+
+priv fn call_const_mut_error(at: blood.Site) -> blood.Rejected {
+    let text = "this is a `const`, whose storage is read-only, so it cannot be passed `mut`: "
+    text.push("bind an owned copy (`let x = ...`) and pass that")
+    reject(at, .CannotMutateImmutableBorrow, [.Word { text }])
 }
 
 pub fn call_mut_root(env: Env, s: State, r: Request, arg: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
@@ -119,8 +116,12 @@ pub fn call_mut_root(env: Env, s: State, r: Request, arg: std.meta.Expr) fails {
             std.meta.ExprNode.Def { target: ref_ } => {
                 let path = target_path_only(env, ref_, site(arg))?
                 let is_const = nominal_sig_view(env, path, site(arg))?.node is blood.SigNode.Const
-                if is_const {
-                    fail reject(site(arg), blood.Code.CannotMutateImmutableBorrow, [blood.DiagArg.Word { text: "this is a `const`, whose storage is read-only, so it cannot be passed `mut`: bind an owned copy (`let x = ...`) and pass that" }])
+                if is_const { fail call_const_mut_error(site(arg)) }
+                break
+            }
+            .EnumInit => {
+                if is_const_enum_init(env.d, env.sigs, e) {
+                    fail call_const_mut_error(site(arg))
                 }
                 break
             }
@@ -268,7 +269,7 @@ priv fn call_check_special_type_args(env: Env, mut s: State, t: Target, sub: Sub
 
 priv fn call_require_rt_bind_value(env: Env, mut s: State, out: blood.TyId, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
     let ty = elab_try_zonk(mut s, out)? ?? out
-    if !sn_rt_bind_value_ok_in(env.sigs, s.b.g.types, [], env.own.generics.len(), ty) {
+    if !blood.own.rt_bind_value_ok(env.sigs, s.b.g.types, [], env.own.generics.len(), ty) {
         let why = "rt_bind_borrow requires a viewed copyable, non-owning, non-linear, non-`@interior_mut` borrow value"
         fail reject(at, blood.Code.TypeArgument, [scalar_arg(s.b.g.types, ty), blood.DiagArg.Word { text: why }])
     }
@@ -696,15 +697,11 @@ pub fn call_arg_range(move diags: Vec<blood.Diag>, i: u64) -> Vec<blood.Diag> {
     diags
 }
 
-priv fn nested_view(s: State, ty: blood.TyId) -> bool {
-    v_view_elem(s, ty) is Option.Some(inner) && v_view_elem(s, inner) is Option.Some
-}
-
 /// A regular call takes a text or slice pair directly. Inline blocks can bind a
 /// projected argument; make that projection explicit in case expansion falls back.
 priv fn call_coerce_arg(env: Env, mut s: State, t: Target, value: u32, expected: blood.TyId, access: blood.Binder, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let arg = coerce_view(env, mut s, value, expected, access, origin)?
-    if access is blood.Binder.View && closed_ty(s, arg) is Option.Some(actual) && nested_view(s, actual) {
+    if access is .View && closed_ty(s, arg) is .Some(actual) && blood.ty_is_nested_view(s.b.g.types, actual) {
         let want = pat_node(s.b.g.types, expected, site(origin))?
         let pair = want is blood.TyNode.Str | blood.TyNode.Slice
         if pair && !blood.splice_eligible(t.callee, t.sig, false, env.d.kind) {
@@ -772,8 +769,14 @@ priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut i
         call_reject_temp_mut_vec_slice(env, mut s, t, inf, p.ty, hint, pre, a)?
     }
     // Array, Vec and Bytes conversions build a slice only from the container itself.
-    let array_slice = if hint is Option.None && !open && v_view_elem(s, v_ty(s, pre)) is Option.None
-        && (access is blood.Binder.View || (access is blood.Binder.Mut && coerce_mut_addressable(env, s, pre))) {
+    let pre_ty_init = if open { node_ty(mut s, pre)? } else { v_ty(s, pre) }
+    let pre_head_init = if open { elab_head(mut s, pre_ty_init) } else { pre_ty_init }
+    let open_array_read = open && access is .View
+        && blood.Ordinal.index(pre_head_init) < s.b.g.types.nodes.len()
+        && s.b.g.types.nodes[blood.Ordinal.index(pre_head_init)] is blood.TyNode.Array
+    let closed_slice_ok = !open && v_view_elem(s, pre_ty_init) is .None && (access is .View
+        || (access is .Mut && coerce_mut_addressable(env, s, pre)))
+    let array_slice = if open_array_read || (hint is .None && closed_slice_ok) {
         ArraySliceMatch.Allow
     } else { ArraySliceMatch.Reject }
     let param_origin = ExpectOrigin.Param { site: a, index: i.to_u32() }
@@ -801,8 +804,11 @@ priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut i
                 let head = elab_head(mut s, want)
                 let pre_ty = node_ty(mut s, pre)?
                 let pre_head = elab_head(mut s, pre_ty)
-                if s.b.g.types.nodes[blood.Ordinal.index(head)] is blood.TyNode.View
-                    && !(s.b.g.types.nodes[blood.Ordinal.index(pre_head)] is blood.TyNode.View) {
+                let head_node = s.b.g.types.nodes[blood.Ordinal.index(head)]
+                let pre_node = s.b.g.types.nodes[blood.Ordinal.index(pre_head)]
+                let need_view = head_node is .View && !(pre_node is .View)
+                let need_slice = head_node is .Slice && pre_node is .Array
+                if need_view || need_slice {
                     elab_defer_coerce(mut s, pre, want, access, .View, e)?
                 } else { pre }
             }
@@ -818,7 +824,7 @@ pub fn fn_call_start(env: Env, mut s: State, r: Request, t: Target, written: Vec
     let at = site(r.expr)
     let blood.SigNode.Fn { ret, needs, has_requires, intrinsic, .. } = t.sig.node else { fail missing(at, blood.Construct.Malformed) }
     main_callee_guard(env, r.in_plain_fn || body_no_authority(s), t.path, at)?
-    for p in needs { provide_require(env, s, r, rebase(env, t.path, p, at)?, at)? }
+    call_require(env, s, r, t, needs)?
     if has_requires && intrinsic is Option.Some { fail missing(at, blood.Construct.Requires) }
     let inf = infer_start(env, mut s, t.sig, written, MatchSelf.Closed, at)?
     if written.len() == 0 && inf.binds.len() != 0 && hint is Option.Some(value) {
@@ -990,6 +996,9 @@ priv fn call_close_from_open_expected(
         if probe.open() && infer_default_unit_vars(mut s, mut probe)? && probe.open() {
             infer_try_solve(env, mut s, t.sig, t.path, mut probe, ret, .None, at)?
         }
+        if probe.open() {
+            infer_default_init_and_solve(env, mut s, t.sig, t.path, mut probe, ret, at)?
+        }
         if probe.open() && allow_defaults && fill_open_nominal_defaults(env, mut s, exp_cty, at)? {
             infer_try_solve(env, mut s, t.sig, t.path, mut probe, ret, .None, at)?
         }
@@ -1031,9 +1040,15 @@ pub fn fn_call_finish(env: Env, mut s: State, r: Request, t: Target, inf: Infer,
                     infer_sync_vars(mut s, mut work)?
                 }
                 let defaulted = work.clone()
-                if work.open()
-                    && !(infer_default_unit_vars(mut s, mut defaulted)? && !defaulted.open())
-                {
+                if work.open() {
+                    let _ = infer_default_unit_vars(mut s, mut defaulted)?
+                    if defaulted.open() {
+                        infer_default_init_and_solve(
+                            env, mut s, t.sig, t.path, mut defaulted, ret, at,
+                        )?
+                    }
+                }
+                if defaulted.open() {
                     infer_reject_own_open_lit(env, mut s, work, .ExclusiveRoot)?
                     fail reject(at, blood.Code.TypeArgument, [blood.DiagArg.Word { text: "this call's type arguments settle only after the `try` around it is checked, so its failures cannot reach the `catch`: name its type arguments or annotate its result" }])
                 }

@@ -4,15 +4,18 @@
 namespace kv
 
 priv fn rt_open(dir: str, opts: Config) -> std.Result<KvDb, Error> needs { std.sys.Fs } {
-    try { std.Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? } }
-    catch { e => std.Result<KvDb, Error>.Err { error: e } }
+    try KvDb.open_with(dir, opts)
+}
+
+priv fn rec_open_error(dir: str, opts: Config) -> Option<Error> needs { std.sys.Fs } {
+    match rt_open(dir, opts) {
+        .Ok(d) => { d.close_quiet(); .None }
+        .Err(e) => .Some(e)
+    }
 }
 
 priv fn rt_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
-    match db.get(key)? {
-        Option.Some { value } => std.bytes.eq(value.view_of(), want)
-        Option.None => false
-    }
+    db.get(key)? is .Some(v) && std.bytes.eq(v.view_of(), want)
 }
 
 /// Writes eight `Async` or `Ordered` batches, closes cleanly, loses power, and answers whether
@@ -98,10 +101,10 @@ priv fn rt_failed_put(cut: u64) -> bool needs { std.sim.Disk } {
         match rt_open("/fail", opts) {
           std.Result.Err { .. } => ()
           std.Result.Ok { value: db } => {
-            ran = try { db.put(b"base", b"one")?; true } catch { e => { let _: Error = e; false } }
+            ran = (try db.put(b"base", b"one")).is_ok()
             if ran {
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64 })
-                acked = try { db.put(b"x", b"maybe")?; true } catch { e => { let _: Error = e; false } }
+                acked = (try db.put(b"x", b"maybe")).is_ok()
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
             }
             let _ = (try db.close()).ok()
@@ -140,8 +143,7 @@ test "a torn tail is cut, counted in stats and kept as .torn-<seq>; a damaged la
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
         let fresh: bool = db.stats().wal_torn_bytes == 0u64
-        db.close()?
-        if wrote is Option.Some { value: e } { fail e }
+        rt_close_or_fail(move db, wrote, false)?
         assert fresh
         let whole: Vec<u8> = std.sys.Fs.read(wp)?
         // The next append would be seq 3: keep 20 bytes of it, as a crash mid-write would.
@@ -164,8 +166,7 @@ test "a torn tail is cut, counted in stats and kept as .torn-<seq>; a damaged la
             re.put(b"c", b"3")?
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
-        re.close()?
-        if seen is Option.Some { value: e } { fail e }
+        rt_close_or_fail(move re, seen, false)?
 
         let again: KvDb = KvDb.open_with("/torn", opts)?
         let clean: bool = try { again.stats().wal_torn_bytes == 0u64 && rt_holds(mut again, b"c", b"3")? } catch { e => { let _: Error = e; false } }
@@ -177,11 +178,7 @@ test "a torn tail is cut, counted in stats and kept as .torn-<seq>; a damaged la
         let bad: Vec<u8> = owned_vec(full.view_of())
         bad[full.len() - 12u64] = bad[full.len() - 12u64] ^ 4u8
         std.sys.Fs.write(wp, bad)?
-        let refused: bool = match rt_open("/torn", opts) {
-            std.Result.Ok { value: d } => { d.close_quiet(); false }
-            std.Result.Err { error } => error is Error.Corrupt
-        }
-        assert refused
+        assert rec_open_error("/torn", opts) is .Some(.Corrupt)
         let after: Vec<u8> = std.sys.Fs.read(wp)?
         assert std.bytes.eq(after.view_of(), bad.view_of())
     }
@@ -199,19 +196,14 @@ test "repair_current re-points a lost or damaged CURRENT at the newest manifest 
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
         let live: str = db.active_manifest_path()
-        db.close()?
-        if wrote is Option.Some { value: e } { fail e }
+        rt_close_or_fail(move db, wrote, false)?
         assert !std.sys.Fs.exists(mp)? && std.sys.Fs.exists(live)?
         let cur: str = current_file_path("/rep")
         // A newer manifest that does not decode is set aside, never adopted.
         std.sys.Fs.write(manifest_file_path("/rep", 0x7fu32), b"MANIFEST?")?
         for round: u64 in 0u64..2u64 {
             if round == 0u64 { std.sys.Fs.write(cur, b"garbage, not a CURRENT")? } else { std.sys.Fs.remove(cur)? }
-            let refused: bool = match rt_open("/rep", opts) {
-                std.Result.Ok { value: d } => { d.close_quiet(); false }
-                std.Result.Err { error } => error is Error.Corrupt
-            }
-            assert refused
+            assert rec_open_error("/rep", opts) is .Some(.Corrupt)
             let id: u32 = repair_current("/rep")?
             assert manifest_file_path("/rep", id) == live
             let re: KvDb = KvDb.open_with("/rep", opts)?
@@ -225,7 +217,7 @@ test "repair_current re-points a lost or damaged CURRENT at the newest manifest 
         let bad: Vec<u8> = owned_vec(only.view_of())
         bad[20u64] = bad[20u64] ^ 1u8
         std.sys.Fs.write(live, bad)?
-        assert (try { let _ = repair_current("/rep")?; false } catch { e => e is Error.Corrupt })
+        assert (try repair_current("/rep")) is .Err(.Corrupt)
     }
 }
 
@@ -242,8 +234,7 @@ test "point put and delete emit the same WAL as single-op batches under both che
                 direct.delete(b"")?
                 Option<Error>.None
             } catch { e => Option<Error>.Some { value: e } }
-            direct.close()?
-            if fault is Option.Some { value: e } { fail e }
+            rt_close_or_fail(move direct, fault, false)?
             let batch = WriteBatch.new()
             let grouped = KvDb.open_with("/grouped${i}", opts)?
             let wq = grouped.active_wal_path()
@@ -258,8 +249,7 @@ test "point put and delete emit the same WAL as single-op batches under both che
                 grouped.write_batch(batch)?
                 Option<Error>.None
             } catch { e => Option<Error>.Some { value: e } }
-            grouped.close()?
-            if err is Option.Some { value: e } { fail e }
+            rt_close_or_fail(move grouped, err, false)?
             let a = std.sys.Fs.read(wp)?
             let b = std.sys.Fs.read(wq)?
             assert std.bytes.eq(a.view_of(), b.view_of())
@@ -290,15 +280,13 @@ test "disjoint increasing flushes promote intact but overlapping versions still 
             assert rt_holds(mut db, b"a", b"new")? && !db.contains(b"b")?
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
-        db.close()?
-        if fault is Option.Some { value: e } { fail e }
+        rt_close_or_fail(move db, fault, false)?
         let reopened = KvDb.open_with("/promote", opts)?
         let check: Option<Error> = try {
             assert rt_holds(mut reopened, b"a", b"new")? && !reopened.contains(b"b")?
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
-        reopened.close()?
-        if check is Option.Some { value: e } { fail e }
+        rt_close_or_fail(move reopened, check, false)?
     }
 }
 
@@ -309,14 +297,11 @@ priv fn rt_flip_in_place(path: str, at: u64, mask: u8) needs { std.sys.Fs } fail
     let now: Vec<u8> = std.sys.Fs.read(path)?
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
     let patch: [u8; 1] = [now[at] ^ mask]
-    let wrote: std.Result<(), std.sys.IoError> = try {
-        let n: u64 = std.sys.Fs.write_at(fd, at, patch)?
-        if n != 1u64 { fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, path) }
-        std.Result<(), std.sys.IoError>.Ok { value: () }
-    } catch { e => std.Result<(), std.sys.IoError>.Err { error: e } }
-    let closed: std.Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
-    if wrote is std.Result.Err { error: e } { fail e }
-    if closed is std.Result.Err { error: e } { fail e }
+    let wrote = try std.sys.Fs.write_at(fd, at, patch)
+    let closed = try std.sys.Fs.close(move fd)
+    let n = wrote?
+    if n != 1 { fail std.sys.io(.Other { code: std.os.EIO }, path) }
+    closed?
 }
 
 test "promotion refuses a damaged source before changing the manifest" {
@@ -330,15 +315,12 @@ test "promotion refuses a damaged source before changing the manifest" {
             let saved = db.manifest.version_id
             // Corrupt byte 5 in place on the open inode; whole-file `Fs.write` (`SimOp.Write`)
             // swaps in a fresh inode and leaves the open `Pread` descriptor on the intact bytes.
-            try {
-                rt_flip_in_place(sp, 5u64, 1u8)?
-            } catch { std.sys.IoError { .. } => fail Error.Io }
-            let rejected = try { let _ = db.compact_step()?; false } catch { e => e is Error.Corrupt }
+            rt_flip_in_place(sp, 5, 1) catch { std.sys.IoError => fail Error.Io }
+            let rejected = (try db.compact_step()) is .Err(.Corrupt)
             assert rejected && db.manifest.version_id == saved
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
-        db.close()?
-        if fault is Option.Some { value: e } { fail e }
+        rt_close_or_fail(move db, fault, false)?
     }
 }
 
@@ -370,13 +352,8 @@ test "promotion stays on its open inode across SimOp.Write replacement while reo
             assert rt_holds(mut db, b"x", b"good")?
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
-        db.close()?
-        if fault is Option.Some { value: e } { fail e }
-        let refused: bool = match rt_open(dir, opts) {
-            std.Result.Ok { value: d } => { d.close_quiet(); false }
-            std.Result.Err { error } => error is Error.Corrupt
-        }
-        assert refused
+        rt_close_or_fail(move db, fault, false)?
+        assert rec_open_error(dir, opts) is .Some(.Corrupt)
     }
 }
 
@@ -484,11 +461,7 @@ priv layer RtFaultDisk(): std.sim.Disk {
             error: std.sys.io(std.sys.IoKind.Invalid, ""),
         }
         std.sync.Shared.with_mutex<RtFaultState, ()>(st, |mut m: RtFaultState| {
-            got = try {
-                std.Result<std.sim.SimOut, std.sys.IoError>.Ok { value: rt_fault_run(mut m, op)? }
-            } catch {
-                e => std.Result<std.sim.SimOut, std.sys.IoError>.Err { error: e }
-            }
+            got = try rt_fault_run(mut m, op)
         })
         match got { std.Result.Ok { value } => value, std.Result.Err { error } => fail error }
     }
@@ -527,10 +500,7 @@ priv fn rt_fd_balance() -> (u64, bool) needs { std.sim.Disk } {
 }
 
 priv fn rt_tx_put(mut tx: WriteTx) -> std.Result<(), Error> {
-    try {
-        tx.put(b"txk", b"txv")?
-        std.Result<(), Error>.Ok { value: () }
-    } catch { e => std.Result<(), Error>.Err { error: e } }
+    try tx.put(b"txk", b"txv")
 }
 
 priv fn rt_rollback_case(mask: u64) -> (Option<Error>, bool, Option<Error>, bool) needs { std.sim.Disk } {
@@ -546,24 +516,18 @@ priv fn rt_rollback_case(mask: u64) -> (Option<Error>, bool, Option<Error>, bool
                 let seeded: bool = (try db.put(b"base", b"1")).is_ok()
                 if seeded {
                     rt_arm(mask)
-                    put_err = match (try db.put(b"cand", b"val")) {
-                        std.Result.Ok { .. } => Option<Error>.None
-                        std.Result.Err { error } => Option<Error>.Some { value: error }
-                    }
+                    put_err = (try db.put(b"cand", b"val")).err()
                     rt_arm(0u64)
                     poisoned = db.is_poisoned()
-                    next_err = match (try db.put(b"later", b"no")) {
-                        std.Result.Ok { .. } => Option<Error>.None
-                        std.Result.Err { error } => Option<Error>.Some { value: error }
-                    }
+                    next_err = (try db.put(b"later", b"no")).err()
                 }
                 let closed: bool = (try db.close()).is_ok()
                 if seeded && closed {
                     match rt_open("/rb", opts) {
                         std.Result.Err { .. } => ()
                         std.Result.Ok { value: db2 } => {
-                            let base_ok: bool = try { rt_holds(mut db2, b"base", b"1")? } catch { e => { let _: Error = e; false } }
-                            let cand_seen: bool = try { db2.get(b"cand")? is Option.Some } catch { e => { let _: Error = e; false } }
+                            let base_ok = rt_holds(mut db2, b"base", b"1") ?? false
+                            let cand_seen = (try db2.get(b"cand")) is .Ok(.Some)
                             let _ = (try db2.close()).ok()
                             ok_reopen = base_ok && (mask != 1u64 || !cand_seen)
                         }
@@ -620,8 +584,7 @@ test "failed WAL append rollback reports CommitUnknown while confirmed rollback 
                 std.Result.Err { .. } => ()
                 std.Result.Ok { value: db } => {
                     rt_arm(5u64)
-                    let ran: std.Result<(), Error> = try { db.with_tx(|mut tx: WriteTx| -> std.Result<(), Error> { rt_tx_put(mut tx) })?; std.Result.Ok { value: () } }
-                        catch { e => std.Result.Err { error: e } }
+                    let ran = try db.with_tx({ mut tx: WriteTx => rt_tx_put(mut tx) })
                     rt_arm(0u64)
                     with_tx_unknown = (ran is std.Result.Err { error: Error.CommitUnknown }) && db.is_poisoned()
                     let _ = (try db.close()).ok()
@@ -651,10 +614,7 @@ test "KvDb.close propagates WAL close errors after releasing tables, blobs, and 
                         true
                     } catch { e => { let _: Error = e; false } }
                     if ready { rt_arm(8u64) }
-                    close_err = match (try db.close()) {
-                        std.Result.Ok { .. } => Option<Error>.None
-                        std.Result.Err { error } => Option<Error>.Some { value: error }
-                    }
+                    close_err = (try db.close()).err()
                     rt_arm(0u64)
                     let (n, eq) = rt_fd_balance()
                     opened = n
@@ -663,9 +623,8 @@ test "KvDb.close propagates WAL close errors after releasing tables, blobs, and 
                         match rt_open("/close_err", opts) {
                             std.Result.Err { .. } => ()
                             std.Result.Ok { value: db2 } => {
-                                reopened_ok = try {
-                                    rt_holds(mut db2, b"a", b"1")? && rt_holds(mut db2, b"big", big.view_of())?
-                                } catch { e => { let _: Error = e; false } }
+                                reopened_ok = (rt_holds(mut db2, b"a", b"1") ?? false)
+                                    && (rt_holds(mut db2, b"big", big.view_of()) ?? false)
                                 let _ = (try db2.close()).ok()
                             }
                         }
@@ -942,8 +901,7 @@ priv fn rt_seed_repair_dir(dir: str) -> str needs { std.sys.Fs } fails { Error }
         Option<Error>.None
     } catch { e => Option<Error>.Some { value: e } }
     let live: str = db.active_manifest_path()
-    db.close()?
-    if wrote is Option.Some { value: e } { fail e }
+    rt_close_or_fail(move db, wrote, false)?
     live
 }
 
@@ -976,16 +934,13 @@ test "durable dir creation syncs each created parent and leaf in strict order" {
             RtFsLogCtrl.reset()
             let pre: KvDb = KvDb.open("/root/a/b/pre")?
             pre.close()?
-            let ps: u64 = match RtFsLogCtrl.find_event("sync_dir:/root/a/b", 0u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
+            let assert .Some(ps) = RtFsLogCtrl.find_event("sync_dir:/root/a/b", 0)
             assert RtFsLogCtrl.find_event("mkdir:/root/a/b/pre", 0u64) is Option.None
             assert RtFsLogCtrl.find_event("rename:/root/a/b/pre/CURRENT.tmp->/root/a/b/pre/CURRENT", ps + 1u64) is Option.Some
 
             // Relative paths, repeated/trailing slashes, `.`, `/`, empty, and non-dir blockers.
             RtFsLogCtrl.reset()
-            kv_make_dir_all_durable("./rel//sub/")?
+            let _ = kv_make_dir_all_durable("./rel//sub/")?
             assert RtFsLogCtrl.event_count() == 5u64
             assert RtFsLogCtrl.at_eq(0u64, "mkdir:rel")
             assert RtFsLogCtrl.at_eq(1u64, "sync_dir:.")
@@ -994,16 +949,16 @@ test "durable dir creation syncs each created parent and leaf in strict order" {
             assert RtFsLogCtrl.at_eq(4u64, "sync_dir:rel/sub")
 
             RtFsLogCtrl.reset()
-            kv_make_dir_all_durable(".")?
+            let _ = kv_make_dir_all_durable(".")?
             assert RtFsLogCtrl.event_count() == 1u64 && RtFsLogCtrl.at_eq(0u64, "sync_dir:.")
 
             RtFsLogCtrl.reset()
-            kv_make_dir_all_durable("///")?
+            let _ = kv_make_dir_all_durable("///")?
             assert RtFsLogCtrl.event_count() == 1u64 && RtFsLogCtrl.at_eq(0u64, "sync_dir:/")
 
-            assert (try { kv_make_dir_all_durable("")?; false } catch { e => e.kind is std.sys.IoKind.Invalid })
+            assert (try { let _ = kv_make_dir_all_durable("")?; false } catch { e => e.kind is std.sys.IoKind.Invalid })
             std.sys.Fs.write("/blocker", b"x")?
-            assert (try { kv_make_dir_all_durable("/blocker/sub")?; false } catch { e => e.kind is std.sys.IoKind.NotDir })
+            assert (try { let _ = kv_make_dir_all_durable("/blocker/sub")?; false } catch { e => e.kind is std.sys.IoKind.NotDir })
         }
     }
 }
@@ -1014,11 +969,7 @@ test "durable dir creation fails when parent sync_dir returns IoError" {
         provide { RtFsLog } {
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_sync("/root/a")
-            let failed: bool = match rt_open("/root/a/b/db", Config {}) {
-                std.Result.Ok { value: d } => { d.close_quiet(); false }
-                std.Result.Err { error } => error is Error.Io
-            }
-            assert failed
+            assert rec_open_error("/root/a/b/db", Config {}) is .Some(.Io)
             assert !std.sys.Fs.exists("/root/a/b/db")?
         }
     }
@@ -1035,29 +986,17 @@ test "repair_current publishes and syncs CURRENT before quarantining rejected ma
             RtFsLogCtrl.reset()
             let id: u32 = repair_current(dir)?
             assert manifest_file_path(dir, id) == live
-            let c: u64 = match RtFsLogCtrl.find_event("rename_to:/rep_ord/CURRENT", 0u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
-            let s1: u64 = match RtFsLogCtrl.find_event("sync_dir:/rep_ord", c + 1u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
-            let q: u64 = match RtFsLogCtrl.find_event("link:${bad_m}->${bad_m}.bad", s1 + 1u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
-            let rm: u64 = match RtFsLogCtrl.find_event("remove:${bad_m}", q + 1u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
+            let assert .Some(c) = RtFsLogCtrl.find_event("rename_to:/rep_ord/CURRENT", 0)
+            let assert .Some(s1) = RtFsLogCtrl.find_event("sync_dir:/rep_ord", c + 1)
+            let assert .Some(q) = RtFsLogCtrl.find_event("link:${bad_m}->${bad_m}.bad", s1 + 1)
+            let assert .Some(rm) = RtFsLogCtrl.find_event("remove:${bad_m}", q + 1)
             assert RtFsLogCtrl.find_event("sync_dir:/rep_ord", rm + 1u64) is Option.Some
         }
         assert !std.sys.Fs.exists(bad_m)? && std.sys.Fs.exists("${bad_m}.bad")?
         let q_bytes: Vec<u8> = std.sys.Fs.read("${bad_m}.bad")?
         assert std.bytes.eq(q_bytes.view_of(), b"bad-v1")
         let re: KvDb = KvDb.open(dir)?
-        let ok: bool = try { rt_holds(mut re, b"a", b"1")? && rt_holds(mut re, b"b", b"2")? } catch { e => { let _: Error = e; false } }
+        let ok = (rt_holds(mut re, b"a", b"1") ?? false) && (rt_holds(mut re, b"b", b"2") ?? false)
         re.close()?
         assert ok
     }
@@ -1074,7 +1013,7 @@ test "repair_current leaves rejected manifest untouched when CURRENT publish or 
         provide { RtFsLog } {
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_rename_to("/rep_fail1/CURRENT")
-            assert (try { let _ = repair_current(dir1)?; false } catch { e => e is Error.Io })
+            assert (try repair_current(dir1)) is .Err(.Io)
         }
         assert std.sys.Fs.exists(bad1)? && !std.sys.Fs.exists("${bad1}.bad")?
         let got1: Vec<u8> = std.sys.Fs.read(bad1)?
@@ -1089,7 +1028,7 @@ test "repair_current leaves rejected manifest untouched when CURRENT publish or 
         provide { RtFsLog } {
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_sync("/rep_fail2")
-            assert (try { let _ = repair_current(dir2)?; false } catch { e => e is Error.Io })
+            assert (try repair_current(dir2)) is .Err(.Io)
         }
         assert std.sys.Fs.exists(bad2)? && !std.sys.Fs.exists("${bad2}.bad")?
         let got2: Vec<u8> = std.sys.Fs.read(bad2)?
@@ -1106,11 +1045,8 @@ test "repair_current leaves rejected manifest untouched when CURRENT publish or 
         provide { RtFsLog } {
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_link_to("${bad3}.bad")
-            assert (try { let _ = repair_current(dir3)?; false } catch { e => e is Error.Io })
-            let q3: u64 = match RtFsLogCtrl.find_event("link:${bad3}->${bad3}.bad", 0u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
+            assert (try repair_current(dir3)) is .Err(.Io)
+            let assert .Some(q3) = RtFsLogCtrl.find_event("link:${bad3}->${bad3}.bad", 0)
             assert RtFsLogCtrl.find_event("sync_dir:${dir3}", q3 + 1u64) is Option.None
             RtFsLogCtrl.reset()
         }
@@ -1150,7 +1086,7 @@ test "repair_current quarantines repeated rejected manifests to non-colliding ba
         assert std.bytes.eq(b2.view_of(), b"third-bad")
 
         let re: KvDb = KvDb.open(dir)?
-        let ok: bool = try { rt_holds(mut re, b"a", b"1")? && rt_holds(mut re, b"b", b"2")? } catch { e => { let _: Error = e; false } }
+        let ok = (rt_holds(mut re, b"a", b"1") ?? false) && (rt_holds(mut re, b"b", b"2") ?? false)
         re.close()?
         assert ok
         assert std.sys.Fs.exists("${bad_m}.bad")?
@@ -1173,14 +1109,8 @@ test "repair_current quarantines via atomic link_os on Exists collision and sync
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_link_exists_to("${bad_c}.bad")
             assert manifest_file_path(dir_c, repair_current(dir_c)?) == live_c
-            let l0: u64 = match RtFsLogCtrl.find_event("link:${bad_c}->${bad_c}.bad", 0u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
-            let l1: u64 = match RtFsLogCtrl.find_event("link:${bad_c}->${bad_c}.bad.1", l0 + 1u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
+            let assert .Some(l0) = RtFsLogCtrl.find_event("link:${bad_c}->${bad_c}.bad", 0)
+            let assert .Some(l1) = RtFsLogCtrl.find_event("link:${bad_c}->${bad_c}.bad.1", l0 + 1)
             assert RtFsLogCtrl.find_event("remove:${bad_c}", l1 + 1u64) is Option.Some
             assert RtFsLogCtrl.find_event("rename:${bad_c}->${bad_c}.bad", 0u64) is Option.None
             assert RtFsLogCtrl.find_event("rename_to:${bad_c}.bad", 0u64) is Option.None
@@ -1204,27 +1134,12 @@ test "repair_current quarantines via atomic link_os on Exists collision and sync
         provide { RtFsLog } {
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_link_to("${bad_lo}.bad")
-            assert (try { let _ = repair_current(dir_p)?; false } catch { e => e is Error.Io })
-            let c: u64 = match RtFsLogCtrl.find_event("rename_to:${dir_p}/CURRENT", 0u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
-            let s1: u64 = match RtFsLogCtrl.find_event("sync_dir:${dir_p}", c + 1u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
-            let q1: u64 = match RtFsLogCtrl.find_event("link:${bad_hi}->${bad_hi}.bad", s1 + 1u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
-            let rm1: u64 = match RtFsLogCtrl.find_event("remove:${bad_hi}", q1 + 1u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
-            let q2: u64 = match RtFsLogCtrl.find_event("link:${bad_lo}->${bad_lo}.bad", rm1 + 1u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
+            assert (try repair_current(dir_p)) is .Err(.Io)
+            let assert .Some(c) = RtFsLogCtrl.find_event("rename_to:${dir_p}/CURRENT", 0)
+            let assert .Some(s1) = RtFsLogCtrl.find_event("sync_dir:${dir_p}", c + 1)
+            let assert .Some(q1) = RtFsLogCtrl.find_event("link:${bad_hi}->${bad_hi}.bad", s1 + 1)
+            let assert .Some(rm1) = RtFsLogCtrl.find_event("remove:${bad_hi}", q1 + 1)
+            let assert .Some(q2) = RtFsLogCtrl.find_event("link:${bad_lo}->${bad_lo}.bad", rm1 + 1)
             assert RtFsLogCtrl.find_event("sync_dir:${dir_p}", q2 + 1u64) is Option.Some
             RtFsLogCtrl.reset()
         }
@@ -1244,15 +1159,9 @@ test "repair_current quarantines via atomic link_os on Exists collision and sync
         provide { RtFsLog } {
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_remove(bad_r)
-            assert (try { let _ = repair_current(dir_r)?; false } catch { e => e is Error.Io })
-            let qr: u64 = match RtFsLogCtrl.find_event("link:${bad_r}->${bad_r}.bad", 0u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
-            let rmr: u64 = match RtFsLogCtrl.find_event("remove:${bad_r}", qr + 1u64) {
-                Option.Some { value } => value
-                Option.None => { assert false; 0u64 }
-            }
+            assert (try repair_current(dir_r)) is .Err(.Io)
+            let assert .Some(qr) = RtFsLogCtrl.find_event("link:${bad_r}->${bad_r}.bad", 0)
+            let assert .Some(rmr) = RtFsLogCtrl.find_event("remove:${bad_r}", qr + 1)
             assert RtFsLogCtrl.find_event("sync_dir:${dir_r}", rmr + 1u64) is Option.Some
             RtFsLogCtrl.reset()
         }
@@ -1278,16 +1187,10 @@ priv fn rt_stable_tail_close_case(
                 seeded = (try db.put(b"base", b"1")).is_ok()
                 if seeded {
                     rt_arm(put_mask)
-                    put_err = match (try db.put(b"cand", b"val")) {
-                        std.Result.Ok { .. } => Option<Error>.None
-                        std.Result.Err { error } => Option<Error>.Some { value: error }
-                    }
+                    put_err = (try db.put(b"cand", b"val")).err()
                     rt_arm(close_mask)
                 }
-                close_err = match (try db.close()) {
-                    std.Result.Ok { .. } => Option<Error>.None
-                    std.Result.Err { error } => Option<Error>.Some { value: error }
-                }
+                close_err = (try db.close()).err()
                 rt_arm(0u64)
                 let (_n, eq) = rt_fd_balance()
                 balanced = eq
@@ -1298,8 +1201,8 @@ priv fn rt_stable_tail_close_case(
                         std.Result.Ok { value: db2 } => {
                             let st2: Stats = db2.stats()
                             torn = st2.wal_torn_bytes
-                            base_ok = try { rt_holds(mut db2, b"base", b"1")? } catch { e => { let _: Error = e; false } }
-                            cand_seen = try { db2.get(b"cand")? is Option.Some } catch { e => { let _: Error = e; false } }
+                            base_ok = rt_holds(mut db2, b"base", b"1") ?? false
+                            cand_seen = (try db2.get(b"cand")) is .Ok(.Some)
                             let _ = (try db2.close()).ok()
                         }
                     }
@@ -1353,17 +1256,11 @@ priv fn rt_wal_writer_tail_close_case(
                     let base_len: u64 = w.written_bytes
                     if seeded {
                         rt_arm(put_mask)
-                        put_err = match (try w.append_body(cand.view_of(), 1u32, 2u64, Durability.Stable)) {
-                            std.Result.Ok { .. } => Option<Error>.None
-                            std.Result.Err { error } => Option<Error>.Some { value: error }
-                        }
+                        put_err = (try w.append_body(cand.view_of(), 1, 2, .Stable)).err()
                         state_ok = w.pending_buf.len() == 0u64 && !wal_is_durability_uncertain(w) && w.untruncated_tail
                         rt_arm(close_mask)
                     }
-                    close_err = match (try w.close()) {
-                        std.Result.Ok { .. } => Option<Error>.None
-                        std.Result.Err { error } => Option<Error>.Some { value: error }
-                    }
+                    close_err = (try w.close()).err()
                     rt_arm(0u64)
                     let (_n, eq) = rt_fd_balance()
                     balanced = eq
@@ -1437,17 +1334,11 @@ priv fn rt_wal_writer_pending_tail_close_case(
                     }
                     if junk_ok {
                         rt_arm(put_mask)
-                        put_err = match (try w.append_body(cand.view_of(), 1u32, 3u64, Durability.Stable)) {
-                            std.Result.Ok { .. } => Option<Error>.None
-                            std.Result.Err { error } => Option<Error>.Some { value: error }
-                        }
+                        put_err = (try w.append_body(cand.view_of(), 1, 3, .Stable)).err()
                         state_ok = w.pending_buf.len() == staged_len && !wal_is_durability_uncertain(w) && w.untruncated_tail
                         rt_arm(close_mask)
                     }
-                    close_err = match (try w.close()) {
-                        std.Result.Ok { .. } => Option<Error>.None
-                        std.Result.Err { error } => Option<Error>.Some { value: error }
-                    }
+                    close_err = (try w.close()).err()
                     rt_arm(0u64)
                     let (_n, eq) = rt_fd_balance()
                     balanced = eq
@@ -1499,23 +1390,15 @@ priv fn rt_max_artifact_id(dir: str) -> u32 needs { std.sys.Fs } fails { Error }
     max_id
 }
 
-priv fn rt_db_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
-    match db.get(key)? {
-        Option.Some { value } => std.bytes.eq(value.view_of(), want)
-        Option.None => false
-    }
-}
-
 priv fn rt_reopen_holds(dir: str, opts: Config, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
     let db: KvDb = KvDb.open_with(dir, opts)?
     let ok: bool = false
     let err: Option<Error> = try {
         db.fsck()?
-        ok = rt_db_holds(mut db, key, want)?
+        ok = rt_holds(mut db, key, want)?
         Option<Error>.None
     } catch { e => Option<Error>.Some { value: e } }
-    db.close()?
-    if err is Option.Some { value: e } { fail e }
+    rt_close_or_fail(move db, err, false)?
     ok
 }
 
@@ -1540,14 +1423,14 @@ test "manifest_commit_tracked keeps current_dirty and initial MANIFEST on ambigu
         provide { RtFsLog } {
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_rename_after_to(current_file_path(d1), 0u64)
-            assert (try { manifest_commit_tracked(d1, mut st1, mut dirty1)?; false } catch { e => e is Error.Io })
+            assert (try manifest_commit_tracked(d1, mut st1, mut dirty1)) is .Err(.Io)
             RtFsLogCtrl.reset()
         }
         assert dirty1 && std.sys.Fs.exists(current_file_path(d1))?
             && std.sys.Fs.exists(manifest_file_path(d1, st1.version_id))?
             && current_still_names(d1, st1.version_id)
         let db1: KvDb = KvDb.open_with(d1, opts)?
-        let e1: Option<Error> = try { db1.put(b"k", b"v")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        let e1 = (try db1.put(b"k", b"v")).err()
         rt_close_or_fail(move db1, e1, false)?
         assert rt_reopen_holds(d1, opts, b"k", b"v")?
 
@@ -1560,7 +1443,7 @@ test "manifest_commit_tracked keeps current_dirty and initial MANIFEST on ambigu
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_rename_to(current_file_path(d2))
             RtFsLogCtrl.arm_fail_open(current_file_path(d2))
-            assert (try { manifest_commit_tracked(d2, mut st2, mut dirty2)?; false } catch { e => e is Error.Io })
+            assert (try manifest_commit_tracked(d2, mut st2, mut dirty2)) is .Err(.Io)
             RtFsLogCtrl.reset()
         }
         assert dirty2 && !std.sys.Fs.exists(current_file_path(d2))?
@@ -1576,7 +1459,7 @@ test "manifest_commit_tracked keeps current_dirty and initial MANIFEST on ambigu
         provide { RtFsLog } {
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_rename_to(current_file_path(d3))
-            assert (try { manifest_commit_tracked(d3, mut st3, mut dirty3)?; false } catch { e => e is Error.Io })
+            assert (try manifest_commit_tracked(d3, mut st3, mut dirty3)) is .Err(.Io)
             RtFsLogCtrl.reset()
         }
         assert !dirty3 && !std.sys.Fs.exists(current_file_path(d3))?
@@ -1594,7 +1477,7 @@ test "manifest_commit_tracked keeps current_dirty and initial MANIFEST on ambigu
             RtFsLogCtrl.reset()
             RtFsLogCtrl.arm_fail_rename_to(current_file_path(d4))
             RtFsLogCtrl.arm_fail_open(current_file_path(d4))
-            assert (try { manifest_commit_tracked(d4, mut st4, mut dirty4)?; false } catch { e => e is Error.Io })
+            assert (try manifest_commit_tracked(d4, mut st4, mut dirty4)) is .Err(.Io)
             RtFsLogCtrl.reset()
         }
         assert dirty4 && current_still_names(d4, old4)
@@ -1621,11 +1504,11 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
             provide { RtFsLog } {
                 RtFsLogCtrl.reset()
                 RtFsLogCtrl.arm_fail_rename_to(current_file_path(df))
-                let pre_err: bool = try { dbf.flush()?; false } catch { e => e is Error.Io }
+                let pre_err = (try dbf.flush()) is .Err(.Io)
                 RtFsLogCtrl.reset()
                 clean_ok = pre_err && !dbf.is_poisoned() && !dbf.current_ambiguous
                 RtFsLogCtrl.arm_fail_rename_after_to(current_file_path(df), 0u64)
-                post_err = try { dbf.flush()?; false } catch { e => e is Error.Io }
+                post_err = (try dbf.flush()) is .Err(.Io)
                 RtFsLogCtrl.reset()
             }
             ok_f = clean_ok && post_err && dbf.is_poisoned() && dbf.current_ambiguous
@@ -1651,7 +1534,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
             provide { RtFsLog } {
                 RtFsLogCtrl.reset()
                 RtFsLogCtrl.arm_fail_rename_after_to(current_file_path(dc), 0u64)
-                post_err = try { let _ = dbc.compact_step()?; false } catch { e => e is Error.Io }
+                post_err = (try dbc.compact_step()) is .Err(.Io)
                 RtFsLogCtrl.reset()
             }
             ok_c = post_err && dbc.is_poisoned() && dbc.current_ambiguous
@@ -1678,7 +1561,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
             provide { RtFsLog } {
                 RtFsLogCtrl.reset()
                 RtFsLogCtrl.arm_fail_rename_after_to(current_file_path(da), 0u64)
-                post_err = try { dba.compact_to_level(1u8)?; false } catch { e => e is Error.Io }
+                post_err = (try dba.compact_to_level(1)) is .Err(.Io)
                 RtFsLogCtrl.reset()
             }
             ok_a = post_err && dba.is_poisoned() && dba.current_ambiguous
@@ -1704,7 +1587,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
             provide { RtFsLog } {
                 RtFsLogCtrl.reset()
                 RtFsLogCtrl.arm_fail_rename_after_to(current_file_path(dg), 0u64)
-                post_err = try { let _ = dbg.blob_gc(0u64)?; false } catch { e => e is Error.Io }
+                post_err = (try dbg.blob_gc(0)) is .Err(.Io)
                 RtFsLogCtrl.reset()
             }
             ok_g = ran && post_err && dbg.is_poisoned() && dbg.current_ambiguous
@@ -1717,7 +1600,7 @@ test "flush, compact, and blob_gc preserve newly referenced files on post-effect
         let ok_reg: bool = false
         let ereg: Option<Error> = try {
             reg.fsck()?
-            ok_reg = rt_db_holds(mut reg, b"keep", v_blob)? && (reg.get(b"dead")? is Option.None)
+            ok_reg = rt_holds(mut reg, b"keep", v_blob)? && (reg.get(b"dead")? is .None)
             Option<Error>.None
         } catch { e => Option<Error>.Some { value: e } }
         rt_close_or_fail(move reg, ereg, false)?
@@ -2006,15 +1889,11 @@ priv layer RtWinStubFs: std.sys.Fs needs { std.sys.Fs } {
 
 priv fn rt_win_dir_rejects(dir: str) -> bool needs { std.sys.Fs, RtFsLogCtrl } {
     RtFsLogCtrl.reset()
-    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
-    let invalid: bool = try {
-        let _ = kv_make_dir_all_durable_in(win, dir)?;
-        false
-    } catch { e => e.kind is std.sys.IoKind.Invalid }
-    invalid && RtFsLogCtrl.event_count() == 0u64
+    let res = try kv_make_dir_all_durable(dir, .Windows)
+    res is .Err(e) && e.kind is .Invalid && RtFsLogCtrl.event_count() == 0
 }
 
-test "kv_make_dir_all_durable_in handles Windows device, UNC, verbatim, and incomplete prefixes" {
+test "kv_make_dir_all_durable handles Windows device, UNC, verbatim, and incomplete prefixes" {
     provide { std.sys.MemFs, RtFsLogCtrlMem } {
         provide { RtWinStubFs } {
             provide { RtFsLog } {
@@ -2022,7 +1901,7 @@ test "kv_make_dir_all_durable_in handles Windows device, UNC, verbatim, and inco
 
                 // Device path with forward slashes splits on '/' and never injects a duplicate separator.
                 RtFsLogCtrl.reset()
-                assert kv_make_dir_all_durable_in(win, r#"\\.\C:/a/b"#)?
+                assert kv_make_dir_all_durable(r#"\\.\C:/a/b"#, win)?
                 assert RtFsLogCtrl.event_count() == 5u64
                 assert RtFsLogCtrl.at_eq(0u64, r#"mkdir:\\.\C:/a"#)
                 assert RtFsLogCtrl.at_eq(1u64, r#"sync_dir:\\.\C:/"#)
@@ -2032,7 +1911,7 @@ test "kv_make_dir_all_durable_in handles Windows device, UNC, verbatim, and inco
 
                 // Device path with leading forward slashes splits on '/' and keeps '/' between segments.
                 RtFsLogCtrl.reset()
-                assert kv_make_dir_all_durable_in(win, "//./C:/a/b")?
+                assert kv_make_dir_all_durable("//./C:/a/b", win)?
                 assert RtFsLogCtrl.event_count() == 5u64
                 assert RtFsLogCtrl.at_eq(0u64, "mkdir://./C:/a")
                 assert RtFsLogCtrl.at_eq(1u64, "sync_dir://./C:/")
@@ -2042,25 +1921,25 @@ test "kv_make_dir_all_durable_in handles Windows device, UNC, verbatim, and inco
 
                 // Complete UNC share root is a root: no mkdir, one leaf sync.
                 RtFsLogCtrl.reset()
-                assert kv_make_dir_all_durable_in(win, r#"\\srv\share"#)?
+                assert kv_make_dir_all_durable(r#"\\srv\share"#, win)?
                 assert RtFsLogCtrl.event_count() == 1u64
                 assert RtFsLogCtrl.at_eq(0u64, r#"sync_dir:\\srv\share"#)
 
                 // DOS device UNC creates and syncs only past the share root, never synthesizing server or share.
                 RtFsLogCtrl.reset()
-                assert kv_make_dir_all_durable_in(win, r#"\\.\UNC\srv\share\a"#)?
+                assert kv_make_dir_all_durable(r#"\\.\UNC\srv\share\a"#, win)?
                 assert RtFsLogCtrl.event_count() == 3u64
                 assert RtFsLogCtrl.at_eq(0u64, r#"mkdir:\\.\UNC\srv\share\a"#)
                 assert RtFsLogCtrl.at_eq(1u64, r#"sync_dir:\\.\UNC\srv\share\"#)
                 assert RtFsLogCtrl.at_eq(2u64, r#"sync_dir:\\.\UNC\srv\share\a"#)
                 RtFsLogCtrl.reset()
-                assert kv_make_dir_all_durable_in(win, r#"\\.\UNC\srv\share"#)?
+                assert kv_make_dir_all_durable(r#"\\.\UNC\srv\share"#, win)?
                 assert RtFsLogCtrl.event_count() == 1u64
                 assert RtFsLogCtrl.at_eq(0u64, r#"sync_dir:\\.\UNC\srv\share"#)
 
                 // Verbatim drive path keeps a literal '/' inside one name segment.
                 RtFsLogCtrl.reset()
-                assert kv_make_dir_all_durable_in(win, r#"\\?\C:\a/b"#)?
+                assert kv_make_dir_all_durable(r#"\\?\C:\a/b"#, win)?
                 assert RtFsLogCtrl.event_count() == 3u64
                 assert RtFsLogCtrl.at_eq(0u64, r#"mkdir:\\?\C:\a/b"#)
                 assert RtFsLogCtrl.at_eq(1u64, r#"sync_dir:\\?\C:\"#)
@@ -2068,7 +1947,7 @@ test "kv_make_dir_all_durable_in handles Windows device, UNC, verbatim, and inco
 
                 // Verbatim paths preserve literal `.` segments instead of skipping them.
                 RtFsLogCtrl.reset()
-                assert kv_make_dir_all_durable_in(win, r#"\\?\C:\.\b"#)?
+                assert kv_make_dir_all_durable(r#"\\?\C:\.\b"#, win)?
                 assert RtFsLogCtrl.event_count() == 5u64
                 assert RtFsLogCtrl.at_eq(0u64, r#"mkdir:\\?\C:\."#)
                 assert RtFsLogCtrl.at_eq(1u64, r#"sync_dir:\\?\C:\"#)
@@ -2078,7 +1957,7 @@ test "kv_make_dir_all_durable_in handles Windows device, UNC, verbatim, and inco
 
                 // Non-verbatim Windows paths still collapse consecutive backslashes and skip `.`.
                 RtFsLogCtrl.reset()
-                assert kv_make_dir_all_durable_in(win, r#"\\.\C:\a\\.\b"#)?
+                assert kv_make_dir_all_durable(r#"\\.\C:\a\\.\b"#, win)?
                 assert RtFsLogCtrl.event_count() == 5u64
                 assert RtFsLogCtrl.at_eq(0u64, r#"mkdir:\\.\C:\a"#)
                 assert RtFsLogCtrl.at_eq(1u64, r#"sync_dir:\\.\C:\"#)

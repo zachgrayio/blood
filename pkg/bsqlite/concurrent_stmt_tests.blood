@@ -44,7 +44,7 @@ priv fn cs_query_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fai
     fail Error.Corrupt
 }
 
-priv fn cs_assert_idle(db: Database) {
+priv fn cs_assert_idle(db: Database) needs { std.test.Asserts } {
     assert db.active_readers == 0
     assert db.active_writer == 0
     assert db.active_serial == 0
@@ -63,21 +63,18 @@ priv fn cs_seed_wal(path: str) needs { std.sys.Fs } fails { Error } {
     let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); CREATE TABLE log(id INTEGER PRIMARY KEY, k INT, tag TEXT); INSERT INTO t VALUES(1,'one'),(2,'two'),(3,'three'),(4,'four');")?
 }
 
-priv fn cs_run_nested(fast: bool) needs { std.sys.Fs } fails { Error } {
+priv fn cs_run_nested(fast: bool) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
     let db = Database.open_writer("/cs_nested", "/")?
     defer Database.close(move db)
     let flag = if fast { "1" } else { "0" }
     let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE t(k INTEGER PRIMARY KEY, grp INT, v TEXT); INSERT INTO t VALUES(1,1,'a'),(2,1,'b'),(3,2,'c'),(4,2,'d'),(5,3,'e');")?
-    let outer = db.prepare("SELECT k, grp, v FROM t ORDER BY k")?
-    let inner = match (try db.prepare("SELECT k, v FROM t WHERE grp = ?1 ORDER BY k DESC")) {
-        .Ok(s) => move s,
-        .Err(e) => { let _ = cs_finish(move outer, mut db); fail e },
-    }
-    let pt = match (try db.prepare("SELECT v FROM t WHERE k = ?1")) {
-        .Ok(s) => move s,
-        .Err(e) => { let _ = cs_finish(move outer, mut db); let _ = cs_finish(move inner, mut db); fail e },
-    }
-    let run: Result<(), Error> = try {
+    {
+        let outer = db.prepare("SELECT k, grp, v FROM t ORDER BY k")?
+        defer checked_finish(move outer, mut db)?
+        let inner = db.prepare("SELECT k, v FROM t WHERE grp = ?1 ORDER BY k DESC")?
+        defer checked_finish(move inner, mut db)?
+        let pt = db.prepare("SELECT v FROM t WHERE k = ?1")?
+        defer checked_finish(move pt, mut db)?
         let seen_outer = 0i64
         let pairs = 0i64
         while outer.step(mut db)? == .Row {
@@ -112,13 +109,6 @@ priv fn cs_run_nested(fast: bool) needs { std.sys.Fs } fails { Error } {
         // grp 1 has 2 rows (2*2=4), grp 2 has 2 rows (2*2=4), grp 3 has 1 row (1*1=1) => 9
         cs_expect(pairs == 9)?
     }
-    let r1 = cs_finish(move pt, mut db)
-    let r2 = cs_finish(move inner, mut db)
-    let r3 = cs_finish(move outer, mut db)
-    if run is .Err(e) { fail e }
-    if r1 is .Err(e) { fail e }
-    if r2 is .Err(e) { fail e }
-    if r3 is .Err(e) { fail e }
     cs_assert_idle(db)
 }
 
@@ -132,28 +122,19 @@ test "concurrent: six interleaved SELECTs with out-of-order reset, finish, GROUP
         let db = Database.open_writer("/cs_six", "/")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, g INT, v TEXT); INSERT INTO t VALUES(1,0,'v1'),(2,1,'v2'),(3,0,'v3'),(4,1,'v4'),(5,0,'v5');")?
-        let a = db.prepare("SELECT k, v FROM t ORDER BY k")?
-        let b = match (try db.prepare("SELECT k, v FROM t ORDER BY k DESC")) {
-            .Ok(s) => move s,
-            .Err(err) => { let _ = cs_finish(move a, mut db); fail err },
-        }
-        let c = match (try db.prepare("SELECT k FROM t WHERE k >= 2 ORDER BY k")) {
-            .Ok(s) => move s,
-            .Err(err) => { let _ = cs_finish(move a, mut db); let _ = cs_finish(move b, mut db); fail err },
-        }
-        let d = match (try db.prepare("SELECT g, count(*) FROM t GROUP BY g ORDER BY g")) {
-            .Ok(s) => move s,
-            .Err(err) => { let _ = cs_finish(move a, mut db); let _ = cs_finish(move b, mut db); let _ = cs_finish(move c, mut db); fail err },
-        }
-        let e = match (try db.prepare("SELECT k, v FROM t WHERE k = 4")) {
-            .Ok(s) => move s,
-            .Err(err) => { let _ = cs_finish(move a, mut db); let _ = cs_finish(move b, mut db); let _ = cs_finish(move c, mut db); let _ = cs_finish(move d, mut db); fail err },
-        }
-        let f = match (try db.prepare("PRAGMA table_info(t)")) {
-            .Ok(s) => move s,
-            .Err(err) => { let _ = cs_finish(move a, mut db); let _ = cs_finish(move b, mut db); let _ = cs_finish(move c, mut db); let _ = cs_finish(move d, mut db); let _ = cs_finish(move e, mut db); fail err },
-        }
-        let run: Result<(), Error> = try {
+        {
+            let a = db.prepare("SELECT k, v FROM t ORDER BY k")?
+            defer checked_finish(move a, mut db)?
+            let b = db.prepare("SELECT k, v FROM t ORDER BY k DESC")?
+            defer checked_finish(move b, mut db)?
+            let c = db.prepare("SELECT k FROM t WHERE k >= 2 ORDER BY k")?
+            defer checked_finish(move c, mut db)?
+            let d = db.prepare("SELECT g, count(*) FROM t GROUP BY g ORDER BY g")?
+            defer checked_finish(move d, mut db)?
+            let e = db.prepare("SELECT k, v FROM t WHERE k = 4")?
+            defer checked_finish(move e, mut db)?
+            let f = db.prepare("PRAGMA table_info(t)")?
+            defer checked_finish(move f, mut db)?
             // Round 1: activate all 6 concurrently.
             assert a.step(mut db)? == .Row && cs_int(a, 0)? == 1
             assert b.step(mut db)? == .Row && cs_int(b, 0)? == 5
@@ -198,19 +179,6 @@ test "concurrent: six interleaved SELECTs with out-of-order reset, finish, GROUP
             assert c.step(mut db)? == .Done
             assert db.active_readers == 0
         }
-        let ra = cs_finish(move a, mut db)
-        let rb = cs_finish(move b, mut db)
-        let rc = cs_finish(move c, mut db)
-        let rd = cs_finish(move d, mut db)
-        let re = cs_finish(move e, mut db)
-        let rf = cs_finish(move f, mut db)
-        if run is .Err(err) { fail err }
-        if ra is .Err(err) { fail err }
-        if rb is .Err(err) { fail err }
-        if rc is .Err(err) { fail err }
-        if rd is .Err(err) { fail err }
-        if re is .Err(err) { fail err }
-        if rf is .Err(err) { fail err }
         cs_assert_idle(db)
     }
 }
@@ -224,16 +192,13 @@ test "concurrent: WAL read-mark stays pinned across sibling finish, local commit
         defer Database.close(move c2)
         // Ensure a fresh WAL commit exists so TRUNCATE has real frames to block on.
         let _ = c1.exec("INSERT INTO t VALUES(5,'five')")?
-        let s1 = c1.prepare("SELECT k, v FROM t ORDER BY k")?
-        let s2 = match (try c1.prepare("SELECT k FROM t WHERE k >= 3 ORDER BY k")) {
-            .Ok(s) => move s,
-            .Err(e) => { let _ = cs_finish(move s1, mut c1); fail e },
-        }
-        let ins = match (try c1.prepare("INSERT INTO log(k, tag) VALUES(?1, ?2)")) {
-            .Ok(s) => move s,
-            .Err(e) => { let _ = cs_finish(move s1, mut c1); let _ = cs_finish(move s2, mut c1); fail e },
-        }
-        let run: Result<(), Error> = try {
+        {
+            let s1 = c1.prepare("SELECT k, v FROM t ORDER BY k")?
+            defer checked_finish(move s1, mut c1)?
+            let s2 = c1.prepare("SELECT k FROM t WHERE k >= 3 ORDER BY k")?
+            defer checked_finish(move s2, mut c1)?
+            let ins = c1.prepare("INSERT INTO log(k, tag) VALUES(?1, ?2)")?
+            defer checked_finish(move ins, mut c1)?
             assert s1.step(mut c1)? == .Row && cs_int(s1, 0)? == 1
             assert c1.active_readers == 1 && c1.session.pager.read_lock_held
             // Second reader enters and finishes: read-mark must remain pinned for s1.
@@ -272,7 +237,7 @@ test "concurrent: WAL read-mark stays pinned across sibling finish, local commit
             assert c1.session.pager.err_ext == EXT_BUSY_SNAPSHOT && c1.session.pager.err_primary == 0
             assert !c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
             clear_pager_err(mut c1.session.pager)
-            assert (try reindex_control(mut c1.session, .None)) is .Err(.Busy)
+            assert (try reindex_control(mut c1.session, .All)) is .Err(.Busy)
             assert c1.session.pager.err_ext == EXT_BUSY_SNAPSHOT && c1.session.pager.err_primary == 0
             assert !c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
             // Direct control() for Vacuum, SetJournalMode, and SetLockingMode must likewise keep
@@ -300,13 +265,6 @@ test "concurrent: WAL read-mark stays pinned across sibling finish, local commit
             let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
             assert cs_query_int(mut c1, "SELECT count(*) FROM log")? == 2
         }
-        let r1 = cs_finish(move ins, mut c1)
-        let r2 = cs_finish(move s2, mut c1)
-        let r3 = cs_finish(move s1, mut c1)
-        if run is .Err(e) { fail e }
-        if r1 is .Err(e) { fail e }
-        if r2 is .Err(e) { fail e }
-        if r3 is .Err(e) { fail e }
         cs_assert_idle(c1)
         cs_assert_idle(c2)
     }
@@ -328,12 +286,11 @@ test "concurrent: autocommit SELECT interleaved with INSERT/UPDATE/DELETE on dif
             let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE t1(k INTEGER PRIMARY KEY, v TEXT); CREATE TABLE t2(k INTEGER PRIMARY KEY, v TEXT);")?
             let _ = db.exec("INSERT INTO t1 VALUES(1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),(6,'f'),(7,'g'),(8,'h'),(9,'i'),(10,'j');")?
             // 1) Read t1 while writing t2 via prepared statement and db.exec.
-            let scan = db.prepare("SELECT k, v FROM t1 ORDER BY k")?
-            let ins2 = match (try db.prepare("INSERT INTO t2 VALUES(?1, ?2)")) {
-                .Ok(s) => move s,
-                .Err(e) => { let _ = cs_finish(move scan, mut db); fail e },
-            }
-            let r_diff: Result<(), Error> = try {
+            {
+                let scan = db.prepare("SELECT k, v FROM t1 ORDER BY k")?
+                defer checked_finish(move scan, mut db)?
+                let ins2 = db.prepare("INSERT INTO t2 VALUES(?1, ?2)")?
+                defer checked_finish(move ins2, mut db)?
                 let count = 0i64
                 while scan.step(mut db)? == .Row {
                     let k = cs_int(scan, 0)?
@@ -346,22 +303,16 @@ test "concurrent: autocommit SELECT interleaved with INSERT/UPDATE/DELETE on dif
                 }
                 assert count == 10
             }
-            let fd = cs_finish(move ins2, mut db)
-            let fs = cs_finish(move scan, mut db)
-            if r_diff is .Err(e) { fail e }
-            if fd is .Err(e) { fail e }
-            if fs is .Err(e) { fail e }
             assert cs_query_int(mut db, "SELECT count(*) FROM t2")? == 10
             cs_assert_idle(db)
 
             // 2) Same table: scan t1 ascending while deleting next row, updating another,
             //    and inserting 60 padded rows (>512B pages -> many B-tree splits!).
-            let same = db.prepare("SELECT k, v FROM t1 ORDER BY k")?
-            let ins1 = match (try db.prepare("INSERT INTO t1 VALUES(?1, ?2)")) {
-                .Ok(s) => move s,
-                .Err(e) => { let _ = cs_finish(move same, mut db); fail e },
-            }
-            let r_same: Result<(), Error> = try {
+            {
+                let same = db.prepare("SELECT k, v FROM t1 ORDER BY k")?
+                defer checked_finish(move same, mut db)?
+                let ins1 = db.prepare("INSERT INTO t1 VALUES(?1, ?2)")?
+                defer checked_finish(move ins1, mut db)?
                 assert same.step(mut db)? == .Row && cs_int(same, 0)? == 1
                 // Delete row 2, update row 3, insert rows 100..159 (triggers many 512B splits).
                 let _ = db.exec("DELETE FROM t1 WHERE k = 2; UPDATE t1 SET v = 'updated_3' WHERE k = 3;")?
@@ -384,16 +335,11 @@ test "concurrent: autocommit SELECT interleaved with INSERT/UPDATE/DELETE on dif
                 }
                 assert saw3 && total == 69
             }
-            let f1 = cs_finish(move ins1, mut db)
-            let f2 = cs_finish(move same, mut db)
-            if r_same is .Err(e) { fail e }
-            if f1 is .Err(e) { fail e }
-            if f2 is .Err(e) { fail e }
             cs_assert_idle(db)
 
             // 3) Reverse scan with same-table deletes and inserts.
-            let rev = db.prepare("SELECT k FROM t1 WHERE k <= 10 ORDER BY k DESC")?
-            let r_rev: Result<(), Error> = try {
+            with_prepared(mut db,
+                "SELECT k FROM t1 WHERE k <= 10 ORDER BY k DESC") { mut rev, mut db =>
                 assert rev.step(mut db)? == .Row && cs_int(rev, 0)? == 10
                 let _ = db.exec("DELETE FROM t1 WHERE k = 9; INSERT INTO t1 VALUES(2, 'back');")?
                 let prev = 10i64
@@ -405,10 +351,7 @@ test "concurrent: autocommit SELECT interleaved with INSERT/UPDATE/DELETE on dif
                     prev = k
                 }
                 assert saw2 && prev == 1
-            }
-            let fr = cs_finish(move rev, mut db)
-            if r_rev is .Err(e) { fail e }
-            if fr is .Err(e) { fail e }
+            }?
             cs_assert_idle(db)
         }
     }
@@ -425,8 +368,8 @@ test "concurrent: secondary index scan repositions cleanly across same-table del
             for i in 1..15 {
                 let _ = db.exec("INSERT INTO t VALUES(${i}, ${i * 10}, 'init')")?
             }
-            let scan = db.prepare("SELECT k, score FROM t INDEXED BY ix_score WHERE score >= 10")?
-            let run: Result<(), Error> = try {
+            let sql = "SELECT k, score FROM t INDEXED BY ix_score WHERE score >= 10"
+            with_prepared(mut db, sql) { mut scan, mut db =>
                 assert scan.step(mut db)? == .Row && cs_int(scan, 1)? == 10
                 let _ = db.exec("DELETE FROM t WHERE k = 2; UPDATE t SET score = 250 WHERE k = 3;")?
                 for i in 100..160 {
@@ -443,10 +386,7 @@ test "concurrent: secondary index scan repositions cleanly across same-table del
                     count += 1
                 }
                 assert count == 73
-            }
-            let rf = cs_finish(move scan, mut db)
-            if run is .Err(e) { fail e }
-            if rf is .Err(e) { fail e }
+            }?
             cs_assert_idle(db)
         }
     }
@@ -461,8 +401,7 @@ test "concurrent: explicit BEGIN (DEFERRED and IMMEDIATE) with COMMIT and ROLLBA
         defer Database.close(move c2)
         // DEFERRED: ROLLBACK while active returns Busy; once reset, ROLLBACK succeeds.
         let _ = c1.exec("BEGIN; INSERT INTO t VALUES(10,'tmp');")?
-        let s1 = c1.prepare("SELECT k FROM t ORDER BY k")?
-        let r1: Result<(), Error> = try {
+        with_prepared(mut c1, "SELECT k FROM t ORDER BY k") { mut s1, mut c1 =>
             assert s1.step(mut c1)? == .Row && cs_int(s1, 0)? == 1
             assert (try c1.exec("ROLLBACK")) is .Err(.Busy)
             assert in_transaction(c1.session.pager)
@@ -472,16 +411,12 @@ test "concurrent: explicit BEGIN (DEFERRED and IMMEDIATE) with COMMIT and ROLLBA
             let _ = c1.exec("ROLLBACK")?
             assert !in_transaction(c1.session.pager)
             assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 4
-        }
-        let f1 = cs_finish(move s1, mut c1)
-        if r1 is .Err(e) { fail e }
-        if f1 is .Err(e) { fail e }
+        }?
         cs_assert_idle(c1)
 
         // IMMEDIATE: COMMIT while SELECT is active succeeds and keeps WAL read-mark pinned until SELECT ends.
         let _ = c1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(11,'perm');")?
-        let s2 = c1.prepare("SELECT k FROM t WHERE k >= 10 ORDER BY k")?
-        let r2: Result<(), Error> = try {
+        with_prepared(mut c1, "SELECT k FROM t WHERE k >= 10 ORDER BY k") { mut s2, mut c1 =>
             assert s2.step(mut c1)? == .Row && cs_int(s2, 0)? == 11
             let _ = c1.exec("INSERT INTO t VALUES(12,'perm2')")?
             let _ = c1.exec("COMMIT")?
@@ -493,10 +428,7 @@ test "concurrent: explicit BEGIN (DEFERRED and IMMEDIATE) with COMMIT and ROLLBA
             assert s2.step(mut c1)? == .Done
             assert !c1.session.pager.read_lock_held
             let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
-        }
-        let f2 = cs_finish(move s2, mut c1)
-        if r2 is .Err(e) { fail e }
-        if f2 is .Err(e) { fail e }
+        }?
         cs_assert_idle(c1)
 
         // Read-only connection: COMMIT inside BEGIN while SELECT is active keeps read-mark pinned.
@@ -504,8 +436,7 @@ test "concurrent: explicit BEGIN (DEFERRED and IMMEDIATE) with COMMIT and ROLLBA
         let ro = Database.open("/cs_tx")?
         defer Database.close(move ro)
         let _ = ro.exec("BEGIN")?
-        let rs = ro.prepare("SELECT k FROM t ORDER BY k")?
-        let r3: Result<(), Error> = try {
+        with_prepared(mut ro, "SELECT k FROM t ORDER BY k") { mut rs, mut ro =>
             assert rs.step(mut ro)? == .Row && cs_int(rs, 0)? == 1
             let _ = ro.exec("COMMIT")?
             assert !in_transaction(ro.session.pager)
@@ -514,10 +445,7 @@ test "concurrent: explicit BEGIN (DEFERRED and IMMEDIATE) with COMMIT and ROLLBA
             rs.reset(mut ro)?
             assert !ro.session.pager.read_lock_held
             let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
-        }
-        let f3 = cs_finish(move rs, mut ro)
-        if r3 is .Err(e) { fail e }
-        if f3 is .Err(e) { fail e }
+        }?
         cs_assert_idle(ro)
     }
 }
@@ -528,12 +456,11 @@ test "concurrent: error mid-step, reset mid-step and finalize mid-step never lea
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 5),(2, -9223372036854775808),(3, 7);")?
         // Error mid-step with a healthy sibling active.
-        let keep = db.prepare("SELECT k FROM t ORDER BY k")?
-        let boom = match (try db.prepare("SELECT abs(v) FROM t ORDER BY k")) {
-            .Ok(s) => move s,
-            .Err(e) => { let _ = cs_finish(move keep, mut db); fail e },
-        }
-        let run: Result<(), Error> = try {
+        {
+            let keep = db.prepare("SELECT k FROM t ORDER BY k")?
+            defer checked_finish(move keep, mut db)?
+            let boom = db.prepare("SELECT abs(v) FROM t ORDER BY k")?
+            defer checked_finish(move boom, mut db)?
             assert keep.step(mut db)? == .Row && cs_int(keep, 0)? == 1
             assert boom.step(mut db)? == .Row && cs_int(boom, 0)? == 5
             assert db.active_readers == 2
@@ -552,11 +479,6 @@ test "concurrent: error mid-step, reset mid-step and finalize mid-step never lea
             assert keep.step(mut db)? == .Row && cs_int(keep, 0)? == 3
             assert keep.step(mut db)? == .Done
         }
-        let fb = cs_finish(move boom, mut db)
-        let fk = cs_finish(move keep, mut db)
-        if run is .Err(e) { fail e }
-        if fb is .Err(e) { fail e }
-        if fk is .Err(e) { fail e }
         cs_assert_idle(db)
 
         // Finalize mid-step (both primary frame owner and overflow frame owner).
@@ -593,16 +515,13 @@ test "concurrent: INSERT RETURNING interleaves with SELECT and blocks a second c
             let db = Database.open_writer(path, "/")?
             defer Database.close(move db)
             let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,10),(2,20);")?
-            let sel = db.prepare("SELECT k, v FROM t ORDER BY k")?
-            let w1 = match (try db.prepare("INSERT INTO t VALUES(3,30),(4,40) RETURNING k, v")) {
-                .Ok(s) => move s,
-                .Err(e) => { let _ = cs_finish(move sel, mut db); fail e },
-            }
-            let w2 = match (try db.prepare("INSERT INTO t VALUES(5,50) RETURNING k")) {
-                .Ok(s) => move s,
-                .Err(e) => { let _ = cs_finish(move sel, mut db); let _ = cs_finish(move w1, mut db); fail e },
-            }
-            let run: Result<(), Error> = try {
+            {
+                let sel = db.prepare("SELECT k, v FROM t ORDER BY k")?
+                defer checked_finish(move sel, mut db)?
+                let w1 = db.prepare("INSERT INTO t VALUES(3,30),(4,40) RETURNING k, v")?
+                defer checked_finish(move w1, mut db)?
+                let w2 = db.prepare("INSERT INTO t VALUES(5,50) RETURNING k")?
+                defer checked_finish(move w2, mut db)?
                 assert sel.step(mut db)? == .Row && cs_int(sel, 0)? == 1
                 assert w1.step(mut db)? == .Row && cs_int(w1, 0)? == 3
                 assert db.active_readers == 1 && db.active_writer == w1.serial
@@ -623,13 +542,6 @@ test "concurrent: INSERT RETURNING interleaves with SELECT and blocks a second c
                 assert db.active_writer == 0 && db.active_readers == 1
                 sel.reset(mut db)?
             }
-            let fw2 = cs_finish(move w2, mut db)
-            let fw1 = cs_finish(move w1, mut db)
-            let fs = cs_finish(move sel, mut db)
-            if run is .Err(e) { fail e }
-            if fw2 is .Err(e) { fail e }
-            if fw1 is .Err(e) { fail e }
-            if fs is .Err(e) { fail e }
             assert cs_query_int(mut db, "SELECT count(*) FROM t")? == 5
             cs_assert_idle(db)
         }
@@ -641,16 +553,13 @@ test "concurrent: DDL, VACUUM, REINDEX, and mutating PRAGMAs return Busy while S
         cs_seed_wal("/cs_ddl")?
         let db = Database.open_writer("/cs_ddl", "/")?
         defer Database.close(move db)
-        let s = db.prepare("SELECT k FROM t ORDER BY k")?
-        let drop_st = match (try db.prepare("DROP TABLE t")) {
-            .Ok(x) => move x,
-            .Err(e) => { let _ = cs_finish(move s, mut db); fail e },
-        }
-        let vac_st = match (try db.prepare("VACUUM MAIN")) {
-            .Ok(x) => move x,
-            .Err(e) => { let _ = cs_finish(move s, mut db); let _ = cs_finish(move drop_st, mut db); fail e },
-        }
-        let run: Result<(), Error> = try {
+        {
+            let s = db.prepare("SELECT k FROM t ORDER BY k")?
+            defer checked_finish(move s, mut db)?
+            let drop_st = db.prepare("DROP TABLE t")?
+            defer checked_finish(move drop_st, mut db)?
+            let vac_st = db.prepare("VACUUM MAIN")?
+            defer checked_finish(move vac_st, mut db)?
             assert s.step(mut db)? == .Row && cs_int(s, 0)? == 1
             assert (try drop_st.step(mut db)) is .Err(.Busy)
             assert (try vac_st.step(mut db)) is .Err(.Busy)
@@ -669,13 +578,6 @@ test "concurrent: DDL, VACUUM, REINDEX, and mutating PRAGMAs return Busy while S
             assert s.step(mut db)? == .Row && cs_int(s, 0)? == 4
             assert s.step(mut db)? == .Done
         }
-        let fv = cs_finish(move vac_st, mut db)
-        let fd = cs_finish(move drop_st, mut db)
-        let fs = cs_finish(move s, mut db)
-        if run is .Err(e) { fail e }
-        if fv is .Err(e) { fail e }
-        if fd is .Err(e) { fail e }
-        if fs is .Err(e) { fail e }
         cs_assert_idle(db)
         // Succeeds once idle.
         let _ = db.exec("DROP TABLE t")?
@@ -738,16 +640,13 @@ test "concurrent: parked mutating PRAGMA preserves WAL read-mark and snapshot un
         defer Database.close(move c2)
         let _ = c1.exec("INSERT INTO t VALUES(5,'five')")?
 
-        let prag = c1.prepare("PRAGMA busy_timeout=150")?
-        let sel = match (try c1.prepare("SELECT k FROM t ORDER BY k")) {
-            .Ok(s) => move s,
-            .Err(e) => { let _ = cs_finish(move prag, mut c1); fail e },
-        }
-        let done_st = match (try c1.prepare("SELECT k FROM t WHERE k = 999")) {
-            .Ok(s) => move s,
-            .Err(e) => { let _ = cs_finish(move prag, mut c1); let _ = cs_finish(move sel, mut c1); fail e },
-        }
-        let run: Result<(), Error> = try {
+        {
+            let prag = c1.prepare("PRAGMA busy_timeout=150")?
+            defer checked_finish(move prag, mut c1)?
+            let sel = c1.prepare("SELECT k FROM t ORDER BY k")?
+            defer checked_finish(move sel, mut c1)?
+            let done_st = c1.prepare("SELECT k FROM t WHERE k = 999")?
+            defer checked_finish(move done_st, mut c1)?
             assert done_st.step(mut c1)? == .Done
             assert !c1.session.pager.read_lock_held
             assert prag.step(mut c1)? == .Row && cs_int(prag, 0)? == 150
@@ -776,35 +675,22 @@ test "concurrent: parked mutating PRAGMA preserves WAL read-mark and snapshot un
             assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 6
             let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
         }
-        let fd = cs_finish(move done_st, mut c1)
-        let fs = cs_finish(move sel, mut c1)
-        let fp = cs_finish(move prag, mut c1)
-        if run is .Err(e) { fail e }
-        if fd is .Err(e) { fail e }
-        if fs is .Err(e) { fail e }
-        if fp is .Err(e) { fail e }
         cs_assert_idle(c1)
 
         // A parked PRAGMA wal_checkpoint(PASSIVE) followed by a sibling SELECT
         // always leaves the sibling reader pinned on a live WAL read-mark.
         let _ = c1.exec("INSERT INTO t VALUES(7,'seven')")?
-        let ck = c1.prepare("PRAGMA wal_checkpoint(PASSIVE)")?
-        let s2 = match (try c1.prepare("SELECT k FROM t ORDER BY k")) {
-            .Ok(s) => move s,
-            .Err(e) => { let _ = cs_finish(move ck, mut c1); fail e },
-        }
-        let r2: Result<(), Error> = try {
+        {
+            let ck = c1.prepare("PRAGMA wal_checkpoint(PASSIVE)")?
+            defer checked_finish(move ck, mut c1)?
+            let s2 = c1.prepare("SELECT k FROM t ORDER BY k")?
+            defer checked_finish(move s2, mut c1)?
             assert ck.step(mut c1)? == .Row
             assert s2.step(mut c1)? == .Row && cs_int(s2, 0)? == 1
             assert c1.active_readers == 1 && c1.session.pager.read_lock_held
             s2.reset(mut c1)?
             ck.reset(mut c1)?
         }
-        let f2 = cs_finish(move s2, mut c1)
-        let f1 = cs_finish(move ck, mut c1)
-        if r2 is .Err(e) { fail e }
-        if f2 is .Err(e) { fail e }
-        if f1 is .Err(e) { fail e }
         cs_assert_idle(c1)
     }
 }
@@ -821,8 +707,7 @@ test "concurrent: BEGIN IMMEDIATE RAISE(ROLLBACK) pins WAL read-mark before drop
 
         let _ = c1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(10,'temp');")?
         assert c1.session.pager.tx_write_lock && !c1.session.pager.read_lock_held
-        let s = c1.prepare("SELECT k FROM t ORDER BY k")?
-        let run: Result<(), Error> = try {
+        with_prepared(mut c1, "SELECT k FROM t ORDER BY k") { mut s, mut c1 =>
             assert s.step(mut c1)? == .Row && cs_int(s, 0)? == 1
             assert c1.active_readers == 1 && c1.session.pager.tx_write_lock && !c1.session.pager.read_lock_held
             assert (try c1.exec("INSERT INTO t VALUES(-1,'bad')")) is .Err(.Constraint)
@@ -838,26 +723,19 @@ test "concurrent: BEGIN IMMEDIATE RAISE(ROLLBACK) pins WAL read-mark before drop
             assert count == 5
             assert !c1.session.pager.read_lock_held
             let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
-        }
-        let fs = cs_finish(move s, mut c1)
-        if run is .Err(e) { fail e }
-        if fs is .Err(e) { fail e }
+        }?
         cs_assert_idle(c1)
 
         // Nested statement failure inside explicit BEGIN restamps catalog while active.
         let _ = c1.exec("BEGIN")?
-        let s2 = c1.prepare("SELECT k FROM t ORDER BY k")?
-        let r2: Result<(), Error> = try {
+        with_prepared(mut c1, "SELECT k FROM t ORDER BY k") { mut s2, mut c1 =>
             assert s2.step(mut c1)? == .Row && cs_int(s2, 0)? == 1
             assert (try c1.exec("INSERT INTO t VALUES(1,'dup')")) is .Err(.Constraint)
             assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 5
             let _ = c1.exec("INSERT INTO t VALUES(20,'ok')")?
             let _ = c1.exec("COMMIT")?
             s2.reset(mut c1)?
-        }
-        let f2 = cs_finish(move s2, mut c1)
-        if r2 is .Err(e) { fail e }
-        if f2 is .Err(e) { fail e }
+        }?
         assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 6
         cs_assert_idle(c1)
 
@@ -890,8 +768,8 @@ test "concurrent: overflowing secondary index and WITHOUT ROWID scans avoid buf.
             let p_c = cs_pad("k03_")
             let body = cs_pad("bdy_")
             let _ = db.exec("INSERT INTO t VALUES(1,'${p_a}','${body}'),(2,'${p_b}','${body}'),(3,'${p_c}','${body}');")?
-            let scan = db.prepare("SELECT k, big, body FROM t INDEXED BY ix_big WHERE big >= 'k00'")?
-            let run: Result<(), Error> = try {
+            let sql = "SELECT k, big, body FROM t INDEXED BY ix_big WHERE big >= 'k00'"
+            with_prepared(mut db, sql) { mut scan, mut db =>
                 assert scan.step(mut db)? == .Row && cs_int(scan, 0)? == 1
                 // Split and mutate the index while parked on an overflowing index entry
                 // whose base-table row also overflowed into c.buf.bytes.
@@ -909,10 +787,7 @@ test "concurrent: overflowing secondary index and WITHOUT ROWID scans avoid buf.
                     total += 1
                 }
                 assert seen3 && total == 18
-            }
-            let fs = cs_finish(move scan, mut db)
-            if run is .Err(e) { fail e }
-            if fs is .Err(e) { fail e }
+            }?
             cs_assert_idle(db)
         }
 
@@ -923,8 +798,7 @@ test "concurrent: overflowing secondary index and WITHOUT ROWID scans avoid buf.
             let _ = db.exec("PRAGMA page_size=512; CREATE TABLE wr(k TEXT PRIMARY KEY, pad TEXT) WITHOUT ROWID;")?
             let pad = cs_pad("w_")
             let _ = db.exec("INSERT INTO wr VALUES('a1','${pad}'),('a2','${pad}'),('a3','${pad}');")?
-            let scan = db.prepare("SELECT k FROM wr")?
-            let run: Result<(), Error> = try {
+            with_prepared(mut db, "SELECT k FROM wr") { mut scan, mut db =>
                 assert scan.step(mut db)? == .Row && cs_text_eq(scan, 0, b"a1")?
                 for i in 10..26 {
                     let _ = db.exec("INSERT INTO wr VALUES('z${i}','${pad}')")?
@@ -937,10 +811,7 @@ test "concurrent: overflowing secondary index and WITHOUT ROWID scans avoid buf.
                     total += 1
                 }
                 assert seen3 && total == 18
-            }
-            let fs = cs_finish(move scan, mut db)
-            if run is .Err(e) { fail e }
-            if fs is .Err(e) { fail e }
+            }?
             cs_assert_idle(db)
         }
 
@@ -1064,8 +935,8 @@ test "concurrent: implicit rollback after DDL fails active cursors Busy instead 
                     defer Database.close(move db)
                     let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE victim(k INTEGER PRIMARY KEY, secret TEXT); INSERT INTO victim VALUES(1,'s1'),(2,'s2'),(3,'s3'); CREATE TABLE guard(k INTEGER PRIMARY KEY); INSERT INTO guard VALUES(1); CREATE TRIGGER tr_g BEFORE INSERT ON guard WHEN NEW.k < 0 BEGIN SELECT RAISE(ROLLBACK, 'rb'); END;")?
                     let _ = db.exec("BEGIN; DROP TABLE victim; CREATE TABLE scratch(k INTEGER PRIMARY KEY, label TEXT); INSERT INTO scratch VALUES(1,'a'),(2,'b'),(3,'c');")?
-                    let s = db.prepare("SELECT k, label FROM scratch ORDER BY k")?
-                    let run: Result<(), Error> = try {
+                    with_prepared(mut db,
+                        "SELECT k, label FROM scratch ORDER BY k") { mut s, mut db =>
                         assert s.step(mut db)? == .Row && cs_int(s, 0)? == 1 && cs_text_eq(s, 1, b"a")?
                         assert (try db.exec(trig)) is .Err(.Constraint)
                         assert !in_transaction(db.session.pager)
@@ -1080,10 +951,7 @@ test "concurrent: implicit rollback after DDL fails active cursors Busy instead 
                         assert (try s.step(mut db)) is .Err(.NotFound)
                         assert (try s.reset(mut db)) is .Err(.NotFound)
                         assert cs_query_int(mut db, "SELECT count(*) FROM victim")? == 3
-                    }
-                    let fs = cs_finish(move s, mut db)
-                    if run is .Err(e) { fail e }
-                    if fs is .Err(e) { fail e }
+                    }?
                     cs_assert_idle(db)
                 }
 
@@ -1093,12 +961,11 @@ test "concurrent: implicit rollback after DDL fails active cursors Busy instead 
                     defer Database.close(move db)
                     let _ = db.exec("PRAGMA bsqlite_fast_paths=${flag}; CREATE TABLE guard(k INTEGER PRIMARY KEY); INSERT INTO guard VALUES(1); CREATE TRIGGER tr_g BEFORE INSERT ON guard WHEN NEW.k < 0 BEGIN SELECT RAISE(ROLLBACK, 'rb'); END;")?
                     let _ = db.exec("BEGIN; CREATE TABLE scratch(k INTEGER PRIMARY KEY, label TEXT); INSERT INTO scratch VALUES(1,'a'),(2,'b');")?
-                    let s1 = db.prepare("SELECT k, label FROM scratch ORDER BY k")?
-                    let s2 = match (try db.prepare("SELECT label, count(*) FROM scratch GROUP BY label")) {
-                        .Ok(x) => move x,
-                        .Err(e) => { let _ = cs_finish(move s1, mut db); fail e },
-                    }
-                    let run: Result<(), Error> = try {
+                    {
+                        let s1 = db.prepare("SELECT k, label FROM scratch ORDER BY k")?
+                        defer checked_finish(move s1, mut db)?
+                        let s2 = db.prepare("SELECT label, count(*) FROM scratch GROUP BY label")?
+                        defer checked_finish(move s2, mut db)?
                         assert s1.step(mut db)? == .Row && cs_int(s1, 0)? == 1
                         assert s2.step(mut db)? == .Row
                         assert (try db.exec(trig)) is .Err(.Constraint)
@@ -1111,11 +978,6 @@ test "concurrent: implicit rollback after DDL fails active cursors Busy instead 
                         assert (try s2.reset(mut db)) is .Err(.Busy)
                         assert (try db.query("SELECT count(*) FROM guard")) is .Ok
                     }
-                    let f2 = cs_finish(move s2, mut db)
-                    let f1 = cs_finish(move s1, mut db)
-                    if run is .Err(e) { fail e }
-                    if f2 is .Err(e) { fail e }
-                    if f1 is .Err(e) { fail e }
                     cs_assert_idle(db)
                 }
 
@@ -1129,8 +991,7 @@ test "concurrent: implicit rollback after DDL fails active cursors Busy instead 
                     if use_trigger {
                         let _ = db.exec("CREATE TRIGGER tr_g BEFORE INSERT ON guard WHEN NEW.k < 0 BEGIN SELECT RAISE(ROLLBACK, 'rb'); END;")?
                     }
-                    let s = db.prepare("SELECT k, z FROM t ORDER BY k")?
-                    let run: Result<(), Error> = try {
+                    with_prepared(mut db, "SELECT k, z FROM t ORDER BY k") { mut s, mut db =>
                         assert s.step(mut db)? == .Row && cs_int(s, 0)? == 1 && cs_int(s, 1)? == 7
                         assert (try db.exec(trig)) is .Err(.Constraint)
                         assert !in_transaction(db.session.pager)
@@ -1142,10 +1003,7 @@ test "concurrent: implicit rollback after DDL fails active cursors Busy instead 
                         assert (try s.step(mut db)) is .Err(.NotFound)
                         assert (try s.reset(mut db)) is .Err(.NotFound)
                         assert cs_query_int(mut db, "SELECT count(*) FROM t")? == 2
-                    }
-                    let fs = cs_finish(move s, mut db)
-                    if run is .Err(e) { fail e }
-                    if fs is .Err(e) { fail e }
+                    }?
                     cs_assert_idle(db)
                 }
             }
@@ -1357,16 +1215,13 @@ test "concurrent: per-statement SQL clock survives interleaved reads, writes, an
 
         db.set_clock_wall_ns(1000i64 * 1_000_000_000i64)
         db.set_zone_offset_s(3600)
-        let s1 = db.prepare("SELECT k, datetime('now', 'localtime') FROM t ORDER BY k")?
-        let s2 = match (try db.prepare("SELECT k, datetime('now', 'localtime') FROM t ORDER BY k")) {
-            .Ok(x) => move x,
-            .Err(e) => { let _ = cs_finish(move s1, mut db); fail e },
-        }
-        let sc = match (try db.prepare("SELECT k, unixepoch('now'), ts FROM clk ORDER BY k")) {
-            .Ok(x) => move x,
-            .Err(e) => { let _ = cs_finish(move s2, mut db); let _ = cs_finish(move s1, mut db); fail e },
-        }
-        let run: Result<(), Error> = try {
+        {
+            let s1 = db.prepare("SELECT k, datetime('now', 'localtime') FROM t ORDER BY k")?
+            defer checked_finish(move s1, mut db)?
+            let s2 = db.prepare("SELECT k, datetime('now', 'localtime') FROM t ORDER BY k")?
+            defer checked_finish(move s2, mut db)?
+            let sc = db.prepare("SELECT k, unixepoch('now'), ts FROM clk ORDER BY k")?
+            defer checked_finish(move sc, mut db)?
             assert s1.step(mut db)? == .Row && cs_text_eq(s1, 1, b"1970-01-01 01:16:40")?
             assert sc.step(mut db)? == .Row && cs_int(sc, 1)? == 1000i64
             db.set_clock_wall_ns(2000i64 * 1_000_000_000i64)
@@ -1380,13 +1235,6 @@ test "concurrent: per-statement SQL clock survives interleaved reads, writes, an
             assert sc.step(mut db)? == .Row && cs_int(sc, 1)? == 1000i64
             assert sc.step(mut db)? == .Done
         }
-        let fc = cs_finish(move sc, mut db)
-        let f2 = cs_finish(move s2, mut db)
-        let f1 = cs_finish(move s1, mut db)
-        if run is .Err(e) { fail e }
-        if fc is .Err(e) { fail e }
-        if f2 is .Err(e) { fail e }
-        if f1 is .Err(e) { fail e }
         cs_assert_idle(db)
     }
 

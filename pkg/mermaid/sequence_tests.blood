@@ -265,13 +265,14 @@ priv fn budget_seq_line(mut strokes: Vec<Stroke>, x0: f32, y0: f32, x1: f32, y1:
     seq_line(mut strokes, x0, y0, x1, y1, c, w, dashed, layer)
 }
 
-/// Zero-allocation unconditionally for `.None`, with spare capacity >= 1 in `fills` and `tris` for
-/// `.Filled`, and with spare capacity >= 2 in `strokes` for `.Open` or `.Cross`.
+/// Zero-allocation unconditionally for `.None`, with spare capacity >= 1 in `markers` for any
+/// other head, >= 1 in `fills` and `tris` for `.Filled`, and >= 2 in `strokes` for `.Open` or `.Cross`.
 @budget(max_heap_allocs: 0)
 priv fn budget_seq_emit_arrow(
     mut fills: Vec<Fill>,
     mut tris: Vec<SceneTri>,
     mut strokes: Vec<Stroke>,
+    mut markers: Vec<Scene.Marker>,
     tx: f32,
     ty: f32,
     dir: f32,
@@ -279,7 +280,7 @@ priv fn budget_seq_emit_arrow(
     c: color.Rgba,
     sw: f32,
 ) {
-    seq_emit_arrow(mut fills, mut tris, mut strokes, tx, ty, dir, head, c, sw)
+    seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, tx, ty, dir, head, c, sw)
 }
 
 @budget(max_heap_allocs: 0)
@@ -2359,7 +2360,8 @@ test "sequence zero-allocation helpers and pre-header guards never allocate on h
 
     let fills: Vec<Fill> = Vec.with_capacity(1)
     let tris: Vec<SceneTri> = Vec.with_capacity(1)
-    budget_seq_emit_arrow(mut fills, mut tris, mut strokes, 20.0, 10.0, 1.0, .Filled, ink, 1.4)
+    let markers: Vec<Scene.Marker> = Vec.with_capacity(3)
+    budget_seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, 20.0, 10.0, 1.0, .Filled, ink, 1.4)
     std.test.assert_eq("emit Filled fills", fills.len(), 1)
     std.test.assert_eq("emit Filled tris", tris.len(), 1)
     std.test.assert_eq("emit Filled strokes", strokes.len(), 2)
@@ -2375,7 +2377,7 @@ test "sequence zero-allocation helpers and pre-header guards never allocate on h
     std.test.assert_eq("filled fill len", len, 1)
     std.test.assert_eq("filled fill layer", layer, 1)
     assert_rgba_bits(fill_color, ink, "filled fill color")
-    budget_seq_emit_arrow(mut fills, mut tris, mut strokes, 20.0, 10.0, -1.0, .Open, ink, 1.4)
+    budget_seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, 20.0, 10.0, -1.0, .Open, ink, 1.4)
     std.test.assert_eq("emit Open fills", fills.len(), 1)
     std.test.assert_eq("emit Open tris", tris.len(), 1)
     std.test.assert_eq("emit Open strokes", strokes.len(), 4)
@@ -2389,7 +2391,7 @@ test "sequence zero-allocation helpers and pre-header guards never allocate on h
         Stroke { p0: Pt { x: 20.0 + SEQ_ARROW_LEN, y: 10.0 + SEQ_ARROW_HALF }, ctrl: Pt {}, p1: Pt { x: 20.0, y: 10.0 }, color: ink, width: 1.4, dash_period: 0.0, dash_duty: RTE_DASH_DUTY, group: 0, kind: .Line, round_cap: true, layer: 1 },
         "open arm 1",
     )
-    budget_seq_emit_arrow(mut fills, mut tris, mut strokes, 20.0, 10.0, 1.0, .Cross, ink, 1.4)
+    budget_seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, 20.0, 10.0, 1.0, .Cross, ink, 1.4)
     std.test.assert_eq("emit Cross fills", fills.len(), 1)
     std.test.assert_eq("emit Cross tris", tris.len(), 1)
     std.test.assert_eq("emit Cross strokes", strokes.len(), 6)
@@ -2407,13 +2409,17 @@ test "sequence zero-allocation helpers and pre-header guards never allocate on h
     let empty_fills: Vec<Fill> = []
     let empty_tris: Vec<SceneTri> = []
     let empty_strokes: Vec<Stroke> = []
+    let empty_markers: Vec<Scene.Marker> = []
+    std.test.assert_eq("emit markers count", markers.len(), 3)
     std.test.assert_eq("empty fills cap", empty_fills.cap(), 0)
     std.test.assert_eq("empty tris cap", empty_tris.cap(), 0)
     std.test.assert_eq("empty strokes cap", empty_strokes.cap(), 0)
-    budget_seq_emit_arrow(mut empty_fills, mut empty_tris, mut empty_strokes, 20.0, 10.0, 1.0, .None, ink, 1.4)
+    std.test.assert_eq("empty markers cap", empty_markers.cap(), 0)
+    budget_seq_emit_arrow(mut empty_fills, mut empty_tris, mut empty_strokes, mut empty_markers, 20.0, 10.0, 1.0, .None, ink, 1.4)
     std.test.assert_eq("emit None fills", empty_fills.len(), 0)
     std.test.assert_eq("emit None tris", empty_tris.len(), 0)
     std.test.assert_eq("emit None strokes", empty_strokes.len(), 0)
+    std.test.assert_eq("emit None markers", empty_markers.len(), 0)
 
     let floats: Vec<f32> = [12.5]
     std.test.assert_eq("pop_f32 some", budget_seq_pop_f32(mut floats), .Some(12.5))
@@ -2587,5 +2593,85 @@ test "seeded sequence header, whitespace, comment, directive, and line-ending in
         assert_sequence_eq(canonical, variant, label)
         let variant_scene = layout_sequence(variant, theme, HeadlessMeasure {})?
         assert_scene_bits_eq(canonical_scene, variant_scene, label)
+    }
+}
+
+test "participant and actor declarations strip @{...} metadata without duplicating keys" {
+    let src = r#"sequenceDiagram
+  participant API@{ "type": "boundary" } as Public &#65;PI
+  participant DB @{ "desc": "a as b } \"q\" \\", "n": { "k": 'x\'}' }, "s": "p;q", "p": "1%%" }
+  participant S as stash@{0}
+  participant T as Template @{name} text
+  participant M@{} as stash@{0}
+  participant Q@{ "a": " as " } as stash@{0}
+  actor U as user@{host
+  create participant W@{ "type": "control" } as Worker
+  create actor Ops@{ "type": "actor" } as On Call @{ "type": "actor" }
+  participant P as a@{"; U->>API: req
+  participant C as b@{ %% trailing comment
+  participant as @{ "s": "p;q" } as kw@{0}
+  API->>DB: query
+  API->>S: get
+  API->>W: run
+  Ops->>API: check
+"#
+    let parsed = parse_sequence(src, Limits {})?
+    let want = [
+        ("API", "Public API", false),
+        ("DB", "DB", false),
+        ("S", "stash@{0}", false),
+        ("T", "Template @{name} text", false),
+        ("M", "stash@{0}", false),
+        ("Q", "stash@{0}", false),
+        ("U", "user@{host", true),
+        ("W", "Worker", false),
+        ("Ops", "On Call @{ \"type\": \"actor\" }", true),
+        ("P", "a@{\"", false),
+        ("C", "b@{", false),
+        ("as", "kw@{0}", false),
+    ]
+    std.test.assert_eq("participant count", parsed.participants.len(), want.len())
+    std.test.assert_eq("event count", parsed.events.len(), 5)
+    for i in 0..want.len() {
+        let (key, label, is_actor) = want[i]
+        std.test.assert_eq_str("key ${i}", parsed.participants[i].key, key)
+        std.test.assert_eq_str("label ${i}", parsed.participants[i].label, label)
+        std.test.assert_eq("is_actor ${i}", parsed.participants[i].is_actor, is_actor)
+    }
+    let scene = layout_sequence(parsed, Style.light(), HeadlessMeasure {})?
+    assert_scene_invariants(scene)
+    let ff_src = "sequenceDiagram\n  create \u{0C} participant F@{ \"s\": \"p;q\" }\n"
+    let ff = parse_sequence(ff_src, Limits {})?
+    std.test.assert_eq_str("form-feed create key", ff.participants[0].key, "F")
+
+    let unclosed = "unclosed participant metadata block"
+    let trailing = "unexpected text after participant metadata"
+    let bad = [
+        ("participant A@{ \"type\": \"boundary\"", unclosed.clone()),
+        ("participant A@{ \"type\": \"x\" %% }", unclosed.clone()),
+        ("participant A@{ n: &#65; tail", unclosed.clone()),
+        ("participant A@{} @{ \"s\": \"&#65;\" }", trailing.clone()),
+        ("participant A@{ \"type\": \"x\" } extra &#65;", trailing.clone()),
+        ("participant A@{ \"type\": \"x\" }as Alias", trailing.clone()),
+        ("participant A@{ \"type\": \"x\" } as", trailing.clone()),
+        ("participant @{ \"type\": \"x\" }", "expected participant identifier"),
+        ("participant @{ \"type\": \"x\" } as &#65;", "expected participant identifier"),
+    ]
+    let budget_parser = empty_seq_parser(Limits {})
+    for i in 0..bad.len() {
+        let (stmt, msg) = bad[i]
+        let heap_stmt = owned_heap_str(stmt)
+        assert_error(
+            (try budget_seq_parse_stmt(mut budget_parser, heap_stmt, 2, 3)).err(),
+            .Syntax { line: 2, col: 3, message: msg.clone() },
+            "bad meta zero-alloc ${i}",
+        )
+        let full = owned_heap_str("sequenceDiagram\n  ${stmt}\n")
+        let .Some(hdr) = ent_sniff_header(full)? else { fail Error.Empty }
+        assert_error(
+            (try budget_seq_parse_sequence(full, Limits {}, hdr)).err(),
+            .Syntax { line: 2, col: 3, message: msg.clone() },
+            "bad meta seq zero-alloc ${i}",
+        )
     }
 }

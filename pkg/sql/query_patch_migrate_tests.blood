@@ -50,56 +50,6 @@ priv fn new_rec_state(dialect: sql.Dialect) -> std.sync.Mutex<RecState> {
     })
 }
 
-priv fn clone_vals(xs: [sql.Val]) -> Vec<sql.Val> {
-    let out: Vec<sql.Val> = Vec.with_capacity<sql.Val>(xs.len())
-    for i: u64 in 0u64..xs.len() {
-        out.push(xs[i].clone())
-    }
-    out
-}
-
-priv fn rec_pop_rows(mut st: RecState) -> RowsResp {
-    if st.rows_at < st.rows_q.len() {
-        let r = st.rows_q[st.rows_at].clone()
-        st.rows_at += 1u64
-        r
-    } else {
-        RowsResp.Ok { rows: sql.Rows { columns: Vec.new<str>(), items: Vec.new<sql.Record>() } }
-    }
-}
-
-priv fn rec_pop_exec(mut st: RecState) -> ExecResp {
-    if st.exec_at < st.exec_q.len() {
-        let r = st.exec_q[st.exec_at]
-        st.exec_at += 1u64
-        r
-    } else {
-        ExecResp.Ok { affected: 0i64 }
-    }
-}
-
-priv fn rec_pop_unit(q: Vec<UnitResp>, mut at: u64) -> UnitResp {
-    if at < q.len() {
-        let r = q[at]
-        at += 1u64
-        r
-    } else {
-        UnitResp.Ok
-    }
-}
-
-priv fn rec_pop_begin(mut st: RecState) -> BeginResp {
-    if st.begin_at < st.begin_q.len() {
-        let r = st.begin_q[st.begin_at]
-        st.begin_at += 1u64
-        r
-    } else {
-        let id = st.next_tx
-        st.next_tx += 1u64
-        BeginResp.Ok { id }
-    }
-}
-
 priv service RecCtl {
     fn push_rows(r: sql.Rows)
     fn push_exec(n: i64)
@@ -124,10 +74,10 @@ priv layer RecDb(dialect: sql.Dialect): sql.Db, RecCtl {
             match kind {
                 sql.BatchKind.Exec => {
                     match tx {
-                        sql.TxScope.Auto => st.calls.push(RecCall.Exec { s: s.clone(), params: clone_vals(params), stmt_id }),
-                        sql.TxScope.In(tx_id) => st.calls.push(RecCall.TxExec { tx_id, s: s.clone(), params: clone_vals(params), stmt_id }),
+                        sql.TxScope.Auto => st.calls.push(RecCall.Exec { s: s.clone(), params: params.to_vec(), stmt_id }),
+                        sql.TxScope.In(tx_id) => st.calls.push(RecCall.TxExec { tx_id, s: s.clone(), params: params.to_vec(), stmt_id }),
                     }
-                    let resp: ExecResp = rec_pop_exec(mut st)
+                    let resp: ExecResp = pop_exec(st.exec_q, mut st.exec_at)
                     match resp {
                         ExecResp.Ok { affected } => sql.BatchOut.Exec { changes: affected },
                         ExecResp.Err { err } => fail err,
@@ -135,10 +85,10 @@ priv layer RecDb(dialect: sql.Dialect): sql.Db, RecCtl {
                 },
                 sql.BatchKind.Query => {
                     match tx {
-                        sql.TxScope.Auto => st.calls.push(RecCall.Query { s: s.clone(), params: clone_vals(params), stmt_id }),
-                        sql.TxScope.In(tx_id) => st.calls.push(RecCall.TxQuery { tx_id, s: s.clone(), params: clone_vals(params), stmt_id }),
+                        sql.TxScope.Auto => st.calls.push(RecCall.Query { s: s.clone(), params: params.to_vec(), stmt_id }),
+                        sql.TxScope.In(tx_id) => st.calls.push(RecCall.TxQuery { tx_id, s: s.clone(), params: params.to_vec(), stmt_id }),
                     }
-                    let resp: RowsResp = rec_pop_rows(mut st)
+                    let resp: RowsResp = pop_rows(st.rows_q, mut st.rows_at)
                     match resp {
                         RowsResp.Ok { rows } => sql.BatchOut.Rows { rows },
                         RowsResp.Err { err } => fail err,
@@ -146,10 +96,10 @@ priv layer RecDb(dialect: sql.Dialect): sql.Db, RecCtl {
                 },
                 sql.BatchKind.Returning => {
                     match tx {
-                        sql.TxScope.Auto => st.calls.push(RecCall.Returning { s: s.clone(), params: clone_vals(params), stmt_id }),
-                        sql.TxScope.In(tx_id) => st.calls.push(RecCall.TxReturning { tx_id, s: s.clone(), params: clone_vals(params), stmt_id }),
+                        sql.TxScope.Auto => st.calls.push(RecCall.Returning { s: s.clone(), params: params.to_vec(), stmt_id }),
+                        sql.TxScope.In(tx_id) => st.calls.push(RecCall.TxReturning { tx_id, s: s.clone(), params: params.to_vec(), stmt_id }),
                     }
-                    let resp: RowsResp = rec_pop_rows(mut st)
+                    let resp: RowsResp = pop_rows(st.rows_q, mut st.rows_at)
                     match resp {
                         RowsResp.Ok { rows } => sql.BatchOut.Rows { rows },
                         RowsResp.Err { err } => fail err,
@@ -168,7 +118,7 @@ priv layer RecDb(dialect: sql.Dialect): sql.Db, RecCtl {
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
         let resp = state.with(|mut st: RecState| -> BeginResp {
             st.calls.push(RecCall.Begin { mode })
-            rec_pop_begin(mut st)
+            pop_begin(st.begin_q, mut st.begin_at, mut st.next_tx)
         })
         match resp {
             BeginResp.Ok { id } => id,
@@ -179,10 +129,7 @@ priv layer RecDb(dialect: sql.Dialect): sql.Db, RecCtl {
     fn commit(tx_id: u64) fails { sql.Error } {
         let resp = state.with(|mut st: RecState| -> UnitResp {
             st.calls.push(RecCall.Commit { tx_id })
-            let at = st.commit_at
-            let r = rec_pop_unit(st.commit_q, mut at)
-            st.commit_at = at
-            r
+            pop_unit(st.commit_q, mut st.commit_at)
         })
         match resp {
             UnitResp.Ok => (),
@@ -193,10 +140,7 @@ priv layer RecDb(dialect: sql.Dialect): sql.Db, RecCtl {
     fn rollback(tx_id: u64) fails { sql.Error } {
         let resp = state.with(|mut st: RecState| -> UnitResp {
             st.calls.push(RecCall.Rollback { tx_id })
-            let at = st.rollback_at
-            let r = rec_pop_unit(st.rollback_q, mut at)
-            st.rollback_at = at
-            r
+            pop_unit(st.rollback_q, mut st.rollback_at)
         })
         match resp {
             UnitResp.Ok => (),
@@ -239,10 +183,20 @@ priv layer RecDb(dialect: sql.Dialect): sql.Db, RecCtl {
     }
 }
 
-priv fn assert_only_dialect_calls(calls: [RecCall], want: u64) {
+priv fn assert_only_dialect_calls(calls: [RecCall], want: u64) needs { std.test.Asserts } {
     assert calls.len() == want
     for i: u64 in 0u64..calls.len() {
         assert calls[i] is RecCall.Dialect
+    }
+}
+
+priv fn assert_migrate_usage(dialect: sql.Dialect, ups: [str]) needs { std.test.Asserts } {
+    provide { RecDb(dialect) } {
+        for up in ups {
+            let m = sql.Migration { version: 1, name: "bad", up: up.clone() }
+            assert (try sql.migrate([m])).err() == .Some(sql.Error.Usage)
+        }
+        assert_only_dialect_calls(RecCtl.calls().view_of(), ups.len())
     }
 }
 
@@ -356,9 +310,12 @@ priv fn make_item_rows() -> sql.Rows {
     )
 }
 
-priv fn qpm_stmt_id(s: str) -> u64 {
-    let h: u64 = std.hash.wyhash(s, 0xd3a7_ef8d_af91_032fu64)
-    if h == 0u64 { 1u64 } else { h }
+priv fn push_applied_rows(rows: [(i64, str)]) needs { RecCtl } {
+    let recs = Vec.new<sql.Record>()
+    for i in 0..rows.len() {
+        recs.push(make_rec([sql.int(rows[i].0), sql.text(rows[i].1)]))
+    }
+    RecCtl.push_rows(make_rows(["version", "checksum"], recs))
 }
 
 @derive(Copy)
@@ -533,6 +490,10 @@ priv fn mk_patch_schema(target_shape: std.meta.DefShape) -> std.meta.Schema {
     }
 }
 
+priv fn derive_patch_fields(fields: Vec<std.meta.Field>) -> std.meta.DerivePlan {
+    sql.derive_patch(mk_patch_schema(.Struct { linear: false, fields: fields.clone() }))
+}
+
 priv fn mk_refined_field(name: str, ty_id: u64) -> std.meta.Field {
     std.meta.Field {
         name: name.clone(),
@@ -598,6 +559,66 @@ impl sql.Patch for QpmEmptyBadWherePatch {
     }
 }
 
+/// Apply `patch` to an `items` update for `id` and assert the built SQL and params.
+priv fn assert_patch_sql<P: sql.Patch>(
+    patch: P,
+    id: i64,
+    dialect: sql.Dialect,
+    want_sql: str,
+    want_params: [sql.Val],
+) needs { std.r#test.Asserts } fails { sql.Error } {
+    let up = sql.Update.new("items")?
+    sql.Patch.apply(patch, mut up)?
+    up.where_eq("id", sql.int(id))?
+    let (got_sql, got_params) = up.build(dialect)?
+    assert got_sql == want_sql
+    assert got_params.view_of() == want_params
+}
+
+/// Assert that applying `patch` to an empty `items` update fails with `Constraint` unchanged.
+priv fn assert_patch_constraint<P: sql.Patch>(
+    patch: P,
+) needs { std.r#test.Asserts } fails { sql.Error } {
+    let up = sql.Update.new("items")?
+    assert (try sql.Patch.apply(patch, mut up)).err() == .Some(.Constraint)
+    assert up.is_empty()
+}
+
+@derive(Copy)
+priv enum WhereFragWant {
+    Keep,
+    Newline,
+    Syntax(u64),
+}
+
+/// Build `UPDATE items SET title = 'x' WHERE <frag>` per row and check SQL or syntax offset.
+priv fn assert_where_frag_cases(
+    cases: [(sql.Dialect, str, WhereFragWant)],
+) needs { std.r#test.Asserts } fails { sql.Error } {
+    for i in 0..cases.len() {
+        let dialect = cases[i].0
+        let u = sql.Update.new("items")?
+        u.set("title", sql.text("x"))?
+        u.where_query(sql.frag(cases[i].1))?
+        let prefix = match dialect {
+            .Sqlite => r#"UPDATE "items" SET "title" = ? WHERE "#,
+            .Postgres | .Duckdb => r#"UPDATE "items" SET "title" = $1 WHERE "#,
+            .Mysql => "UPDATE `items` SET `title` = ? WHERE ",
+        }
+        match cases[i].2 {
+            .Keep => {
+                let (got, _) = u.build(dialect)?
+                assert got == prefix.concat(cases[i].1)
+            },
+            .Newline => {
+                let (got, _) = u.build(dialect)?
+                assert got == prefix.concat(cases[i].1).concat("\n")
+            },
+            .Syntax(at) => assert (try u.build(dialect)).err() == .Some(.Syntax { at }),
+        }
+    }
+}
+
 test "Query builder formats SQLite and Postgres placeholders, push_ident, list, and push_val" {
     let qs = sql.begin(4u64, 64u64)
     qs.lit("SELECT ")
@@ -658,19 +679,13 @@ test "Query builder formats SQLite and Postgres placeholders, push_ident, list, 
         repeat_a(129u64),
     ]
     for i: u64 in 0u64..bad.len() {
-        assert match (try sql.validate_ident(bad[i])) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
+        assert (try sql.validate_ident(bad[i])).err() == .Some(.Usage)
         let bq = sql.begin(0u64, 8u64)
         bq.lit("SELECT ")
         bq.push_ident(bad[i])
         let q = bq.finish()
         assert !q.is_ok()
-        assert match (try q.build(sql.Dialect.Sqlite)) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
+        assert (try q.build(.Sqlite)).err() == .Some(.Usage)
     }
     sql.validate_ident(repeat_a(128u64))?
     sql.validate_ident("_A0_z9")?
@@ -682,34 +697,23 @@ test "Query builder formats SQLite and Postgres placeholders, push_ident, list, 
         assert q.exec()? == 0i64
         let calls = RecCtl.calls()
         assert calls.len() == 2u64
-        assert match calls[1u64] {
-            RecCall.Exec { s, params, stmt_id } => s == r"SELECT $1" && params == [sql.int(99i64)] && stmt_id == qpm_stmt_id(s),
-            _ => false,
-        }
+        assert calls[1u64] is .Exec { s, params, stmt_id }
+            && s == r"SELECT $1" && params == [sql.int(99i64)] && stmt_id == want_stmt_id(s)
     }
 }
 
 test "Update builds SQLite and Postgres SQL, enforces safety guards, and runs via Db" {
-    assert match (try sql.Update.new("bad;table")) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try sql.Update.new("bad;table")).err() == .Some(.Usage)
     let u = sql.Update.new("todos")?
     assert u.is_empty() && u.set_count() == 0u64
     // 0-column update fails even with WHERE or allow_unbounded.
     u.where_eq("id", sql.int(1i64))?
-    assert match (try u.build(sql.Dialect.Sqlite)) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try u.build(.Sqlite)).err() == .Some(.Usage)
 
     // Missing WHERE fails unless allow_unbounded.
     let u2 = sql.Update.new("todos")?
     u2.set("title", sql.text("all"))?
-    assert match (try u2.build(sql.Dialect.Sqlite)) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try u2.build(.Sqlite)).err() == .Some(.Usage)
     u2.allow_unbounded()
     let (s_unb, p_unb) = u2.build(sql.Dialect.Sqlite)?
     assert s_unb == "UPDATE \"todos\" SET \"title\" = ?" && p_unb == [sql.text("all")]
@@ -717,25 +721,13 @@ test "Update builds SQLite and Postgres SQL, enforces safety guards, and runs vi
     // Full Update with duplicate checks, set_null, set_patch, set_if_some, where_eq, where_query, RETURNING.
     let u3 = sql.Update.new("todos")?
     u3.set("title", sql.text("buy milk"))?
-    assert match (try u3.set("title", sql.text("dup"))) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
-    assert match (try u3.set_null("title")) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try u3.set("title", sql.text("dup"))).err() == .Some(.Usage)
+    assert (try u3.set_null("title")).err() == .Some(.Usage)
     u3.set_null("note")?
-    assert match (try u3.set("note", sql.text("dup"))) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try u3.set("note", sql.text("dup"))).err() == .Some(.Usage)
     let skip_str: std.FieldPatch<str> = .Unchanged
     u3.set_patch("ignored", skip_str)?
-    assert match (try u3.set_patch("bad.col", skip_str)) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try u3.set_patch("bad.col", skip_str)).err() == .Some(.Usage)
     let no_i64: Option<i64> = .None
     u3.set_if_some("also_ignored", no_i64)?
     let some_none: Option<Option<str>> = .Some(.None)
@@ -748,14 +740,8 @@ test "Update builds SQLite and Postgres SQL, enforces safety guards, and runs vi
     let clause_text = r#"label = '?' OR "col?" = 'a''?' OR body = $$?$$ -- ?
 AND /* ? /* ? */ */ ord >= "#
     u3.where_query(sql.join_queries([sql.frag(clause_text), sql.bind(1i64)], ""))?
-    assert match (try u3.returning([])) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
-    assert match (try u3.returning(["id", "bad col"])) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try u3.returning([])).err() == .Some(.Usage)
+    assert (try u3.returning(["id", "bad col"])).err() == .Some(.Usage)
     u3.returning(["id", "title"])?
 
     let (sq, pq) = u3.build(sql.Dialect.Sqlite)?
@@ -784,51 +770,37 @@ AND /* ? /* ? */ */ ord >= $4) RETURNING "id", "title""#
         let row = ue.returning_one<ItemRow>()?
         assert row.id == 7i64 && row.title == "hi"
         // Explicit EmptyRow with no returning() fails Usage.
-        assert match (try ue.returning_one<EmptyRow>()) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
+        assert (try ue.returning_one<EmptyRow>()).err() == .Some(.Usage)
         ue.returning(["id", "title", "note", "ord"])?
         RecCtl.push_rows(make_item_rows())
         assert ue.returning_opt<ItemRow>()? is Option.Some { .. }
         RecCtl.push_rows(make_item_rows())
         assert ue.returning_all<ItemRow>()?.len() == 1u64
         let calls = RecCtl.calls()
-        assert match calls[3u64] {
-            RecCall.Returning { s, stmt_id, .. } => {
-                s == r#"UPDATE "items" SET "title" = ? WHERE "id" = ? RETURNING "id", "title", "note", "ord""#
-                    && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64
-            },
-            _ => false,
-        }
+        assert calls[3u64] is .Returning { s, stmt_id, .. }
+            && s == r#"UPDATE "items" SET "title" = ? WHERE "id" = ? RETURNING "id", "title", "note", "ord""#
+            && stmt_id == want_stmt_id(s) && stmt_id != 0u64
     }
 }
 
 test "derive(sql.Patch), std.Json interop, ToVal range checks, and patch_one/patch_opt" {
     // Decode JSON into @derive(std.Json, sql.Patch) using std.FieldPatch<T>.
     let decoded: ItemPatch = std.json.decode<ItemPatch>(r#"{"title":"renamed","note":null,"order":9}"#)?
-    let up = sql.Update.new("items")?
-    sql.Patch.apply(decoded, mut up)?
-    up.where_eq("id", sql.int(7i64))?
-    let (dsql, dparams) = up.build(sql.Dialect.Postgres)?
-    assert dsql == r#"UPDATE "items" SET "title" = $1, "note" = NULL, "ord" = $2 WHERE "id" = $3"#
-    assert dparams == [sql.text("renamed"), sql.int(9i64), sql.int(7i64)]
+    assert_patch_sql(
+        decoded, 7, .Postgres,
+        r#"UPDATE "items" SET "title" = $1, "note" = NULL, "ord" = $2 WHERE "id" = $3"#,
+        [sql.text("renamed"), sql.int(9), sql.int(7)],
+    )?
 
     // FieldPatch<Option<str>>: Set(None) emits NULL (no bind slot); Set(Some(v)) binds v.
-    let p_none = ItemPatch { note: .Set(.None) }
-    let u_none = sql.Update.new("items")?
-    sql.Patch.apply(p_none, mut u_none)?
-    u_none.where_eq("id", sql.int(1i64))?
-    let (sn, pn) = u_none.build(sql.Dialect.Sqlite)?
-    assert sn == "UPDATE \"items\" SET \"note\" = NULL WHERE \"id\" = ?" && pn == [sql.int(1i64)]
-
-    let p_some = ItemPatch { note: .Set(.Some("memo")) }
-    let u_some = sql.Update.new("items")?
-    sql.Patch.apply(p_some, mut u_some)?
-    u_some.where_eq("id", sql.int(1i64))?
-    let (ss, ps) = u_some.build(sql.Dialect.Sqlite)?
-    assert ss == "UPDATE \"items\" SET \"note\" = ? WHERE \"id\" = ?"
-    assert ps == [sql.text("memo"), sql.int(1i64)]
+    assert_patch_sql(
+        ItemPatch { note: .Set(.None) }, 1, .Sqlite,
+        r#"UPDATE "items" SET "note" = NULL WHERE "id" = ?"#, [sql.int(1)],
+    )?
+    assert_patch_sql(
+        ItemPatch { note: .Set(.Some("memo")) }, 1, .Sqlite,
+        r#"UPDATE "items" SET "note" = ? WHERE "id" = ?"#, [sql.text("memo"), sql.int(1)],
+    )?
 
     // All supported field types + u64 max boundary.
     let all = AllPatchTypes {
@@ -853,10 +825,7 @@ test "derive(sql.Patch), std.Json interop, ToVal range checks, and patch_one/pat
 
     let overflow_patch = AllPatchTypes { u64v: .Set(9223372036854775808u64) }
     let uo = sql.Update.new("t")?
-    assert match (try sql.Patch.apply(overflow_patch, mut uo)) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try sql.Patch.apply(overflow_patch, mut uo)).err() == .Some(.Usage)
 
     // patch_one / patch_opt / Tx.patch_one / Tx.patch_opt (empty & non-empty).
     provide { RecDb(sql.Dialect.Postgres) } {
@@ -878,10 +847,8 @@ test "derive(sql.Patch), std.Json interop, ToVal range checks, and patch_one/pat
         assert got_upd.title == "hi"
 
         // 0 rows -> NotFound for patch_one, None for patch_opt.
-        assert match (try sql.patch_one<ItemRow, ItemPatch, i64>(8i64, ItemPatch {})) {
-            Result.Err { error: sql.Error.NotFound } => true,
-            _ => false,
-        }
+        assert (try sql.patch_one<ItemRow, ItemPatch, i64>(8, ItemPatch {})).err()
+            == .Some(.NotFound)
         assert sql.patch_opt<ItemRow, ItemPatch, i64>(8i64, ItemPatch {})? is Option.None
 
         // Tx helpers.
@@ -894,58 +861,37 @@ test "derive(sql.Patch), std.Json interop, ToVal range checks, and patch_one/pat
             let _ = t.patch_opt<ItemRow, ItemPatch, i64>(7i64, ItemPatch { order: .Set(2i64) })?
         })?
         let tx_calls = RecCtl.calls()
-        assert match tx_calls[before_tx + 2u64] {
-            RecCall.TxQuery { tx_id, s, stmt_id, .. } => tx_id == 5u64 && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64,
-            _ => false,
-        }
-        assert match tx_calls[before_tx + 4u64] {
-            RecCall.TxReturning { tx_id, s, stmt_id, .. } => tx_id == 5u64 && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64,
-            _ => false,
-        }
+        assert tx_calls[before_tx + 2u64] is .TxQuery { tx_id: 5u64, s, stmt_id, .. }
+            && stmt_id == want_stmt_id(s) && stmt_id != 0u64
+        assert tx_calls[before_tx + 4u64] is .TxReturning { tx_id: 5u64, s, stmt_id, .. }
+            && stmt_id == want_stmt_id(s) && stmt_id != 0u64
 
         // Custom Patch adding a dynamic-shape where_query skips auto-caching (stmt_id == 0).
         let before_dyn = RecCtl.calls().len()
         RecCtl.push_rows(make_item_rows())
         let _ = sql.patch_one<ItemRow, QpmDynWherePatch, i64>(7i64, QpmDynWherePatch {})?
-        assert match RecCtl.calls()[before_dyn + 1u64] {
-            RecCall.Returning { stmt_id, .. } => stmt_id == 0u64,
-            _ => false,
-        }
+        assert RecCtl.calls()[before_dyn + 1u64] is .Returning { stmt_id: 0u64, .. }
 
         // Empty custom Patch with extra WHERE predicates preserves them on SELECT and respects static_shape.
         let before_es = RecCtl.calls().len()
         RecCtl.push_rows(make_item_rows())
         let _ = sql.patch_one<ItemRow, QpmEmptyStaticWherePatch, i64>(7i64, QpmEmptyStaticWherePatch {})?
-        assert match RecCtl.calls()[before_es + 1u64] {
-            RecCall.Query { s, params, stmt_id } => {
-                s == r#"SELECT "id", "title", "note", "ord" FROM "items" WHERE "ord" = $1 AND "id" = $2"#
-                    && params == [sql.int(3i64), sql.int(7i64)]
-                    && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64
-            },
-            _ => false,
-        }
+        assert RecCtl.calls()[before_es + 1u64] is .Query { s, params, stmt_id }
+            && s == r#"SELECT "id", "title", "note", "ord" FROM "items" WHERE "ord" = $1 AND "id" = $2"#
+            && params == [sql.int(3i64), sql.int(7i64)]
+            && stmt_id == want_stmt_id(s) && stmt_id != 0u64
         let before_ed = RecCtl.calls().len()
         RecCtl.push_rows(make_item_rows())
         let _ = sql.patch_one<ItemRow, QpmEmptyDynWherePatch, i64>(7i64, QpmEmptyDynWherePatch {})?
-        assert match RecCtl.calls()[before_ed + 1u64] {
-            RecCall.Query { s, params, stmt_id } => {
-                s == r#"SELECT "id", "title", "note", "ord" FROM "items" WHERE ("owner" = $1) AND "id" = $2"#
-                    && params == [sql.text("bob"), sql.int(7i64)]
-                    && stmt_id == 0u64
-            },
-            _ => false,
-        }
+        assert RecCtl.calls()[before_ed + 1u64] is .Query { s, params, stmt_id: 0u64 }
+            && s == r#"SELECT "id", "title", "note", "ord" FROM "items" WHERE ("owner" = $1) AND "id" = $2"#
+            && params == [sql.text("bob"), sql.int(7i64)]
         let before_ec = RecCtl.calls().len()
         RecCtl.push_rows(make_item_rows())
         let _ = sql.patch_one<ItemRow, QpmEmptyCommentWherePatch, i64>(7i64, QpmEmptyCommentWherePatch {})?
-        assert match RecCtl.calls()[before_ec + 1u64] {
-            RecCall.Query { s, params, stmt_id } => {
-                s == "SELECT \"id\", \"title\", \"note\", \"ord\" FROM \"items\" WHERE (ord = 3 -- keep\n) AND \"id\" = $1"
-                    && params == [sql.int(7i64)]
-                    && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64
-            },
-            _ => false,
-        }
+        assert RecCtl.calls()[before_ec + 1u64] is .Query { s, params, stmt_id }
+            && s == "SELECT \"id\", \"title\", \"note\", \"ord\" FROM \"items\" WHERE (ord = 3 -- keep\n) AND \"id\" = $1"
+            && params == [sql.int(7i64)] && stmt_id == want_stmt_id(s) && stmt_id != 0u64
         let before_eb = RecCtl.calls().len()
         assert (try sql.patch_one<ItemRow, QpmEmptyBadWherePatch, i64>(7i64, QpmEmptyBadWherePatch {})).err()
             == Option.Some(sql.Error.Syntax { at: 8u64 })
@@ -953,18 +899,12 @@ test "derive(sql.Patch), std.Json interop, ToVal range checks, and patch_one/pat
 
         // Empty Row columns / invalid table or PK identifiers rejected before calling Db.
         let before_bad = RecCtl.calls().len()
-        assert match (try sql.patch_one<QpmEmptyRow, ItemPatch, i64>(1i64, ItemPatch {})) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
-        assert match (try sql.patch_one<QpmBadTableRow, ItemPatch, i64>(1i64, ItemPatch {})) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
-        assert match (try sql.patch_one<QpmBadPkRow, ItemPatch, i64>(1i64, ItemPatch {})) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
+        assert (try sql.patch_one<QpmEmptyRow, ItemPatch, i64>(1, ItemPatch {})).err()
+            == .Some(.Usage)
+        assert (try sql.patch_one<QpmBadTableRow, ItemPatch, i64>(1, ItemPatch {})).err()
+            == .Some(.Usage)
+        assert (try sql.patch_one<QpmBadPkRow, ItemPatch, i64>(1, ItemPatch {})).err()
+            == .Some(.Usage)
         assert RecCtl.calls().len() == before_bad
 
         // u64.MAX id fails ToVal with Usage before calling Db.
@@ -974,105 +914,64 @@ test "derive(sql.Patch), std.Json interop, ToVal range checks, and patch_one/pat
         assert RecCtl.calls().len() == before_max
 
         let calls = RecCtl.calls()
-        assert match calls[1u64] {
-            RecCall.Query { s, params, stmt_id } => {
-                s == r#"SELECT "id", "title", "note", "ord" FROM "items" WHERE "id" = $1"#
-                    && params == [sql.int(7i64)]
-                    && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64
-            },
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.Returning { s, params, stmt_id } => {
-                s == r#"UPDATE "items" SET "title" = $1, "note" = NULL WHERE "id" = $2 RETURNING "id", "title", "note", "ord""#
-                    && params == [sql.text("new"), sql.int(7i64)]
-                    && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64
-            },
-            _ => false,
-        }
+        assert calls[1u64] is .Query { s, params, stmt_id }
+            && s == r#"SELECT "id", "title", "note", "ord" FROM "items" WHERE "id" = $1"#
+            && params == [sql.int(7i64)] && stmt_id == want_stmt_id(s) && stmt_id != 0u64
+        assert calls[5u64] is .Returning { s, params, stmt_id }
+            && s == r#"UPDATE "items" SET "title" = $1, "note" = NULL WHERE "id" = $2 RETURNING "id", "title", "note", "ord""#
+            && params == [sql.text("new"), sql.int(7i64)]
+            && stmt_id == want_stmt_id(s) && stmt_id != 0u64
     }
 }
 
 test "derive(sql.Patch) encodes user enum fields and defaults not_null by nullability" {
     // User enum field and Option<user enum>: Set binds, Set(None) emits NULL.
-    let p = EnumPatch {
-        priority: .Set(Priority.High),
-        opt_priority: .Set(Option.Some { value: Priority.Low }),
-    }
-    let up = sql.Update.new("items")?
-    sql.Patch.apply(p, mut up)?
-    up.where_eq("id", sql.int(1))?
-    let (s, params) = up.build(sql.Dialect.Postgres)?
-    assert s == r#"UPDATE "items" SET "priority" = $1, "opt_priority" = $2 WHERE "id" = $3"#
-    assert params == [sql.int(2), sql.int(1), sql.int(1)]
-
-    let p_none = EnumPatch { opt_priority: .Set(Option<Priority>.None) }
-    let up_none = sql.Update.new("items")?
-    sql.Patch.apply(p_none, mut up_none)?
-    up_none.where_eq("id", sql.int(1))?
-    let (s_none, params_none) = up_none.build(sql.Dialect.Sqlite)?
-    assert s_none == "UPDATE \"items\" SET \"opt_priority\" = NULL WHERE \"id\" = ?"
-    assert params_none == [sql.int(1)]
+    assert_patch_sql(
+        EnumPatch { priority: .Set(.High), opt_priority: .Set(.Some(.Low)) }, 1, .Postgres,
+        r#"UPDATE "items" SET "priority" = $1, "opt_priority" = $2 WHERE "id" = $3"#,
+        [sql.int(2), sql.int(1), sql.int(1)],
+    )?
+    assert_patch_sql(
+        EnumPatch { opt_priority: .Set(.None) }, 1, .Sqlite,
+        r#"UPDATE "items" SET "opt_priority" = NULL WHERE "id" = ?"#, [sql.int(1)],
+    )?
 
     // not_null: true: Unchanged skips every column, Set binds, Clear fails Constraint without SET.
     let up_empty = sql.Update.new("items")?
     sql.Patch.apply(StrictPatch {}, mut up_empty)?
     assert up_empty.is_empty()
 
-    let up_set = sql.Update.new("items")?
-    sql.Patch.apply(StrictPatch { title: .Set("keep"), raw: .Set(sql.int(9)) }, mut up_set)?
-    up_set.where_eq("id", sql.int(5))?
-    let (s_set, params_set) = up_set.build(sql.Dialect.Sqlite)?
-    assert s_set == "UPDATE \"items\" SET \"title\" = ?, \"raw\" = ? WHERE \"id\" = ?"
-    assert params_set == [sql.text("keep"), sql.int(9), sql.int(5)]
+    assert_patch_sql(
+        StrictPatch { title: .Set("keep"), raw: .Set(sql.int(9)) }, 5, .Sqlite,
+        r#"UPDATE "items" SET "title" = ?, "raw" = ? WHERE "id" = ?"#,
+        [sql.text("keep"), sql.int(9), sql.int(5)],
+    )?
 
-    let up_clear = sql.Update.new("items")?
-    assert match (try sql.Patch.apply(StrictPatch { title: .Clear }, mut up_clear)) {
-        Result.Err { error: sql.Error.Constraint } => true,
-        _ => false,
-    }
-    assert up_clear.is_empty()
-
-    // A Set whose ToVal encodes Null is also rejected for not_null fields.
-    let up_null = sql.Update.new("items")?
-    assert match (try sql.Patch.apply(StrictPatch { raw: .Set(sql.null()) }, mut up_null)) {
-        Result.Err { error: sql.Error.Constraint } => true,
-        _ => false,
-    }
-    assert up_null.is_empty()
+    // Clear and Set(Null) are rejected for not_null fields without mutating the Update.
+    assert_patch_constraint(StrictPatch { title: .Clear })?
+    assert_patch_constraint(StrictPatch { raw: .Set(sql.null()) })?
 
     // Omitted not_null on non-Option<T> defaults to not_null: true (including with column attr).
-    let up_def_clear = sql.Update.new("items")?
-    assert (try sql.Patch.apply(ItemPatch { title: .Clear }, mut up_def_clear)).err() == Option.Some(sql.Error.Constraint)
-    assert up_def_clear.is_empty()
-    let up_def_ord = sql.Update.new("items")?
-    assert (try sql.Patch.apply(ItemPatch { order: .Clear }, mut up_def_ord)).err() == Option.Some(sql.Error.Constraint)
-    assert up_def_ord.is_empty()
-    let up_def_raw = sql.Update.new("items")?
-    assert (try sql.Patch.apply(NullablePatch { raw: .Set(sql.null()) }, mut up_def_raw)).err() == Option.Some(sql.Error.Constraint)
-    assert up_def_raw.is_empty()
+    assert_patch_constraint(ItemPatch { title: .Clear })?
+    assert_patch_constraint(ItemPatch { order: .Clear })?
+    assert_patch_constraint(NullablePatch { raw: .Set(sql.null()) })?
 
     // Omitted not_null on Option<T> defaults to nullable: .Clear emits SET col = NULL.
-    let up_opt_clear = sql.Update.new("items")?
-    sql.Patch.apply(ItemPatch { note: .Clear }, mut up_opt_clear)?
-    up_opt_clear.where_eq("id", sql.int(1))?
-    let (s_opt, p_opt) = up_opt_clear.build(sql.Dialect.Sqlite)?
-    assert s_opt == "UPDATE \"items\" SET \"note\" = NULL WHERE \"id\" = ?"
-    assert p_opt == [sql.int(1)]
+    assert_patch_sql(
+        ItemPatch { note: .Clear }, 1, .Sqlite,
+        r#"UPDATE "items" SET "note" = NULL WHERE "id" = ?"#, [sql.int(1)],
+    )?
 
-    // Explicit not_null: false allows .Clear and .Set(Null) on non-Option<T>, and is accepted on Option<T>.
-    let up_loose = sql.Update.new("items")?
-    sql.Patch.apply(NullablePatch { title: .Clear, opt_raw: .Set(sql.null()), note: .Clear }, mut up_loose)?
-    up_loose.where_eq("id", sql.int(1))?
-    let (s_loose, params_loose) = up_loose.build(sql.Dialect.Sqlite)?
-    assert s_loose == "UPDATE \"items\" SET \"title\" = NULL, \"opt_raw\" = NULL, \"note\" = NULL WHERE \"id\" = ?"
-    assert params_loose == [sql.int(1)]
-    let up_loose_none = sql.Update.new("items")?
-    sql.Patch.apply(NullablePatch { note: .Set(.None) }, mut up_loose_none)?
-    up_loose_none.where_eq("id", sql.int(2))?
-    let (s_ln, p_ln) = up_loose_none.build(sql.Dialect.Sqlite)?
-    assert s_ln == "UPDATE \"items\" SET \"note\" = NULL WHERE \"id\" = ?"
-    assert p_ln == [sql.int(2)]
+    // Explicit not_null: false allows .Clear and .Set(Null) on non-Option<T> and Option<T>.
+    assert_patch_sql(
+        NullablePatch { title: .Clear, opt_raw: .Set(sql.null()), note: .Clear }, 1, .Sqlite,
+        r#"UPDATE "items" SET "title" = NULL, "opt_raw" = NULL, "note" = NULL WHERE "id" = ?"#,
+        [sql.int(1)],
+    )?
+    assert_patch_sql(
+        NullablePatch { note: .Set(.None) }, 2, .Sqlite,
+        r#"UPDATE "items" SET "note" = NULL WHERE "id" = ?"#, [sql.int(2)],
+    )?
 }
 
 test "derive_patch refuses invalid shapes, field types, attrs, identifiers, and duplicate columns" {
@@ -1100,34 +999,21 @@ test "derive_patch refuses invalid shapes, field types, attrs, identifiers, and 
     assert is_refused(sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("x", 5u64, dup_attr)] })), "x")
 
     let bad_key: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "non_null", value: std.meta.AttrValue.Bool { value: true } }]
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("x", 5u64, bad_key)] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "x" && reason.contains("unknown"),
-        _ => false,
-    }
+    assert_refused(derive_patch_fields([mk_field("x", 5u64, bad_key)]), "x", "unknown")
 
     let bad_ident: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "column", value: std.meta.AttrValue.Str { value: "a; DROP" } }]
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("x", 5u64, bad_ident)] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "x" && reason.contains("invalid"),
-        _ => false,
-    }
+    assert_refused(derive_patch_fields([mk_field("x", 5u64, bad_ident)]), "x", "invalid")
 
     let bad_ident2: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "column", value: std.meta.AttrValue.Str { value: repeat_a(129u64) } }]
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("x", 5u64, bad_ident2)] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "x" && reason.contains("invalid"),
-        _ => false,
-    }
+    assert_refused(derive_patch_fields([mk_field("x", 5u64, bad_ident2)]), "x", "invalid")
 
     // Duplicate resolved column names across fields.
     let col_a: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "column", value: std.meta.AttrValue.Str { value: "a" } }]
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("a", 5u64, []), mk_field("b", 5u64, col_a)] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "b" && reason.contains("duplicate"),
-        _ => false,
-    }
+    let dup_a = derive_patch_fields([mk_field("a", 5u64, []), mk_field("b", 5u64, col_a)])
+    assert_refused(dup_a, "b", "duplicate")
     let col_x: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "column", value: std.meta.AttrValue.Str { value: "x" } }]
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("a", 5u64, col_x), mk_field("b", 7u64, col_x)] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "b" && reason.contains("duplicate"),
-        _ => false,
-    }
+    let dup_x = derive_patch_fields([mk_field("a", 5u64, col_x), mk_field("b", 7u64, col_x)])
+    assert_refused(dup_x, "b", "duplicate")
 
     // Non-linear user enum and struct inner types are accepted.
     let ok_shape = std.meta.DefShape.Struct {
@@ -1138,35 +1024,17 @@ test "derive_patch refuses invalid shapes, field types, attrs, identifiers, and 
             mk_field("u", 16u64, []),
         ],
     }
-    assert match sql.derive_patch(mk_patch_schema(ok_shape)) {
-        std.meta.DerivePlan.Emit { .. } => true,
-        _ => false,
-    }
+    assert sql.derive_patch(mk_patch_schema(ok_shape)) is .Emit
 
     // Linear inner types remain refused.
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("p", 18u64, [])] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "p" && reason.contains("linear"),
-        _ => false,
-    }
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("p", 20u64, [])] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "p" && reason.contains("linear"),
-        _ => false,
-    }
+    assert_refused(derive_patch_fields([mk_field("p", 18u64, [])]), "p", "linear")
+    assert_refused(derive_patch_fields([mk_field("p", 20u64, [])]), "p", "linear")
 
     // not_null: true accepts non-option FieldPatch<T> and refuses FieldPatch<Option<T>>.
     let nn_true: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "not_null", value: std.meta.AttrValue.Bool { value: true } }]
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("n", 5u64, nn_true)] })) {
-        std.meta.DerivePlan.Emit { .. } => true,
-        _ => false,
-    }
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("n", 7u64, nn_true)] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "n" && reason.contains("not_null"),
-        _ => false,
-    }
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("n", 14u64, nn_true)] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "n" && reason.contains("not_null"),
-        _ => false,
-    }
+    assert derive_patch_fields([mk_field("n", 5u64, nn_true)]) is .Emit
+    assert_refused(derive_patch_fields([mk_field("n", 7u64, nn_true)]), "n", "not_null")
+    assert_refused(derive_patch_fields([mk_field("n", 14u64, nn_true)]), "n", "not_null")
     // not_null: false is accepted on both non-option and Option FieldPatch<T>.
     let nn_false: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "not_null", value: std.meta.AttrValue.Bool { value: false } }]
     assert sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("n", 5u64, nn_false)] })) is std.meta.DerivePlan.Emit { .. }
@@ -1196,47 +1064,36 @@ test "migrate validates inputs, applies atomically, verifies checksums, splits S
     // Empty slice and invalid metadata make zero Db calls; lexical rejections call Db.dialect() once each.
     provide { RecDb(sql.Dialect.Sqlite) } {
         assert sql.migrate([])? == 0u64
-        assert match (try sql.migrate([sql.Migration { version: 0i64, name: "z", up: "SELECT 1" }])) {
-            Result.Err { error: sql.Error.Usage } => true, _ => false,
+        let bad_meta: [(i64, str); 3] = [(0, "z"), (-1, "n"), (1, "  ")]
+        for i in 0..bad_meta.len() {
+            let (version, name) = (bad_meta[i].0, bad_meta[i].1.clone())
+            let m = sql.Migration { version, name, up: "SELECT 1" }
+            assert (try sql.migrate([m])).err() == .Some(.Usage)
         }
-        assert match (try sql.migrate([sql.Migration { version: -1i64, name: "n", up: "SELECT 1" }])) {
-            Result.Err { error: sql.Error.Usage } => true, _ => false,
-        }
-        assert match (try sql.migrate([
-            sql.Migration { version: 1i64, name: "a", up: "SELECT 1" },
-            sql.Migration { version: 1i64, name: "b", up: "SELECT 2" },
-        ])) {
-            Result.Err { error: sql.Error.Usage } => true, _ => false,
-        }
-        assert match (try sql.migrate([
-            sql.Migration { version: 2i64, name: "b", up: "SELECT 2" },
-            sql.Migration { version: 1i64, name: "a", up: "SELECT 1" },
-        ])) {
-            Result.Err { error: sql.Error.Usage } => true, _ => false,
-        }
-        assert match (try sql.migrate([sql.Migration { version: 1i64, name: "  ", up: "SELECT 1" }])) {
-            Result.Err { error: sql.Error.Usage } => true, _ => false,
-        }
+        assert (try sql.migrate([
+            sql.Migration { version: 1, name: "a", up: "SELECT 1" },
+            sql.Migration { version: 1, name: "b", up: "SELECT 2" },
+        ])).err() == .Some(.Usage)
+        assert (try sql.migrate([
+            sql.Migration { version: 2, name: "b", up: "SELECT 2" },
+            sql.Migration { version: 1, name: "a", up: "SELECT 1" },
+        ])).err() == .Some(.Usage)
         let meta_calls = RecCtl.calls()
         assert meta_calls.len() == 0u64
 
-        assert match (try sql.migrate([sql.Migration { version: 1i64, name: "a", up: " ; -- hi\n/* x */ " }])) {
-            Result.Err { error: sql.Error.Usage } => true, _ => false,
-        }
-        assert match (try sql.migrate([sql.Migration { version: 1i64, name: "a", up: "SELECT 'oops" }])) {
-            Result.Err { error: sql.Error.Syntax { .. } } => true, _ => false,
-        }
-        assert match (try sql.migrate([sql.Migration { version: 1i64, name: "a", up: "SELECT /* oops" }])) {
-            Result.Err { error: sql.Error.Syntax { .. } } => true, _ => false,
+        let blank_up = sql.Migration { version: 1, name: "a", up: " ; -- hi\n/* x */ " }
+        assert (try sql.migrate([blank_up])).err() == .Some(.Usage)
+        for up in ["SELECT 'oops", "SELECT /* oops"] {
+            let m = sql.Migration { version: 1, name: "a", up: up.clone() }
+            assert (try sql.migrate([m])).err() is .Some(.Syntax)
         }
         let sqlite_calls = RecCtl.calls()
         assert_only_dialect_calls(sqlite_calls.view_of(), 3u64)
     }
 
     provide { RecDb(sql.Dialect.Postgres) } {
-        assert match (try sql.migrate([sql.Migration { version: 1i64, name: "a", up: r"SELECT $fn$oops" }])) {
-            Result.Err { error: sql.Error.Syntax { .. } } => true, _ => false,
-        }
+        let bad_dq = sql.Migration { version: 1, name: "a", up: r"SELECT $fn$oops" }
+        assert (try sql.migrate([bad_dq])).err() is .Some(.Syntax)
         let calls = RecCtl.calls()
         assert_only_dialect_calls(calls.view_of(), 1u64)
     }
@@ -1260,76 +1117,41 @@ INSERT INTO t VALUES ('x; y', 'p; q'); -- trailing; comment"#,
         RecCtl.push_rows(make_rows(["version", "checksum"], []))
         assert sql.migrate([m1.clone(), m2.clone(), m3.clone()])? == 3u64
         let calls = RecCtl.calls()
-        assert match calls[1u64] {
-            RecCall.Exec { s, .. } => s.contains("version INTEGER PRIMARY KEY"),
-            _ => false,
-        }
+        assert calls[1u64] is .Exec { s, .. } && s.contains("version INTEGER PRIMARY KEY")
         // m1: Begin(3), TxExec stmt(4), TxExec insert(5), Commit(6)
         // m2: Begin(7), TxExec stmt1(8), TxExec stmt2(9), TxExec insert(10), Commit(11)
         // m3: Begin(12), TxExec stmt(13), TxExec insert(14), Commit(15)
         assert calls.len() == 16u64
         assert calls[3u64] is RecCall.Begin { mode: sql.TxMode.Immediate }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, params, .. } => {
-                s == "INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)"
-                    && params == [sql.int(1i64), sql.text("create_t"), sql.text(c1)]
-            },
-            _ => false,
-        }
-        assert match calls[8u64] {
-            RecCall.TxExec { s, .. } => s == r#"INSERT INTO t VALUES ('a; b', 'c''; d', "e; f", `g; h`)"#,
-            _ => false,
-        }
-        assert match calls[9u64] {
-            RecCall.TxExec { s, .. } => s == "-- comment; with semi\n/* block; comment */\nINSERT INTO t VALUES ('x; y', 'p; q')",
-            _ => false,
-        }
+        assert calls[5u64] is .TxExec { s, params, .. }
+            && s == "INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)"
+            && params == [sql.int(1i64), sql.text("create_t"), sql.text(c1)]
+        assert calls[8u64] is .TxExec { s, .. }
+            && s == r#"INSERT INTO t VALUES ('a; b', 'c''; d', "e; f", `g; h`)"#
+        assert calls[9u64] is .TxExec { s, .. }
+            && s == "-- comment; with semi\n/* block; comment */\nINSERT INTO t VALUES ('x; y', 'p; q')"
         assert calls[15u64] is RecCall.Commit { .. }
     }
 
     // Idempotent re-run -> 0 applied, no Begin.
     provide { RecDb(sql.Dialect.Sqlite) } {
-        RecCtl.push_rows(make_rows(
-            ["version", "checksum"],
-            [
-                make_rec([sql.int(1i64), sql.text(c1)]),
-                make_rec([sql.int(2i64), sql.text(c2)]),
-                make_rec([sql.int(3i64), sql.text(c3)]),
-            ],
-        ))
+        push_applied_rows([(1, c1.clone()), (2, c2.clone()), (3, c3.clone())])
         assert sql.migrate([m1.clone(), m2.clone(), m3.clone()])? == 0u64
         assert RecCtl.calls().len() == 3u64
     }
 
     // Checksum mismatch fails before applying pending m3.
     provide { RecDb(sql.Dialect.Sqlite) } {
-        RecCtl.push_rows(make_rows(
-            ["version", "checksum"],
-            [
-                make_rec([sql.int(1i64), sql.text(c1)]),
-                make_rec([sql.int(2i64), sql.text("deadbeef")]),
-            ],
-        ))
-        assert match (try sql.migrate([m1.clone(), m2.clone(), m3.clone()])) {
-            Result.Err { error: sql.Error.MigrationMismatch { version: 2i64 } } => true,
-            _ => false,
-        }
+        push_applied_rows([(1, c1.clone()), (2, "deadbeef")])
+        assert (try sql.migrate([m1.clone(), m2.clone(), m3.clone()])).err()
+            == .Some(.MigrationMismatch { version: 2 })
         assert RecCtl.calls().len() == 3u64
     }
 
     // Gap below max applied version is refused without applying anything.
     provide { RecDb(sql.Dialect.Sqlite) } {
-        RecCtl.push_rows(make_rows(
-            ["version", "checksum"],
-            [
-                make_rec([sql.int(1i64), sql.text(c1)]),
-                make_rec([sql.int(3i64), sql.text(c3)]),
-            ],
-        ))
-        assert match (try sql.migrate([m1.clone(), m2.clone(), m3.clone()])) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
+        push_applied_rows([(1, c1.clone()), (3, c3)])
+        assert (try sql.migrate([m1.clone(), m2.clone(), m3.clone()])).err() == .Some(.Usage)
         assert RecCtl.calls().len() == 3u64
     }
 
@@ -1339,10 +1161,7 @@ INSERT INTO t VALUES ('x; y', 'p; q'); -- trailing; comment"#,
         RecCtl.push_exec(0i64) // CREATE TABLE schema_migrations
         RecCtl.push_exec(0i64) // m2 stmt 1
         RecCtl.push_exec_err(sql.Error.Constraint) // m2 stmt 2
-        assert match (try sql.migrate([m2.clone(), m3.clone()])) {
-            Result.Err { error: sql.Error.Constraint } => true,
-            _ => false,
-        }
+        assert (try sql.migrate([m2.clone(), m3.clone()])).err() == .Some(.Constraint)
         let calls = RecCtl.calls()
         assert calls.len() == 7u64
         assert calls[3u64] is RecCall.Begin { mode: sql.TxMode.Immediate }
@@ -1351,56 +1170,27 @@ INSERT INTO t VALUES ('x; y', 'p; q'); -- trailing; comment"#,
 
     // Checksum mismatch takes precedence over an out-of-order gap below max applied.
     provide { RecDb(sql.Dialect.Sqlite) } {
-        RecCtl.push_rows(make_rows(
-            ["version", "checksum"],
-            [
-                make_rec([sql.int(1i64), sql.text(c1)]),
-                make_rec([sql.int(3i64), sql.text("wrong")]),
-            ],
-        ))
-        assert match (try sql.migrate([m1.clone(), m2.clone(), m3.clone()])) {
-            Result.Err { error: sql.Error.MigrationMismatch { version: 3i64 } } => true,
-            _ => false,
-        }
+        push_applied_rows([(1, c1.clone()), (3, "wrong")])
+        assert (try sql.migrate([m1.clone(), m2.clone(), m3.clone()])).err()
+            == .Some(.MigrationMismatch { version: 3 })
         assert RecCtl.calls().len() == 3u64
     }
 
     // Older binary supplying a matching prefix of applied migrations is a no-op.
     provide { RecDb(sql.Dialect.Sqlite) } {
-        RecCtl.push_rows(make_rows(
-            ["version", "checksum"],
-            [
-                make_rec([sql.int(1i64), sql.text(c1)]),
-                make_rec([sql.int(2i64), sql.text(c2)]),
-            ],
-        ))
+        push_applied_rows([(1, c1.clone()), (2, c2)])
         assert sql.migrate([m1.clone()])? == 0u64
         assert RecCtl.calls().len() == 3u64
     }
 
     // Corrupt schema_migrations rows (duplicate or non-positive version) fail Decode.
     provide { RecDb(sql.Dialect.Sqlite) } {
-        RecCtl.push_rows(make_rows(
-            ["version", "checksum"],
-            [
-                make_rec([sql.int(1i64), sql.text(c1)]),
-                make_rec([sql.int(1i64), sql.text(c1)]),
-            ],
-        ))
-        assert match (try sql.migrate([m1.clone()])) {
-            Result.Err { error: sql.Error.Decode } => true,
-            _ => false,
-        }
+        push_applied_rows([(1, c1.clone()), (1, c1.clone())])
+        assert (try sql.migrate([m1.clone()])).err() == .Some(.Decode)
     }
     provide { RecDb(sql.Dialect.Sqlite) } {
-        RecCtl.push_rows(make_rows(
-            ["version", "checksum"],
-            [make_rec([sql.int(0i64), sql.text(c1)])],
-        ))
-        assert match (try sql.migrate([m1.clone()])) {
-            Result.Err { error: sql.Error.Decode } => true,
-            _ => false,
-        }
+        push_applied_rows([(0, c1)])
+        assert (try sql.migrate([m1.clone()])).err() == .Some(.Decode)
     }
 
     // Postgres dialect uses BIGINT PRIMARY KEY and $1, $2, $3.
@@ -1408,16 +1198,9 @@ INSERT INTO t VALUES ('x; y', 'p; q'); -- trailing; comment"#,
         RecCtl.push_rows(make_rows(["version", "checksum"], []))
         assert sql.migrate(SAMPLE_MIGRATIONS)? == 1u64
         let calls = RecCtl.calls()
-        assert match calls[1u64] {
-            RecCall.Exec { s, .. } => s.contains("version BIGINT PRIMARY KEY"),
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, .. } => {
-                s == r"INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)"
-            },
-            _ => false,
-        }
+        assert calls[1u64] is .Exec { s, .. } && s.contains("version BIGINT PRIMARY KEY")
+        assert calls[5u64] is .TxExec { s, .. }
+            && s == r"INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)"
     }
 }
 
@@ -1434,10 +1217,7 @@ test "Update rejects ASCII case-insensitive SET collisions on SQLite but allows 
     u.set("Name", sql.text("A"))?
     u.set("name", sql.text("b"))?
     u.where_eq("id", sql.int(1i64))?
-    assert match (try u.build(sql.Dialect.Sqlite)) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try u.build(.Sqlite)).err() == .Some(.Usage)
     let (pg_sql, pg_params) = u.build(sql.Dialect.Postgres)?
     assert pg_sql == r#"UPDATE "users" SET "Name" = $1, "name" = $2 WHERE "id" = $3"#
     assert pg_params == [sql.text("A"), sql.text("b"), sql.int(1i64)]
@@ -1447,10 +1227,7 @@ test "Update rejects ASCII case-insensitive SET collisions on SQLite but allows 
     let up = sql.Update.new("users")?
     sql.Patch.apply(both, mut up)?
     up.where_eq("id", sql.int(1i64))?
-    assert match (try up.build(sql.Dialect.Sqlite)) {
-        Result.Err { error: sql.Error.Usage } => true,
-        _ => false,
-    }
+    assert (try up.build(.Sqlite)).err() == .Some(.Usage)
     let (pg_p, _) = up.build(sql.Dialect.Postgres)?
     assert pg_p == r#"UPDATE "users" SET "Name" = $1, "name" = NULL WHERE "id" = $2"#
 
@@ -1479,10 +1256,7 @@ test "migrate rejects top-level transaction-control statements and vertical-tab 
         ]
         for i in 0u64..bad_ups.len() {
             mut_pair[1u64].up = bad_ups[i].clone()
-            assert match (try sql.migrate(mut_pair.view_of())) {
-                Result.Err { error: sql.Error.Usage } => true,
-                _ => false,
-            }
+            assert (try sql.migrate(mut_pair.view_of())).err() == .Some(.Usage)
         }
         let calls = RecCtl.calls()
         assert_only_dialect_calls(calls.view_of(), 6u64)
@@ -1490,23 +1264,11 @@ test "migrate rejects top-level transaction-control statements and vertical-tab 
     // Vertical-tab-only name is rejected consistently with `is_ascii_ws` before running SQL.
     provide { RecDb(sql.Dialect.Sqlite) } {
         let vt_name = sql.Migration { version: 1i64, name: vt.clone(), up: "SELECT 1" }
-        assert match (try sql.migrate([vt_name])) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
+        assert (try sql.migrate([vt_name])).err() == .Some(.Usage)
         assert RecCtl.calls().len() == 0u64
     }
     // Nested block comments apply only to PostgreSQL/DuckDB; SQLite closes at the first */.
-    provide { RecDb(sql.Dialect.Postgres) } {
-        let nested_bad = sql.Migration {
-            version: 1i64,
-            name: "nested_bad",
-            up: "/* /* nested */ */ bEgIn IMMEDIATE",
-        }
-        assert (try sql.migrate([nested_bad])).err() == Option.Some(sql.Error.Usage)
-        let calls = RecCtl.calls()
-        assert_only_dialect_calls(calls.view_of(), 1u64)
-    }
+    assert_migrate_usage(.Postgres, ["/* /* nested */ */ bEgIn IMMEDIATE"])
 
     // Benign identifiers and literals mentioning COMMIT succeed.
     let benign = sql.Migration {
@@ -1518,14 +1280,8 @@ test "migrate rejects top-level transaction-control statements and vertical-tab 
         RecCtl.push_rows(make_rows(["version", "checksum"], []))
         assert sql.migrate([benign])? == 1u64
         let calls = RecCtl.calls()
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == "CREATE TABLE commit_log (id INT)",
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, .. } => s == "INSERT INTO commit_log VALUES ('COMMIT')",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == "CREATE TABLE commit_log (id INT)"
+        assert calls[5u64] is .TxExec { s, .. } && s == "INSERT INTO commit_log VALUES ('COMMIT')"
     }
 }
 
@@ -1560,22 +1316,13 @@ test "Query, Update, Patch, and migrate lexical and ordering edge cases" {
             ItemPatch { title: .Set("sq"), note: .Clear },
         )?
         let calls = RecCtl.calls()
-        assert match calls[1u64] {
-            RecCall.Query { s, params, stmt_id } => {
-                s == r#"SELECT "id", "title", "note", "ord" FROM "items" WHERE "id" = ?"#
-                    && params == [sql.int(7i64)]
-                    && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64
-            },
-            _ => false,
-        }
-        assert match calls[3u64] {
-            RecCall.Returning { s, params, stmt_id } => {
-                s == r#"UPDATE "items" SET "title" = ?, "note" = NULL WHERE "id" = ? RETURNING "id", "title", "note", "ord""#
-                    && params == [sql.text("sq"), sql.int(7i64)]
-                    && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64
-            },
-            _ => false,
-        }
+        assert calls[1u64] is .Query { s, params, stmt_id }
+            && s == r#"SELECT "id", "title", "note", "ord" FROM "items" WHERE "id" = ?"#
+            && params == [sql.int(7i64)] && stmt_id == want_stmt_id(s) && stmt_id != 0u64
+        assert calls[3u64] is .Returning { s, params, stmt_id }
+            && s == r#"UPDATE "items" SET "title" = ?, "note" = NULL WHERE "id" = ? RETURNING "id", "title", "note", "ord""#
+            && params == [sql.text("sq"), sql.int(7i64)]
+            && stmt_id == want_stmt_id(s) && stmt_id != 0u64
     }
 
     // (d) PostgreSQL positional params in migrations split on top-level semicolons.
@@ -1584,14 +1331,8 @@ test "Query, Update, Patch, and migrate lexical and ordering edge cases" {
         let dm = sql.Migration { version: 1i64, name: "dollar_num", up: r"SELECT $1 + $2; SELECT 2" }
         assert sql.migrate([dm])? == 1u64
         let calls = RecCtl.calls()
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == r"SELECT $1 + $2",
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, .. } => s == "SELECT 2",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == r"SELECT $1 + $2"
+        assert calls[5u64] is .TxExec { s, .. } && s == "SELECT 2"
     }
 }
 
@@ -1614,27 +1355,18 @@ test "migrate preflight skips UTF-8 BOM, rejects bare CR in line comments and AB
         ]
         for i in 0u64..bad_ups.len() {
             pair[1u64].up = bad_ups[i].clone()
-            assert match (try sql.migrate(pair.view_of())) {
-                Result.Err { error: sql.Error.Usage } => true,
-                _ => false,
-            }
+            assert (try sql.migrate(pair.view_of())).err() == .Some(.Usage)
         }
         // BOM-only up is rejected during lexical preflight after Db.dialect().
         let bom_up = sql.Migration { version: 1i64, name: "ok", up: "  ".concat(bom).concat(" ; ") }
-        assert match (try sql.migrate([bom_up])) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
+        assert (try sql.migrate([bom_up])).err() == .Some(.Usage)
         let calls = RecCtl.calls()
         assert_only_dialect_calls(calls.view_of(), 8u64)
     }
     // BOM-only name is rejected during metadata validation before touching Db.
     provide { RecDb(sql.Dialect.Sqlite) } {
         let bom_name = sql.Migration { version: 1i64, name: bom.clone(), up: "SELECT 1" }
-        assert match (try sql.migrate([bom_name])) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
+        assert (try sql.migrate([bom_name])).err() == .Some(.Usage)
         assert RecCtl.calls().len() == 0u64
     }
 
@@ -1652,10 +1384,7 @@ test "migrate preflight skips UTF-8 BOM, rejects bare CR in line comments and AB
         let calls = RecCtl.calls()
         // Dialect(0), Exec DDL(1), Query applied(2), Begin(3), 6 TxExec stmts(4..9), TxExec insert(10), Commit(11)
         assert calls.len() == 12u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == "-- note\r\nCREATE TABLE t(id INT)",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == "-- note\r\nCREATE TABLE t(id INT)"
     }
 }
 
@@ -1669,15 +1398,10 @@ FROM t"#
         assert sql.migrate([m_sq])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 8u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == r#"INSERT INTO t VALUES ('a; b', 'c''; d', "e; f", `g; h`) /* block; comment */"#,
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, .. } => s == r#"SELECT 'p; q', "r; s" -- line; comment
-FROM t"#,
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. }
+            && s == r#"INSERT INTO t VALUES ('a; b', 'c''; d', "e; f", `g; h`) /* block; comment */"#
+        assert calls[5u64] is .TxExec { s, .. } && s == r#"SELECT 'p; q', "r; s" -- line; comment
+FROM t"#
     }
     let up_pg = r#"INSERT INTO t VALUES ('a; b', 'c''; d', "e; f") /* block; /* nested; */ */;
 SELECT $$p; q$$, $tag$r; s$tag$ -- line; comment
@@ -1688,15 +1412,11 @@ FROM t"#
         assert sql.migrate([m_pg])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 8u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == r#"INSERT INTO t VALUES ('a; b', 'c''; d', "e; f") /* block; /* nested; */ */"#,
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, .. } => s == r#"SELECT $$p; q$$, $tag$r; s$tag$ -- line; comment
-FROM t"#,
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. }
+            && s == r#"INSERT INTO t VALUES ('a; b', 'c''; d', "e; f") /* block; /* nested; */ */"#
+        assert calls[5u64] is .TxExec { s, .. }
+            && s == r#"SELECT $$p; q$$, $tag$r; s$tag$ -- line; comment
+FROM t"#
     }
 }
 
@@ -1707,10 +1427,7 @@ test "migrate rejects Dialect.Mysql with Usage before executing any DDL or query
             name: "init",
             up: "CREATE TABLE t (id BIGINT PRIMARY KEY)",
         }
-        assert match (try sql.migrate([m])) {
-            Result.Err { error: sql.Error.Usage } => true,
-            _ => false,
-        }
+        assert (try sql.migrate([m])).err() == .Some(.Usage)
         let calls = RecCtl.calls()
         assert calls.len() == 1u64 && calls[0u64] is RecCall.Dialect
     }
@@ -1846,42 +1563,30 @@ test "Update.set_default and sql.FieldPatch .Default emit DEFAULT and reject SQL
     assert dp_p == [sql.text("next"), sql.int(7i64)]
 
     // not_null: true on sql.FieldPatch rejects .Clear and .Set(Null), allows .Default.
-    let us_ok = sql.Update.new("items")?
-    sql.Patch.apply(StrictSqlPatch { title: .Default, raw: .Set(sql.int(3i64)) }, mut us_ok)?
-    us_ok.where_eq("id", sql.int(1i64))?
-    let (us_pg, us_p) = us_ok.build(sql.Dialect.Postgres)?
-    assert us_pg == "UPDATE \"items\" SET \"title\" = DEFAULT, \"raw\" = $1 WHERE \"id\" = $2"
-    assert us_p == [sql.int(3i64), sql.int(1i64)]
-    let us_clr = sql.Update.new("items")?
-    assert (try sql.Patch.apply(StrictSqlPatch { title: .Clear }, mut us_clr)).err() == Option.Some(sql.Error.Constraint)
-    let us_null = sql.Update.new("items")?
-    assert (try sql.Patch.apply(StrictSqlPatch { raw: .Set(sql.null()) }, mut us_null)).err() == Option.Some(sql.Error.Constraint)
+    assert_patch_sql(
+        StrictSqlPatch { title: .Default, raw: .Set(sql.int(3)) }, 1, .Postgres,
+        r#"UPDATE "items" SET "title" = DEFAULT, "raw" = $1 WHERE "id" = $2"#,
+        [sql.int(3), sql.int(1)],
+    )?
+    assert_patch_constraint(StrictSqlPatch { title: .Clear })?
+    assert_patch_constraint(StrictSqlPatch { raw: .Set(sql.null()) })?
 
     // Omitted not_null on sql.FieldPatch<T> defaults to not_null: true (allowing .Default);
     // Option<T> defaults to nullable; explicit not_null: false allows .Clear on both.
-    let ud_clr = sql.Update.new("items")?
-    assert (try sql.Patch.apply(DefaultNullabilitySqlPatch { order: .Clear }, mut ud_clr)).err() == Option.Some(sql.Error.Constraint)
-    assert ud_clr.is_empty()
-    let ud_null = sql.Update.new("items")?
-    assert (try sql.Patch.apply(DefaultNullabilitySqlPatch { raw: .Set(sql.null()) }, mut ud_null)).err() == Option.Some(sql.Error.Constraint)
-    assert ud_null.is_empty()
-    let ud_def = sql.Update.new("items")?
-    sql.Patch.apply(DefaultNullabilitySqlPatch { order: .Default }, mut ud_def)?
-    ud_def.where_eq("id", sql.int(1i64))?
-    let (ud_def_sql, ud_def_p) = ud_def.build(sql.Dialect.Postgres)?
-    assert ud_def_sql == "UPDATE \"items\" SET \"order\" = DEFAULT WHERE \"id\" = $1"
-    assert ud_def_p == [sql.int(1i64)]
-    let ud_opt = sql.Update.new("items")?
-    sql.Patch.apply(DefaultablePatch { note: .Clear }, mut ud_opt)?
-    ud_opt.where_eq("id", sql.int(1i64))?
-    let (ud_opt_sql, _) = ud_opt.build(sql.Dialect.Postgres)?
-    assert ud_opt_sql == "UPDATE \"items\" SET \"note\" = NULL WHERE \"id\" = $1"
-    let ud_loose = sql.Update.new("items")?
-    sql.Patch.apply(DefaultNullabilitySqlPatch { opt_order: .Clear, note: .Clear }, mut ud_loose)?
-    ud_loose.where_eq("id", sql.int(2i64))?
-    let (ud_loose_sql, ud_loose_p) = ud_loose.build(sql.Dialect.Postgres)?
-    assert ud_loose_sql == "UPDATE \"items\" SET \"opt_order\" = NULL, \"note\" = NULL WHERE \"id\" = $1"
-    assert ud_loose_p == [sql.int(2i64)]
+    assert_patch_constraint(DefaultNullabilitySqlPatch { order: .Clear })?
+    assert_patch_constraint(DefaultNullabilitySqlPatch { raw: .Set(sql.null()) })?
+    assert_patch_sql(
+        DefaultNullabilitySqlPatch { order: .Default }, 1, .Postgres,
+        r#"UPDATE "items" SET "order" = DEFAULT WHERE "id" = $1"#, [sql.int(1)],
+    )?
+    assert_patch_sql(
+        DefaultablePatch { note: .Clear }, 1, .Postgres,
+        r#"UPDATE "items" SET "note" = NULL WHERE "id" = $1"#, [sql.int(1)],
+    )?
+    assert_patch_sql(
+        DefaultNullabilitySqlPatch { opt_order: .Clear, note: .Clear }, 2, .Postgres,
+        r#"UPDATE "items" SET "opt_order" = NULL, "note" = NULL WHERE "id" = $1"#, [sql.int(2)],
+    )?
 
     // set_patch validates column name even when .Unchanged.
     let ubad = sql.Update.new("items")?
@@ -1897,7 +1602,7 @@ test "Update.set_default and sql.FieldPatch .Default emit DEFAULT and reject SQL
         assert calls[1u64] is RecCall.Returning { s, params, stmt_id }
             && s == "UPDATE \"items\" SET \"ord\" = DEFAULT WHERE \"id\" = $1 RETURNING \"id\", \"title\", \"note\", \"ord\""
             && params == [sql.int(7i64)]
-            && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64
+            && stmt_id == want_stmt_id(s) && stmt_id != 0u64
     }
     provide { RecDb(sql.Dialect.Sqlite) } {
         assert (try sql.patch_one<ItemRow, DefaultablePatch, i64>(7i64, DefaultablePatch { order: .Default })).err() == Option.Some(sql.Error.Usage)
@@ -1912,10 +1617,8 @@ test "Update.set_default and sql.FieldPatch .Default emit DEFAULT and reject SQL
     // 24 = std.FieldPatch<sql.FieldPatch<i64>>, 25 = sql.FieldPatch<Option<sql.FieldPatch<i64>>>
     let nn_true: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "not_null", value: std.meta.AttrValue.Bool { value: true } }]
     assert sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("x", 21u64, nn_true)] })) is std.meta.DerivePlan.Emit { .. }
-    assert match sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("x", 22u64, nn_true)] })) {
-        std.meta.DerivePlan.Refuse { field, reason } => field == "x" && reason.contains("sql.FieldPatch<Option<T>>"),
-        _ => false,
-    }
+    let nn_opt = derive_patch_fields([mk_field("x", 22u64, nn_true)])
+    assert_refused(nn_opt, "x", "sql.FieldPatch<Option<T>>")
     let nn_false: Vec<std.meta.AttrArg> = [std.meta.AttrArg { key: "not_null", value: std.meta.AttrValue.Bool { value: false } }]
     assert sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("x", 21u64, nn_false)] })) is std.meta.DerivePlan.Emit { .. }
     assert sql.derive_patch(mk_patch_schema(std.meta.DefShape.Struct { linear: false, fields: [mk_field("x", 22u64, nn_false)] })) is std.meta.DerivePlan.Emit { .. }
@@ -1941,28 +1644,13 @@ test "migrate strips leading UTF-8 BOM from emitted statements and rejects mid-s
         assert sql.migrate([m])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 9u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == "CREATE TABLE t(x INT)",
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, .. } => s == "INSERT INTO t VALUES ('".concat(bom).concat("')"),
-            _ => false,
-        }
-        assert match calls[6u64] {
-            RecCall.TxExec { s, .. } => s == "SELECT 1",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == "CREATE TABLE t(x INT)"
+        assert calls[5u64] is .TxExec { s, .. }
+            && s == "INSERT INTO t VALUES ('".concat(bom).concat("')")
+        assert calls[6u64] is .TxExec { s, .. } && s == "SELECT 1"
     }
     // Unquoted mid-statement BOM is rejected during preflight before executing any SQL.
-    let bad_mid = sql.Migration { version: 1i64, name: "mid", up: "SELECT ".concat(bom).concat(" 1") }
-    let bad_trail = sql.Migration { version: 1i64, name: "trail", up: "SELECT 1".concat(bom) }
-    provide { RecDb(sql.Dialect.Sqlite) } {
-        assert (try sql.migrate([bad_mid])).err() == Option.Some(sql.Error.Usage)
-        assert (try sql.migrate([bad_trail])).err() == Option.Some(sql.Error.Usage)
-        let calls = RecCtl.calls()
-        assert_only_dialect_calls(calls.view_of(), 2u64)
-    }
+    assert_migrate_usage(.Sqlite, ["SELECT ".concat(bom).concat(" 1"), "SELECT 1".concat(bom)])
 }
 
 test "migrate splitting supports E-prefixed strings, dollar-tag boundaries, and SQLite-only bracket identifiers" {
@@ -1977,14 +1665,8 @@ test "migrate splitting supports E-prefixed strings, dollar-tag boundaries, and 
         assert sql.migrate([me])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 8u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == r"SELECT E'it\'s ; here', e'end\\'",
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, .. } => s == r"SELECT foo$tag$bar",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == r"SELECT E'it\'s ; here', e'end\\'"
+        assert calls[5u64] is .TxExec { s, .. } && s == r"SELECT foo$tag$bar"
     }
 
     // SQLite bracket identifiers keep ';' inside [...] intact in migrate; Postgres splits on ';'.
@@ -1994,17 +1676,11 @@ test "migrate splitting supports E-prefixed strings, dollar-tag boundaries, and 
         assert sql.migrate([mb])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 7u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == "CREATE TABLE [a;b] (x INT)",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == "CREATE TABLE [a;b] (x INT)"
     }
     provide { RecDb(sql.Dialect.Sqlite) } {
         let mb_unterm = sql.Migration { version: 1i64, name: "br_bad", up: "CREATE TABLE [a (x INT)" }
-        assert match (try sql.migrate([mb_unterm])) {
-            Result.Err { error: sql.Error.Syntax { .. } } => true,
-            _ => false,
-        }
+        assert (try sql.migrate([mb_unterm])).err() is .Some(.Syntax)
         assert RecCtl.calls().len() == 1u64
     }
     provide { RecDb(sql.Dialect.Postgres) } {
@@ -2027,14 +1703,8 @@ test "migrate handles non-ASCII PostgreSQL dollar-quote tags and validate_ident 
         assert sql.migrate([m])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 8u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == r"SELECT $é$; COMMIT; $é$",
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, .. } => s == "COMMITé",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == r"SELECT $é$; COMMIT; $é$"
+        assert calls[5u64] is .TxExec { s, .. } && s == "COMMITé"
     }
 
     // Leading UTF-8 BOM before COMMIT is still rejected.
@@ -2059,10 +1729,7 @@ test "Update.where_query propagates errors, validates emptiness, and splices fra
     u_err.set("title", sql.text("x"))?
     let bad_bind = sql.bind(QpmBadId {})
     assert !bad_bind.is_ok()
-    assert match (try u_err.where_query(bad_bind)) {
-        Result.Err { error: sql.Error.Constraint } => true,
-        _ => false,
-    }
+    assert (try u_err.where_query(bad_bind)).err() == .Some(.Constraint)
     assert (try u_err.where_query(sql.ident("bad col"))).err() == Option.Some(sql.Error.Usage)
     assert (try u_err.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Usage)
 
@@ -2187,25 +1854,13 @@ test "Update runners hash static-shape statements and skip dynamic-shape where_q
         let _ = us.returning_all<ItemRow>()?
         let calls = RecCtl.calls()
         assert calls.len() == 8u64
-        assert match calls[1u64] {
-            RecCall.Exec { s, stmt_id, .. } => {
-                s == r#"UPDATE "items" SET "title" = $1 WHERE active = $2"#
-                    && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64
-            },
-            _ => false,
-        }
+        assert calls[1u64] is .Exec { s, stmt_id, .. }
+            && s == r#"UPDATE "items" SET "title" = $1 WHERE active = $2"#
+            && stmt_id == want_stmt_id(s) && stmt_id != 0u64
         let want_ret = r#"UPDATE "items" SET "title" = $1 WHERE active = $2 RETURNING "id", "title", "note", "ord""#
-        assert match calls[3u64] {
-            RecCall.Returning { s, stmt_id, .. } => s == want_ret && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64,
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.Returning { s, stmt_id, .. } => s == want_ret && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64,
-            _ => false,
-        }
-        assert match calls[7u64] {
-            RecCall.Returning { s, stmt_id, .. } => s == want_ret && stmt_id == qpm_stmt_id(s) && stmt_id != 0u64,
-            _ => false,
+        for idx in [3u64, 5u64, 7u64] {
+            assert calls[idx] is .Returning { s, stmt_id, .. }
+                && s == want_ret && stmt_id == want_stmt_id(s) && stmt_id != 0u64
         }
 
         // Dynamic-shape sql.list where_query forces stmt_id = 0 on exec and returning_one.
@@ -2218,14 +1873,8 @@ test "Update runners hash static-shape statements and skip dynamic-shape where_q
         let _ = ud.returning_one<ItemRow>()?
         let calls2 = RecCtl.calls()
         assert calls2.len() == 12u64
-        assert match calls2[9u64] {
-            RecCall.Exec { stmt_id, .. } => stmt_id == 0u64,
-            _ => false,
-        }
-        assert match calls2[11u64] {
-            RecCall.Returning { stmt_id, .. } => stmt_id == 0u64,
-            _ => false,
-        }
+        assert calls2[9u64] is .Exec { stmt_id: 0u64, .. }
+        assert calls2[11u64] is .Returning { stmt_id: 0u64, .. }
 
         // Dynamic-shape sql.ident where_query forces stmt_id = 0 on returning_opt / returning_all.
         let ui = sql.Update.new("items")?
@@ -2237,14 +1886,8 @@ test "Update runners hash static-shape statements and skip dynamic-shape where_q
         let _ = ui.returning_all<ItemRow>()?
         let calls3 = RecCtl.calls()
         assert calls3.len() == 16u64
-        assert match calls3[13u64] {
-            RecCall.Returning { stmt_id, .. } => stmt_id == 0u64,
-            _ => false,
-        }
-        assert match calls3[15u64] {
-            RecCall.Returning { stmt_id, .. } => stmt_id == 0u64,
-            _ => false,
-        }
+        assert calls3[13u64] is .Returning { stmt_id: 0u64, .. }
+        assert calls3[15u64] is .Returning { stmt_id: 0u64, .. }
 
         // where_query ignores the fragment's PrepareMode (only static_shape propagates).
         let u_never = sql.Update.new("items")?
@@ -2256,14 +1899,9 @@ test "Update runners hash static-shape statements and skip dynamic-shape where_q
         u_always.where_query(sql.eq(sql.ident("id"), 1i64).with_prepare(sql.PrepareMode.Always))?
         let _ = u_always.exec()?
         let calls4 = RecCtl.calls()
-        assert match calls4[17u64] {
-            RecCall.Exec { s, stmt_id, .. } => stmt_id == qpm_stmt_id(s) && stmt_id != 0u64,
-            _ => false,
-        }
-        assert match calls4[19u64] {
-            RecCall.Exec { stmt_id, .. } => stmt_id == 0u64,
-            _ => false,
-        }
+        assert calls4[17u64] is .Exec { s, stmt_id, .. }
+            && stmt_id == want_stmt_id(s) && stmt_id != 0u64
+        assert calls4[19u64] is .Exec { stmt_id: 0u64, .. }
     }
 
     // Trailing `--` line comments without `\n` are terminated with `\n` so `RETURNING`,
@@ -2284,18 +1922,6 @@ test "Update runners hash static-shape statements and skip dynamic-shape where_q
     let (sc2, _) = uc2.build(sql.Dialect.Sqlite)?
     assert sc2 == "UPDATE \"items\" SET \"title\" = ? WHERE (a = ? -- trailing\r\n) AND \"b\" = ?"
 
-    let uc_nl = sql.Update.new("items")?
-    uc_nl.set("title", sql.text("x"))?
-    uc_nl.where_query(sql.frag("id = 1 -- done\n"))?
-    let (sc_nl, _) = uc_nl.build(sql.Dialect.Sqlite)?
-    assert sc_nl == "UPDATE \"items\" SET \"title\" = ? WHERE id = 1 -- done\n"
-
-    let uc_q = sql.Update.new("items")?
-    uc_q.set("title", sql.text("x"))?
-    uc_q.where_query(sql.frag("a = '-- not a comment'"))?
-    let (sc_q, _) = uc_q.build(sql.Dialect.Sqlite)?
-    assert sc_q == "UPDATE \"items\" SET \"title\" = ? WHERE a = '-- not a comment'"
-
     let uc_adj = sql.Update.new("items")?
     uc_adj.set("title", sql.text("x"))?
     uc_adj.where_query(sql"a = -$id_v- 1")?
@@ -2303,178 +1929,70 @@ test "Update runners hash static-shape statements and skip dynamic-shape where_q
     assert sc_adj == "UPDATE \"items\" SET \"title\" = ? WHERE a = -?- 1"
 
     // Dialect-specific and SIMD/boundary cases for where_ends_in_line_comment.
-    // >32-byte fragment (enters 32B SIMD loop) with and without trailing --.
-    let u_simd_c = sql.Update.new("items")?
-    u_simd_c.set("title", sql.text("x"))?
-    u_simd_c.where_query(sql.frag("status = 1 AND priority = 2 AND archived = 0 -- long comment"))?
-    let (ss1, _) = u_simd_c.build(sql.Dialect.Sqlite)?
-    assert ss1 == "UPDATE \"items\" SET \"title\" = ? WHERE status = 1 AND priority = 2 AND archived = 0 -- long comment\n"
-    let u_simd_p = sql.Update.new("items")?
-    u_simd_p.set("title", sql.text("x"))?
-    u_simd_p.where_query(sql.frag("status = 1 AND priority = 2 AND archived = 0 AND active = 1"))?
-    let (ss2, _) = u_simd_p.build(sql.Dialect.Sqlite)?
-    assert ss2 == "UPDATE \"items\" SET \"title\" = ? WHERE status = 1 AND priority = 2 AND archived = 0 AND active = 1"
+    assert_where_frag_cases([
+        // Already-terminated line comment and `--` inside single quotes.
+        (.Sqlite, "id = 1 -- done\n", .Keep),
+        (.Sqlite, "a = '-- not a comment'", .Keep),
+        // >32-byte fragment (enters 32B SIMD loop) with and without trailing --.
+        (.Sqlite, "status = 1 AND priority = 2 AND archived = 0 -- long comment", .Newline),
+        (.Sqlite, "status = 1 AND priority = 2 AND archived = 0 AND active = 1", .Keep),
+        // Lookbehind boundary: E'...' and $$...$$ starting right at frag_start.
+        (.Postgres, "E'it\\'s' = title -- tail", .Newline),
+        (.Postgres, r"$$--$$ = title", .Keep),
+        // Bare -- at EOF appends \n; SQLite [col --] vs Postgres arr[1] = 1 -- c.
+        (.Sqlite, "id = 1 --", .Newline),
+        (.Sqlite, "[col --] = 1", .Keep),
+        (.Postgres, "arr[1] = 1 -- c", .Newline),
+        // Non-nested /* /* */ closes at first */ on SQLite/MySQL; nested fails on Postgres.
+        (.Sqlite, "/* /* */ id = 1 -- tail", .Newline),
+        (.Mysql, "/* /* */ id = 1 -- tail", .Newline),
+        (.Postgres, "/* /* */ id = 1 -- tail", .Syntax(0)),
+        // Unterminated block comment and quote fail Syntax with a fragment-relative offset.
+        (.Sqlite, "a = 1 /* unclosed", .Syntax(6)),
+        (.Postgres, "a = 'unterminated", .Syntax(4)),
+        // Postgres terminates -- at \r (including bare \r before a multiline string).
+        (.Postgres, "id = 1 -- note\r", .Keep),
+        (.Postgres, "id = 1 -- note\rAND x = 'a\n' -- tail", .Newline),
+        // MySQL: # comment, backslash-escaped quotes, --1, backticks, DEL (0x7F), # past 32B.
+        (.Mysql, "id = 1 # note", .Newline),
+        (.Mysql, "a = 'O\\'Brien' -- note", .Newline),
+        (.Mysql, "a = --1", .Keep),
+        (.Mysql, "a = \"O\\\"Brien\"", .Keep),
+        (.Mysql, "`col --` = 1", .Keep),
+        (.Mysql, "a = 1 --\x7fnote", .Newline),
+        (.Mysql, "status = 1 AND priority = 2 AND archived = 0 # long hash", .Newline),
+        // SQLite does not treat $x$ as a dollar-quote, so -- note is still a line comment.
+        (.Sqlite, r"a = $x$ -- note", .Newline),
+        // DuckDB: nested /* /* */, E'...', and $$...$$.
+        (.Duckdb, "/* /* */ id = 1", .Syntax(0)),
+        (.Duckdb, r"E'a\'b' = title AND $$--$$ = note -- end", .Newline),
+        // Lone -, -- straddling byte 31..32 of the fragment, and unterminated $$/[/`.
+        (.Sqlite, "a = 1 - 2", .Keep),
+        (.Sqlite, "aaaaaaa = 1 AND bbbbbbb = 2222 -- end", .Newline),
+        (.Postgres, r"a = $$open", .Syntax(4)),
+        (.Sqlite, "[open = 1", .Syntax(0)),
+        (.Sqlite, "`open = 1", .Syntax(0)),
+    ])?
 
-    // Lookbehind boundary: E'...' and $$...$$ starting right at frag_start (after ' ' or '(').
-    let u_eb = sql.Update.new("items")?
-    u_eb.set("title", sql.text("x"))?
-    u_eb.where_query(sql.frag("E'it\\'s' = title -- tail"))?
-    let (seb, _) = u_eb.build(sql.Dialect.Postgres)?
-    assert seb == "UPDATE \"items\" SET \"title\" = $1 WHERE E'it\\'s' = title -- tail\n"
-    let u_dq = sql.Update.new("items")?
-    u_dq.set("title", sql.text("x"))?
-    u_dq.where_query(sql.frag(r"$$--$$ = title"))?
-    let (sdq, _) = u_dq.build(sql.Dialect.Postgres)?
-    assert sdq == r#"UPDATE "items" SET "title" = $1 WHERE $$--$$ = title"#
-
-    // /* -- */ is closed, bare -- at EOF appends \n, SQLite [col --] vs Postgres arr[1] = 1 -- c.
+    // Closed /* -- */, MySQL escaped double-quote + where_eq, and DuckDB bare \r + RETURNING.
     let u_bc = sql.Update.new("items")?
     u_bc.set("title", sql.text("x"))?
     u_bc.where_query(sql.frag("id = 1 /* -- */"))?
     u_bc.returning(["id"])?
     let (sbc, _) = u_bc.build(sql.Dialect.Sqlite)?
     assert sbc == "UPDATE \"items\" SET \"title\" = ? WHERE id = 1 /* -- */ RETURNING \"id\""
-    let u_bare = sql.Update.new("items")?
-    u_bare.set("title", sql.text("x"))?
-    u_bare.where_query(sql.frag("id = 1 --"))?
-    let (sbare, _) = u_bare.build(sql.Dialect.Sqlite)?
-    assert sbare == "UPDATE \"items\" SET \"title\" = ? WHERE id = 1 --\n"
-    let u_br_sq = sql.Update.new("items")?
-    u_br_sq.set("title", sql.text("x"))?
-    u_br_sq.where_query(sql.frag("[col --] = 1"))?
-    let (sbr_sq, _) = u_br_sq.build(sql.Dialect.Sqlite)?
-    assert sbr_sq == "UPDATE \"items\" SET \"title\" = ? WHERE [col --] = 1"
-    let u_br_pg = sql.Update.new("items")?
-    u_br_pg.set("title", sql.text("x"))?
-    u_br_pg.where_query(sql.frag("arr[1] = 1 -- c"))?
-    let (sbr_pg, _) = u_br_pg.build(sql.Dialect.Postgres)?
-    assert sbr_pg == "UPDATE \"items\" SET \"title\" = $1 WHERE arr[1] = 1 -- c\n"
-
-    // Non-nested /* /* */ closes at first */ on SQLite/MySQL; nested fails Syntax on Postgres.
-    let u_nn = sql.Update.new("items")?
-    u_nn.set("title", sql.text("x"))?
-    u_nn.where_query(sql.frag("/* /* */ id = 1 -- tail"))?
-    let (snn_sq, _) = u_nn.build(sql.Dialect.Sqlite)?
-    assert snn_sq == "UPDATE \"items\" SET \"title\" = ? WHERE /* /* */ id = 1 -- tail\n"
-    let (snn_my, _) = u_nn.build(sql.Dialect.Mysql)?
-    assert snn_my == "UPDATE `items` SET `title` = ? WHERE /* /* */ id = 1 -- tail\n"
-    assert (try u_nn.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Syntax { at: 0u64 })
-
-    // Unterminated block comment and quote fail Syntax (relative offset), preventing silent RETURNING drop.
-    let u_ubc = sql.Update.new("items")?
-    u_ubc.set("title", sql.text("x"))?
-    u_ubc.where_query(sql.frag("a = 1 /* unclosed"))?
-    assert (try u_ubc.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Syntax { at: 6u64 })
-    let u_uq = sql.Update.new("items")?
-    u_uq.set("title", sql.text("x"))?
-    u_uq.where_query(sql.frag("a = 'unterminated"))?
-    assert (try u_uq.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Syntax { at: 4u64 })
-
-    // Postgres terminates -- at \r (including bare \r before a multiline string + trailing --).
-    let u_pgr = sql.Update.new("items")?
-    u_pgr.set("title", sql.text("x"))?
-    u_pgr.where_query(sql.frag("id = 1 -- note\r"))?
-    let (spgr, _) = u_pgr.build(sql.Dialect.Postgres)?
-    assert spgr == "UPDATE \"items\" SET \"title\" = $1 WHERE id = 1 -- note\r"
-    let u_pgml = sql.Update.new("items")?
-    u_pgml.set("title", sql.text("x"))?
-    u_pgml.where_query(sql.frag("id = 1 -- note\rAND x = 'a\n' -- tail"))?
-    let (spgml, _) = u_pgml.build(sql.Dialect.Postgres)?
-    assert spgml == "UPDATE \"items\" SET \"title\" = $1 WHERE id = 1 -- note\rAND x = 'a\n' -- tail\n"
-
-    // MySQL: # line comment, backslash-escaped quote, and -- requiring whitespace/control/EOF.
-    let u_myh = sql.Update.new("items")?
-    u_myh.set("title", sql.text("x"))?
-    u_myh.where_query(sql.frag("id = 1 # note"))?
-    let (smyh, _) = u_myh.build(sql.Dialect.Mysql)?
-    assert smyh == "UPDATE `items` SET `title` = ? WHERE id = 1 # note\n"
-    let u_mye = sql.Update.new("items")?
-    u_mye.set("title", sql.text("x"))?
-    u_mye.where_query(sql.frag("a = 'O\\'Brien' -- note"))?
-    let (smye, _) = u_mye.build(sql.Dialect.Mysql)?
-    assert smye == "UPDATE `items` SET `title` = ? WHERE a = 'O\\'Brien' -- note\n"
-    let u_mym = sql.Update.new("items")?
-    u_mym.set("title", sql.text("x"))?
-    u_mym.where_query(sql.frag("a = --1"))?
-    let (smym, _) = u_mym.build(sql.Dialect.Mysql)?
-    assert smym == "UPDATE `items` SET `title` = ? WHERE a = --1"
-
-    // SQLite does not treat $x$ as a dollar-quote, so -- note is still a line comment.
-    let u_sqd = sql.Update.new("items")?
-    u_sqd.set("title", sql.text("x"))?
-    u_sqd.where_query(sql.frag(r"a = $x$ -- note"))?
-    let (ssqd, _) = u_sqd.build(sql.Dialect.Sqlite)?
-    assert ssqd == "UPDATE \"items\" SET \"title\" = ? WHERE ".concat(r"a = $x$ -- note").concat("\n")
-
-    // MySQL double-quoted strings honor backslash escapes (default sql_mode), plus backticks, DEL (0x7F), and # past 32B.
-    let u_mydq = sql.Update.new("items")?
-    u_mydq.set("title", sql.text("x"))?
-    u_mydq.where_query(sql.frag("a = \"O\\\"Brien\""))?
-    let (smydq, _) = u_mydq.build(sql.Dialect.Mysql)?
-    assert smydq == "UPDATE `items` SET `title` = ? WHERE a = \"O\\\"Brien\""
     let u_mydqc = sql.Update.new("items")?
     u_mydqc.set("title", sql.text("x"))?
     u_mydqc.where_query(sql.frag("a = \"x\\\"\" -- \""))?
     u_mydqc.where_eq("id", sql.int(1i64))?
     let (smydqc, _) = u_mydqc.build(sql.Dialect.Mysql)?
     assert smydqc == "UPDATE `items` SET `title` = ? WHERE (a = \"x\\\"\" -- \"\n) AND `id` = ?"
-    let u_mybt = sql.Update.new("items")?
-    u_mybt.set("title", sql.text("x"))?
-    u_mybt.where_query(sql.frag("`col --` = 1"))?
-    let (smybt, _) = u_mybt.build(sql.Dialect.Mysql)?
-    assert smybt == "UPDATE `items` SET `title` = ? WHERE `col --` = 1"
-    let u_mydel = sql.Update.new("items")?
-    u_mydel.set("title", sql.text("x"))?
-    u_mydel.where_query(sql.frag("a = 1 --\x7fnote"))?
-    let (smydel, _) = u_mydel.build(sql.Dialect.Mysql)?
-    assert smydel == "UPDATE `items` SET `title` = ? WHERE a = 1 --\x7fnote\n"
-    let u_myh32 = sql.Update.new("items")?
-    u_myh32.set("title", sql.text("x"))?
-    u_myh32.where_query(sql.frag("status = 1 AND priority = 2 AND archived = 0 # long hash"))?
-    let (smyh32, _) = u_myh32.build(sql.Dialect.Mysql)?
-    assert smyh32 == "UPDATE `items` SET `title` = ? WHERE status = 1 AND priority = 2 AND archived = 0 # long hash\n"
-
-    // DuckDB: -- stops at bare \r (libpg_query), plus nested /* /* */, E'...', and $$...$$.
     let u_dkml = sql.Update.new("items")?
     u_dkml.set("title", sql.text("x"))?
     u_dkml.where_query(sql.frag("id = 1 -- note\rAND x = 'a\n' -- '"))?
     u_dkml.returning(["id"])?
     let (sdkml, _) = u_dkml.build(sql.Dialect.Duckdb)?
     assert sdkml == "UPDATE \"items\" SET \"title\" = $1 WHERE id = 1 -- note\rAND x = 'a\n' -- '\n RETURNING \"id\""
-    let u_dkn = sql.Update.new("items")?
-    u_dkn.set("title", sql.text("x"))?
-    u_dkn.where_query(sql.frag("/* /* */ id = 1"))?
-    assert (try u_dkn.build(sql.Dialect.Duckdb)).err() == Option.Some(sql.Error.Syntax { at: 0u64 })
-    let u_dke = sql.Update.new("items")?
-    u_dke.set("title", sql.text("x"))?
-    u_dke.where_query(sql.frag(r"E'a\'b' = title AND $$--$$ = note -- end"))?
-    let (sdke, _) = u_dke.build(sql.Dialect.Duckdb)?
-    assert sdke == r#"UPDATE "items" SET "title" = $1 WHERE E'a\'b' = title AND $$--$$ = note -- end"#.concat("\n")
-
-    // Lone -, -- straddling the 32-byte SIMD boundary, unterminated $$/[/`, and relative at with wn > 1 + $N.
-    let u_minus = sql.Update.new("items")?
-    u_minus.set("title", sql.text("x"))?
-    u_minus.where_query(sql.frag("a = 1 - 2"))?
-    let (sminus, _) = u_minus.build(sql.Dialect.Sqlite)?
-    assert sminus == "UPDATE \"items\" SET \"title\" = ? WHERE a = 1 - 2"
-    let u_straddle = sql.Update.new("items")?
-    u_straddle.set("title", sql.text("x"))?
-    // 31 bytes before first '-', so '--' crosses byte 31..32 of the fragment.
-    u_straddle.where_query(sql.frag("aaaaaaa = 1 AND bbbbbbb = 2222 -- end"))?
-    let (sstrad, _) = u_straddle.build(sql.Dialect.Sqlite)?
-    assert sstrad == "UPDATE \"items\" SET \"title\" = ? WHERE aaaaaaa = 1 AND bbbbbbb = 2222 -- end\n"
-    let u_udq = sql.Update.new("items")?
-    u_udq.set("title", sql.text("x"))?
-    u_udq.where_query(sql.frag(r"a = $$open"))?
-    assert (try u_udq.build(sql.Dialect.Postgres)).err() == Option.Some(sql.Error.Syntax { at: 4u64 })
-    let u_ubr = sql.Update.new("items")?
-    u_ubr.set("title", sql.text("x"))?
-    u_ubr.where_query(sql.frag("[open = 1"))?
-    assert (try u_ubr.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Syntax { at: 0u64 })
-    let u_ubt = sql.Update.new("items")?
-    u_ubt.set("title", sql.text("x"))?
-    u_ubt.where_query(sql.frag("`open = 1"))?
-    assert (try u_ubt.build(sql.Dialect.Sqlite)).err() == Option.Some(sql.Error.Syntax { at: 0u64 })
     let u_rel = sql.Update.new("items")?
     u_rel.set("title", sql.text("x"))?
     u_rel.where_eq("id", sql.int(1i64))?
@@ -2523,10 +2041,8 @@ test "migrate exercises dialect-aware backslash, E-prefix, and dollar-quote boun
         }
         assert sql.migrate([m_ok])? == 1u64
         let calls = RecCtl.calls()
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == r"SELECT $tagé$; COMMIT; $tagé$, $tag$ $$ ; COMMIT; $$ $tag$",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. }
+            && s == r"SELECT $tagé$; COMMIT; $tagé$, $tag$ $$ ; COMMIT; $$ $tag$"
     }
 }
 
@@ -2551,10 +2067,7 @@ test "migrate enforces dialect-specific comments and quotes and rejects SAVEPOIN
         assert sql.migrate([m_ok])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 7u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == "/* /foo/*bar */ CREATE TABLE t (id INT)",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == "/* /foo/*bar */ CREATE TABLE t (id INT)"
     }
 
     // PostgreSQL treats the nested comment as unterminated and fails Syntax at byte 0.
@@ -2571,20 +2084,8 @@ test "migrate enforces dialect-specific comments and quotes and rejects SAVEPOIN
         "SELECT 1; -- trailing\r",
         "PREPARE -- c\rmy_plan AS SELECT 1",
     ]
-    provide { RecDb(sql.Dialect.Postgres) } {
-        for i in 0u64..pg_cr_benign.len() {
-            let m_cr = sql.Migration { version: 1i64, name: "cr", up: pg_cr_benign[i].clone() }
-            assert (try sql.migrate([m_cr])).err() == Option.Some(sql.Error.Usage)
-        }
-        let calls = RecCtl.calls()
-        assert_only_dialect_calls(calls.view_of(), 3u64)
-    }
-    provide { RecDb(sql.Dialect.Duckdb) } {
-        let m_cr = sql.Migration { version: 1i64, name: "cr", up: "-- note\rSELECT 1\n" }
-        assert (try sql.migrate([m_cr])).err() == Option.Some(sql.Error.Usage)
-        let calls = RecCtl.calls()
-        assert_only_dialect_calls(calls.view_of(), 1u64)
-    }
+    assert_migrate_usage(.Postgres, pg_cr_benign)
+    assert_migrate_usage(.Duckdb, ["-- note\rSELECT 1\n"])
 
     // Backticks are plain bytes on PostgreSQL and DuckDB, not SQLite-style identifiers.
     provide { RecDb(sql.Dialect.Postgres) } {
@@ -2593,10 +2094,7 @@ test "migrate enforces dialect-specific comments and quotes and rejects SAVEPOIN
         assert sql.migrate([m_bt])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 7u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == "CREATE OPERATOR ` (PROCEDURE = f)",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == "CREATE OPERATOR ` (PROCEDURE = f)"
     }
     provide { RecDb(sql.Dialect.Duckdb) } {
         RecCtl.push_rows(make_rows(["version", "checksum"], []))
@@ -2604,19 +2102,11 @@ test "migrate enforces dialect-specific comments and quotes and rejects SAVEPOIN
         assert sql.migrate([m_bt])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 7u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == "CREATE OPERATOR ` (PROCEDURE = f)",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == "CREATE OPERATOR ` (PROCEDURE = f)"
     }
 
     // MySQL is rejected with Usage right after Db.dialect(), before lexical preflight.
-    provide { RecDb(sql.Dialect.Mysql) } {
-        let m_bad = sql.Migration { version: 1i64, name: "my", up: "SELECT 'oops" }
-        assert (try sql.migrate([m_bad])).err() == Option.Some(sql.Error.Usage)
-        let calls = RecCtl.calls()
-        assert_only_dialect_calls(calls.view_of(), 1u64)
-    }
+    assert_migrate_usage(.Mysql, ["SELECT 'oops"])
 
     // SAVEPOINT, RELEASE, and PREPARE TRANSACTION are rejected as usage errors.
     let pg_bad: [str; 8] = [
@@ -2629,28 +2119,14 @@ test "migrate enforces dialect-specific comments and quotes and rejects SAVEPOIN
         "PREPARE -- c\nTRANSACTION 'g1'",
         "PREPARE -- c\rTRANSACTION 'g1'",
     ]
-    provide { RecDb(sql.Dialect.Postgres) } {
-        for i in 0u64..pg_bad.len() {
-            let m = sql.Migration { version: 1i64, name: "tx", up: pg_bad[i].clone() }
-            assert (try sql.migrate([m])).err() == Option.Some(sql.Error.Usage)
-        }
-        let calls = RecCtl.calls()
-        assert_only_dialect_calls(calls.view_of(), 8u64)
-    }
+    assert_migrate_usage(.Postgres, pg_bad)
     let sq_bad: [str; 4] = [
         "SAVEPOINT sp_1",
         "CREATE TABLE t (id INT); SAVEPOINT sp_1; SELECT * FROM missing;",
         "RELEASE sp_1;",
         "RELEASE SAVEPOINT sp_1",
     ]
-    provide { RecDb(sql.Dialect.Sqlite) } {
-        for i in 0u64..sq_bad.len() {
-            let m = sql.Migration { version: 1i64, name: "tx", up: sq_bad[i].clone() }
-            assert (try sql.migrate([m])).err() == Option.Some(sql.Error.Usage)
-        }
-        let calls = RecCtl.calls()
-        assert_only_dialect_calls(calls.view_of(), 4u64)
-    }
+    assert_migrate_usage(.Sqlite, sq_bad)
 
     // Benign PREPARE and quoted "TRANSACTION" identifiers/literals are allowed.
     provide { RecDb(sql.Dialect.Postgres) } {
@@ -2663,18 +2139,9 @@ test "migrate enforces dialect-specific comments and quotes and rejects SAVEPOIN
         assert sql.migrate([m_ok])? == 1u64
         let calls = RecCtl.calls()
         assert calls.len() == 9u64
-        assert match calls[4u64] {
-            RecCall.TxExec { s, .. } => s == "PREPARE my_plan AS SELECT 1",
-            _ => false,
-        }
-        assert match calls[5u64] {
-            RecCall.TxExec { s, .. } => s == r#"PREPARE "TRANSACTION" AS SELECT 1"#,
-            _ => false,
-        }
-        assert match calls[6u64] {
-            RecCall.TxExec { s, .. } => s == "PREPARE release AS SELECT 1",
-            _ => false,
-        }
+        assert calls[4u64] is .TxExec { s, .. } && s == "PREPARE my_plan AS SELECT 1"
+        assert calls[5u64] is .TxExec { s, .. } && s == r#"PREPARE "TRANSACTION" AS SELECT 1"#
+        assert calls[6u64] is .TxExec { s, .. } && s == "PREPARE release AS SELECT 1"
     }
 }
 
@@ -2691,21 +2158,15 @@ priv fn rec_tx_execs(calls: [RecCall]) -> Vec<str> {
 test "migrate keeps SQLite CREATE TRIGGER blocks intact including nested CASE END and WHEN CASE" {
     // Exact #1835 repro followed by a trailing statement.
     let trig_1835: str = "CREATE TRIGGER IF NOT EXISTS trg_styles_fts_update\nAFTER UPDATE OF title, tags, brand_name ON styles BEGIN\n    DELETE FROM styles_fts WHERE style_id = OLD.id;\n    INSERT INTO styles_fts(style_id, title, tags, brand_name)\n    VALUES (NEW.id, NEW.title, NEW.tags, NEW.brand_name);\nEND"
-    provide { RecDb(.Sqlite) } {
-        RecCtl.push_rows(make_rows(["version", "checksum"], []))
-        let m = sql.Migration {
-            version: 1i64,
-            name: "trigger_1835",
-            up: "CREATE TABLE styles (id INTEGER PRIMARY KEY, title TEXT, tags TEXT, brand_name TEXT);\n${trig_1835};\nINSERT INTO styles VALUES (1, 'a', 'b', 'c');\n",
-        }
-        assert sql.migrate([m])? == 1u64
-        let execs = rec_tx_execs(RecCtl.calls().view_of())
-        // 3 migration statements + 1 INSERT INTO schema_migrations
-        assert execs.len() == 4u64
-        assert execs[0u64] == "CREATE TABLE styles (id INTEGER PRIMARY KEY, title TEXT, tags TEXT, brand_name TEXT)"
-        assert execs[1u64] == trig_1835
-        assert execs[2u64] == "INSERT INTO styles VALUES (1, 'a', 'b', 'c')"
-    }
+    assert_migrate_splits(
+        .Sqlite,
+        "CREATE TABLE styles (id INTEGER PRIMARY KEY, title TEXT, tags TEXT, brand_name TEXT);\n${trig_1835};\nINSERT INTO styles VALUES (1, 'a', 'b', 'c');\n",
+        [
+            "CREATE TABLE styles (id INTEGER PRIMARY KEY, title TEXT, tags TEXT, brand_name TEXT)",
+            trig_1835,
+            "INSERT INTO styles VALUES (1, 'a', 'b', 'c')",
+        ],
+    )
 
     // Two-statement trigger with SELECT CASE ... END; as first statement, nested CASE ... END,
     // non-reserved END column/identifier uses, and WHEN (CASE ... END) / unparenthesized WHEN CASE.
@@ -2713,22 +2174,14 @@ test "migrate keeps SQLite CREATE TRIGGER blocks intact including nested CASE EN
     let trig_nested_case: str = "CREATE TRIGGER tr_nested BEFORE UPDATE ON t WHEN (CASE WHEN NEW.x > 0 THEN 1 ELSE 0 END) = 1 BEGIN\n  SELECT CASE WHEN NEW.x = 1 THEN (CASE WHEN NEW.y = 2 THEN 10 ELSE 20 END) ELSE 0 END;\n  UPDATE log SET v = CASE NEW.x WHEN 1 THEN 'a' ELSE CASE WHEN NEW.x = 2 THEN 'b' ELSE 'c' END END;\nEND"
     let trig_unparen_when: str = "CREATE TRIGGER tr_when INSTEAD OF DELETE ON v WHEN CASE WHEN OLD.x = 1 THEN 1 ELSE 0 END = 1 BEGIN\n  DELETE FROM t WHERE x = OLD.x;\n  INSERT INTO log VALUES (OLD.x);\nEND"
     let trig_nonreserved_end: str = "CREATE TRIGGER tr_end_col AFTER INSERT ON t BEGIN\n  UPDATE log SET end = NEW.end;\n  INSERT INTO audit (start, end) VALUES (1, NEW.end);\n  SELECT CASE WHEN 1 THEN end ELSE 2 END FROM audit;\nEND"
-    provide { RecDb(.Sqlite) } {
-        RecCtl.push_rows(make_rows(["version", "checksum"], []))
-        let m = sql.Migration {
-            version: 1i64,
-            name: "trigger_case_variants",
-            up: "${trig_case};\n${trig_nested_case};\n${trig_unparen_when};\n${trig_nonreserved_end};\nINSERT INTO t VALUES (1);",
-        }
-        assert sql.migrate([m])? == 1u64
-        let execs = rec_tx_execs(RecCtl.calls().view_of())
-        assert execs.len() == 6u64
-        assert execs[0u64] == trig_case
-        assert execs[1u64] == trig_nested_case
-        assert execs[2u64] == trig_unparen_when
-        assert execs[3u64] == trig_nonreserved_end
-        assert execs[4u64] == "INSERT INTO t VALUES (1)"
-    }
+    assert_migrate_splits(
+        .Sqlite,
+        "${trig_case};\n${trig_nested_case};\n${trig_unparen_when};\n${trig_nonreserved_end};\nINSERT INTO t VALUES (1);",
+        [
+            trig_case, trig_nested_case, trig_unparen_when, trig_nonreserved_end,
+            "INSERT INTO t VALUES (1)",
+        ],
+    )
 
     // Trailing-dot numeric literals in WHEN clauses must not set after_dot before BEGIN/END,
     // comments between ';' and END preserve the boundary, quoted "end" right after ';' does not
@@ -2736,56 +2189,26 @@ test "migrate keeps SQLite CREATE TRIGGER blocks intact including nested CASE EN
     let trig_trail_dot: str = "CREATE TRIGGER tr_num AFTER INSERT ON t WHEN 1. BEGIN\n  INSERT INTO log VALUES (1.);\n  INSERT INTO log VALUES (0x1f + 1_000. + 1.e+2 + .5); /* c */ END"
     let trig_case_dot: str = "create trigger tr_case_dot after insert on t when case when 1 then 1. else 0. end begin\n  insert into log values (NEW.x);\n  update log set x = 2.; -- c\n end"
     let trig_mixed_case: str = "Create Trigger tr_mixed After Insert On t Begin\n  Insert Into log Values (1);\n  \"end\" ;\nEnd"
-    provide { RecDb(.Sqlite) } {
-        RecCtl.push_rows(make_rows(["version", "checksum"], []))
-        let m = sql.Migration {
-            version: 1i64,
-            name: "trigger_num_dot_and_case",
-            up: "${trig_trail_dot};\n${trig_case_dot};\n${trig_mixed_case};\nSELECT 1;",
-        }
-        assert sql.migrate([m])? == 1u64
-        let execs = rec_tx_execs(RecCtl.calls().view_of())
-        assert execs.len() == 5u64
-        assert execs[0u64] == trig_trail_dot
-        assert execs[1u64] == trig_case_dot
-        assert execs[2u64] == trig_mixed_case
-        assert execs[3u64] == "SELECT 1"
-    }
+    assert_migrate_splits(
+        .Sqlite,
+        "${trig_trail_dot};\n${trig_case_dot};\n${trig_mixed_case};\nSELECT 1;",
+        [trig_trail_dot, trig_case_dot, trig_mixed_case, "SELECT 1"],
+    )
 
     // TEMP / TEMPORARY / quoted & schema-qualified ON targets / comments around keywords /
     // trailing empty semicolons, comments, and trigger at EOF without trailing semicolon.
     let trig_temp: str = "CREATE /* c1 */ TEMP -- c2\n TRIGGER IF NOT EXISTS tr_tmp AFTER INSERT ON \"t\" BEGIN INSERT INTO log VALUES (1); INSERT INTO log VALUES (2); END /* c3 */"
     let trig_temporary: str = "CREATE TEMPORARY TRIGGER tr_tmpy BEFORE DELETE ON main.[t] FOR EACH ROW BEGIN DELETE FROM log WHERE id = OLD.id; END"
-    provide { RecDb(.Sqlite) } {
-        RecCtl.push_rows(make_rows(["version", "checksum"], []))
-        let m = sql.Migration {
-            version: 1i64,
-            name: "temp_triggers",
-            up: "\u{FEFF}-- lead\n${trig_temp};;\n${trig_temporary}\n-- trailing\n",
-        }
-        assert sql.migrate([m])? == 1u64
-        let execs = rec_tx_execs(RecCtl.calls().view_of())
-        assert execs.len() == 3u64
-        assert execs[0u64] == "-- lead\n${trig_temp}"
-        assert execs[1u64] == "${trig_temporary}\n-- trailing"
-    }
+    assert_migrate_splits(
+        .Sqlite,
+        "\u{FEFF}-- lead\n${trig_temp};;\n${trig_temporary}\n-- trailing\n",
+        ["-- lead\n${trig_temp}", "${trig_temporary}\n-- trailing"],
+    )
 
     // Keywords inside strings, quoted identifiers, comments, dot-qualified names, bind params,
     // identifier substrings, and table/column named `begin`.
     let trig_lex: str = "CREATE TRIGGER begin AFTER UPDATE OF begin ON begin WHEN NEW.begin = 1 AND NEW.case = 2 AND NEW.end = 3 BEGIN\n  INSERT INTO log VALUES ('END;', 'BEGIN', \"end\", [begin], `case`, weekend, beginning, testcase, table_end, NEW.end, :end, @begin, $$case);\n  -- END;\n  /* BEGIN END CASE */\n  UPDATE log SET end_time = 1 WHERE table_end = OLD.end;\nEND"
-    provide { RecDb(.Sqlite) } {
-        RecCtl.push_rows(make_rows(["version", "checksum"], []))
-        let m = sql.Migration {
-            version: 1i64,
-            name: "trigger_lex_isolation",
-            up: "${trig_lex};\nSELECT 1;",
-        }
-        assert sql.migrate([m])? == 1u64
-        let execs = rec_tx_execs(RecCtl.calls().view_of())
-        assert execs.len() == 3u64
-        assert execs[0u64] == trig_lex
-        assert execs[1u64] == "SELECT 1"
-    }
+    assert_migrate_splits(.Sqlite, "${trig_lex};\nSELECT 1;", [trig_lex, "SELECT 1"])
 
     // Standalone BEGIN variants must still split on ';' and fail transaction-control preflight.
     let bad_begins: [str; 6] = [
@@ -2796,14 +2219,7 @@ test "migrate keeps SQLite CREATE TRIGGER blocks intact including nested CASE EN
         "BEGIN EXCLUSIVE; INSERT INTO t VALUES (1);",
         "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1); END; BEGIN; SELECT 1;",
     ]
-    provide { RecDb(.Sqlite) } {
-        for i in 0u64..bad_begins.len() {
-            let m = sql.Migration { version: 1i64, name: "bad_begin", up: bad_begins[i].clone() }
-            assert (try sql.migrate([m])).err() == .Some(sql.Error.Usage)
-        }
-        let calls = RecCtl.calls()
-        assert_only_dialect_calls(calls.view_of(), 6u64)
-    }
+    assert_migrate_usage(.Sqlite, bad_begins)
 
     // Stray END; after a trigger, mid-trigger BOM, bare CR in trigger comment, and unterminated
     // quote inside a trigger are still rejected in preflight.
@@ -2843,59 +2259,182 @@ test "migrate keeps SQLite CREATE TRIGGER blocks intact including nested CASE EN
         assert_only_dialect_calls(calls.view_of(), 5u64)
     }
     // CRLF inside a trigger line comment is accepted.
-    provide { RecDb(.Sqlite) } {
-        RecCtl.push_rows(make_rows(["version", "checksum"], []))
-        let trig_crlf: str = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN -- ok\r\n  INSERT INTO log VALUES (1); END"
-        let m_crlf = sql.Migration { version: 1i64, name: "trig_crlf", up: "${trig_crlf};" }
-        assert sql.migrate([m_crlf])? == 1u64
-        let execs = rec_tx_execs(RecCtl.calls().view_of())
-        assert execs.len() == 2u64 && execs[0u64] == trig_crlf
-    }
+    let trig_crlf = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN -- ok\r\n  INSERT INTO log VALUES (1); END"
+    assert_migrate_splits(.Sqlite, "${trig_crlf};", [trig_crlf])
 
     // Malformed / unterminated triggers never panic or OOB during splitting.
-    provide { RecDb(.Sqlite) } {
-        RecCtl.push_rows(make_rows(["version", "checksum"], []))
-        let m_broken_hdr = sql.Migration {
-            version: 1i64,
-            name: "broken_hdr",
-            up: "CREATE TRIGGER broken; CREATE TABLE t (id INT);",
-        }
-        assert sql.migrate([m_broken_hdr])? == 1u64
-        let execs1 = rec_tx_execs(RecCtl.calls().view_of())
-        assert execs1.len() == 3u64
-        assert execs1[0u64] == "CREATE TRIGGER broken"
-        assert execs1[1u64] == "CREATE TABLE t (id INT)"
-    }
-    provide { RecDb(.Sqlite) } {
-        RecCtl.push_rows(make_rows(["version", "checksum"], []))
-        let m_unterm = sql.Migration {
-            version: 1i64,
-            name: "unterm_body",
-            up: "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1);",
-        }
-        assert sql.migrate([m_unterm])? == 1u64
-        let execs2 = rec_tx_execs(RecCtl.calls().view_of())
-        assert execs2.len() == 2u64
-        assert execs2[0u64] == "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1);"
-    }
+    assert_migrate_splits(
+        .Sqlite,
+        "CREATE TRIGGER broken; CREATE TABLE t (id INT);",
+        ["CREATE TRIGGER broken", "CREATE TABLE t (id INT)"],
+    )
+    let unterm = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1);"
+    assert_migrate_splits(.Sqlite, unterm.clone(), [unterm])
 
     // PostgreSQL dollar-quoted trigger function bodies remain unaffected and statements after
     // CREATE TRIGGER still split cleanly.
-    provide { RecDb(.Postgres) } {
-        RecCtl.push_rows(make_rows(["version", "checksum"], []))
-        let pg_fn: str = r"CREATE FUNCTION f() RETURNS trigger AS $fn$ BEGIN PERFORM 1; RETURN NEW; END; $fn$ LANGUAGE plpgsql"
-        let pg_tr: str = "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()"
-        let pg_after: str = "INSERT INTO t VALUES (1)"
-        let m_pg = sql.Migration {
-            version: 1i64,
-            name: "pg_trigger_fn",
-            up: "${pg_fn};\n${pg_tr};\n${pg_after};",
+    let pg_fn = r"CREATE FUNCTION f() RETURNS trigger AS $fn$ BEGIN PERFORM 1; RETURN NEW; END; $fn$ LANGUAGE plpgsql"
+    let pg_tr = "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()"
+    let pg_after = "INSERT INTO t VALUES (1)"
+    assert_migrate_splits(.Postgres, "${pg_fn};\n${pg_tr};\n${pg_after};", [pg_fn, pg_tr, pg_after])
+}
+
+test "migrate validates pending SQLite PRAGMA foreign_keys and uses begin_with_foreign_keys" {
+    let rejected: [str] = [
+        "PRAGMA foreign_keys = OFF", "PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = ON",
+        "CREATE TABLE t(x INT); PRAGMA foreign_keys = OFF; DROP TABLE t",
+        "PRAGMA foreign_keys = OFF; CREATE TABLE t(x INT); PRAGMA foreign_keys = ON; DROP TABLE t",
+        "PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = OFF; SELECT 1",
+        "PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = ON; SELECT 1",
+        "SELECT 1; PRAGMA foreign_keys = OFF", "SELECT 1; PRAGMA foreign_keys = ON",
+        "PRAGMA foreign_keys = ON; SELECT 1; PRAGMA foreign_keys = OFF",
+        "PRAGMA foreign_keys = OFF; SELECT 1; PRAGMA foreign_keys = OFF",
+        "PRAGMA foreign_keys = OFF; SELECT 1; PRAGMA foreign_keys = ON; PRAGMA foreign_keys = ON",
+        "PRAGMA temp.foreign_keys = OFF; SELECT 1", "PRAGMA 'foreign_keys' = OFF; SELECT 1",
+        "PRAGMA 'main'.foreign_keys = OFF; SELECT 1", "PRAGMA .foreign_keys = OFF; SELECT 1",
+        "PRAGMA foreign_keys = 2; SELECT 1", "PRAGMA foreign_keys = -1; SELECT 1",
+        "PRAGMA foreign_keys = 0x0; SELECT 1", "PRAGMA foreign_keys = bogus; SELECT 1",
+        "PRAGMA foreign_keys = SELECT; SELECT 1", "PRAGMA foreign_keys(OFF; SELECT 1",
+        "PRAGMA foreign_keys = OFF); SELECT 1", "PRAGMA foreign_keys = OFF extra; SELECT 1",
+        "PRAGMA foreign_keys =; SELECT 1", "PRAGMA\x0bforeign_keys = OFF; SELECT 1",
+        "PRAGMA \x0bforeign_keys = OFF; SELECT 1", "PRAGMA foreign_keys /*\x00*/ = ON; SELECT 1",
+        "PRAGMA foreign_keys = OFF; SELECT 1; PRAGMA foreign_keys /*\x00*/ = ON",
+        "PRAGMA foreign_keys\x00 = OFF; DROP TABLE parent",
+    ]
+    for up in rejected {
+        provide { RecDb(.Sqlite) } {
+            let pair = [sql.Migration { version: 1, name: "ok", up: "SELECT 1" }, sql.Migration { version: 2, name: "bad", up: up.clone() }]
+            assert (try sql.migrate(pair)).err() == .Some(.Usage)
+            // Only Dialect, CREATE TABLE schema_migrations, and SELECT ran; v1 was never started.
+            assert RecCtl.calls().len() == 3
         }
-        assert sql.migrate([m_pg])? == 1u64
+    }
+    // Already-applied standalone or mid-migration setters are skipped without Error.Usage.
+    let old1 = sql.Migration { version: 1, name: "old1", up: "PRAGMA foreign_keys = ON" }
+    let old2 = sql.Migration { version: 2, name: "old2", up: "CREATE TABLE t(x INT); PRAGMA foreign_keys = OFF; DROP TABLE t" }
+    let next = sql.Migration { version: 3, name: "next", up: "SELECT 1" }
+    provide { RecDb(.Sqlite) } {
+        push_applied_rows([
+            (1, sql.Migration.checksum(old1.up)),
+            (2, sql.Migration.checksum(old2.up)),
+        ])
+        assert sql.migrate([old1.clone(), old2.clone(), next])? == 1
+        assert rec_tx_execs(RecCtl.calls().view_of())[0] == "SELECT 1"
+    }
+    provide { RecDb(.Sqlite) } {
+        push_applied_rows([(1, "mismatch")])
+        assert (try sql.migrate([old1, old2])).err() == .Some(.MigrationMismatch { version: 1 })
+    }
+    // Non-setter pragmas, comments, string literals, and non-SQLite dialects stay untouched.
+    provide { RecDb(.Sqlite) } {
+        let up = "PRAGMA foreign_keys; SELECT 'PRAGMA foreign_keys = OFF'; -- PRAGMA foreign_keys = OFF\nPRAGMA defer_foreign_keys = ON; PRAGMA foreign_key_check"
+        assert sql.migrate([sql.Migration { version: 1, name: "benign", up }])? == 1
+        assert RecCtl.calls().len() == 10
+        assert rec_tx_execs(RecCtl.calls().view_of()).len() == 5
+        // Default Db.begin_with_foreign_keys fails with Usage when a layer does not override it.
+        assert (try sql.Db.begin_with_foreign_keys(.Off)).err() == .Some(.Usage)
+    }
+    provide { RecDb(.Postgres) } {
+        assert sql.migrate([sql.Migration { version: 1, name: "pg", up: "PRAGMA foreign_keys = OFF; SELECT 1" }])? == 1
+        assert rec_tx_execs(RecCtl.calls().view_of())[0] == "PRAGMA foreign_keys = OFF"
+    }
+    // Leading/trailing setters are stripped and executed via one begin_with_foreign_keys call.
+    let m = sql.Migration { version: 1, name: "fk", up: "PRAGMA foreign_keys = OFF; CREATE TABLE t(x INT); PRAGMA foreign_keys = ON" }
+    provide { sql.Recorder(.Sqlite) } {
+        assert sql.migrate([m.clone()])? == 1
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 8
+        assert calls[3] == .BeginWithForeignKeys { mode: .Off }
+        assert calls[4] == .TxExec { tx_id: 1, sql: "CREATE TABLE t(x INT)", params: [] }
+        assert calls[6] == .TxQuery { tx_id: 1, sql: "PRAGMA foreign_key_check", params: [] }
+        assert calls[7] == .Commit { tx_id: 1 }
+        // Prior OFF skips PRAGMA foreign_key_check.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_foreign_keys_prior(.Off)
+        assert sql.migrate([m.clone()])? == 1
+        let off_calls = sql.RecorderCtrl.calls()
+        assert off_calls.len() == 7
+        assert off_calls[6] == .Commit { tx_id: 1 }
+        // Body, commit, and begin errors preserve the primary error and roll back only when begun.
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_exec(0)
+        sql.RecorderCtrl.push_exec_err(.Constraint)
+        sql.RecorderCtrl.push_rollback_err(.Busy)
+        assert (try sql.migrate([m.clone()])).err() == .Some(.Constraint)
+        let body_calls = sql.RecorderCtrl.calls()
+        assert body_calls[body_calls.len() - 1] == .Rollback { tx_id: 1 }
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_commit_err(.Timeout)
+        assert (try sql.migrate([m.clone()])).err() == .Some(.Timeout)
+        let commit_calls = sql.RecorderCtrl.calls()
+        assert commit_calls[commit_calls.len() - 1] == .Rollback { tx_id: 1 }
+        sql.RecorderCtrl.reset()
+        sql.RecorderCtrl.push_begin_err(.Busy)
+        sql.RecorderCtrl.push_foreign_keys_prior(.Off)
+        assert (try sql.migrate([m])).err() == .Some(.Busy)
+        assert sql.RecorderCtrl.calls().len() == 4
+        // Failed begin does not consume the queued prior mode.
+        let (id2, prior2) = sql.Db.begin_with_foreign_keys(.On)?
+        assert id2 == 1 && prior2 == .Off
+        sql.Db.rollback(id2)?
+    }
+    provide { sql.Recorder(.Postgres) } {
+        assert (try sql.Db.begin_with_foreign_keys(.Off)).err() == .Some(.Usage)
+        assert sql.RecorderCtrl.calls() == [.BeginWithForeignKeys { mode: .Off }]
+    }
+}
+
+priv fn assert_migrate_splits(
+    dialect: sql.Dialect,
+    up: str,
+    want: [str],
+) needs { std.r#test.Asserts } {
+    provide { RecDb(dialect) } {
+        RecCtl.push_rows(make_rows(["version", "checksum"], []))
+        let res = try sql.migrate([sql.Migration { version: 1, name: "r", up: up.clone() }])
+        assert res == .Ok(1)
         let execs = rec_tx_execs(RecCtl.calls().view_of())
-        assert execs.len() == 4u64
-        assert execs[0u64] == pg_fn
-        assert execs[1u64] == pg_tr
-        assert execs[2u64] == pg_after
+        assert execs.len() == want.len() + 1
+        for i in 0..want.len() { assert execs[i] == want[i] }
+    }
+}
+
+test "migrate preserves PostgreSQL CREATE RULE parenthesized action lists" {
+    let r1a = "CREATE RULE r1 AS ON INSERT TO t WHERE (x IN (1, 2)) AND t.do = @1. DO ("
+    let r1b = r#"INSERT INTO a VALUES ('x; )', E'\');', $$y; )$$, $q$z; )$q$); "#
+    let r1c = r#"INSERT INTO b VALUES ((1 + 2), "c; )"))"#
+    let r1 = "${r1a}${r1b}${r1c}"
+    let r2a = r#"create or replace /* c */ rule r2 as on update to "do" do instead ("#
+    let r2 = "${r2a}/* /* ) */ */ update t set x = 1; -- ; )\nnotify ch;)"
+    let r3 = "CREATE RULE r3 AS ON DELETE TO t DO ALSO (;)"
+    let r4 = "CREATE RULE r4 AS ON INSERT TO t DO NOTHING"
+    let r5 = "CREATE RULE r5 AS ON INSERT TO t DO INSTEAD INSERT INTO a VALUES (1)"
+    let r6 = "CREATE RULE r6 AS ON INSERT TO t DO (SELECT 1;"
+    let r7 = "CREATE RULE r7 AS ON INSERT TO t DO (SELECT 1; SELECT 2)"
+    assert_migrate_splits(.Postgres, "${r1}; ${r2}; SELECT 1;", [r1.clone(), r2, "SELECT 1"])
+    assert_migrate_splits(.Postgres, "${r3}; ${r4}; ${r5};", [r3, r4, r5])
+    assert_migrate_splits(.Postgres, "CREATE RULE x; SELECT 1;", ["CREATE RULE x", "SELECT 1"])
+    assert_migrate_splits(.Postgres, r6.clone(), [r6])
+    assert_migrate_splits(.Postgres, r1.clone(), [r1])
+    assert_migrate_splits(.Sqlite, "${r7};", [
+        "CREATE RULE r7 AS ON INSERT TO t DO (SELECT 1", "SELECT 2)",
+    ])
+    let bad_usage: [str; 5] = [
+        "CREATE RULE r AS ON INSERT TO t DO (SELECT 1; SELECT 2); COMMIT;",
+        "CREATE RULE r AS ON INSERT TO t DO ALSO INSTEAD (SELECT 1; COMMIT;",
+        "CREATE TABLE t (id int; COMMIT;",
+        "CREATE RULE r AS ON INSERT TO t DO (SELECT 1;\u{FEFF} SELECT 2);",
+        "CREATE RULE r AS ON INSERT TO t DO (-- bad\rSELECT 1);",
+    ]
+    provide { RecDb(.Postgres) } {
+        for up in bad_usage {
+            let m = sql.Migration { version: 1, name: "b", up: up.clone() }
+            assert (try sql.migrate([m])).err() == .Some(sql.Error.Usage)
+        }
+        let m_syn = sql.Migration {
+            version: 1, name: "s", up: "CREATE RULE r AS ON INSERT TO t DO (SELECT 'oops);",
+        }
+        assert (try sql.migrate([m_syn])).err() is .Some(sql.Error.Syntax)
+        assert_only_dialect_calls(RecCtl.calls().view_of(), 6)
     }
 }

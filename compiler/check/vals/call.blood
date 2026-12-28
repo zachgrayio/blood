@@ -43,8 +43,11 @@ priv fn v_diagnostic_call(env: Env, s: State, callee: blood.Callee, args: Vec<CA
         .None if provide_env_trust(env) is .Some(.User) && env_own_pkg_id(env) is .Some(id) && id != blood.PackageId.of_root("std") => return
         _ => ()
     }
-    let .Sink(i) = helper else {
-        fail reject(at, .UnsupportedType, [.Word { text: "`std.dbg_site` may only supply the immediate site of a diagnostic call" }])
+    let i = match helper {
+        .Sink(index) | .SnapshotSink(index) => index
+        .Producer | .Other | .RuntimeSink(_) => {
+            fail reject(at, .UnsupportedType, [.Word { text: "`std.dbg_site` may only supply the immediate site of a diagnostic call" }])
+        }
     }
     if i < args.len() && args[i].value.to_u64() < s.vals.len() {
         let value = args[i].value.to_u64()
@@ -80,7 +83,8 @@ pub fn v_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, err
                 return v_new_info(mut s, shape, ty, origin, VInfo.Call { fails: logical, op })
             }
         }
-        s.b.fallible(env.sigs, errors, types)?
+        let share = if s.b.defers.len() != 0 { sync_unwind_share(env, mut s, callee, op) } else { RouteShare.Inline }
+        emit_fallible(mut s.b, env.sigs, errors, types, share)?
     }
     let shape = if s.b.g.types.nodes[blood.Ordinal.index(ty)] is blood.TyNode.Never { s.b.end(blood.cfg.Term.Unreachable)?; VShape.Dead } else { VShape.Temp { temp: dst } }
     v_new_info(mut s, shape, ty, origin, VInfo.Call { fails: errors.clone(), op })
@@ -327,6 +331,13 @@ priv fn v_intrinsic_emit(mut s: State, row: blood.intrinsics.IntrinsicId, pendin
 /// The only way to mint a diagnostic record address: a checked sink argument or `@caller`.
 priv fn v_site_here(mut s: State, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
     let n = v_intrinsic_emit(mut s, .SiteHere, [], [], ty, origin)?
+    s.vals[n.to_u64()].info = .DiagnosticSite
+    n
+}
+
+/// Mint the unlocated `0` diagnostic site for a snapshot sink rematerialized without a span.
+priv fn v_site_unlocated(mut s: State, ty: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let n = v_lit(mut s, 0, ty, origin)?
     s.vals[n.to_u64()].info = .DiagnosticSite
     n
 }
@@ -585,7 +596,15 @@ pub fn v_local_use(mut s: State, local: u32, move path: Vec<VStep>, ty: blood.Ty
 /// Closes operand gaps in order. Form buffer element lends and reads a later operand may
 /// invalidate in their own gaps. Other places stay lazy until they are consumed.
 pub fn v_settle_args(env: Env, mut s: State, args: Vec<CArg>) fails { blood.Unsupported } {
+    v_settle_args_skip(env, mut s, args, [])?
+}
+
+/// Like `v_settle_args`, excluding contiguous out-of-order deferred-field fill spans (sorted by
+/// ascending `pos`) with `sp.pos <= i` when settling operand `i`.
+priv fn v_settle_args_skip(env: Env, mut s: State, args: Vec<CArg>, skips: [CMarkSpan]) fails { blood.Unsupported } {
+    let si = 0u64
     for i in 0..args.len() {
+        while si < skips.len() && skips[si].pos <= i { si += 1 }
         let Option.Some((entry, cont)) = args[i].gap else { continue }
         // A gap already closed (an earlier settle of the same operands) stays as it is.
         if !(s.b.blocks[blood.Ordinal.index(entry)].term is blood.cfg.Term.Open) { continue }
@@ -597,7 +616,18 @@ pub fn v_settle_args(env: Env, mut s: State, args: Vec<CArg>) fails { blood.Unsu
         // Form it here so a later call or early exit cannot run ahead of that check.
         let value = args[i].value
         let indexed_lend = i + 1 < args.len() && v_is_lend(env, s, value) && !v_local_root(s, value)
-        if indexed_lend || v_lazy_hit(s, value, since) { let _ = v_value(env, mut s, value)? }
+        let hit = if indexed_lend {
+            true
+        } else if si == 0 {
+            v_lazy_hit(s, value, since)
+        } else {
+            let skip_from = skips[0].from
+            let skip_to = skips[si - 1].to
+            for root in v_lazy_roots(s, value) {
+                if v_code_mutates_skip(s, since, skip_from, skip_to, root) { break true }
+            } else { false }
+        }
+        if hit { let _ = v_value(env, mut s, value)? }
         if !s.b.is_dead() { s.b.end(blood.cfg.Term.Goto { to: cont })? }
         s.b.at = saved
         s.b.span = span

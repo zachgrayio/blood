@@ -65,11 +65,16 @@ priv fn io_open_read_fd(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std
 
 /// Opens (creating and truncating) `path` for writing with POSIX mode `0666` before the umask,
 /// as GNU sed opens every `w` target at startup.
-priv fn io_open_write_fd(path: str) -> std.os.Fd needs { std.sys.Fs } fails { SedError } {
+priv fn io_open_write_fd(path: std.path.OsPath) -> std.os.Fd needs { std.sys.Fs } fails {
+    SedError,
+} {
     try {
-        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 438u32)?
+        std.sys.Fs.open_mode_os(path, .Truncate, 438)?
     } catch {
-        std.sys.IoError { kind, .. } => fail make_error_code("couldn't open file $path: ${kind.message()}", 4u8),
+        std.sys.IoError { kind, .. } => {
+            let shown = path.display_safe()
+            fail make_error_code("couldn't open file $shown: ${kind.message()}", 4)
+        },
     }
 }
 
@@ -342,19 +347,22 @@ pub fn WriteFileTable.is_stdout(t: WriteFileTable, idx: WriteFileId) -> bool {
 
 /// Opens every `path` (truncating it, as GNU sed does even for a write never executed) and
 /// maps `/dev/stdout` and `/dev/stderr` to standard-stream sinks so standard streams are never closed.
-pub fn WriteFileTable.open_all(paths: [str], buffering: Buffering) -> WriteFileTable needs { std.sys.Fs } fails { SedError } {
-    let sinks: Vec<WriteSink> = Vec.with_capacity(paths.len)
+pub fn WriteFileTable.open_all(
+    paths: [std.path.OsPath],
+    buffering: Buffering,
+) -> WriteFileTable needs { std.sys.Fs } fails { SedError } {
+    let sinks: Vec<WriteSink> = Vec.with_capacity(paths.len())
     let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
-    let bufs: Vec<std.bytes.Bytes> = Vec.with_capacity(paths.len)
-    for i in 0..paths.len {
-        let path: str = paths[i]
-        if path == "/dev/stdout" {
+    let bufs: Vec<std.bytes.Bytes> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let raw = paths[i].view_of()
+        if std.bytes.eq(raw, b"/dev/stdout") {
             sinks.push(.Stdout)
-        } else if path == "/dev/stderr" {
+        } else if std.bytes.eq(raw, b"/dev/stderr") {
             sinks.push(.Stderr)
         } else {
             let opened: Result<std.os.Fd, SedError> = try {
-                .Ok(io_open_write_fd(path)?)
+                .Ok(io_open_write_fd(paths[i])?)
             } catch {
                 e => .Err(e),
             }
@@ -1010,16 +1018,18 @@ pub fn InPlaceTarget.abort(t: InPlaceTarget) needs { std.sys.Fs } {
 // `r file` / `R file`
 // ---------------------------------------------------------------------------
 
-/// Reads all of `path` into `out` through `std.sys.Fs.read_into` (replacing what `out` held),
-/// answering `false` — and leaving `out` alone — when the file cannot be read, which is how GNU
-/// sed silently ignores a missing `r`/`R` file.
-pub fn read_file_bytes(path: str, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
-    let fresh: std.bytes.Bytes = std.bytes.Bytes.new()
-    let ok: bool = try {
-        std.sys.Fs.read_into(path, mut fresh)?
+/// Reads all of `path` into `out` through `std.sys.Fs.read_into_os` (replacing what `out` held),
+/// answering `false` (and leaving `out` alone) when the file cannot be read, matching GNU sed
+/// silently ignoring a missing `r`/`R` file.
+pub fn read_file_bytes(path: std.path.OsPath, mut out: std.bytes.Bytes) -> bool needs {
+    std.sys.Fs,
+} {
+    let fresh = std.bytes.Bytes.new()
+    let ok = try {
+        std.sys.Fs.read_into_os(path, mut fresh)?
         true
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError => false,
     }
     if ok {
         out = move fresh

@@ -820,7 +820,7 @@ pub fn defined_external_symbols(bytes: [u8], file: Mach64File) -> Option<Vec<str
     let syms: [u8] = span(slice, symoff, nsyms * NLIST64_LEN)?
     let strtab: [u8] = span(slice, symtab.stroff.to_u64(), symtab.strsize.to_u64())?
     let out: Vec<str> = []
-    let cur: SpanCursor = SpanCursor.new(strtab)
+    let cur: std.bytes.Reader = std.bytes.Reader.new(strtab)
     let out_budget = symbol_output_budget(strtab.len(), SYMTAB_OUTPUT_FACTOR)
     let total_bytes: u64 = 0
     let i: u64 = 0
@@ -834,11 +834,11 @@ pub fn defined_external_symbols(bytes: [u8], file: Mach64File) -> Option<Vec<str
             if strx == 0 {
                 out.push("")
             } else {
-                if strx >= strtab.len() || !cur.seek(strx) { return .None }
+                if strx >= strtab.len() || (cur.seek(strx) is .None) { return .None }
                 let avail = strtab.len() - strx
                 let rem = out_budget - total_bytes
                 let cap = if rem < avail { rem + 1 } else { avail }
-                let sym = cur.read_cstr(cap)?
+                let sym = read_cstr(mut cur, cap)?
                 if sym.len() > rem { return .None }
                 total_bytes += sym.len()
                 out.push(move sym)
@@ -874,7 +874,7 @@ pub fn dyld_exported_symbols(bytes: [u8], file: Mach64File) -> Option<Vec<str>> 
 }
 
 @inline(always) priv fn valid_export_terminal(term: [u8]) -> bool {
-    let cur: SpanCursor = SpanCursor.new(term)
+    let cur: std.bytes.Reader = std.bytes.Reader.new(term)
     let flags: u64 = read_uleb128(mut cur) ?? (return false)
     if (flags & (0xFFFF_FFFF_FFFF_FFFFu64 - EXPORT_SYMBOL_FLAGS_KNOWN_MASK)) != 0 { return false }
     if (flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_RESERVED { return false }
@@ -885,14 +885,14 @@ pub fn dyld_exported_symbols(bytes: [u8], file: Mach64File) -> Option<Vec<str>> 
     if is_reexport && (flags & EXPORT_SYMBOL_FLAGS_STATIC_RESOLVER) != 0 { return false }
     if is_reexport {
         let _: u64 = read_uleb128(mut cur) ?? (return false)
-        let rem_at: u64 = cur.offset()
+        let rem_at: u64 = cur.pos()
         return rem_at < term.len && std.bytes.find_byte(term, rem_at, term.len, 0u8) == term.len - 1u64
     }
     let _: u64 = read_uleb128(mut cur) ?? (return false)
     if is_stub_and_resolver {
         let _: u64 = read_uleb128(mut cur) ?? (return false)
     }
-    cur.at_end()
+    cur.is_empty()
 }
 
 @derive(Copy)
@@ -907,7 +907,7 @@ priv fn walk_export_trie(trie: [u8], out_budget: u64, mut out: Vec<str>) -> bool
     // rejects cycles and shared DAG nodes in O(1) and bounds total visits to `trie.len()`. Walking
     // iteratively avoids call-stack limits on deep valid tries.
     let seen_bits = std.Vec.zeroed_u8(((trie.len() - 1) >> 3) + 1)
-    let prefix = std.bytes.Bytes.with_capacity(256)
+    let prefix = Vec.with_capacity<u8>(256)
     let stack: Vec<ExportTrieFrame> = []
     let out_bytes: u64 = 0
     let scanned: u64 = 0
@@ -919,13 +919,13 @@ priv fn walk_export_trie(trie: [u8], out_budget: u64, mut out: Vec<str>) -> bool
         let cur_b = seen_bits[bi]
         if (cur_b & mask) != 0 { return false }
         seen_bits[bi] = cur_b | mask
-        let cur = SpanCursor.new(trie)
+        let cur = std.bytes.Reader.new(trie)
         let _ = cur.seek(next_off)
         let terminal_size = read_uleb128(mut cur) ?? return false
         if terminal_size > 0 {
             if terminal_size > trie.len() - scanned { return false }
             scanned += terminal_size
-            let term_bytes = span(trie, cur.offset(), terminal_size) ?? return false
+            let term_bytes = span(trie, cur.pos(), terminal_size) ?? return false
             if !valid_export_terminal(term_bytes) { return false }
             let _ = cur.skip(terminal_size)
             let rem_out = out_budget - out_bytes
@@ -935,10 +935,10 @@ priv fn walk_export_trie(trie: [u8], out_budget: u64, mut out: Vec<str>) -> bool
             out_bytes += sym.len()
             out.push(move sym)
         }
-        let child_count = cur.read_u8() ?? return false
+        let child_count = cur.u8() ?? return false
         if child_count > 0 {
             stack.push(ExportTrieFrame {
-                cursor: cur.offset()
+                cursor: cur.pos()
                 remaining: child_count
                 saved_prefix: prefix.len()
             })
@@ -955,7 +955,7 @@ priv fn walk_export_trie(trie: [u8], out_budget: u64, mut out: Vec<str>) -> bool
         let edge_len = edge_end - frame.cursor
         scanned += edge_len + 1
         // Apple ld can emit empty-label edges; seen_bits and scanned still bound cycles and work.
-        if !cur.seek(edge_end + 1) { return false }
+        if cur.seek(edge_end + 1) is .None { return false }
         let child_off = read_uleb128(mut cur) ?? return false
         if child_off >= trie.len() || edge_len > trie.len() - frame.saved_prefix {
             return false
@@ -964,7 +964,7 @@ priv fn walk_export_trie(trie: [u8], out_budget: u64, mut out: Vec<str>) -> bool
             stack.truncate(last)
         } else {
             stack[last] = ExportTrieFrame {
-                cursor: cur.offset()
+                cursor: cur.pos()
                 remaining: frame.remaining - 1
                 saved_prefix: frame.saved_prefix
             }

@@ -20,16 +20,16 @@ priv fn next_incarnation(format: u64) -> Option<u64> {
     .Some(if format == WAL_FORMAT { BASE_FORMAT + 1 } else { format + 1 })
 }
 
-pub fn valid_format(format: u64) -> bool {
+priv fn valid_format(format: u64) -> bool {
     format == WAL_FORMAT || (format > BASE_FORMAT && format <= MAX_BASE_FORMAT)
 }
 
-pub fn layout(prior: Option<Anchor>) -> u64 {
+priv fn layout(prior: Option<Anchor>) -> u64 {
     if prior is .Some(a) { return a.format }
     WAL_FORMAT
 }
 
-pub fn part_path(dir: str, format: u64, name: str) -> str {
+priv fn part_path(dir: str, format: u64, name: str) -> str {
     if format == WAL_FORMAT { return "$dir/$name" }
     "$dir/$name.${format - BASE_FORMAT}"
 }
@@ -56,7 +56,9 @@ priv fn corrupt_or_superseded(
 /// A descriptor opened before unlink still addresses the pinned bytes.
 /// Opening a retired incarnation is an explicit stale read, never an offset
 /// into some other generation. A missing CURRENT file is corruption.
-pub fn read_part(dir: str, format: u64, name: str) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn read_part(
+    dir: str, format: u64, name: str,
+) -> std.os.Fd needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let opened: Option<std.os.Fd> = try {
         Option<std.os.Fd>.Some(open_regular_read(part_path(dir, format, name))?)
     } catch {
@@ -72,41 +74,27 @@ pub fn read_part(dir: str, format: u64, name: str) -> std.os.Fd needs { std.sys.
 
 /// Checkpoint compaction policy constants.
 /// Keeping `WAL_FORMAT` and `BASE_FORMAT` unchanged preserves compatibility with
-/// existing `store_v2` directories and `std-store`: an uncompacted WAL compacts
-/// at `L0` (8) post-genesis frames, a compacted store re-checkpoints on multiples
-/// of `8` once its appended tail reaches `ceil(base / 4)` (bounding byte-driven
-/// write amp without a separate on-disk L1 file), and `COMPACT_TAIL_CAP` (512)
-/// caps pathological zero-byte WAL growth without forcing 64 tiny edits to
-/// rewrite a large monolithic base.
+/// existing `store_v2` directories and `std-store`: a store checkpoints on
+/// multiples of `L0` (8) post-genesis/post-base frames once its appended tail
+/// reaches `ceil(base / 4)` (using the initial publication's object extent
+/// before the first checkpoint), and `COMPACT_TAIL_CAP` (512) caps zero-byte or
+/// tiny-edit WAL growth without rewriting a large base after a handful of edits.
 pub const COMPACT_L0_LIMIT: u64 = 8
 pub const COMPACT_TAIL_CAP: u64 = 512
 pub const COMPACT_RATIO_DIV: u64 = 4
 
-/// Bounded coalescing buffer used while streaming a checkpoint pack directly to
-/// disk. Payloads at or above this threshold write straight from their resident
-/// slice without allocating a power-of-two whole-pack buffer.
+/// Bounded coalescing buffer used while streaming a checkpoint or WAL object pack
+/// directly to disk. Payloads at or above this threshold write straight from their
+/// resident slice without allocating a power-of-two whole-pack buffer.
 pub const PACK_STREAM_BUF: u64 = 65_536
 
-@derive(Copy, Eq)
-priv enum CompactFrameGate { Skip, Compact, CheckBytes }
-
-priv fn compact_frame_gate(has_base: bool, tail_frames: u64) -> CompactFrameGate {
-    if tail_frames < COMPACT_L0_LIMIT { return .Skip }
-    if !has_base || tail_frames >= COMPACT_TAIL_CAP { return .Compact }
-    if tail_frames % COMPACT_L0_LIMIT != 0 { return .Skip }
-    .CheckBytes
-}
-
-priv fn compact_byte_threshold(base_bytes: u64) -> u64 {
-    base_bytes / COMPACT_RATIO_DIV + (if base_bytes % COMPACT_RATIO_DIV == 0 { 0 } else { 1 })
-}
-
-pub fn should_compact(has_base: bool, tail_frames: u64, base_bytes: u64, tail_bytes: u64) -> bool {
-    match compact_frame_gate(has_base, tail_frames) {
-        .Skip => false
-        .Compact => true
-        .CheckBytes => base_bytes > 0 && tail_bytes >= compact_byte_threshold(base_bytes)
-    }
+/// Remaining staged bytes needed to compact at `tail_frames`: `.None` skips,
+/// `.Some(0)` compacts now, and `.Some(n)` compacts once `n` more bytes stage.
+priv fn compact_bytes_needed(tail_frames: u64, base_bytes: u64, tail_bytes: u64) -> Option<u64> {
+    if tail_frames >= COMPACT_TAIL_CAP { return .Some(0) }
+    if tail_frames < COMPACT_L0_LIMIT || tail_frames % COMPACT_L0_LIMIT != 0 || base_bytes == 0 { return .None }
+    let limit = base_bytes / COMPACT_RATIO_DIV + (if base_bytes % COMPACT_RATIO_DIV == 0 { 0 } else { 1 })
+    .Some(std.u64.saturating_sub(limit, tail_bytes))
 }
 
 priv fn session_tail_frames(s: Session) -> u64 {
@@ -120,30 +108,22 @@ priv fn session_should_compact(s: Session, adding: u64) -> bool {
     if s.anchor.fence.generation.value == 0 { return false }
     if s.anchor.format == MAX_BASE_FORMAT { return false }
     if s.anchor.serial >= MAX_OBJECT / 32 { return false }
-    let frames = session_tail_frames(s) + adding
-    match compact_frame_gate(s.base is .Some(_), frames) {
-        .Skip => return false
-        .Compact => return true
-        .CheckBytes => ()
+    let frames = std.u64.saturating_add(session_tail_frames(s), adding)
+    let base_bytes = match s.base {
+        .Some(b) => std.u64.saturating_add(b.tickets.at, b.tickets.len)
+        // `frames[0]` is zero-extent genesis; `frames[2].start` is `frames[1]`'s end.
+        .None => if s.frames.len() > 2 { s.frames[2].start } else if s.frames.len() == 2 { s.anchor.extent } else { 0 }
     }
-    let .Some(b) = s.base else { return true }
-    let base_bytes = b.tickets.at + b.tickets.len
-    let tail_bytes = if s.anchor.extent > base_bytes { s.anchor.extent - base_bytes } else { 0 }
-    if base_bytes > 0 {
-        let limit = compact_byte_threshold(base_bytes)
-        if tail_bytes < limit {
-            for h in s.store.pages.staged() {
-                if (try s.store.pages.bytes(h)).ok() is .Some(raw) {
-                    if raw.len >= limit - tail_bytes {
-                        tail_bytes = limit
-                        break
-                    }
-                    tail_bytes += raw.len
-                }
-            }
+    let tail_bytes = std.u64.saturating_sub(s.anchor.extent, base_bytes)
+    let .Some(need) = compact_bytes_needed(frames, base_bytes, tail_bytes) else { return false }
+    if need == 0 { return true }
+    for h in s.store.pages.staged() {
+        if (try s.store.pages.bytes(h)).ok() is .Some(raw) {
+            if raw.len >= need { return true }
+            need -= raw.len
         }
     }
-    should_compact(true, frames, base_bytes, tail_bytes)
+    false
 }
 
 priv struct Replacement { priv base: Base, priv anchor: Anchor, priv header: Vec<u8> }
@@ -154,24 +134,28 @@ priv struct PackSink {
     buf: std.bytes.Bytes
     written: u64
     max_buf: u64
+    touched: bool
 }
 
-priv fn pack_sink_new() -> PackSink {
-    PackSink { buf: std.bytes.Bytes.with_capacity(PACK_STREAM_BUF), written: 0, max_buf: 0 }
+priv fn pack_sink_new(start: u64 = 0) -> PackSink {
+    PackSink { buf: std.bytes.Bytes.with_capacity(PACK_STREAM_BUF), written: start, max_buf: 0, touched: false }
 }
 
 priv fn pack_sink_offset(sink: PackSink) -> u64 { sink.written + sink.buf.len() }
 
 priv fn pack_sink_flush(mut sink: PackSink, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
     if sink.buf.len() == 0 { return }
-    std.sys.Fs.write_all(fd, sink.buf.view_of())?
+    // Mark before calling `write_at` so callers also trim back after a partial-write error.
+    sink.touched = true
+    let _ = std.sys.Fs.write_at(fd, sink.written, sink.buf.view_of())?
     sink.written += sink.buf.len()
     sink.buf.clear()
 }
 
 priv fn pack_sink_push(mut sink: PackSink, fd: std.os.Fd, raw: [u8]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if raw.len == 0 { return }
-    if raw.len > std.i64.MAX.to_u64() - pack_sink_offset(sink) { fail DiskFault.Limit }
+    let at = pack_sink_offset(sink)
+    if at > std.sys.MAX_FILE_LEN || raw.len > std.sys.MAX_FILE_LEN - at { fail DiskFault.Limit }
     if sink.buf.len() + raw.len <= PACK_STREAM_BUF {
         sink.buf.push_bytes(raw)
         if sink.buf.len() > sink.max_buf { sink.max_buf = sink.buf.len() }
@@ -180,7 +164,8 @@ priv fn pack_sink_push(mut sink: PackSink, fd: std.os.Fd, raw: [u8]) needs { std
     pack_sink_flush(mut sink, fd)?
     if raw.len >= PACK_STREAM_BUF {
         // Large slice: write straight from its resident buffer without copying.
-        std.sys.Fs.write_all(fd, raw)?
+        sink.touched = true
+        let _ = std.sys.Fs.write_at(fd, sink.written, raw)?
         sink.written += raw.len
         return
     }
@@ -191,7 +176,7 @@ priv fn pack_sink_push(mut sink: PackSink, fd: std.os.Fd, raw: [u8]) needs { std
 /// Repeatedly asking for slightly larger, exact-size workspaces left large
 /// recently freed blocks stranded in the host allocator. Geometric classes
 /// let the next audit or sort reuse the map rows and address buffer.
-pub fn scratch_capacity(size: u64) -> u64 {
+priv fn scratch_capacity(size: u64) -> u64 {
     if size < 2 || size > std.i64.MAX.to_u64() { return size }
     1u64 << (64 - (size - 1).leading_zeros())
 }
@@ -250,12 +235,21 @@ priv fn stage_checkpoint(
     if prior != s.anchor { fail DiskFault.Superseded }
     let .Some(format) = next_incarnation(prior.format) else { fail DiskFault.Limit }
     let ledger = std.bytes.Bytes.new()
-    let live = session_at(s.dir, prior, false, mut ledger)?
+    let live = session_at(s.dir, prior, false, s.std_backing_dir, mut ledger)?
     live.audit()?
     let owner = prior
     if publish {
-        if prior.fence.generation.value == 0 && s.store.pages.std_prefix is .Some(_) { admit_genesis(mut live.store.pages, s.store.pages.std_raw.view_of())? }
-        let batch = publication(s.store, .Some(prior), s.history_len, prior.extent, prior.journal)?
+        if prior.fence.generation.value == 0 && s.store.pages.std_prefix is .Some(g) {
+            match s.store.pages.std_raw {
+                .Resident(raw) => admit_genesis(mut live.store.pages, raw.view_of())?
+                .Lazy => {
+                    let raw = read_verified_std_pack(g)?
+                    admit_genesis(mut live.store.pages, raw.view_of())?
+                }
+            }
+        }
+        let (directory, size) = count_objects(s.store.pages, prior.extent)?
+        let batch = finish_publication(s.store, .Some(prior), s.history_len, prior.journal, move directory, size)?
         owner = replay(mut live.store, batch.frame, .Some(prior), batch.raw, batch.next.journal)?
         if owner != batch.next { fail DiskFault.Corrupt }
         record_ticket(mut ledger, prior, owner)
@@ -389,7 +383,9 @@ priv fn check_tree(t: IndexTree, end: u64) fails { DiskFault } {
     }
 }
 
-pub fn read_checked(fd: std.os.Fd, loc: Locator, mut reads: Reads) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv fn read_checked(
+    fd: std.os.Fd, loc: Locator, mut reads: Reads,
+) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let raw = read_range(fd, loc.at, loc.len)?
     reads.pages += 1
     reads.index += 1

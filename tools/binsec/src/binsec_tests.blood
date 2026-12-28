@@ -299,6 +299,9 @@ test "ELF model requires matching 1-byte CPUID latches and rejects wrong size" {
     assert (try build_env_ini(no_pclmul, "b")) is .Err
 
     let syms = [
+        "__blood_sha1_x86_dispatch", "__blood_sha1_shani",
+        "__blood_sha1_shani.llvm.1", "__blood_sha1_x86_dispatch.2",
+        "__blood_sha256_dispatch.llvm.42",
         "__blood_has_aesni", "__blood_has_pclmul",
         "__blood_probe_pclmul", "__blood_try_ghash_pows",
     ]
@@ -311,6 +314,37 @@ test "ELF model requires matching 1-byte CPUID latches and rejects wrong size" {
             plt: "",
         }
         assert (try build_env_ini(miss, "b")) is .Err
+    }
+
+    let gated = [
+        ("__blood_sha256_shani", "__blood_cpuid_shani", "__blood_cpuid_aesni"),
+        ("__blood_sha256_shani.llvm.7", "__blood_cpuid_shani", "__blood_cpuid_pclmul"),
+        ("__blood_aes_ctr_x86", "__blood_cpuid_aesni", "__blood_cpuid_shani"),
+        ("__blood_aes_ctr_x86.llvm.3", "__blood_cpuid_aesni", "__blood_cpuid_pclmul"),
+        ("__blood_ghash_x86", "__blood_cpuid_pclmul", "__blood_cpuid_aesni"),
+        ("__blood_ghash_pows_x86", "__blood_cpuid_pclmul", "__blood_cpuid_aesni"),
+        ("__blood_clmul_u64_x86", "__blood_cpuid_pclmul", "__blood_cpuid_shani"),
+        ("__blood_clmul_u64_pclmul", "__blood_cpuid_pclmul", "__blood_cpuid_shani"),
+        ("__blood_crc32_ieee_dispatch", "__blood_cpuid_pclmul", "__blood_cpuid_aesni"),
+        ("__blood_crc32_ieee_x86", "__blood_cpuid_pclmul", "__blood_cpuid_aesni"),
+    ]
+    for (sym, want, other) in gated {
+        let base_nm = "0000000000001100 T __blood_trap_assert\n0000000000001200 t $sym\n"
+        let wrong_nm = "${base_nm}0000000000003000 b $other\n"
+        let wrong_nms = "0000000000003000 0000000000000001 b $other\n"
+        let wrong = ElfInputs { phdrs: "", shdrs: "", nm: wrong_nm, nms: wrong_nms, plt: "" }
+        assert (try build_env_ini(wrong, "b")) is .Err
+        let good_nm = "${base_nm}0000000000003000 b $want\n"
+        let good_nms = "0000000000003000 0000000000000001 b $want\n"
+        let good = ElfInputs { phdrs: "", shdrs: "", nm: good_nm, nms: good_nms, plt: "" }
+        assert (build_env_ini(good, "b")?).contains("@[0x0000000000003000, 1] := 1")
+        let miss = ElfInputs { phdrs: "", shdrs: "", nm: move base_nm, nms: "", plt: "" }
+        let want_msg = "${strip_llvm_suffix(sym)} present without 1-byte $want latch"
+        let .Err(DriverError.Runtime { message }) = try build_env_ini(miss, "b") else {
+            std.r#test.fail_msg("expected missing-latch error for $sym")
+            return
+        }
+        assert message == want_msg
     }
 
     let ok_all = ElfInputs {
@@ -330,6 +364,23 @@ test "ELF model requires matching 1-byte CPUID latches and rejects wrong size" {
         nms: "0000000000003002 0000000000000001 b __blood_cpuid_pclmul\n", plt: "",
     }
     assert (build_env_ini(probe_ok, "b")?).contains("@[0x0000000000003002, 1] := 1")
+    for sfx in ["", ".llvm.1", ".2", ".llvm.18446744073709551615"] {
+        let s1_nm = "0000000000001100 T __blood_trap_assert\n"
+        s1_nm.push("0000000000001200 t __blood_sha1_x86_dispatch${sfx}\n")
+        s1_nm.push("0000000000001280 t __blood_sha1_shani${sfx}\n")
+        s1_nm.push("0000000000003000 b __blood_cpuid_shani${sfx}\n")
+        let s1_nms = "0000000000003000 0000000000000001 b __blood_cpuid_shani${sfx}\n"
+        let s1_ok = ElfInputs { phdrs: "", shdrs: "", nm: s1_nm, nms: s1_nms, plt: "" }
+        assert (build_env_ini(s1_ok, "b")?).contains("@[0x0000000000003000, 1] := 1")
+    }
+    for sfx in [".bogus", ".llvm.", ".1.2", ".18446744073709551616"] {
+        let bad_nm = "0000000000001100 T __blood_trap_assert\n"
+        bad_nm.push("0000000000001200 t __blood_sha1_shani\n")
+        bad_nm.push("0000000000003000 b __blood_cpuid_shani${sfx}\n")
+        let bad_nms = "0000000000003000 0000000000000001 b __blood_cpuid_shani${sfx}\n"
+        let bad_sfx = ElfInputs { phdrs: "", shdrs: "", nm: bad_nm, nms: bad_nms, plt: "" }
+        assert (try build_env_ini(bad_sfx, "b")) is .Err
+    }
 }
 
 test "summary JSON and Markdown rendering escape special characters and check invariants" {

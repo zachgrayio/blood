@@ -1,17 +1,19 @@
 namespace blood.query;
 
-/// Give an appended test seal a real pinned prefix layout without rerunning its query.
-priv fn with_test_std_prefix(dir: str, seal: QueryIndex) -> QueryIndex needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Give an appended test seal a shared read-only prefix layout outside the workspace slot.
+priv fn with_test_std_prefix(
+    dir: str, std_dir: str, seal: QueryIndex,
+) -> QueryIndex needs { std.sys.Fs } fails { std.sys.IoError } {
     assert seal.image.tail is .Some(_) && seal.image.prefix is .None && seal.image.borrowed is .None
     let slot_dir = seal.image.slot.dir(dir)
     let memo = std.sys.Fs.read("$slot_dir/memo.pack")?
     let intern = std.sys.Fs.read("$slot_dir/intern.pack")?
-    std.sys.Fs.make_dir_all("$slot_dir/std")?
-    std.sys.Fs.write("$slot_dir/std/memo.pack", memo)?
-    std.sys.Fs.write("$slot_dir/std/intern.pack", intern)?
+    std.sys.Fs.make_dir_all(std_dir)?
+    std.sys.Fs.write("$std_dir/memo.pack", memo)?
+    std.sys.Fs.write("$std_dir/intern.pack", intern)?
     let prefix = StdPrefix {
         members: 1, intern_len: seal.intern_len, intern_digest: seal.intern_digest,
-        intern_size: std.sys.Fs.lstat("$slot_dir/std/intern.pack")?.len,
+        intern_size: std.sys.Fs.lstat("$std_dir/intern.pack")?.len,
         memo_size: seal.image.base, memo_root: seal.image.base_root,
     }
     QueryIndex { image: Image { prefix: .Some(prefix), ..seal.image }, ..seal }
@@ -446,11 +448,14 @@ test "open_ancestor_cache matches facts across roots and cohort roots stay pinne
             tail_cache.close()
             let prefix_seal = read_seal("/cache/prefix")?
             assert prefix_seal.image.tail is .Some(_)
-            let prefixed = with_test_std_prefix("/cache/prefix", prefix_seal)?
+            let std_proof_dir = "/std-prefix-proofs"
+            let prefixed = with_test_std_prefix("/cache/prefix", std_proof_dir, prefix_seal)?
             std.sys.Fs.write_atomic(seal_path("/cache/prefix", .BranchGreen), seal_bytes(prefixed, .BranchGreen, .None).view_of())?
             let attached_req = QueryRequest {
                 cache_dir: "/cache/prefix", borrow_dir: .None,
-                proofs: .Some(StdSource { dir: "/unused", key: blood_core.ContentDigest.zero() }),
+                proofs: .Some(StdSource {
+                    dir: std_proof_dir.clone(), key: blood_core.ContentDigest.zero(),
+                }),
                 ..q_b.clone()
             }
             let attached_ro = QuerySession.inspect(real_owner(src)?, attached_req.clone())?
@@ -477,20 +482,22 @@ test "open_ancestor_cache matches facts across roots and cohort roots stay pinne
             anc_mixed.parameters.insert(test_cohort_param_key(d), raw.clone())
 
             let o_anc = blood.store_v2.recover_tip("/store")?
-            let ok_anc = open_ancestor_cache(mut o_anc, ws2.result.owner, anc_g1.clone(), sel_a_seal, true) ?? fail CacheFault.Missing
+            let ok_anc = open_ancestor_cache(mut o_anc, ws2.result.owner, anc_g1.clone(), sel_a_seal, .CrossRoot) ?? fail CacheFault.Missing
             ok_anc.close()
 
             // Both parent paths reject an unprefixed proof candidate and retain a prefixed one.
             let anc_std = QueryRequest {
-                proofs: .Some(StdSource { dir: "/unused", key: blood_core.ContentDigest.zero() }),
+                proofs: .Some(StdSource {
+                    dir: std_proof_dir.clone(), key: blood_core.ContentDigest.zero(),
+                }),
                 ..anc_g1.clone()
             }
-            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_std.clone(), sel_a_seal, true) is .None
+            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_std.clone(), sel_a_seal, .CrossRoot) is .None
             let attached_std = attach_facts(prefix_seal.pin, anc_std.clone(), "/cache/prefix", prefixed) ?? fail CacheFault.Missing
             assert attached_std.image == .Some(prefixed.image) && attached_std.parent == .Some(prefixed)
             attached_std.close()
             let anc_prefix_std = QueryRequest { cache_dir: "/cache/prefix", ..anc_std }
-            let ancestor_std = open_ancestor_cache(mut o_anc, ws2.result.owner, anc_prefix_std, prefixed, true) ?? fail CacheFault.Missing
+            let ancestor_std = open_ancestor_cache(mut o_anc, ws2.result.owner, anc_prefix_std, prefixed, .CrossRoot) ?? fail CacheFault.Missing
             assert ancestor_std.image == .Some(prefixed.image) && ancestor_std.parent == .Some(prefixed)
             ancestor_std.close()
 
@@ -501,13 +508,13 @@ test "open_ancestor_cache matches facts across roots and cohort roots stay pinne
             assert ancestor_ro.is_clean() && ancestor_ro.result.stats.rebuilds == 0
             assert ancestor_ro.reader.cache.parent == .Some(prefixed) && ancestor_ro.reader.cache.ancestor
 
-            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_g1.clone(), sel_a_seal, false) is .None
-            assert open_ancestor_cache(mut o_anc, ws2.result.owner, q_b.clone(), sel_a_seal, false) is .None
-            let ok_exact = open_ancestor_cache(mut o_anc, ws2.result.owner, q_a.clone(), sel_a_seal, false) ?? fail CacheFault.Missing
+            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_g1.clone(), sel_a_seal, .Exact) is .None
+            assert open_ancestor_cache(mut o_anc, ws2.result.owner, q_b.clone(), sel_a_seal, .Exact) is .None
+            let ok_exact = open_ancestor_cache(mut o_anc, ws2.result.owner, q_a.clone(), sel_a_seal, .Exact) ?? fail CacheFault.Missing
             ok_exact.close()
-            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_missing.clone(), sel_a_seal, true) is .None
-            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_bad.clone(), sel_a_seal, true) is .None
-            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_mixed.clone(), sel_a_seal, true) is .None
+            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_missing.clone(), sel_a_seal, .CrossRoot) is .None
+            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_bad.clone(), sel_a_seal, .CrossRoot) is .None
+            assert open_ancestor_cache(mut o_anc, ws2.result.owner, anc_mixed.clone(), sel_a_seal, .CrossRoot) is .None
 
             let sel_b_ro = QuerySession.inspect(real_owner(src2)?, q_b.clone())?
             defer sel_b_ro.close()
@@ -527,8 +534,8 @@ test "open_ancestor_cache matches facts across roots and cohort roots stay pinne
 
             let o0 = blood.store_v2.recover_tip("/store")?
             let gen0 = blood_core.PublishFence { generation: blood_core.CheckoutGen { value: 0 }, ..seal.pin.fence }
-            assert open_ancestor_cache(mut o0, gen0, q_b.clone(), seal, true) is .None
-            assert open_ancestor_cache(mut o0, seal.pin.fence, q_b.clone(), seal, true) is .None
+            assert open_ancestor_cache(mut o0, gen0, q_b.clone(), seal, .CrossRoot) is .None
+            assert open_ancestor_cache(mut o0, seal.pin.fence, q_b.clone(), seal, .CrossRoot) is .None
 
             let req_g1 = cutoff_request()
             req_g1.scope = .Roots([test_cohort_product(d)])
@@ -1060,13 +1067,13 @@ fn b(x: u64) -> u64 { leaf(x) + 2 }
             // Resident cache warm cross-root attach (`open_or_reuse_cache` hits with rebuilds=0).
             let rstate = ResidentState.new()
             let o_res1 = resident_state_open_session(mut rstate, "/store")?
-            let res1 = QuerySession.check_resident(mut rstate, move o_res1, q_b)?
+            let res1 = QuerySession.check(move o_res1, q_b)?
             assert res1.is_clean()
             assert res1.result.stats.rebuilds == 0
             QuerySession.into_resident(move res1, mut rstate)
             let hits_before = ResidentState.stats(rstate).cache_hits
             let o_res2 = resident_state_open_session(mut rstate, "/store")?
-            let res2 = QuerySession.check_resident(mut rstate, move o_res2, q_a)?
+            let res2 = QuerySession.inspect_resident(mut rstate, move o_res2, q_a)?
             assert res2.is_clean()
             assert res2.result.stats.rebuilds == 0
             assert res2.reader.cache.options_changed
@@ -1390,5 +1397,187 @@ test "ancestor library_changed bailout retries exact-head workspace borrow and k
         assert sub2.replay_evidence()?.0 == cold2.replay_evidence()?.0
         sub2.close()
         cold2.close()
+    }
+}
+
+priv fn catalog_def_id(cat: [blood_core.DefEntry], want: str) -> blood_core.DefId fails { NotFound } {
+    for e in cat {
+        if blood.ingest.vis_label(e.name.label) == want { return e.id }
+    }
+    fail NotFound {}
+}
+
+/// Without a workspace seal, a scoped `.BranchGreen` check at a newer committed head reuses an
+/// unmixed verified ancestor when the only added roots are newly created unspecialized members,
+/// keeps the published seal unmixed for the next staged edit, and bakes a newly added `const`.
+test "scoped BranchGreen ancestor reuses strict root-subset seal without workspace seal" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        for dir in ["/cache/ws", "/cache/sel"] { std.sys.Fs.make_dir_all(dir)? }
+        lr_init_store(7, "app")?
+        let src1 = "fn leaf(x: u64) -> u64 { x + 1 }\nfn a(x: u64) -> u64 { leaf(x) }\nfn b(x: u64) -> u64 { leaf(x) + 2 }"
+        let o1 = real_owner(src1)?
+        let c1 = blood.store_v2.Cuts {}
+        o1.publish(mut c1)?
+        let cat1 = o1.admit_catalog()?
+        let leaf_id = catalog_def_id(cat1.view_of(), "leaf")?
+        let a_id = catalog_def_id(cat1.view_of(), "a")?
+        let a_acc = member_product(a_id, .Access)
+        let a_chk = member_product(a_id, .Check)
+        let b_acc = member_product(catalog_def_id(cat1.view_of(), "b")?, .Access)
+
+        let base = ft_with_target(QueryRequest {
+            cache_dir: "/cache/sel", borrow_dir: .Some("/cache/ws"), ..cutoff_request()
+        }, CloseTarget { triple: blood.drive_core.host_target_triple() })
+        let q_a = QueryRequest { scope: .Roots([a_acc]), ..base.clone() }
+        let sel1 = QuerySession.check(blood.store_v2.recover_tip("/store")?, q_a)?
+        assert sel1.is_clean()
+        sel1.close()
+        let seal1 = read_seal("/cache/sel")?
+        assert !seal1.mixed && !seal1.unverified_roots
+
+        let src2 = "$src1\npriv struct Added { v: u64 }\npriv fn c(x: u64) -> u64 { leaf(x) + 3 }\npub const K: u64 = 1 + 2"
+        let o2 = real_owner(src2)?
+        let c2 = blood.store_v2.Cuts {}
+        o2.publish(mut c2)?
+        let fence2 = o2.owner()
+        let cat2 = o2.admit_catalog()?
+        let added_acc = member_product(catalog_def_id(cat2.view_of(), "Added")?, .Access)
+        let c_id = catalog_def_id(cat2.view_of(), "c")?
+        let k_id = catalog_def_id(cat2.view_of(), "K")?
+        let c_acc = member_product(c_id, .Access)
+        let k_acc = member_product(k_id, .Access)
+        let q_add = QueryRequest { scope: .Roots([a_acc, added_acc, c_acc, k_acc]), ..base.clone() }
+        let q_ab = QueryRequest { scope: .Roots([a_acc, b_acc]), ..base.clone() }
+        let q_only_c = QueryRequest { scope: .Roots([c_acc]), ..base.clone() }
+        let c_con = member_product(c_id, .Contract)
+        let q_phase = QueryRequest { scope: .Roots([a_acc, c_con]), ..base.clone() }
+        let q_ca = QueryRequest { scope: .Roots([a_chk, a_acc]), ..base.clone() }
+        let seal_ca = QueryIndex { coverage: seal_coverage(q_ca), ..seal1 }
+        let q_ca_con = QueryRequest { scope: .Roots([a_chk, a_acc, c_con]), ..base.clone() }
+        let q_chk = QueryRequest { scope: .Roots([a_chk]), ..base.clone() }
+        let seal_chk = QueryIndex { coverage: seal_coverage(q_chk), ..seal1 }
+        let q_chk_acc = QueryRequest { scope: .Roots([a_chk, c_acc]), ..base.clone() }
+        let c_spec = blood_core.Product { subject: .Member(c_id), phase: .Access, specialization: .Some(blood_core.ContentDigest.zero()) }
+        let q_spec = QueryRequest { scope: .Roots([a_acc, c_spec]), ..base.clone() }
+        let q_sel = QueryRequest { index: .Selection, ..q_add.clone() }
+
+        let probe = blood.store_v2.recover_tip("/store")?
+        assert open_ancestor_cache(mut probe, fence2, q_add, seal1, .Exact) is .None
+        assert open_ancestor_cache(mut probe, fence2, q_ab, seal1, .AddedRoots) is .None
+        assert open_ancestor_cache(mut probe, fence2, q_only_c, seal1, .AddedRoots) is .None
+        assert open_ancestor_cache(mut probe, fence2, q_phase, seal1, .AddedRoots) is .None
+        assert open_ancestor_cache(mut probe, fence2, q_ca_con, seal_ca, .AddedRoots) is .None
+        assert open_ancestor_cache(mut probe, fence2, q_chk_acc, seal_chk, .AddedRoots) is .None
+        assert open_ancestor_cache(mut probe, fence2, q_spec, seal1, .AddedRoots) is .None
+        assert open_ancestor_cache(mut probe, fence2, q_sel, seal1, .AddedRoots) is .None
+        assert open_ancestor_cache(mut probe, fence2, q_add, QueryIndex { mixed: true, ..seal1 }, .AddedRoots) is .None
+        assert open_ancestor_cache(mut probe, fence2, q_add, QueryIndex { unverified_roots: true, ..seal1 }, .AddedRoots) is .None
+        let exact = open_ancestor_cache(mut probe, fence2, q_a, seal1, .AddedRoots) ?? fail CacheFault.Missing
+        assert exact.ancestor && !exact.ancestor_subset
+        exact.close()
+        let src3 = "$src1\npriv struct Added { v: u64 }\npriv fn c(x: u64) -> u64 { leaf(x) + 4 }\npub const K: u64 = 1 + 2"
+        let staged = real_owner(src3)?
+        assert open_ancestor_cache(mut staged, fence2, q_add, seal1, .AddedRoots) is .None
+
+        let sel2 = QuerySession.check(blood.store_v2.recover_tip("/store")?, q_add)?
+        let cold2 = cold_at_tip(q_add)?
+        assert sel2.is_clean()
+        assert sel2.result.stats.rebuilds == 0
+        assert sel2.reader.cache.ancestor && sel2.reader.cache.ancestor_subset
+        assert !sel2.reader.wave.produced.contains(member_product(leaf_id, .Contract))
+        assert !sel2.reader.wave.produced.contains(a_acc)
+        assert sel2.reader.wave.produced.contains(c_acc)
+        assert sel2.reader.wave.produced.contains(member_product(k_id, .Bake))
+        assert sel2.replay_evidence()?.0 == cold2.replay_evidence()?.0
+        sel2.close()
+        cold2.close()
+        let seal2 = read_seal("/cache/sel")?
+        assert seal2.coverage == seal_coverage(q_add) && !seal2.mixed && !seal2.unverified_roots
+
+        // A subsequent uncommitted `.WhenClean` 1-line edit (`!at_owner`) exercises `drop_mixed`
+        // directly and reuses `seal2` instead of dropping it as mixed.
+        let sel3 = run_query(real_owner(src3)?, QueryStage<WaveRecorder> {}, q_add, .WhenClean)?
+        assert sel3.result.issues.len() == 0
+        assert sel3.result.stats.rebuilds == 0
+        assert !sel3.reader.cache.ancestor && !sel3.reader.cache.ancestor_subset
+        assert !sel3.reader.wave.produced.contains(a_acc)
+        assert sel3.reader.wave.produced.contains(c_acc)
+        sel3.reader.close()
+        assert !read_seal("/cache/sel")?.mixed
+    }
+}
+
+/// `.AddedRoots` declines deltas that edit or delete existing definitions (including dropping a
+/// dependency that becomes ill-typed alongside an added root) or touch a cached candidate-bucket
+/// reader, matching a cold scoped check.
+test "scoped BranchGreen ancestor declines root-subset on existing edits or cached readers" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        for dir in ["/cache/ws", "/cache/sel"] { std.sys.Fs.make_dir_all(dir)? }
+        lr_init_store(9, "app")?
+        let src1 = "pub fn scale() -> u32 { 1 }\npub const A: u32 = scale()\npub fn unused() -> u32 { 0 }\npub trait T1 { fn m(x: Self) -> u32 }\npub trait T2 { fn m(x: Self) -> u32 }\npub struct S {}\nimpl T1 for S { fn m(x: S) -> u32 { 1 } }\npub fn use_s() -> u32 { S {}.m() }"
+        let o1 = real_owner(src1)?
+        let c1 = blood.store_v2.Cuts {}
+        o1.publish(mut c1)?
+        let cat1 = o1.admit_catalog()?
+        let a_acc = member_product(catalog_def_id(cat1.view_of(), "A")?, .Access)
+        let use_acc = member_product(catalog_def_id(cat1.view_of(), "use_s")?, .Access)
+        let base = ft_with_target(QueryRequest {
+            cache_dir: "/cache/sel", borrow_dir: .Some("/cache/ws"), ..cutoff_request()
+        }, CloseTarget { triple: blood.drive_core.host_target_triple() })
+        let q1 = QueryRequest { scope: .Roots([a_acc, use_acc]), ..base.clone() }
+        let s1 = QuerySession.check(blood.store_v2.recover_tip("/store")?, q1)?
+        assert s1.is_clean()
+        s1.close()
+        let seal1 = read_seal("/cache/sel")?
+        assert !seal1.mixed && !seal1.unverified_roots
+
+        // Pure-create edit adding a second trait impl with method `m` touches `use_s`'s cached
+        // candidate-bucket reader, so `.AddedRoots` declines it.
+        let src_impl = "$src1\nimpl T2 for S { fn m(x: S) -> u32 { 2 } }\npub const X: u32 = 1"
+        let oi = real_owner(src_impl)?
+        let ci = blood.store_v2.Cuts {}
+        oi.publish(mut ci)?
+        let x_acc = member_product(catalog_def_id(oi.admit_catalog()?.view_of(), "X")?, .Access)
+        let q_impl = QueryRequest { scope: .Roots([a_acc, use_acc, x_acc]), ..base.clone() }
+        let pi = blood.store_v2.recover_tip("/store")?
+        assert ancestor_roots_subset(mut pi, oi.owner(), seal1.pin.fence.head, q_impl, seal1) is .Some(_)
+        assert open_ancestor_cache(mut pi, oi.owner(), q_impl, seal1, .AddedRoots) is .None
+
+        // Drop `A`'s dependency on `scale`, break `scale`, and add `C` (reverting `impl T2` and
+        // `X` so `use_s` stays clean): warm scoped check declines `seal1` and matches cold (clean).
+        let tail = "pub trait T1 { fn m(x: Self) -> u32 }\npub trait T2 { fn m(x: Self) -> u32 }\npub struct S {}\nimpl T1 for S { fn m(x: S) -> u32 { 1 } }\npub fn use_s() -> u32 { S {}.m() }"
+        let src2 = "pub fn scale() -> u32 { false }\npub const A: u32 = 1\npub const C: u32 = 2\npub fn unused() -> u32 { 0 }\n$tail"
+        let o2 = real_owner(src2)?
+        let c2 = blood.store_v2.Cuts {}
+        o2.publish(mut c2)?
+        let c_acc = member_product(catalog_def_id(o2.admit_catalog()?.view_of(), "C")?, .Access)
+        let q2 = QueryRequest { scope: .Roots([a_acc, use_acc, c_acc]), ..base.clone() }
+        let probe2 = blood.store_v2.recover_tip("/store")?
+        assert open_ancestor_cache(mut probe2, o2.owner(), q2, seal1, .AddedRoots) is .None
+        let warm2 = QuerySession.check(blood.store_v2.recover_tip("/store")?, q2)?
+        let cold2 = cold_at_tip(q2)?
+        assert warm2.is_clean() && cold2.is_clean()
+        assert warm2.result.stats.rebuilds == 1
+        assert warm2.replay_evidence()?.0 == cold2.replay_evidence()?.0
+        warm2.close()
+        cold2.close()
+        let seal2 = read_seal("/cache/sel")?
+
+        // Editing an unrelated existing def or deleting it alongside a new root also declines.
+        let src3 = "pub fn scale() -> u32 { false }\npub const A: u32 = 1\npub const C: u32 = 2\npub const D: u32 = 3\npub fn unused() -> u32 { 1 }\n$tail"
+        let o3 = real_owner(src3)?
+        let c3 = blood.store_v2.Cuts {}
+        o3.publish(mut c3)?
+        let d_acc = member_product(catalog_def_id(o3.admit_catalog()?.view_of(), "D")?, .Access)
+        let q3 = QueryRequest { scope: .Roots([a_acc, use_acc, c_acc, d_acc]), ..base.clone() }
+        let probe3 = blood.store_v2.recover_tip("/store")?
+        assert open_ancestor_cache(mut probe3, o3.owner(), q3, seal2, .AddedRoots) is .None
+
+        let src4 = "pub fn scale() -> u32 { false }\npub const A: u32 = 1\npub const C: u32 = 2\npub const D: u32 = 3\n$tail"
+        let o4 = real_owner(src4)?
+        let c4 = blood.store_v2.Cuts {}
+        o4.publish(mut c4)?
+        let probe4 = blood.store_v2.recover_tip("/store")?
+        assert open_ancestor_cache(mut probe4, o4.owner(), q3, seal2, .AddedRoots) is .None
     }
 }

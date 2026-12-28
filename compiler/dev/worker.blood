@@ -1,6 +1,6 @@
-/// Shared POSIX resident-worker lifecycle helpers for `dev_arm64`, `dev_x64`, and `drive/daemon`.
+/// Shared POSIX resident-worker lifecycle helpers for `dev_arm64` and `dev_x64`.
 /// Keeps private 0700 directory checks, peer UID verification, idle-timeout parsing, blocking
-/// reaping, single-threaded probes, double-fork detachment, CLOEXEC pipes, and isolated
+/// reaping, single-threaded probes, double-fork detachment, and isolated
 /// `posix_spawn` (under `std.sys.WatchedSpawn`) in one place. `private_worker_dir`,
 /// `ensure_private_dir` and `single_threaded` also answer on Windows: there a private directory is
 /// one this user owns under a protected DACL (`win_create_private_dir`), and `win_path_private`
@@ -734,7 +734,7 @@ priv fn accept_error_is_transient_for(code: i32, is_darwin: bool, mut einval_str
 /// Whether an `accept` errno is transient and retryable. Callers must reset `einval_streak = 0u64`
 /// on every successful accept; on Darwin `std.os.unix_accept` applies `SO_NOSIGPIPE` after
 /// `accept(2)` and yields `EINVAL` when a peer closes before `setsockopt` completes. Used by
-/// `dev_arm64/channel.blood`, `dev_x64/channel.blood`, and `drive/daemon/server.blood`.
+/// `dev_arm64/channel.blood` and `dev_x64/channel.blood`.
 pub fn accept_error_is_transient(code: i32, mut einval_streak: u64) -> bool {
     accept_error_is_transient_for(code, std.os.target_os() == 1u8, mut einval_streak)
 }
@@ -854,32 +854,6 @@ pub fn reap_pid_bounded(pid: i32, timeout_ms: u64) -> Option<i32> needs { std.sy
         }
         provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64())) }
     }
-}
-
-/// Create a close-on-exec pipe. Linux uses atomic `pipe2(O_CLOEXEC)`; Darwin holds
-/// `std.sys.WatchedSpawn` across `pipe()` and both `FD_CLOEXEC` calls so no concurrent spawn
-/// observes either end while still inheritable.
-pub fn open_cloexec_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { Fallback } {
-    if std.os.target_os() > 1u8 { fail Fallback { reason: "POSIX pipe required" } }
-    let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
-    if std.os.target_os() == 0u8 {
-        try { let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?; () } catch {
-            std.os.Errno { code } => fail Fallback { reason: "pipe2(O_CLOEXEC) failed (errno $code)" }
-        }
-        return pair
-    }
-    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
-    defer std.sys.WatchedSpawn.release(move held)
-    try { let _ = std.sys.ProcSys.pipe(mut pair)?; () } catch {
-        std.os.Errno { code } => fail Fallback { reason: "pipe() failed (errno $code)" }
-    }
-    if (try std.sys.close_on_exec(pair.read)).is_err()
-        || (try std.sys.close_on_exec(pair.write)).is_err() {
-        std.sys.close_raw(pair.read)
-        std.sys.close_raw(pair.write)
-        fail Fallback { reason: "fcntl(FD_CLOEXEC) on pipe failed" }
-    }
-    pair
 }
 
 /// `posix_spawnattr` flags isolating a resident worker in its own process group with a clean

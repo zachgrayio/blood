@@ -281,7 +281,7 @@ priv fn push_discard_children(
         std.meta.ExprNode.Quote => ()
         node => {
             kids.clear()
-            push_expr_children(node, mut kids)
+            blood.push_expr_children(mut kids, node)
             let ki = kids.len()
             while ki > 0 {
                 ki -= 1
@@ -714,7 +714,7 @@ priv fn id_find_lone_clone(
             | std.meta.ExprNode.StructInit | std.meta.ExprNode.EnumInit | std.meta.ExprNode.StructUpdate
             | std.meta.ExprNode.List { clause: Option.None, .. } => {
                 kids.clear()
-                push_expr_children(exprs[cur_id], mut kids)
+                blood.push_expr_children(mut kids, exprs[cur_id])
                 for k in kids { ctx.scan_stack.push(k.to_u64()) }
             }
             _ => return std.u64.MAX,
@@ -934,7 +934,7 @@ priv fn id_expr_mentions_overlap(subject: LintSubject, start: std.meta.Expr, tar
             std.meta.ExprNode.Destructure { pattern, .. } if id_pat_shadows(subject, pattern, target) => return true
             _ => ()
         }
-        if !push_expr_children_budgeted(exprs[idx], mut budget, mut stack) { return true }
+        if !blood.push_expr_children_budgeted(mut stack, exprs[idx], mut budget) { return true }
     }
 }
 priv fn id_single_while_stmt(exprs: Vec<std.meta.ExprNode>, start: std.meta.Expr) -> Option<std.meta.Expr> {
@@ -1298,7 +1298,7 @@ priv fn id_check_reverse_pop_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, f
     if ctx.has_synthetic && synthetic.contains(nid) { return }
     let stack: Vec<u32> = []
     match exprs[np.id] {
-        std.meta.ExprNode.TailLoop { inits, body } if inits.len() == 0u64 => push_expr_id(body, mut stack)
+        std.meta.ExprNode.TailLoop { inits, body } if inits.len() == 0u64 => blood.push_expr_id(mut stack, body)
         std.meta.ExprNode.For { each } => {
             if id_pat_shadows(subject, each.binder, target) { return }
             match each.source {
@@ -1310,7 +1310,7 @@ priv fn id_check_reverse_pop_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, f
                 }
                 std.meta.ForSource.Seq { seq, .. } => { if id_expr_mentions_overlap(subject, seq, target, mut budget) { return } }
             }
-            push_expr_id(each.body, mut stack)
+            blood.push_expr_id(mut stack, each.body)
         }
         _ => return,
     }
@@ -1327,7 +1327,7 @@ priv fn id_check_reverse_pop_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, f
         match exprs[idx] {
             std.meta.ExprNode.Quote | std.meta.ExprNode.Closure | std.meta.ExprNode.Quoted
             | std.meta.ExprNode.QuoteRead | std.meta.ExprNode.QuoteLet => return
-            std.meta.ExprNode.Is { base, pattern } => { if id_pat_shadows(subject, pattern, target) { return }; push_expr_id(base, mut stack) }
+            std.meta.ExprNode.Is { base, pattern } => { if id_pat_shadows(subject, pattern, target) { return }; blood.push_expr_id(mut stack, base) }
             std.meta.ExprNode.TailLoop | std.meta.ExprNode.For
             | std.meta.ExprNode.Fork | std.meta.ExprNode.Race | std.meta.ExprNode.All => {
                 if id_expr_mentions_overlap(subject, std.meta.Expr { id: idx }, target, mut budget) { return }
@@ -1339,29 +1339,31 @@ priv fn id_check_reverse_pop_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, f
                 }
                 for it in items {
                     match it {
-                        std.meta.ListItem.Value { expr } => push_expr_id(expr, mut stack)
-                        std.meta.ListItem.Keyed { key, value } => { push_expr_id(key, mut stack); push_expr_id(value, mut stack) }
+                        std.meta.ListItem.Value { expr } => blood.push_expr_id(mut stack, expr)
+                        std.meta.ListItem.Keyed { key, value } => { blood.push_expr_id(mut stack, key); blood.push_expr_id(mut stack, value) }
                     }
                 }
             }
             std.meta.ExprNode.Let { name, value, body, .. } => {
-                push_expr_id(value, mut stack)
-                if !id_place_has_local_root(exprs, target, name) { push_expr_id(body, mut stack) }
+                blood.push_expr_id(mut stack, value)
+                if !id_place_has_local_root(exprs, target, name) {
+                    blood.push_expr_id(mut stack, body)
+                }
             }
             std.meta.ExprNode.Destructure { pattern, value, else_body, body, .. } => {
                 // `let pat = val else { ... }` only runs on mismatch/diverging fallback, not normal flow.
                 if else_body is Option.Some(eb) {
                     if id_expr_mentions_overlap(subject, eb, target, mut budget) { return }
                 }
-                push_expr_id(value, mut stack)
-                if !id_pat_shadows(subject, pattern, target) { push_expr_id(body, mut stack) }
+                blood.push_expr_id(mut stack, value)
+                if !id_pat_shadows(subject, pattern, target) { blood.push_expr_id(mut stack, body) }
             }
             std.meta.ExprNode.Match { scrutinee: head, arms } => {
-                push_expr_id(head, mut stack)
+                blood.push_expr_id(mut stack, head)
                 for arm in arms {
                     if id_pat_shadows(subject, arm.pat, target) { continue }
-                    if arm.has_guard { push_expr_id(arm.guard, mut stack) }
-                    push_expr_id(arm.body, mut stack)
+                    if arm.has_guard { blood.push_expr_id(mut stack, arm.guard) }
+                    blood.push_expr_id(mut stack, arm.body)
                 }
             }
             std.meta.ExprNode.Try { body: head, arms, .. } => {
@@ -1372,11 +1374,11 @@ priv fn id_check_reverse_pop_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, f
                     if arm.has_guard && id_expr_mentions_overlap(subject, arm.guard, target, mut budget) { return }
                     if id_expr_mentions_overlap(subject, arm.body, target, mut budget) { return }
                 }
-                push_expr_id(head, mut stack)
+                blood.push_expr_id(mut stack, head)
             }
             std.meta.ExprNode.Assign { place, value } => {
                 if !(id_place_depth(exprs, place) is Option.Some) || id_places_overlap(exprs, place, target) { return }
-                push_expr_id(value, mut stack)
+                blood.push_expr_id(mut stack, value)
             }
             std.meta.ExprNode.Call { callee: cc, has_member: hm, member: mm, args: cargs, .. } => {
                 let is_pop = if cargs.len() == 1u64 && !(ctx.has_synthetic && synthetic.contains(eid)) && id_same_place(exprs, cargs[0].value, target)
@@ -1401,14 +1403,14 @@ priv fn id_check_reverse_pop_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, f
                         }
                     }
                 }
-                for a in cargs { push_expr_id(a.value, mut stack) }
+                for a in cargs { blood.push_expr_id(mut stack, a.value) }
             }
             std.meta.ExprNode.CallClosure { args: cargs, .. } => {
                 for a in cargs {
                     if a.convention is std.meta.Convention.Inout | std.meta.Convention.Move {
                         if id_lvalue_may_overlap(subject, a.value, target, mut budget) { return }
                     }
-                    push_expr_id(a.value, mut stack)
+                    blood.push_expr_id(mut stack, a.value)
                 }
             }
             std.meta.ExprNode.FailValue { value, on_fail } => {
@@ -1416,7 +1418,7 @@ priv fn id_check_reverse_pop_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, f
                 if on_fail is std.meta.OnFail.Default { fallback } {
                     if id_expr_mentions_overlap(subject, fallback, target, mut budget) { return }
                 }
-                push_expr_id(value, mut stack)
+                blood.push_expr_id(mut stack, value)
             }
             std.meta.ExprNode.Fail { value } => {
                 if id_expr_mentions_overlap(subject, value, target, mut budget) { return }
@@ -1428,26 +1430,28 @@ priv fn id_check_reverse_pop_pair(subject: LintSubject, mut ctx: PerfIdiomCtx, f
                             if arg.convention is std.meta.Convention.Inout | std.meta.Convention.Move {
                                 if id_lvalue_may_overlap(subject, arg.value, target, mut budget) { return }
                             }
-                            push_expr_id(arg.value, mut stack)
+                            blood.push_expr_id(mut stack, arg.value)
                         }
-                        std.meta.ProvideItem.Service { layer, .. } => push_expr_id(layer, mut stack)
+                        std.meta.ProvideItem.Service { layer, .. } => {
+                            blood.push_expr_id(mut stack, layer)
+                        }
                     }
                 }
-                push_expr_id(body, mut stack)
+                blood.push_expr_id(mut stack, body)
             }
             std.meta.ExprNode.Buffer { op, args, .. } => {
                 for a in args {
                     if !(op is std.meta.BufOp.Len) && id_expr_mentions_overlap(subject, a, target, mut budget) { return }
-                    push_expr_id(a, mut stack)
+                    blood.push_expr_id(mut stack, a)
                 }
             }
             std.meta.ExprNode.Errdefer { action, body } => {
                 // `errdefer` runs only on failure, so a pop in `action` is rollback rather than a
                 // normal drain; also bail if `action` touches `target` (e.g. pushing back on error).
                 if id_expr_mentions_overlap(subject, action, target, mut budget) { return }
-                push_expr_id(body, mut stack)
+                blood.push_expr_id(mut stack, body)
             }
-            node => { kids.clear(); push_expr_children(node, mut kids); for k in kids { stack.push(k) } }
+            node => { kids.clear(); blood.push_expr_children(mut kids, node); for k in kids { stack.push(k) } }
         }
     }
     if !saw_pop { return }
@@ -1511,30 +1515,42 @@ priv fn id_same_key(exprs: Vec<std.meta.ExprNode>, a: std.meta.Expr, b: std.meta
         _ => false,
     }
 }
-priv fn id_push_fields_written_rev(subject: LintSubject, mut ctx: PerfIdiomCtx, e: std.meta.Expr, fields: Vec<std.meta.FieldInit>, mut stack: Vec<u32>) -> bool {
-    let n = fields.len()
-    if n > 1u64 && subject.def.init_orders.len() != 0u64 {
-        if ctx.init_orders is Option.None { ctx.init_orders = Option<blood.InitOrderIndex>.Some(blood.InitOrderIndex.build(subject.def)) }
-        let positions = match ctx.init_orders {
-            Option.Some(index) => blood.init_positions_indexed(subject.def, index, e)
-            Option.None => [],
-        }
-        if positions.len() != 0u64 {
-            if positions.len() != n { return false }
-            let seq = blood.sort_order<u64>(positions)
-            let si = seq.len()
-            while si > 0u64 { si -= 1u64; push_expr_id(fields[seq[si]].value, mut stack) }
-            return true
-        }
+/// Written-order permutation of `n` aggregate initializer fields for `e`, lazily populating
+/// `cache`. Returns `.Some([])` when `n <= 1` (without inspecting `init_orders`) or when `e` has
+/// no non-empty `init_orders` row (use stored order), `.Some(seq)` (length `n`, including an
+/// explicit identity row) when a matching-length row is present, or `.None` when `n > 1` and a
+/// non-empty row has a mismatched length.
+priv fn lint_init_field_order(
+    def: blood.Def,
+    mut cache: Option<blood.InitOrderIndex>,
+    e: std.meta.Expr,
+    n: u64,
+) -> Option<Vec<u64>> {
+    if n <= 1 || def.init_orders.is_empty() { return .Some([]) }
+    if cache is .None { cache = .Some(blood.InitOrderIndex.build(def)) }
+    let positions = match cache {
+        .Some(index) => blood.init_positions_indexed(def, index, e)
+        .None => []
     }
-    let fi = n
-    while fi > 0u64 { fi -= 1u64; push_expr_id(fields[fi].value, mut stack) }
+    if positions.is_empty() { return .Some([]) }
+    if positions.len() != n { return .None }
+    .Some(blood.sort_order<u64>(positions))
+}
+priv fn id_push_fields_written_rev(subject: LintSubject, mut ctx: PerfIdiomCtx, e: std.meta.Expr, fields: Vec<std.meta.FieldInit>, mut stack: Vec<u32>) -> bool {
+    let .Some(seq) = lint_init_field_order(subject.def, mut ctx.init_orders, e, fields.len()) else { return false }
+    if !seq.is_empty() {
+        let si = seq.len()
+        while si > 0 { si -= 1; blood.push_expr_id(mut stack, fields[seq[si]].value) }
+        return true
+    }
+    let fi = fields.len()
+    while fi > 0 { fi -= 1; blood.push_expr_id(mut stack, fields[fi].value) }
     true
 }
 priv fn id_branch_has_map_read_before_mut(subject: LintSubject, mut ctx: PerfIdiomCtx, roots: Vec<std.meta.Expr>, map_place: std.meta.Expr, key_expr: std.meta.Expr, key_is_place: bool, synthetic: Set<u32>, mut budget: u64) -> Option<u32> {
     let exprs = subject.def.exprs; let en = exprs.len()
     let stack: Vec<u32> = []; let ri = roots.len()
-    while ri > 0u64 { ri -= 1u64; push_expr_id(roots[ri], mut stack) }
+    while ri > 0u64 { ri -= 1u64; blood.push_expr_id(mut stack, roots[ri]) }
     let kids: Vec<u32> = []; loop {
         let eid = stack.pop() ?? break Option<u32>.None
         if budget == 0u64 { return Option<u32>.None }; budget -= 1u64
@@ -1545,7 +1561,7 @@ priv fn id_branch_has_map_read_before_mut(subject: LintSubject, mut ctx: PerfIdi
                 if id_pat_shadows(subject, pattern, map_place) || (key_is_place && id_pat_shadows(subject, pattern, key_expr)) {
                     return id_branch_has_map_read_before_mut(subject, mut ctx, [base], map_place, key_expr, key_is_place, synthetic, mut budget)
                 }
-                push_expr_id(base, mut stack)
+                blood.push_expr_id(mut stack, base)
             }
             std.meta.ExprNode.Let { name, value, body, .. } => {
                 // Stop scanning past a shadow so a shadowed block cannot hide mutations to the other place.
@@ -1553,7 +1569,7 @@ priv fn id_branch_has_map_read_before_mut(subject: LintSubject, mut ctx: PerfIdi
                 if shadowed {
                     return id_branch_has_map_read_before_mut(subject, mut ctx, [value], map_place, key_expr, key_is_place, synthetic, mut budget)
                 }
-                push_expr_id(body, mut stack); push_expr_id(value, mut stack)
+                blood.push_expr_id(mut stack, body); blood.push_expr_id(mut stack, value)
             }
             std.meta.ExprNode.Destructure { pattern, value, else_body, body, .. } => {
                 let shadowed = id_pat_shadows(subject, pattern, map_place) || (key_is_place && id_pat_shadows(subject, pattern, key_expr))
@@ -1562,9 +1578,9 @@ priv fn id_branch_has_map_read_before_mut(subject: LintSubject, mut ctx: PerfIdi
                     if else_body is Option.Some(eb) { sub.push(eb) }
                     return id_branch_has_map_read_before_mut(subject, mut ctx, sub, map_place, key_expr, key_is_place, synthetic, mut budget)
                 }
-                push_expr_id(body, mut stack)
-                if else_body is Option.Some(eb) { push_expr_id(eb, mut stack) }
-                push_expr_id(value, mut stack)
+                blood.push_expr_id(mut stack, body)
+                if else_body is Option.Some(eb) { blood.push_expr_id(mut stack, eb) }
+                blood.push_expr_id(mut stack, value)
             }
             std.meta.ExprNode.Match { scrutinee: head, arms } | std.meta.ExprNode.Try { body: head, arms, .. } => {
                 for arm in arms {
@@ -1572,8 +1588,8 @@ priv fn id_branch_has_map_read_before_mut(subject: LintSubject, mut ctx: PerfIdi
                         return id_branch_has_map_read_before_mut(subject, mut ctx, [head], map_place, key_expr, key_is_place, synthetic, mut budget)
                     }
                 }
-                let ai = arms.len(); while ai > 0u64 { ai -= 1u64; push_expr_id(arms[ai].body, mut stack); if arms[ai].has_guard { push_expr_id(arms[ai].guard, mut stack) } }
-                push_expr_id(head, mut stack)
+                let ai = arms.len(); while ai > 0u64 { ai -= 1u64; blood.push_expr_id(mut stack, arms[ai].body); if arms[ai].has_guard { blood.push_expr_id(mut stack, arms[ai].guard) } }
+                blood.push_expr_id(mut stack, head)
             }
             std.meta.ExprNode.Assign { place, value } => {
                 if !(id_place_depth(exprs, place) is Option.Some) {
@@ -1585,9 +1601,9 @@ priv fn id_branch_has_map_read_before_mut(subject: LintSubject, mut ctx: PerfIdi
                     || (key_is_place && id_places_overlap(exprs, place, key_expr)) {
                     stack.clear()
                 }
-                push_expr_id(value, mut stack)
+                blood.push_expr_id(mut stack, value)
             }
-            std.meta.ExprNode.Index { base, index } => { if !(ctx.has_synthetic && synthetic.contains(eid)) && id_same_place(exprs, base, map_place) && id_same_key(exprs, index, key_expr) { return Option<u32>.Some(eid) }; push_expr_id(index, mut stack); push_expr_id(base, mut stack) }
+            std.meta.ExprNode.Index { base, index } => { if !(ctx.has_synthetic && synthetic.contains(eid)) && id_same_place(exprs, base, map_place) && id_same_key(exprs, index, key_expr) { return Option<u32>.Some(eid) }; blood.push_expr_id(mut stack, index); blood.push_expr_id(mut stack, base) }
             std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
                 if args.len() == 2u64 && !(ctx.has_synthetic && synthetic.contains(eid))
                     && id_same_place(exprs, args[0].value, map_place) && id_same_key(exprs, args[1].value, key_expr)
@@ -1614,7 +1630,7 @@ priv fn id_branch_has_map_read_before_mut(subject: LintSubject, mut ctx: PerfIdi
                         return Option<u32>.None
                     }
                 }
-                let ai = args.len(); while ai > 0u64 { ai -= 1u64; push_expr_id(args[ai].value, mut stack) }
+                let ai = args.len(); while ai > 0u64 { ai -= 1u64; blood.push_expr_id(mut stack, args[ai].value) }
             }
             std.meta.ExprNode.CallClosure { args, .. } => {
                 for a in args {
@@ -1625,27 +1641,27 @@ priv fn id_branch_has_map_read_before_mut(subject: LintSubject, mut ctx: PerfIdi
                         }
                     }
                 }
-                let ai = args.len(); while ai > 0u64 { ai -= 1u64; push_expr_id(args[ai].value, mut stack) }
+                let ai = args.len(); while ai > 0u64 { ai -= 1u64; blood.push_expr_id(mut stack, args[ai].value) }
             }
             std.meta.ExprNode.Defer { action, body } => {
                 // `body` runs before `action` (which runs unconditionally on scope exit), so push `action` first.
-                push_expr_id(action, mut stack)
-                push_expr_id(body, mut stack)
+                blood.push_expr_id(mut stack, action)
+                blood.push_expr_id(mut stack, body)
             }
             std.meta.ExprNode.Errdefer { body, .. } => {
                 // `errdefer` may mutate on an error exit before any outer `defer` runs, so scan `body`
                 // for an earlier read and stop instead of walking past it into outer deferred actions.
                 stack.clear()
-                push_expr_id(body, mut stack)
+                blood.push_expr_id(mut stack, body)
             }
             std.meta.ExprNode.StructInit { fields, .. } | std.meta.ExprNode.EnumInit { fields, .. } => {
                 if !id_push_fields_written_rev(subject, mut ctx, std.meta.Expr { id: idx }, fields, mut stack) { return Option<u32>.None }
             }
             std.meta.ExprNode.StructUpdate { fields, base, .. } => {
-                push_expr_id(base, mut stack)
+                blood.push_expr_id(mut stack, base)
                 if !id_push_fields_written_rev(subject, mut ctx, std.meta.Expr { id: idx }, fields, mut stack) { return Option<u32>.None }
             }
-            node => { kids.clear(); push_expr_children(node, mut kids); let ki = kids.len(); while ki > 0u64 { ki -= 1u64; stack.push(kids[ki]) } }
+            node => { kids.clear(); blood.push_expr_children(mut kids, node); let ki = kids.len(); while ki > 0u64 { ki -= 1u64; stack.push(kids[ki]) } }
         }
     }
 }
@@ -1787,7 +1803,7 @@ priv fn id_manual_assign_break_pair(exprs: Vec<std.meta.ExprNode>, a: std.meta.E
 }
 priv fn id_push_kids(exprs: Vec<std.meta.ExprNode>, idx: u64, mode: u8, mut stack: Vec<(u32, u8)>, mut kids: Vec<u32>) -> bool {
     kids.clear()
-    if !push_expr_children_checked(exprs[idx], mut kids) { return false }
+    if !blood.push_expr_children_checked(mut kids, exprs[idx]) { return false }
     let ki = kids.len()
     while ki > 0u64 {
         ki -= 1u64
@@ -1938,11 +1954,11 @@ priv fn walk_perf_idioms_expr(
                         }
                     }
                 }
-                if has_tail { push_expr_id(tail, mut stack) }
+                if has_tail { blood.push_expr_id(mut stack, tail) }
                 let si = stmts.len()
                 while si > 0u64 {
                     si -= 1u64
-                    push_expr_id(stmts[si], mut stack)
+                    blood.push_expr_id(mut stack, stmts[si])
                 }
             }
             std.meta.ExprNode.Let { name, value, body, .. } => {
@@ -1959,8 +1975,8 @@ priv fn walk_perf_idioms_expr(
                     let sb = if budget < 2048u64 { budget } else { 2048u64 }
                     id_note_with_capacity_while_let(subject, mut ctx, name, value, body, synthetic, mut sb)
                 }
-                push_expr_id(body, mut stack)
-                push_expr_id(value, mut stack)
+                blood.push_expr_id(mut stack, body)
+                blood.push_expr_id(mut stack, value)
             }
             std.meta.ExprNode.Destructure { value, else_body, body, .. } => {
                 if ctx.check_clone_clear && else_body is Option.None {
@@ -1968,9 +1984,9 @@ priv fn walk_perf_idioms_expr(
                         id_check_clone_clear_pair(subject, mut ctx, value, next_e, synthetic, mut budget, mut out)
                     }
                 }
-                push_expr_id(body, mut stack)
-                if else_body is Option.Some(eb) { push_expr_id(eb, mut stack) }
-                push_expr_id(value, mut stack)
+                blood.push_expr_id(mut stack, body)
+                if else_body is Option.Some(eb) { blood.push_expr_id(mut stack, eb) }
+                blood.push_expr_id(mut stack, value)
             }
             std.meta.ExprNode.TailLoop { inits, body } => {
                 if ctx.check_while_push && inits.len() == 0u64 && !ctx.reserved_loops.contains(eid) {
@@ -1987,29 +2003,29 @@ priv fn walk_perf_idioms_expr(
                         )
                     }
                 }
-                push_expr_id(body, mut stack)
+                blood.push_expr_id(mut stack, body)
                 let ii = inits.len()
                 while ii > 0u64 {
                     ii -= 1u64
-                    push_expr_id(inits[ii].value, mut stack)
+                    blood.push_expr_id(mut stack, inits[ii].value)
                 }
             }
             std.meta.ExprNode.If { cond, then_branch, else_branch } => {
                 if ctx.check_map_double_probe { let sb = if budget < 2048u64 { budget } else { 2048u64 }; id_check_map_double_probe(subject, mut ctx, eid, cond, then_branch, else_branch, synthetic, mut sb, mut out) }
-                push_expr_id(else_branch, mut stack)
-                push_expr_id(then_branch, mut stack)
-                push_expr_id(cond, mut stack)
+                blood.push_expr_id(mut stack, else_branch)
+                blood.push_expr_id(mut stack, then_branch)
+                blood.push_expr_id(mut stack, cond)
             }
             std.meta.ExprNode.Call { args, .. } => {
                 let ai = args.len()
                 while ai > 0u64 {
                     ai -= 1u64
-                    push_expr_id(args[ai].value, mut stack)
+                    blood.push_expr_id(mut stack, args[ai].value)
                 }
             }
             node => {
                 kids.clear()
-                push_expr_children(node, mut kids)
+                blood.push_expr_children(mut kids, node)
                 let ki = kids.len()
                 while ki > 0u64 {
                     ki -= 1u64

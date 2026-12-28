@@ -13,7 +13,7 @@ namespace blood.drive;
 
 const K2_VERDICT_LEAF: str = "k2-verdicts"
 const K2_VERDICT_DOMAIN: str = "b2.drive.k2-verdict.v3"
-const K2_VERDICT_KEY_DOMAIN: str = "b2.drive.k2-verdict.key.v5"
+const K2_VERDICT_KEY_DOMAIN: str = "blood.drive.k2-verdict.key.v6"
 priv const K2_VERDICT_CONTEXT_DOMAIN: str = "blood.drive.k2-verdict.context.v12"
 priv const K2_VERDICT_PURE_CONTEXT_DOMAIN: str = "b2.drive.k2-verdict.pure-context.v3"
 priv const K2_VERDICT_NATIVE_DOMAIN: str = "blood.drive.k2-verdict.native.v7"
@@ -360,7 +360,7 @@ priv fn k2_verdicts_fingerprint_native_detail(mut verdicts: K2Verdicts, disk_sys
     match move prev {
         .Off => (K2NativeFingerprint.Skip { why: .UnresolvedInputs }, Option<K2NativeRow>.None)
         .On(store) => {
-            let memo_dir = if disk_system { "${store.dir}/native-memo" } else { "" }
+            let memo_dir = if disk_system && k2_reach_dir_absent_or_real(store.dir) { "${store.dir}/native-memo" } else { "" }
             let read_memo = store.access.can_read()
             let write_memo = store.access.can_write()
             let outcome = k2_native_fingerprint_outcome(row, memo_dir, read_memo, write_memo, mut store.native_memo)
@@ -1047,7 +1047,7 @@ priv fn k2_verdict_key_encode(context: blood.Hash, id: blood_core.DefId, t: bloo
     out.push(t.effective_guard().code())
     out.push(if is_native && t.process { 1u8 } else { 0u8 })
     if native is .Some(n) { bind.Pack.pack(n, mut out.items) }
-    // Always push the sanitizer byte (None = 0) so v5 framing is self-delimiting before t.prop.
+    // Always push the sanitizer byte (None = 0) so v6 framing is self-delimiting before t.prop.
     out.push(t.sanitizer.code())
     match t.prop {
         .None => out.push(0u8)
@@ -1106,9 +1106,16 @@ fn k2_verdict_read(path: str, key: blood.Hash) -> Option<K2VerdictRow> needs { s
 fn k2_verdict_write(shard: str, path: str, row: K2VerdictRow) needs { std.sys.Fs } {
     if shard == "" || path == "" { return }
     if k2_verdict_read(path, row.key) is .Some(existing) && existing == row { return }
+    let flavor = std.path.host_flavor()
+    let leaf = (try std.path.file_name_in(flavor, path)).ok() ?? return
     let framed = k2_pack_enveloped(K2_VERDICT_DOMAIN, row) ?? return
-    std.sys.Fs.make_dir_all(shard) ?? return
-    let _ = CheckoutFile { path: path.clone(), limit: K2_VERDICT_FILE_LIMIT }.save(framed)
+    let clean_shard = k2_strip_trailing_dot_segs(flavor, shard)
+    // `shard` is `<db>/k2-verdicts/<2hex>`: keep both `k2-verdicts` and `<2hex>` no-follow.
+    if test_run_log_split_parent_leaf(clean_shard) is .Some((verdict_dir, shard_leaf)) {
+        let _ = write_store_child_file(verdict_dir, [shard_leaf], leaf, framed.view_of(), K2_VERDICT_FILE_LIMIT)
+    } else {
+        let _ = write_store_child_file(clean_shard, [], leaf, framed.view_of(), K2_VERDICT_FILE_LIMIT)
+    }
 }
 
 /// What a native link reads beyond Blood sources, spelled as data so a whole-run record can
@@ -1310,13 +1317,13 @@ priv fn k2_push_ld_flag_dirs(
         if f == "-l" {
             if i + 1 >= flags.len() { fail InvalidSearchDir { detail: "ld_flags: '-l' missing library name" } }
             let lib = flags[i + 1]
-            if lib == "" || lib.starts_with("-") || lib.starts_with(":") {
+            if !blood.drive_core.link_lib_name_ok(lib) {
                 fail InvalidSearchDir { detail: "ld_flags: unsupported '-l' library '$lib'" }
             }
             i += 2
             continue
         }
-        if f.starts_with("-l") && f.len() > 2 && f != "-lazy_framework" && f != "-lazy_library" && f.byte(2) != ':' && f.byte(2) != '-' && !blood.drive_core.ascii_starts_with_ignore_case(f, "-libpath:") {
+        if f.starts_with("-l") && f.len() > 2 && blood.drive_core.link_lib_name_ok(f[2..f.len()]) {
             i += 1
             continue
         }
@@ -1564,12 +1571,9 @@ priv fn k2_native_fingerprint_outcome(row: K2NativeRow, memo_dir: str, read_memo
     let result = native_tree_print(move out)
     if walk.write_disk && walk.row_entries.len() > 0 && (walk.dirty || walk.row_entries.len() != walk.row_loaded.len()) {
         if k2_pack_enveloped(K2_VERDICT_NATIVE_MEMO_DOMAIN, walk.row_entries) is .Some(framed) {
-            if framed.len() <= K2_VERDICT_NATIVE_MEMO_LIMIT && (try std.sys.Fs.make_dir_all(memo_dir)).is_ok() {
-                let saved = CheckoutFile { path: walk.memo_path, limit: K2_VERDICT_NATIVE_MEMO_LIMIT }.save(framed)
-                if saved.miss is .None {
-                    let saved_gens: Vec<K2CcGeneration> = [entry.generation for entry in walk.row_entries]
-                    memo.sidecars.insert(row_key, saved_gens)
-                }
+            if write_store_child_file(memo_dir, [], row_key.hex(), framed.view_of(), K2_VERDICT_NATIVE_MEMO_LIMIT) {
+                let saved_gens: Vec<K2CcGeneration> = [entry.generation for entry in walk.row_entries]
+                memo.sidecars.insert(row_key, saved_gens)
             }
         }
     }
@@ -1807,7 +1811,7 @@ struct K2VerdictProbe {
 
 fn k2_verdict_apply_row(mut probe: K2VerdictProbe, key: blood.Hash, t: blood.runner.SelectedTest, row: K2VerdictRow, allow_cutover: bool) -> bool {
     if row.key != key || row.name != t.name { return false }
-    if !allow_cutover && row.cutover is .Some(_) { return false }
+    if (!allow_cutover || t.abi.engine_bound) && row.cutover is .Some(_) { return false }
     if row.ran != t.span.count { return false }
     let .Some(engine) = k2_engine_of(row.engine) else { return false }
     // Only the planned engine, or Auto's one narrow VM-to-native cutover, may answer.
@@ -1900,7 +1904,12 @@ priv fn k2_verdict_probe(
                             row: rec_row.clone(), target: t.target.clone(), pre_tree: hash,
                         }
                         let cfg_key = k2_native_cfg_digest(k2_native_spec(rec_row))
-                        let checked = native_proof_check(disk, h.db, t.target, rec_row, route, proof_mode)
+                        let ck_root: Option<str> = if h.root == "" {
+                            .None
+                        } else { .Some(h.root.clone()) }
+                        let checked = native_proof_check(
+                            disk, h.db, t.target, rec_row, route, proof_mode, ck_root,
+                        )
                         let entry: NativeRouteEntry = match move checked {
                             .Ok { digest } => .Proved { print: native_combined_print(route, hash, digest), digest, pending }
                             .Unprovable => {
@@ -1973,15 +1982,6 @@ fn k2_verdict_remove(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn k2_verdict_is_hex2(s: str) -> bool {
-    if s.len() != 2u64 { return false }
-    for i in 0..2u64 {
-        let b = s.byte(i)
-        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
-    }
-    true
-}
-
 fn k2_choice_cacheable(c: K2Choice) -> bool {
     c.tier is .Some(tier) && tier.cacheable() && !c.process && !c.fibers && c.name != ""
 }
@@ -2032,7 +2032,7 @@ fn k2_verdict_revoke_failed_choices(
                 .Err(_) => { removed = true }
                 .Ok(shards) => {
                     for s in shards {
-                        if !k2_verdict_is_hex2(s.name) { continue }
+                        if !is_hex_lower(s.name, 2u64) { continue }
                         if !(s.kind is .Dir) { removed = true; continue }
                         let shard_path = "$base_dir/${s.name}"
                         match k2_run_dir_state(shard_path) {
@@ -2276,6 +2276,7 @@ priv fn native_proof_check(
     row: K2NativeRow,
     route: NativeCcRoute,
     mode: NativeProofMode,
+    checkout_root: Option<str> = .None,
 ) -> NativeProofOutcome needs { std.os.Libc, std.sys.Fs } {
     if !disk.is_system() || db == "" || mode is .ReadOnly { return .Unprovable }
     let objs_dir = "$db/k2-objects"
@@ -2284,8 +2285,15 @@ priv fn native_proof_check(
     }
     let (cc_path, cc) = native_proof_cc(target, route) ?? return .Unprovable
     let spec = k2_native_spec(row)
+    let host_cache: Option<str> = if route is .LlvmTest && row.c_sources.len() > 0 {
+        guarded_host_obj_cache_dir(checkout_root)
+    } else {
+        .None
+    }
     let sys_disk = blood.drive_core.system_disk()
-    native_proof_outcome_of(blood.emit.prove_native_inputs(spec, .Test, .Executable, target, objs_dir, cc_path, cc, mut sys_disk))
+    native_proof_outcome_of(blood.emit.prove_native_inputs(
+        spec, .Test, .Executable, target, objs_dir, cc_path, cc, mut sys_disk, .None, host_cache,
+    ))
 }
 
 priv fn k2_verdict_probe_native_entry(
@@ -2729,7 +2737,13 @@ priv fn k2_verdict_settle_pending_native(
                 let (post_out, _) = k2_verdicts_fingerprint_native_detail(mut h.verdicts, disk.is_system(), pending.row.clone())
                 let got: Option<(blood.Hash, NativeProofOutcome)> = match move post_out {
                     .Ok { hash } => if hash == pending.pre_tree {
-                        let post_proof = native_proof_check(disk, h.db, pending.target, pending.row, linked_route, .Writable)
+                        let ck_root: Option<str> = if h.root == "" {
+                            .None
+                        } else { .Some(h.root.clone()) }
+                        let post_proof = native_proof_check(
+                            disk, h.db, pending.target, pending.row, linked_route, .Writable,
+                            ck_root,
+                        )
                         .Some((hash, move post_proof))
                     } else {
                         .None

@@ -498,21 +498,27 @@ priv fn step_or_stop_on_second(mut visited: u64) fails { StopEarly } {
     if visited == STOP_AT_VISIT { fail StopEarly {} }
 }
 
+priv fn assert_stops_early(run: (mut u64) -> Result<(), StopEarly>) needs { std.test.Asserts } {
+    let visited = 0u64
+    assert run(mut visited) is .Err(StopEarly {})
+    assert visited == STOP_AT_VISIT
+}
+
 // Assertion helpers
 priv fn assert_view_eq(got: Option<view u64>, want: Option<u64>) needs { std.test.Asserts } {
-    let copied: Option<u64> = match got {
-        .Some(v) => .Some(v.to_owned()),
-        .None => .None,
+    match (got, want) {
+        (.Some(g), .Some(w)) => assert g == w,
+        (.None, .None) => (),
+        _ => assert false,
     }
-    assert copied == want
 }
 
 priv fn assert_longest_prefix_eq(got: Option<(u64, view u64)>, want: Option<(u64, u64)>) needs { std.test.Asserts } {
-    let copied: Option<(u64, u64)> = match got {
-        .Some((matched_len, v)) => .Some((matched_len, v.to_owned())),
-        .None => .None,
+    match (got, want) {
+        (.Some((gl, gv)), .Some((wl, wv))) => assert gl == wl && gv == wv,
+        (.None, .None) => (),
+        _ => assert false,
     }
-    assert copied == want
 }
 
 priv fn assert_bytes_eq(label: str, got: [u8], want: [u8]) needs { std.test.Asserts } {
@@ -555,17 +561,34 @@ priv fn assert_option_bytes_entry_eq(
     }
 }
 
+priv fn assert_next_key(mut prev: Vec<u8>, seen: u64, key: [u8]) needs { std.test.Asserts } {
+    if seen > 0 { assert std.bytes.cmp(prev.view_of(), key) is .Less }
+    prev.clear()
+    prev.push_bytes(key)
+}
+
+priv fn assert_pool_bytes(map: RadixMap<u64>, pool: u64, live: u64) needs { std.test.Asserts } {
+    assert map.prefix_pool.len() == pool
+    assert map.prefix_live_bytes == live
+}
+
+priv fn assert_compact_split(
+    mut map: RadixMap<u64>,
+    want_pool: u64,
+    first_key: [u8],
+    second_key: [u8],
+) needs { std.test.Asserts } {
+    map.compact()
+    assert_pool_bytes(map, want_pool, want_pool)
+    assert_view_eq(map.get_view(first_key), .Some(10))
+    assert_view_eq(map.get_view(second_key), .Some(20))
+}
+
 priv fn assert_sorted_values(map: RadixMap<u64>, want: [u64]) needs { std.test.Asserts } {
     let seen: Vec<u64> = []
     let prev: Vec<u8> = []
-    let has_prev = false
     map.for_each { key, value =>
-        if has_prev {
-            assert std.bytes.cmp(prev.view_of(), key) is .Less
-        }
-        prev.clear()
-        prev.push_bytes(key)
-        has_prev = true
+        assert_next_key(mut prev, seen.len(), key)
         seen.push(value)
     }
     assert seen.len() == want.len()
@@ -577,15 +600,9 @@ priv fn assert_sorted_values(map: RadixMap<u64>, want: [u64]) needs { std.test.A
 priv fn assert_sorted_count(map: RadixMap<u64>, want_count: u64) needs { std.test.Asserts } {
     let seen = 0u64
     let prev: Vec<u8> = []
-    let has_prev = false
     map.for_each { key, value =>
-        if has_prev {
-            assert std.bytes.cmp(prev.view_of(), key) is .Less
-        }
+        assert_next_key(mut prev, seen, key)
         assert_view_eq(map.get_view(key), .Some(value))
-        prev.clear()
-        prev.push_bytes(key)
-        has_prev = true
         seen += 1
     }
     assert seen == want_count
@@ -627,8 +644,7 @@ priv fn assert_clear_and_reuse(mut map: RadixMap<u64>) needs { std.test.Asserts 
     map.clear()
     assert map.is_empty()
     assert map.len() == 0
-    assert map.prefix_pool.len() == 0
-    assert map.prefix_live_bytes == 0
+    assert_pool_bytes(map, 0, 0)
     assert map.min_cloned() is .None
     assert map.max_cloned() is .None
 
@@ -972,8 +988,7 @@ test "zero-allocation budget wrappers avoid heap allocation on hot paths" {
     assert nums.prefix_pool.len() > 0
     assert nums.prefix_live_bytes == 0
     budget_map_compact(mut nums)
-    assert nums.prefix_pool.len() == 0
-    assert nums.prefix_live_bytes == 0
+    assert_pool_bytes(nums, 0, 0)
     assert nums.len() == 1
     assert nums.get_cloned(b"ac") == .Some(300)
     budget_map_clear(mut nums)
@@ -1397,15 +1412,9 @@ test "RadixMap scans mixed Node16 inline, pooled, and internal children around 1
 
     let values: Vec<u64> = Vec.with_capacity(16)
     let prev: Vec<u8> = Vec.with_capacity(64)
-    let has_prev = false
     let allocs_before = std.perf.heap_allocs()
     map.for_each_prefix(b"k/") { key, value =>
-        if has_prev {
-            assert std.bytes.cmp(prev.view_of(), key) is .Less
-        }
-        prev.clear()
-        prev.push_bytes(key)
-        has_prev = true
+        assert_next_key(mut prev, values.len(), key)
         values.push(value)
     }
     let allocs_after = std.perf.heap_allocs()
@@ -1463,15 +1472,9 @@ test "RadixMap for_each and for_each_prefix spill from stack to heap for long ke
     // Isolate the short-key deep subtree to exercise depth spill without key-length spill.
     let deep_prev: Vec<u8> = Vec.with_capacity(64)
     let deep_values: Vec<u64> = Vec.with_capacity(64)
-    let has_prev = false
     let allocs_before = std.perf.heap_allocs()
     map.for_each_prefix(b"p/3_") { key, value =>
-        if has_prev {
-            assert std.bytes.cmp(deep_prev.view_of(), key) is .Less
-        }
-        deep_prev.clear()
-        deep_prev.push_bytes(key)
-        has_prev = true
+        assert_next_key(mut deep_prev, deep_values.len(), key)
         assert map.get_cloned(key) == .Some(value)
         deep_values.push(value)
     }
@@ -1518,15 +1521,9 @@ test "RadixMap for_each and for_each_prefix spill deterministically above depth 
 
         let prev: Vec<u8> = Vec.with_capacity(64)
         let got: Vec<u64> = Vec.with_capacity(depth * 2)
-        let has_prev = false
         let allocs_before = std.perf.heap_allocs()
         map.for_each { key, value =>
-            if has_prev {
-                assert std.bytes.cmp(prev.view_of(), key) is .Less
-            }
-            prev.clear()
-            prev.push_bytes(key)
-            has_prev = true
+            assert_next_key(mut prev, got.len(), key)
             assert map.get_cloned(key) == .Some(value)
             got.push(value)
         }
@@ -1535,15 +1532,9 @@ test "RadixMap for_each and for_each_prefix spill deterministically above depth 
         if depth <= WALK_FAST_DEPTH_CAP { assert allocs_after == allocs_before } else { assert allocs_after > allocs_before }
 
         got.clear()
-        has_prev = false
         let prefix_allocs_before = std.perf.heap_allocs()
         map.for_each_prefix(b"p/3_") { key, value =>
-            if has_prev {
-                assert std.bytes.cmp(prev.view_of(), key) is .Less
-            }
-            prev.clear()
-            prev.push_bytes(key)
-            has_prev = true
+            assert_next_key(mut prev, got.len(), key)
             assert map.get_cloned(key) == .Some(value)
             got.push(value)
         }
@@ -1576,49 +1567,26 @@ test "RadixMap and RadixSet propagate callback errors and stop scanning immediat
     map.insert_str("abc", 3)
     map.insert_str("abd", 4)
 
-    let visited = 0
-    let stopped = try {
-        map.for_each { _k, _v => step_or_stop_on_second(mut visited)? }?
-        false
-    } catch { StopEarly {} => true }
-    assert stopped
-    assert visited == 2
-
-    visited = 0
-    stopped = try {
-        map.for_each_prefix(b"ab") { _k, _v => step_or_stop_on_second(mut visited)? }?
-        false
-    } catch { StopEarly {} => true }
-    assert stopped
-    assert visited == 2
-
-    visited = 0
-    stopped = try {
-        // v0.0.22 rejects a trailing ? on @inline for_each_prefixes_of here; StopEarly still propagates.
-        map.for_each_prefixes_of(b"abcdef") { _l, _v => step_or_stop_on_second(mut visited)? }
-        false
-    } catch { StopEarly {} => true }
-    assert stopped
-    assert visited == 2
+    assert_stops_early { mut n => try map.for_each { _k, _v => step_or_stop_on_second(mut n)? } }
+    assert_stops_early { mut n =>
+        try map.for_each_prefix(b"ab") { _k, _v => step_or_stop_on_second(mut n)? }
+    }
+    assert_stops_early { mut n =>
+        try {
+            // @inline for_each_prefixes_of rejects a trailing ? or bare try; StopEarly propagates.
+            map.for_each_prefixes_of(b"abcdef") { _l, _v => step_or_stop_on_second(mut n)? }
+            .Ok(())
+        } catch { StopEarly {} => .Err(StopEarly {}) }
+    }
 
     // Promoted Node4 with inline leaf children exercises the KIND_N4 fast-path callback error return.
     let promoted = make_promoted_node4_map()
-
-    visited = 0
-    stopped = try {
-        promoted.for_each { _k, _v => step_or_stop_on_second(mut visited)? }?
-        false
-    } catch { StopEarly {} => true }
-    assert stopped
-    assert visited == 2
-
-    visited = 0
-    stopped = try {
-        promoted.for_each_prefix(b"abcde1234") { _k, _v => step_or_stop_on_second(mut visited)? }?
-        false
-    } catch { StopEarly {} => true }
-    assert stopped
-    assert visited == 2
+    assert_stops_early { mut n =>
+        try promoted.for_each { _k, _v => step_or_stop_on_second(mut n)? }
+    }
+    assert_stops_early { mut n =>
+        try promoted.for_each_prefix(b"abcde1234") { _k, _v => step_or_stop_on_second(mut n)? }
+    }
 
     // Three keys sharing a 200-byte prefix exceed the 128-byte stack walk before the first visit.
     let spill_map: RadixMap<u64> = RadixMap.new()
@@ -1630,42 +1598,23 @@ test "RadixMap and RadixSet propagate callback errors and stop scanning immediat
         spill_map.insert(key.view_of(), 500 + d)
         assert spill_set.insert(key.view_of())
     }
-
-    visited = 0
-    stopped = try {
-        spill_map.for_each { _k, _v => step_or_stop_on_second(mut visited)? }?
-        false
-    } catch { StopEarly {} => true }
-    assert stopped
-    assert visited == 2
-
-    visited = 0
-    stopped = try {
-        spill_map.for_each_prefix(spill_prefix.view_of()) { _k, _v => step_or_stop_on_second(mut visited)? }?
-        false
-    } catch { StopEarly {} => true }
-    assert stopped
-    assert visited == 2
-
-    visited = 0
-    stopped = try {
-        spill_set.for_each { _k => step_or_stop_on_second(mut visited)? }?
-        false
-    } catch { StopEarly {} => true }
-    assert stopped
-    assert visited == 2
+    assert_stops_early { mut n =>
+        try spill_map.for_each { _k, _v => step_or_stop_on_second(mut n)? }
+    }
+    assert_stops_early { mut n =>
+        try spill_map.for_each_prefix(spill_prefix.view_of()) { _k, _v =>
+            step_or_stop_on_second(mut n)?
+        }
+    }
+    assert_stops_early { mut n => try spill_set.for_each { _k => step_or_stop_on_second(mut n)? } }
 
     let set = RadixSet.new()
     assert set.insert_str("p1")
     assert set.insert_str("p2")
     assert set.insert_str("p3")
-    visited = 0
-    stopped = try {
-        set.for_each_prefix(b"p") { _k => step_or_stop_on_second(mut visited)? }?
-        false
-    } catch { StopEarly {} => true }
-    assert stopped
-    assert visited == 2
+    assert_stops_early { mut n =>
+        try set.for_each_prefix(b"p") { _k => step_or_stop_on_second(mut n)? }
+    }
 }
 
 test "RadixMap compacts dead prefix pool bytes under heavy churn" {
@@ -1714,15 +1663,13 @@ test "RadixMap replace split compaction preserves pooled head for pooled and inl
 
         assert_remove_padding_range(mut map, 'A', 0, 254, 300, 1000)
         assert map.len() == 2
-        assert map.prefix_pool.len() == case.pool_before
-        assert map.prefix_live_bytes == case.live_before
+        assert_pool_bytes(map, case.pool_before, case.live_before)
 
         fill_split_key_into('A', 'y', 24, mut key)
         let second_key = key.clone()
         assert map.replace(second_key.view_of(), 20) is .None
         assert map.prefix_pool.len() < case.pool_before
-        assert map.prefix_pool.len() == case.pool_after
-        assert map.prefix_live_bytes == case.pool_after
+        assert_pool_bytes(map, case.pool_after, case.pool_after)
 
         assert_view_eq(map.get_str("A"), .Some(1))
         assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
@@ -1733,11 +1680,7 @@ test "RadixMap replace split compaction preserves pooled head for pooled and inl
         fill_split_key_into('A', 'z', 24, mut key)
         assert map.get_view(key.view_of()) is .None
 
-        map.compact()
-        assert map.prefix_pool.len() == case.pool_after
-        assert map.prefix_live_bytes == case.pool_after
-        assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
-        assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
+        assert_compact_split(mut map, case.pool_after, first_key.view_of(), second_key.view_of())
     }
 }
 
@@ -1751,15 +1694,13 @@ test "RadixMap replace split compaction triggers at the exact one-byte live thre
 
     // Keep pads 0..=62 so live = 63 * 384 + 256 = 24_448 and 4 * live == pool = 97_792.
     assert_remove_padding_range(mut map, 'A', 63, 254, 384, 2000)
-    assert map.prefix_pool.len() == 97_792
-    assert map.prefix_live_bytes == 24_448
+    assert_pool_bytes(map, 97_792, 24_448)
     assert map.prefix_live_bytes * 4 == map.prefix_pool.len()
 
     fill_split_key_into('A', 'y', 24, mut key)
     let second_key = key.clone()
     assert map.replace(second_key.view_of(), 20) is .None
-    assert map.prefix_pool.len() == 24_471
-    assert map.prefix_live_bytes == 24_471
+    assert_pool_bytes(map, 24_471, 24_471)
 
     assert_view_eq(map.get_str("A"), .Some(1))
     assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
@@ -1771,18 +1712,13 @@ test "RadixMap replace split compaction triggers at the exact one-byte live thre
     assert map.len() == 66
     assert_sorted_count(map, 66)
 
-    map.compact()
-    assert map.prefix_pool.len() == 24_471
-    assert map.prefix_live_bytes == 24_471
-    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
-    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
+    assert_compact_split(mut map, 24_471, first_key.view_of(), second_key.view_of())
 }
 
 test "RadixMap replace split compaction keeps in-bounds live padding and pooled head intact" {
     let map = make_padded_map('A', 1, 64, 384, 1000)
     assert_remove_padding_range(mut map, 'A', 0, 64, 384, 1000)
-    assert map.prefix_pool.len() == 24_576
-    assert map.prefix_live_bytes == 0
+    assert_pool_bytes(map, 24_576, 0)
 
     let key: Vec<u8> = Vec.with_capacity(448)
     fill_split_key_into('A', 'x', 24, mut key)
@@ -1795,16 +1731,14 @@ test "RadixMap replace split compaction keeps in-bounds live padding and pooled 
         assert map.replace(key.view_of(), 1000 + edge) is .None
     }
     assert_remove_padding_range(mut map, 'A', 64, 193, 384, 1000)
-    assert map.prefix_pool.len() == 98_737
-    assert map.prefix_live_bytes == 24_625
+    assert_pool_bytes(map, 98_737, 24_625)
     assert map.prefix_pool.len() >= POOL_COMPACT_MIN
     assert map.prefix_live_bytes * 4 < map.prefix_pool.len()
 
     fill_split_key_into('A', 'y', 24, mut key)
     let second_key = key.clone()
     assert map.replace(second_key.view_of(), 20) is .None
-    assert map.prefix_pool.len() == 24_648
-    assert map.prefix_live_bytes == 24_648
+    assert_pool_bytes(map, 24_648, 24_648)
 
     assert_view_eq(map.get_str("A"), .Some(1))
     assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
@@ -1827,11 +1761,7 @@ test "RadixMap replace split compaction keeps in-bounds live padding and pooled 
     assert map.len() == 67
     assert_sorted_count(map, 67)
 
-    map.compact()
-    assert map.prefix_pool.len() == 24_648
-    assert map.prefix_live_bytes == 24_648
-    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
-    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
+    assert_compact_split(mut map, 24_648, first_key.view_of(), second_key.view_of())
 }
 
 test "RadixMap replace split compaction preserves non-root internal split and pooled children" {
@@ -1849,14 +1779,12 @@ test "RadixMap replace split compaction preserves non-root internal split and po
 
     assert_remove_padding_range(mut map, 'R', 0, 254, 300, 3000)
     assert map.len() == 3
-    assert map.prefix_pool.len() == 76_249
-    assert map.prefix_live_bytes == 49
+    assert_pool_bytes(map, 76_249, 49)
 
     fill_split_key_into('R', 'y', 24, mut key)
     let second_key = key.clone()
     assert map.replace(second_key.view_of(), 20) is .None
-    assert map.prefix_pool.len() == 72
-    assert map.prefix_live_bytes == 72
+    assert_pool_bytes(map, 72, 72)
 
     assert_view_eq(map.get_str("R"), .Some(100))
     assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
@@ -1865,12 +1793,8 @@ test "RadixMap replace split compaction preserves non-root internal split and po
     assert map.len() == 4
     assert_sorted_values(map, [100, 10, 11, 20])
 
-    map.compact()
-    assert map.prefix_pool.len() == 72
-    assert map.prefix_live_bytes == 72
-    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
+    assert_compact_split(mut map, 72, first_key.view_of(), second_key.view_of())
     assert_view_eq(map.get_view(first_child_key.view_of()), .Some(11))
-    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
 }
 
 test "RadixMap replace split leaves prefix-of-existing-key branch compaction-free" {
@@ -1882,15 +1806,13 @@ test "RadixMap replace split leaves prefix-of-existing-key branch compaction-fre
 
     assert_remove_padding_range(mut map, 'A', 0, 254, 300, 1000)
     assert map.len() == 2
-    assert map.prefix_pool.len() == 76_249
-    assert map.prefix_live_bytes == 49
+    assert_pool_bytes(map, 76_249, 49)
 
     // Key ends at the split byte (pos + cpl == klen), so radix_store_prefix is never called.
     fill_head_key_into('A', mut key)
     let second_key = key.clone()
     assert map.replace(second_key.view_of(), 20) is .None
-    assert map.prefix_pool.len() == 76_249
-    assert map.prefix_live_bytes == 48
+    assert_pool_bytes(map, 76_249, 48)
 
     assert_view_eq(map.get_str("A"), .Some(1))
     assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
@@ -1898,11 +1820,7 @@ test "RadixMap replace split leaves prefix-of-existing-key branch compaction-fre
     assert map.len() == 3
     assert_sorted_values(map, [1, 20, 10])
 
-    map.compact()
-    assert map.prefix_pool.len() == 48
-    assert map.prefix_live_bytes == 48
-    assert_view_eq(map.get_view(first_key.view_of()), .Some(10))
-    assert_view_eq(map.get_view(second_key.view_of()), .Some(20))
+    assert_compact_split(mut map, 48, first_key.view_of(), second_key.view_of())
 }
 
 test "RadixMap mid-split and pooled-merge compaction preserve relocated prefixes" {

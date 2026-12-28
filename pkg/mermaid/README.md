@@ -1,6 +1,6 @@
 # mermaid
 
-Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, engine-neutral `Scene` IR, and static SVG 1.1 exporter in `namespace mermaid`. The package uses `caps: []` and contains zero `unsafe` and zero FFI.
+Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, engine-neutral `Scene` IR, static SVG 1.1 exporter, and bounded monospace plain-text renderer in `namespace mermaid`. The package uses `caps: []` and contains zero `unsafe` and zero FFI.
 
 ## Dependencies and capabilities
 
@@ -25,7 +25,10 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 ## Supported scope (sequence diagrams)
 
 - `sequenceDiagram` header (case-insensitive), YAML front matter `title:`, `title` / `title:`, `autonumber` (and `autonumber off`), `%%` comments, and `%%{...}%%` directives.
-- `participant` and `actor` declarations (with optional `as` alias and `create` prefix), plus implicit participants in order of first use; `destroy` is accepted without drawing a marker.
+- `participant` and `actor` declarations (with optional `create` prefix, one single-line `@{...}`
+  metadata block between the ID and `as` stripped with inline `"alias"`/`"type"` ignored, multiline
+  blocks rejected, and `'` treated as a quote, and optional `as` alias), plus implicit participants
+  in order of first use; `destroy` is accepted without drawing a marker.
 - Solid and dotted messages with all standard arrows (`->`, `-->`, `->>`, `-->>`, `-x`, `--x`, `-)`, `--)`, `<<->>`, `<<-->>`), self-messages, and `+`/`-` activation shorthand.
 - Explicit `activate` / `deactivate` with nested activation bars (capped at depth 8).
 - `Note left of`, `Note right of`, and `Note over` (single participant or `A,B` span).
@@ -69,15 +72,31 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - `may_draw`: cheap source check for whether a streaming preview is ready to draw.
 - `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`, `layout_class`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie` / `layout_class`).
 - `to_svg`, `to_svg_bare`, `render_svg`, `render_svg_bare`, `render_svg_with`: export a `Scene` as a standalone SVG document or a bare SVG fragment.
+- `to_text`, `render_text`, `TextOptions`, `TextOptions.Charset`: render a `Scene` or Mermaid source onto a bounded plain-text monospace grid (Unicode box-drawing or pure ASCII).
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
 - `Style.dark`, `Style.light`: built-in dark and light palettes.
-- `Scene`, `Error`, `Limits`: engine-neutral geometry IR, structured parse and layout errors, and resource bounds.
+- `Scene` (with `Scene.Marker` and `Scene.MarkerKind`), `Error`, `Limits`: engine-neutral geometry IR, structured parse and layout errors, and resource bounds.
+
+## Monospace text output
+
+`render_text` parses with `parse_with_limits` using `options.limits`, lays out with a cell-aligned `TextMeasure` (8 × 16 pt per cell) and tuned `Style`, and rasterizes the resulting `Scene` via `to_text`. `Diagram.Pie` renders directly from its parsed slices as a horizontal bar chart with rounded percentages, optional title, and `[value]` suffixes when `showData` is set.
+
+- `TextOptions` configures `charset` (`TextOptions.Charset.Unicode` default, or `TextOptions.Charset.Ascii`), `max_cols` (default `120`), `max_rows` (default `120`), and `limits` (default `Limits {}`, enforced by `render_text` and ignored by `to_text`).
+- `to_text` accepts any laid-out `Scene`, draws fills and strokes in layer order using directional box-drawing masks (merging corners, junctions, rounded rects, dotted and thick strokes), places arrowheads and `[*]` state markers, and draws labels last using `std.text` display widths.
+- Labels and pie entries are measured, clipped, and placed by grapheme cluster (preserving
+  combining marks, flags, skin-tone modifiers, and ZWJ sequences in Unicode mode); ASCII `\t`
+  renders as one space (pie entries also fold LF, CR, and CRLF to a space), other zero-width
+  clusters (such as other C0 controls) are omitted, and `TextOptions.Charset.Ascii` replaces each
+  non-ASCII cluster with `?` repeated to its display width. Trailing spaces and blank lines are
+  trimmed; zero bounds, empty scenes, and non-finite coordinates stay safely bounded.
 
 ## pkg/ui adapter mapping
 
 The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 
-- `TextMeasure` maps to `ui.engine.HostText.line` and `wrap`. `HeadlessMeasure` matches `HostText.headless()` at `7.8` pt per scalar for 13 pt text.
+- `TextMeasure` maps to `ui.engine.HostText.line` and `wrap`. `HeadlessMeasure` uses display-cell
+  width (`std.text.str_width`, ASCII `\t` counted as 1 cell; `7.8` pt per cell at 13 pt), so parity
+  with `ui.engine.HostText.headless()` holds only for printable ASCII and `\t`.
 - `color.Rgba` maps to `ui.Color`, with identical linear sRGB `{ r, g, b, a }` `f32` fields.
 - `Fill.Rect` maps to `ui.View.zstack_box` plus `ui.Style` with `corners: ui.CornerShape.{Rounded, Capsule, Circle, Sharp}`.
 - `Fill.Tris` and `Scene.tris` map to `ui.View.tris` with `ui.engine.tri_solid`, `ui.engine.NO_CLIP`, and `sharp_bits` matching `ui.engine.TRI_SHARP_AB` (8), `TRI_SHARP_BC` (16), and `TRI_SHARP_CA` (32).
@@ -118,4 +137,4 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 
 - Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram`, `stateDiagram-v2`), pie charts (`pie`), and class diagrams (`classDiagram`, `classDiagram-v2`) parse. Other diagram kinds, such as `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
 - No streaming scene caches; each `layout` call lays out the whole diagram.
-- No Unicode or ANSI terminal cell output; `Scene` and SVG are the only outputs.
+- Plain-text output carries no ANSI color escapes and crops scenes that exceed `TextOptions.max_cols` or `TextOptions.max_rows` (each capped at 1,024).

@@ -1,0 +1,776 @@
+/// Verify airlock drawing: the engraved plates and their candy-coloured twins, the stars, the
+/// moon, the air, the gates, the tether, the sparks and the astronaut itself, halftoned from a small
+/// depth buffer that is projected afresh every frame. Plates are printed once at three to one.
+namespace bl_app
+
+priv const VERIFY_PITCH: f32 = 1.6
+/// The astronaut's depth buffer: samples a side, half a dot apart.
+priv const VERIFY_GRID: u64 = 148u64
+priv const VERIFY_CELL: f32 = 0.8
+priv const VERIFY_FAR: f32 = -100.0
+
+/// The next number in 0..1 of the sequence that places craters, grains, stars and sparks.
+@overflow(wrap)
+priv fn verify_rand(mut seed: u32) -> f32 {
+    seed = seed * 1664525u32 + 1013904223u32
+    seed.to_f32() / 4294967296.0
+}
+
+/// The paper's grain at a dot, -1 to 1. It belongs to the page, so it stays put when a surface
+/// passes underneath.
+@overflow(wrap)
+priv fn verify_grain(x: f32, y: f32) -> f32 {
+    let gx: u32 = verify_round(x * 2.0 / VERIFY_PITCH).to_i32().to_u32()
+    let gy: u32 = verify_round(y / VERIFY_PITCH).to_i32().to_u32()
+    let h: u32 = (gx * 73856093u32) ^ (gy * 19349663u32)
+    let k: u32 = (h ^ (h >> 16u32)) * 0x45d9f3bu32
+    k.to_i32().to_f32() / 2147483648.0
+}
+
+/// One dot of the staggered screen, in the current ink.
+priv fn verify_dot(mut c: web.Canvas2d, x: f32, y: f32, tone: f32) {
+    if tone < 0.015 { return }
+    let ink: f32 = tone * (1.0 + 0.16 * verify_grain(x, y))
+    let size: f32 = VERIFY_PITCH * std.f32.min(1.12, std.f32.sqrt(ink))
+    c.alpha(std.f32.min(1.0, ink * 3.0))
+    c.fill_rect(x - size * 0.5, y - size * 0.5, size, size)
+}
+
+priv fn verify_paper(mut c: web.Canvas2d) { c.fill_rgba(244u8, 241u8, 233u8, 1.0) }
+priv fn verify_red(mut c: web.Canvas2d) { c.fill_rgba(255u8, 64u8, 87u8, 1.0) }
+priv fn verify_dark(mut c: web.Canvas2d) { c.fill_rgba(13u8, 13u8, 13u8, 1.0) }
+
+priv fn verify_disc(mut c: web.Canvas2d, x: f32, y: f32, r: f32) {
+    c.begin_path()
+    c.arc(x, y, r, 0.0, VERIFY_TAU, false)
+    c.fill()
+}
+
+priv fn verify_pill(mut c: web.Canvas2d, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    c.begin_path()
+    c.round_rect(x, y, w, h, r)
+    c.fill()
+}
+
+priv fn verify_sun(x: f32, y: f32, z: f32) -> f32 { z * 0.24 - x * 0.8 - y * 0.42 }
+
+// ── Plates ───────────────────────────────────────────────────────────────────
+
+/// A plate's offscreen slot. Each layout and palette keeps its own, so switching back is free.
+priv fn verify_slot(narrow: bool, kawaii: bool, moon: bool) -> u32 {
+    let a: u32 = if narrow { 1u32 } else { 0u32 }
+    let b: u32 = if kawaii { 2u32 } else { 0u32 }
+    let d: u32 = if moon { 4u32 } else { 0u32 }
+    1u32 + a + b + d
+}
+
+priv fn verify_plate_begin(mut c: web.Canvas2d, slot: u32, w: f32, h: f32) {
+    c.offscreen_begin(slot, (w * 3.0).to_u32(), (h * 3.0).to_u32())
+    c.save()
+    c.set_transform(3.0, 0.0, 0.0, 3.0, 0.0, 0.0)
+    c.clear_rect(0.0, 0.0, w, h)
+}
+
+priv fn verify_plate_end(mut c: web.Canvas2d) {
+    c.restore()
+    c.offscreen_end()
+}
+
+/// The two bulkheads, cut into the same inner and outer skins. The chamfers meet a short straight
+/// throat, the exact width of the sliding seal.
+priv fn verify_hull_tone(g: VerifyGeo, x: f32, page_y: f32) -> f32 {
+    let y: f32 = page_y - VERIFY_MID
+    if x > g.outer + VERIFY_COLLAR { return 0.0 }
+    let d: f32 = std.f32.min(std.f32.abs(x - g.inner), std.f32.abs(x - g.outer))
+    let h: f32 = std.f32.abs(y)
+    let edge: f32 = VERIFY_THROAT + std.f32.min(VERIFY_ROOM - VERIFY_THROAT, std.f32.max(0.0, d - VERIFY_COLLAR))
+    let fade: f32 = verify_smooth(x / 48.0)
+    if h > VERIFY_SHELL { return 0.0 }
+    let mount: f32 = std.f32.hypot((x - g.inner * 0.24) / 7.0, (y - VERIFY_ROOM) / 6.0)
+    if mount < 1.0 {
+        if mount < 0.38 { return 0.08 }
+        return 0.28 + 0.85 * verify_bell((mount - 0.65) * 6.0) * (0.55 - (y - VERIFY_ROOM) * 0.08)
+    }
+    if h < edge {
+        if x > g.outer { return 0.0 }
+        let lamp: f32 = verify_bell((x - g.inner * 0.46) / 29.0) + verify_bell((x - (g.inner + g.outer) / 2.0) / 29.0)
+        let back: f32 = 0.041 + 0.095 * verify_bell((VERIFY_ROOM - h) / 11.0) + lamp * 0.31 * std.f32.exp(0.0 - (y + VERIFY_ROOM) / 36.0)
+        return fade * back * verify_smooth((edge - h) / 12.0)
+    }
+    let bevel: f32 = h - edge
+    let rim: f32 = VERIFY_SHELL - h
+    let top: bool = y < 0.0
+    let l: f32 = if top { 0.36 + 0.51 * verify_bell((rim - 7.0) / 6.0) } else { 0.12 + 0.28 * verify_bell((rim - 17.0) / 6.0) }
+    let shoulder: f32 = VERIFY_COLLAR + VERIFY_ROOM - VERIFY_THROAT
+    if d < shoulder {
+        l *= 0.52 + 0.68 * verify_bell((d - 7.0) / 5.0)
+        if d > 12.0 && d < 16.0 { l *= 0.22 }
+        if d < 3.0 { l *= 0.4 }
+        if d > 17.0 && bevel < 5.0 { l = if top { 0.26 } else { 0.82 } }
+        let pin: f32 = std.f32.hypot(d - 8.0, h - 69.0)
+        if pin < 3.0 { l = if pin < 1.4 { 0.92 } else { 0.04 } }
+    } else {
+        let span: f32 = if x < g.inner { g.inner } else { g.outer - g.inner }
+        let u: f32 = (d - shoulder) / (span / verify_round(span / 52.0))
+        if std.f32.abs(u - verify_round(u)) < 0.024 { l *= 0.18 }
+        if rim > 13.0 && rim < 16.0 { l *= 0.35 }
+        if bevel < 7.0 { l = if bevel < 3.0 { 0.76 } else { 0.09 } }
+    }
+    if rim < 2.0 { l = if top { 0.96 } else { 0.46 } }
+    if bevel < 2.0 { l = 0.95 }
+    l * fade
+}
+
+priv fn verify_print_hull(mut c: web.Canvas2d, g: VerifyGeo, slot: u32) {
+    verify_plate_begin(mut c, slot, g.w, VERIFY_HEIGHT)
+    verify_paper(mut c)
+    let row: u64 = 0u64
+    while row.to_f32() * VERIFY_PITCH < VERIFY_HEIGHT {
+        let y: f32 = row.to_f32() * VERIFY_PITCH
+        let from: f32 = (row % 2u64).to_f32() * 0.5
+        let col: u64 = 0u64
+        while (col.to_f32() + from) * VERIFY_PITCH < g.w {
+            let x: f32 = (col.to_f32() + from) * VERIFY_PITCH
+            verify_dot(mut c, x, y, verify_hull_tone(g, x, y))
+            col += 1u64
+        }
+        row += 1u64
+    }
+    verify_plate_end(mut c)
+}
+
+@derive(Copy)
+priv struct VerifyBowl { x: f32, y: f32, z: f32, r: f32 }
+
+priv fn verify_moon_tone(px: f32, py: f32, radius: f32, bowls: Vec<VerifyBowl>) -> f32 {
+    let x: f32 = px / radius
+    let y: f32 = py / radius
+    let r: f32 = x * x + y * y
+    if r >= 1.0 { return 0.0 }
+    let z: f32 = std.f32.sqrt(1.0 - r)
+    let l: f32 = verify_sun(x, y, z)
+    let relief: f32 = 0.0
+    for i in 0..bowls.len() {
+        let b: VerifyBowl = bowls[i]
+        let dx: f32 = x - b.x
+        if std.f32.abs(dx) > 1.5 * b.r { continue }
+        let dy: f32 = y - b.y
+        let dz: f32 = z - b.z
+        let d: f32 = std.f32.sqrt(dx * dx + dy * dy + dz * dz) / b.r
+        if d > 1.5 { continue }
+        let slope: f32 = (dx * 0.8 + dy * 0.42 - dz * 0.24) / b.r
+        relief += slope * (verify_bell((d - 0.75) * 4.0) - verify_bell((d - 1.08) * 8.0)) * 0.75 - 0.14 * verify_smooth((1.0 - d) * 6.0)
+    }
+    let ridges: f32 = std.f32.sin(19.0 * x + 12.0 * z + std.f32.sin(y * 9.0) * 3.0) * std.f32.sin(8.0 * y + 4.0 * z)
+    verify_smooth((l + 0.15) * 4.0) * (0.12 + 0.53 * l + 0.12 * ridges + relief + 0.65 * verify_bell(z * 3.0))
+}
+
+/// A moon plate's side: the disc and a margin for its rim.
+priv fn verify_moon_side(g: VerifyGeo, kawaii: bool) -> f32 {
+    std.f32.ceil((g.radius + (if kawaii { 6.0 } else { 4.0 })) * 2.0)
+}
+
+priv fn verify_print_moon(mut c: web.Canvas2d, g: VerifyGeo, slot: u32) {
+    let seed: u32 = 83u32
+    let bowls: Vec<VerifyBowl> = Vec.with_capacity<VerifyBowl>(85u64)
+    for _ in 0..85u64 {
+        let x: f32 = verify_rand(mut seed) * 2.0 - 1.0
+        let y: f32 = verify_rand(mut seed) * 2.0 - 1.0
+        let q: f32 = verify_rand(mut seed)
+        bowls.push(VerifyBowl { x: x, y: y, z: std.f32.sqrt(std.f32.max(0.0, 1.0 - x * x - y * y)), r: 0.022 + 0.14 * q * q * q * q })
+    }
+    let side: f32 = verify_moon_side(g, false)
+    verify_plate_begin(mut c, slot, side, side)
+    verify_paper(mut c)
+    let row: u64 = 0u64
+    while row.to_f32() * VERIFY_PITCH < side {
+        let y: f32 = row.to_f32() * VERIFY_PITCH
+        let from: f32 = (row % 2u64).to_f32() * 0.5
+        let col: u64 = 0u64
+        while (col.to_f32() + from) * VERIFY_PITCH < side {
+            let x: f32 = (col.to_f32() + from) * VERIFY_PITCH
+            verify_dot(mut c, x, y, verify_moon_tone(x - side * 0.5, y - side * 0.5, g.radius, bowls))
+            col += 1u64
+        }
+        row += 1u64
+    }
+    verify_plate_end(mut c)
+}
+
+// ── Sky, air and doors ───────────────────────────────────────────────────────
+
+priv fn verify_draw_stars(mut c: web.Canvas2d, g: VerifyGeo, t: f32, d: DanceFrame, kawaii: bool) {
+    let dg: f32 = if d.active { d.gain } else { 0.0 }
+    let seed: u32 = 93u32
+    if !kawaii { verify_paper(mut c) }
+    for i in 0..115u64 {
+        let x: f32 = verify_mix(g.outer + VERIFY_COLLAR + 6.0, g.w, verify_rand(mut seed))
+        let y: f32 = verify_rand(mut seed) * 200.0 - 100.0
+        let q: f32 = verify_rand(mut seed)
+        let r: f32 = q * q * q * q + 0.63
+        if std.f32.hypot(x - g.cx, y - g.cy) <= g.radius + 3.0 { continue }
+        let edge: f32 = verify_smooth((g.w - x) / 20.0)
+        let beat: f32 = dg * d.hat * 0.35
+        if kawaii {
+            let col: str = match i % 5u64 { 0u64 => KW_GOLD, 1u64 => KW_PINK_SOFT, 2u64 => KW_CREAM, 3u64 => KW_SKY, _ => KW_LAV }
+            c.alpha(std.f32.min(1.0, 0.52 + 0.36 * std.f32.sin(x + t * r) + beat) * edge)
+            if r > 1.28 {
+                kw_sparkle(mut c, x, y, r * 2.8 * (1.0 + dg * d.kick * 0.45), col, 0.0)
+            } else {
+                c.fill_style(col)
+                verify_disc(mut c, x, y, r * 0.95)
+            }
+            continue
+        }
+        let a: f32 = std.f32.min(1.0, 0.54 + 0.34 * std.f32.sin(x + t * r) + beat) * edge
+        c.alpha(a)
+        c.fill_rect(x, y, r, r)
+        if r > 1.36 {
+            let arm: f32 = 7.0 * (1.0 + dg * d.kick * 0.55)
+            c.alpha(a * 0.6)
+            c.fill_rect(x - arm * 0.5 + 0.4, y + 0.4, arm, 0.65)
+            c.fill_rect(x + 0.4, y - arm * 0.5 + 0.4, 0.65, arm)
+        }
+    }
+    c.alpha(1.0)
+}
+
+/// The moon nods with the beat, so it is drawn apart from the hull.
+priv fn verify_draw_moon(mut c: web.Canvas2d, g: VerifyGeo, slot: u32, d: DanceFrame, kawaii: bool) {
+    let half: f32 = verify_moon_side(g, kawaii) * 0.5
+    c.save()
+    if d.active {
+        let zoom: f32 = 1.0 + d.kick * (0.02 + 0.06 * d.gain)
+        c.translate(g.cx, g.cy - d.bounce * (2.0 + 7.0 * d.gain))
+        c.rotate(d.sway * (0.04 + 0.12 * d.gain))
+        c.scale(zoom, zoom)
+    } else {
+        c.translate(g.cx, g.cy)
+    }
+    c.draw_offscreen(slot, 0.0 - half, 0.0 - half, half * 2.0, half * 2.0)
+    if kawaii {
+        let mood: u32 = if !d.active { 0u32 } else if d.intensity > 0.65 && d.kick > 0.3 { 2u32 } else if d.intensity > 0.4 { 1u32 } else { 0u32 }
+        kw_face(mut c, g.radius * 0.06, g.radius * 0.1, g.radius * 0.44, mood, KW_COCOA, KW_PINK_HOT, 0.52, false)
+    }
+    c.restore()
+}
+
+priv fn verify_draw_gas(mut c: web.Canvas2d, g: VerifyGeo, m: VerifySim, d: DanceFrame, kawaii: bool) {
+    let t: f32 = m.t
+    let air: VerifyColumn = m.air
+    let dg: f32 = if d.active { d.gain } else { 0.0 }
+    let seed: u32 = 11u32
+    let ink: u8 = 9u8
+    c.line_cap(1u8)
+    for i in 0..verify_round(g.w * 1.25).to_u64() {
+        let pu: f32 = verify_rand(mut seed)
+        let py: f32 = verify_rand(mut seed) * 2.0 - 1.0
+        let speed: f32 = 0.37 + verify_rand(mut seed) * 0.48
+        let q: f32 = verify_rand(mut seed)
+        let size: f32 = 0.84 + q * q * q * 1.36
+        let phase: f32 = verify_rand(mut seed) * VERIFY_TAU
+        let hot: bool = verify_rand(mut seed) < 0.46
+        if kawaii && i % 2u64 == 1u64 { continue }
+        let along: f32 = pu + m.flow * speed
+        let u: f32 = along - std.f32.floor(along)
+        let x: f32 = u * air.length + (3.0 + dg * 3.5) * std.f32.sin(t * 1.4 + phase)
+        let out: f32 = x - g.outer - VERIFY_COLLAR
+        let v: f32 = py * 0.91 + (0.085 + dg * 0.06) * std.f32.sin(t * (0.6 + speed) + phase + x * 0.017)
+        let y: f32 = v * verify_streamline(g, x, air.inner, air.outer)
+        let shade: f32 = verify_smooth((std.f32.hypot(x - g.cx, y - g.cy) - g.radius - 3.0) / 16.0)
+        let alpha: f32 = shade * verify_smooth(u * air.length / 36.0) * verify_smooth((1.0 - u) * air.length / 16.0) * verify_smooth((g.w - x) / (0.23 * g.w)) * (1.0 - 0.5 * verify_smooth(out / 180.0))
+        if alpha <= 0.002 { continue }
+        let rush: f32 = air.jet * speed
+        let next: u8 = if hot { 1u8 } else { 0u8 }
+        if kawaii {
+            let heart: bool = i % 29u64 == 0u64
+            let col: str = if !hot { KW_CREAM } else if heart { KW_PINK_HOT } else { KW_PINK_SOFT }
+            let a: f32 = alpha * (0.42 + 0.6 * speed) * (if hot { 0.28 + 0.72 * air.jet } else { 0.85 })
+            c.alpha(a)
+            if heart && (air.jet > 0.15 || dg > 0.25) {
+                kw_heart(mut c, x, y, 2.3 + size * 0.8, col, "", 0.0)
+            } else {
+                c.fill_style(col)
+                verify_disc(mut c, x, y, size * 0.85)
+            }
+            if rush > 0.001 {
+                let tail: f32 = x - rush * 12.0
+                c.stroke_style(col)
+                c.line_width(size * 0.8)
+                c.alpha(a * 0.65 * rush)
+                c.begin_path()
+                c.move_to(x, y)
+                c.line_to(tail, v * verify_streamline(g, tail, air.inner, air.outer))
+                c.stroke()
+            }
+            continue
+        }
+        if next != ink {
+            ink = next
+            if hot { verify_red(mut c); c.stroke_rgba(255u8, 64u8, 87u8, 1.0) } else { verify_paper(mut c); c.stroke_rgba(244u8, 241u8, 233u8, 1.0) }
+        }
+        let a: f32 = alpha * (0.36 + 0.68 * speed) * (if hot { 0.17 + 0.83 * air.jet } else { 1.0 })
+        let grain: f32 = size * (1.0 + dg * d.kick * 0.22)
+        c.alpha(a)
+        c.fill_rect(x - grain * 0.5, y - grain * 0.5, grain, grain)
+        if rush > 0.001 {
+            let tail: f32 = x - rush * 13.0
+            c.line_width(grain * 0.74)
+            c.alpha(a * 0.72 * rush)
+            c.begin_path()
+            c.move_to(x, y)
+            c.line_to(tail, v * verify_streamline(g, tail, air.inner, air.outer))
+            c.stroke()
+        }
+    }
+    c.alpha(1.0)
+}
+
+priv fn verify_draw_gate(mut c: web.Canvas2d, cx: f32, open: f32, signal: f32, stop: f32, d: DanceFrame) {
+    let boost: f32 = if d.active { d.kick * 0.55 * d.gain } else { 0.0 }
+    let lift: f32 = VERIFY_THROAT * open
+    c.save()
+    c.translate(0.0, 0.0 - VERIFY_MID)
+    verify_red(mut c)
+    c.alpha(std.f32.min(1.0, 0.32 + 0.68 * signal + boost))
+    c.fill_rect(cx - 0.75, VERIFY_MID - VERIFY_SHELL - 19.0 - boost * 4.0, 1.5, 18.0 + boost * 4.0)
+    if lift >= VERIFY_THROAT {
+        c.restore()
+        return
+    }
+    let j0: i32 = std.f32.floor((VERIFY_MID - VERIFY_THROAT) / VERIFY_PITCH).to_i32()
+    let i0: i32 = std.f32.floor((cx - VERIFY_COLLAR) / VERIFY_PITCH).to_i32()
+    for k in 0..2u64 {
+        let side: f32 = if k == 0u64 { -1.0 } else { 1.0 }
+        c.save()
+        c.begin_path()
+        c.rect(cx - VERIFY_COLLAR, VERIFY_MID + side * lift, VERIFY_COLLAR * 2.0, side * (VERIFY_THROAT - lift))
+        c.clip()
+        c.alpha(1.0)
+        verify_dark(mut c)
+        c.fill_rect(cx - VERIFY_COLLAR, VERIFY_MID - VERIFY_THROAT, 2.0 * VERIFY_COLLAR, 2.0 * VERIFY_THROAT)
+        let j: i32 = j0
+        while j.to_f32() * VERIFY_PITCH < VERIFY_MID + VERIFY_THROAT + VERIFY_PITCH {
+            let y: f32 = j.to_f32() * VERIFY_PITCH
+            let v: f32 = (y - VERIFY_MID) * side - lift
+            let shift: f32 = (j % 2i32).to_f32() * 0.5
+            j += 1i32
+            if v < -1.0 || v > VERIFY_THROAT - lift + 1.0 { continue }
+            let i: i32 = i0
+            while i.to_f32() * VERIFY_PITCH < cx + VERIFY_COLLAR + 1.0 {
+                let x: f32 = (i.to_f32() + shift) * VERIFY_PITCH
+                let u: f32 = x - cx
+                i += 1i32
+                let steel: f32 = 0.07 + 0.45 * verify_bell((u + 5.0) / 4.0) + 0.46 * verify_bell((std.f32.abs(u) - 11.0) / 2.0)
+                let lamp: f32 = verify_bell((v - 3.0) / 1.85) * verify_smooth((14.0 - std.f32.abs(u)) / 3.0)
+                let lock: f32 = stop * verify_smooth((6.4 - std.f32.hypot(u, std.f32.max(0.0, v - 8.0))) / 1.8)
+                let pin: f32 = 0.046 + 0.72 * verify_bell((u + 2.0) / 2.7) + 0.4 * verify_bell((v - 10.0) / 1.6)
+                let tone: f32 = verify_mix(steel * verify_smooth(v / 2.0) + lamp * 0.5, pin, lock)
+                verify_paper(mut c)
+                verify_dot(mut c, x, y, tone)
+                let lit: f32 = std.f32.max(lock, std.f32.min(1.0, signal + boost * 0.5) * lamp)
+                if lit > 0.01 {
+                    verify_red(mut c)
+                    verify_dot(mut c, x, y, lit * (tone + 0.17))
+                }
+            }
+        }
+        c.restore()
+    }
+    c.restore()
+}
+
+@overflow(wrap)
+priv fn verify_spark_seed(x: f32) -> u32 { verify_round(x * 53.0).to_i32().to_u32() }
+
+priv fn verify_draw_spark(mut c: web.Canvas2d, s: VerifyStrike, t: f32, kawaii: bool) {
+    let age: f32 = std.f32.max(0.0, (t - s.time) / VERIFY_FLASH)
+    let angle: f32 = std.f32.atan2(s.ny, s.nx)
+    let size: f32 = 10.0 + 14.0 * std.f32.min(1.0, s.speed / 310.0)
+    let seed: u32 = verify_spark_seed(s.x)
+    if kawaii {
+        let fade: f32 = verify_smooth((1.0 - age) * 1.6)
+        c.alpha(fade)
+        for i in 0..7u64 {
+            let a: f32 = angle + (i.to_f32() - 3.0) * 0.48 + (verify_rand(mut seed) - 0.5) * 0.3
+            let dist: f32 = size * (0.35 + 0.75 * age) * (0.7 + 0.5 * verify_rand(mut seed))
+            let x: f32 = s.x + std.f32.cos(a) * dist
+            let y: f32 = s.y + std.f32.sin(a) * dist
+            if i % 3u64 == 0u64 { kw_heart(mut c, x, y, 3.2 * fade, KW_PINK_HOT, "", 0.0) } else { kw_sparkle(mut c, x, y, 4.2 * fade, KW_GOLD, 0.0) }
+        }
+        c.alpha(1.0)
+        return
+    }
+    for i in 0..7u64 {
+        let ray: f32 = i.to_f32() - 3.0
+        let a: f32 = angle + 0.48 * ray + 0.24 * (verify_rand(mut seed) - 0.5)
+        let reach: f32 = size * (0.68 + 0.46 * verify_rand(mut seed))
+        let head: f32 = reach * (0.66 + 0.62 * age)
+        let d: f32 = reach * age * std.f32.sqrt(age)
+        while d < head {
+            let row: f32 = verify_round((VERIFY_MID + s.y + d * std.f32.sin(a)) / VERIFY_PITCH)
+            let half: f32 = if row.to_i32() % 2i32 != 0i32 { 0.5 } else { 0.0 }
+            let x: f32 = (verify_round((s.x + d * std.f32.cos(a)) / VERIFY_PITCH - half) + half) * VERIFY_PITCH
+            let y: f32 = row * VERIFY_PITCH - VERIFY_MID
+            let tone: f32 = (1.8 - d / head) * verify_smooth((1.0 - age) * 1.7)
+            if d < 3.0 || i == 3u64 { verify_paper(mut c) } else { verify_red(mut c) }
+            verify_dot(mut c, x, y, tone)
+            if d < head * 0.76 { verify_dot(mut c, x + VERIFY_PITCH, y, tone * 0.84) }
+            d += VERIFY_PITCH * 0.75
+        }
+    }
+    c.alpha(1.0)
+}
+
+// ── The astronaut ────────────────────────────────────────────────────────────
+
+priv fn verify_tether_path(mut c: web.Canvas2d, g: VerifyGeo, jet: f32, x: f32, y: f32, roll: f32, whip: f32) {
+    let anchor: f32 = g.inner * 0.24
+    let cosr: f32 = std.f32.cos(roll)
+    let sinr: f32 = std.f32.sin(roll)
+    c.begin_path()
+    c.move_to(anchor, VERIFY_ROOM - 3.0)
+    c.bezier_to(anchor - 18.0 + jet * 36.0, 8.0 + whip, anchor + 24.0, 48.0 - 53.0 * jet - whip * 0.6, x - 6.0 * cosr - 6.0 * sinr, y - 6.0 * sinr + 6.0 * cosr)
+    c.stroke()
+}
+
+priv fn verify_draw_tether(mut c: web.Canvas2d, g: VerifyGeo, jet: f32, x: f32, y: f32, roll: f32, d: DanceFrame, kawaii: bool) {
+    let whip: f32 = if d.active { std.f32.sin((d.beat_pos - 0.18) * std.f32.PI) * (6.0 + 20.0 * d.gain) } else { 0.0 }
+    c.save()
+    c.line_cap(1u8)
+    if kawaii {
+        c.stroke_style(KW_COCOA)
+        c.line_width(3.8)
+        verify_tether_path(mut c, g, jet, x, y, roll, whip)
+        c.stroke_style(KW_PINK)
+        c.line_width(2.0)
+        c.stroke()
+    } else {
+        c.stroke_rgba(255u8, 64u8, 87u8, 1.0)
+        c.line_width(1.65)
+        verify_tether_path(mut c, g, jet, x, y, roll, whip)
+    }
+    c.restore()
+}
+
+/// A four-point spark that flanks the dancing astronaut.
+priv fn verify_beat_spark(mut c: web.Canvas2d, x: f32, y: f32, r: f32, red: bool) {
+    if red { verify_red(mut c) } else { verify_paper(mut c) }
+    c.fill_rect(x - r, y - 0.7, r * 2.0, 1.4)
+    c.fill_rect(x - 0.7, y - r, 1.4, r * 2.0)
+    c.fill_rect(x - 1.2, y - 1.2, 2.4, 2.4)
+}
+
+priv fn verify_draw_accents(mut c: web.Canvas2d, x: f32, y: f32, d: DanceFrame, kawaii: bool) {
+    if !d.active || d.intensity < 0.28 { return }
+    let g: f32 = d.gain
+    let a: f32 = verify_smooth((d.intensity - 0.25) / 0.3) * d.amount
+    let pulse: f32 = std.f32.pow(std.f32.max(0.0, 1.0 - d.phase), 1.6)
+    let drift: f32 = d.phase * 14.0 * (0.5 + 0.8 * g)
+    let side: f32 = d.parity.to_f32()
+    c.save()
+    if kawaii {
+        c.alpha(a * (0.45 + 0.55 * pulse))
+        kw_note(mut c, x + side * (30.0 + drift * 0.45), y - 28.0 - drift, 5.5 * (0.8 + 0.4 * g), KW_PINK_SOFT, side * 0.25)
+        if d.intensity > 0.48 {
+            kw_heart(mut c, x - side * (28.0 + drift * 0.3), y - 22.0 - drift * 0.8, 4.6 * (0.75 + 0.45 * g), KW_PINK, KW_COCOA, side * -0.2)
+            kw_sparkle(mut c, x + side * 34.0, y + 6.0 - drift * 0.4, 5.8 * (0.7 + 0.5 * d.kick), KW_GOLD, 0.0)
+        }
+        if d.intensity > 0.74 {
+            kw_sparkle(mut c, x - side * 35.0, y - 6.0 - drift * 0.6, 5.2 * (0.7 + 0.5 * d.snare), KW_SKY, 0.0)
+            kw_heart(mut c, x + side * 12.0, y - 40.0 - drift * 0.7, 4.2, KW_GOLD, KW_COCOA, side * 0.15)
+        }
+        c.restore()
+        return
+    }
+    if d.intensity > 0.38 {
+        c.alpha(a * (1.0 - d.phase) * (0.26 + 0.34 * d.kick))
+        c.stroke_rgba(255u8, 64u8, 87u8, 1.0)
+        c.line_width(1.4)
+        c.line_dash(2.5, 3.5)
+        c.begin_path()
+        c.arc(x, y - 2.0, 20.0 + d.phase * (22.0 + 20.0 * g), 0.0, VERIFY_TAU, false)
+        c.stroke()
+        c.line_dash(0.0, 0.0)
+    }
+    c.alpha(a * (0.3 + 0.7 * pulse))
+    verify_beat_spark(mut c, x + side * (31.0 + drift * 0.4), y - 26.0 - drift * 0.7, 4.0 + 3.5 * g, true)
+    if d.intensity > 0.5 {
+        verify_beat_spark(mut c, x - side * (30.0 + drift * 0.3), y - 20.0 - drift * 0.5, 3.5 + 3.0 * g, false)
+    }
+    if d.intensity > 0.76 {
+        verify_beat_spark(mut c, x + side * 35.0, y + 8.0 - drift * 0.3, 3.0 + 2.8 * d.kick, false)
+        verify_beat_spark(mut c, x - side * 14.0, y - 39.0 - drift * 0.6, 3.2 + 2.5 * d.snare, true)
+    }
+    c.restore()
+}
+
+/// How a helmet sample is lit: a bright shell, a dark visor and the glint that crosses it.
+priv fn verify_helmet_light(value: f32, nx: f32, ny: f32, nz: f32, cosr: f32, sinr: f32) -> f32 {
+    let a: f32 = nx * cosr + ny * sinr
+    let b: f32 = ny * cosr - nx * sinr
+    let ea: f32 = (a - 0.1) / 0.75
+    let eb: f32 = (b - 0.015) / 0.57
+    let visor: f32 = ea * ea + eb * eb
+    if visor < 1.0 {
+        let glint: f32 = verify_bell((nx + 0.29) * 6.0) * verify_bell((ny + 0.21) * 9.0)
+        return 0.014 + 0.21 * verify_bell((b + 0.29 + a * a * 0.3) * 7.0) + 2.5 * glint
+    }
+    let shell: f32 = value + 0.46 * verify_bell((nz - 0.53) * 3.5) + 0.17 * nz
+    if visor < 1.17 { shell * 0.65 } else { shell }
+}
+
+/// Projects one capsule into the depth and light buffers.
+priv fn verify_project(mut depth: Vec<f32>, mut light: Vec<f32>, q: VerifySeg, ox: f32, oy: f32, cosr: f32, sinr: f32) {
+    let x0: f32 = ox + q.ax * cosr - q.ay * sinr
+    let y0: f32 = oy + q.ax * sinr + q.ay * cosr
+    let dx: f32 = (q.bx - q.ax) * cosr - (q.by - q.ay) * sinr
+    let dy: f32 = (q.bx - q.ax) * sinr + (q.by - q.ay) * cosr
+    let span: f32 = std.f32.hypot(dx, dy)
+    let len: f32 = if span > 0.0 { span } else { 1.0 }
+    let r: f32 = q.r
+    let top: f32 = VERIFY_GRID.to_f32() - 3.0
+    let i0: u64 = std.f32.max(2.0, std.f32.floor((x0 + std.f32.min(0.0, dx) - r) / VERIFY_CELL)).to_u64()
+    let i1: u64 = std.f32.max(0.0, std.f32.min(top, std.f32.ceil((x0 + std.f32.max(0.0, dx) + r) / VERIFY_CELL))).to_u64() + 1u64
+    let j0: u64 = std.f32.max(2.0, std.f32.floor((y0 + std.f32.min(0.0, dy) - r) / VERIFY_CELL)).to_u64()
+    let j1: u64 = std.f32.max(0.0, std.f32.min(top, std.f32.ceil((y0 + std.f32.max(0.0, dy) + r) / VERIFY_CELL))).to_u64() + 1u64
+    if i0 >= i1 || j0 >= j1 { return }
+    let cloth: bool = q.mat == VERIFY_CLOTH
+    for j in j0..j1 {
+        let v: f32 = (j.to_f32() - 0.5) * VERIFY_CELL - y0
+        for i in i0..i1 {
+            let u: f32 = (i.to_f32() - 0.5) * VERIFY_CELL - x0
+            let along: f32 = (u * dx + v * dy) / len
+            let k: f32 = std.f32.min(len, std.f32.max(0.0, along)) / len
+            let nx: f32 = (u - k * dx) / r
+            let ny: f32 = (v - k * dy) / r
+            let dd: f32 = 1.0 - nx * nx - ny * ny
+            if dd <= 0.0 { continue }
+            let nz: f32 = std.f32.sqrt(dd)
+            let at: u64 = j * VERIFY_GRID + i
+            let seam: f32 = along * 1.6 + 0.95 * (nx - ny) + r
+            let height: f32 = q.z + r * nz + (if cloth { 0.22 * std.f32.sin(seam) } else { 0.0 })
+            if height <= depth[at] { continue }
+            depth[at] = height
+            let l: f32 = verify_sun(nx, ny, nz) + (if cloth { 0.3 * std.f32.cos(seam) * nz } else { 0.0 })
+            let value: f32 = 0.042 + 1.02 * std.f32.max(0.0, l + 0.13) + 0.16 * nz + 0.17 * verify_bell((nz - 0.37) * 4.0)
+            light[at] = if cloth { value } else if q.mat == VERIFY_HELMET { verify_helmet_light(value, nx, ny, nz, cosr, sinr) } else { value * 0.68 }
+        }
+    }
+}
+
+/// The four samples under each halftone dot resolve the moving silhouette, its folds and the visor.
+priv fn verify_draw_suit(mut c: web.Canvas2d, mut depth: Vec<f32>, mut light: Vec<f32>, segs: Vec<VerifySeg>, x: f32, y: f32, roll: f32) {
+    let cells: u64 = VERIFY_GRID * VERIFY_GRID
+    if depth.len() != cells {
+        depth = Vec.filled<f32>(cells, VERIFY_FAR)
+        light = Vec.filled<f32>(cells, 0.0)
+    } else {
+        for i in 0..cells { depth[i] = VERIFY_FAR }
+    }
+    let half: f32 = VERIFY_GRID.to_f32() * VERIFY_CELL * 0.5
+    let left: f32 = verify_round(x / VERIFY_PITCH) * VERIFY_PITCH - half
+    let top: f32 = verify_round((VERIFY_MID + y) / VERIFY_PITCH) * VERIFY_PITCH - half
+    let cosr: f32 = std.f32.cos(roll)
+    let sinr: f32 = std.f32.sin(roll)
+    for k in 0..segs.len() {
+        verify_project(mut depth, mut light, segs[k], x - left, VERIFY_MID + y - top, cosr, sinr)
+    }
+    c.save()
+    c.translate(0.0, 0.0 - VERIFY_MID)
+    let j: u64 = 4u64
+    while j < VERIFY_GRID - 2u64 {
+        let py: f32 = top + j.to_f32() * VERIFY_CELL
+        let odd: bool = verify_round(py / VERIFY_PITCH).to_i32() % 2i32 != 0i32
+        let i: u64 = if odd { 7u64 } else { 6u64 }
+        while i < VERIFY_GRID - 2u64 {
+            let tone: f32 = 0.0
+            let seen: f32 = 0.0
+            for k in 0..4u64 {
+                let at: u64 = (j + k / 2u64) * VERIFY_GRID + i + k % 2u64
+                let z: f32 = depth[at]
+                if z == VERIFY_FAR { continue }
+                let shadow: f32 = verify_smooth((depth[at - 4u64 - 2u64 * VERIFY_GRID] - z - 1.95) / 3.0)
+                tone += light[at] * (1.0 - 0.53 * shadow)
+                seen += 1.0
+            }
+            if seen > 0.0 {
+                let px: f32 = left + i.to_f32() * VERIFY_CELL
+                verify_dark(mut c)
+                c.alpha(seen * 0.25)
+                c.fill_rect(px - VERIFY_CELL - 0.15, py - VERIFY_CELL - 0.15, VERIFY_PITCH + 0.3, VERIFY_PITCH + 0.3)
+                verify_paper(mut c)
+                verify_dot(mut c, px, py, tone * 0.25)
+            }
+            i += 2u64
+        }
+        j += 2u64
+    }
+    c.restore()
+}
+
+// ── The same chamber in candy colours ────────────────────────────────────────
+
+priv fn verify_print_moon_kw(mut c: web.Canvas2d, g: VerifyGeo, slot: u32) {
+    let side: f32 = verify_moon_side(g, true)
+    let r: f32 = g.radius
+    verify_plate_begin(mut c, slot, side, side)
+    c.translate(side * 0.5, side * 0.5)
+    let glow: [f32; 15] = [0.0, 255.0, 251.0, 240.0, 1.0, 0.58, 252.0, 230.0, 232.0, 1.0, 1.0, 210.0, 169.0, 214.0, 1.0]
+    c.radial_grad_stops(r * -0.28, r * -0.3, r * 0.08, 0.0, 0.0, r, glow)
+    verify_disc(mut c, 0.0, 0.0, r)
+    c.save()
+    c.begin_path()
+    c.arc(0.0, 0.0, r, 0.0, VERIFY_TAU, false)
+    c.clip()
+    c.fill_rgba(182u8, 138u8, 188u8, 0.42)
+    verify_disc(mut c, r * -0.38, r * -0.26, r * 0.2)
+    verify_disc(mut c, r * -0.24, r * 0.46, r * 0.11)
+    verify_disc(mut c, r * 0.42, r * 0.3, r * 0.13)
+    verify_disc(mut c, r * -0.52, r * 0.16, r * 0.08)
+    c.stroke_rgba(255u8, 255u8, 255u8, 0.72)
+    c.line_width(4.5)
+    c.line_cap(1u8)
+    c.begin_path()
+    c.arc(0.0, 0.0, r * 0.84, std.f32.PI * 1.12, std.f32.PI * 1.48, false)
+    c.stroke()
+    c.restore()
+    c.stroke_style(KW_COCOA)
+    c.line_width(2.6)
+    c.begin_path()
+    c.arc(0.0, 0.0, r, 0.0, VERIFY_TAU, false)
+    c.stroke()
+    verify_plate_end(mut c)
+}
+
+/// The inner skin's distance from the axis at `x`.
+priv fn verify_wall_edge(g: VerifyGeo, x: f32) -> f32 {
+    let d: f32 = std.f32.min(std.f32.abs(x - g.inner), std.f32.abs(x - g.outer))
+    VERIFY_THROAT + std.f32.min(VERIFY_ROOM - VERIFY_THROAT, std.f32.max(0.0, d - VERIFY_COLLAR))
+}
+
+priv fn verify_print_cabin_kw(mut c: web.Canvas2d, g: VerifyGeo) {
+    c.save()
+    c.begin_path()
+    let x: f32 = 0.0
+    c.move_to(0.0, 0.0 - verify_wall_edge(g, 0.0))
+    while x <= g.outer {
+        c.line_to(x, 0.0 - verify_wall_edge(g, x))
+        x += 2.0
+    }
+    x = g.outer
+    while x >= 0.0 {
+        c.line_to(x, verify_wall_edge(g, x))
+        x -= 2.0
+    }
+    c.close_path()
+    let wall: [f32; 15] = [0.0, 62.0, 43.0, 88.0, 1.0, 0.5, 42.0, 28.0, 64.0, 1.0, 1.0, 58.0, 37.0, 80.0, 1.0]
+    c.linear_grad_stops(0.0, 0.0 - VERIFY_ROOM, 0.0, VERIFY_ROOM, wall)
+    c.fill()
+    let lamp: [f32; 15] = [0.0, 255.0, 230.0, 206.0, 0.45, 0.5, 255.0, 168.0, 204.0, 0.16, 1.0, 255.0, 168.0, 204.0, 0.0]
+    for i in 0..2u64 {
+        let lx: f32 = if i == 0u64 { g.inner * 0.46 } else { (g.inner + g.outer) / 2.0 }
+        c.radial_grad_stops(lx, 2.0 - VERIFY_ROOM, 2.0, lx, 8.0 - VERIFY_ROOM, 48.0, lamp)
+        verify_disc(mut c, lx, 8.0 - VERIFY_ROOM, 48.0)
+        c.fill_style(KW_BUTTER)
+        verify_pill(mut c, lx - 12.0, 1.0 - VERIFY_ROOM, 24.0, 4.0, 2.0)
+    }
+    c.fill_rgba(255u8, 212u8, 232u8, 0.08)
+    let y: f32 = 18.0 - VERIFY_ROOM
+    while y < VERIFY_ROOM - 12.0 {
+        let shift: f32 = if (y / 16.0).to_i32() % 2i32 != 0i32 { 9.0 } else { 0.0 }
+        let px: f32 = 14.0
+        while px < g.outer - 14.0 {
+            verify_disc(mut c, px + shift, y, 1.4)
+            px += 18.0
+        }
+        y += 16.0
+    }
+    c.restore()
+}
+
+priv fn verify_print_shell_kw(mut c: web.Canvas2d, g: VerifyGeo, side: f32) {
+    let right: f32 = g.outer + VERIFY_COLLAR
+    let top: bool = side < 0.0
+    c.begin_path()
+    c.move_to(0.0, side * VERIFY_SHELL)
+    c.line_to(right - 6.0, side * VERIFY_SHELL)
+    c.quad_to(right, side * VERIFY_SHELL, right, side * (VERIFY_SHELL - 6.0))
+    let x: f32 = right
+    while x >= 0.0 {
+        c.line_to(x, side * verify_wall_edge(g, x))
+        x -= 2.0
+    }
+    c.close_path()
+    if top {
+        let light: [f32; 15] = [0.0, 226.0, 208.0, 255.0, 1.0, 0.4, 191.0, 160.0, 232.0, 1.0, 1.0, 145.0, 112.0, 190.0, 1.0]
+        c.linear_grad_stops(0.0, 0.0 - VERIFY_THROAT, 0.0, 0.0 - VERIFY_SHELL, light)
+    } else {
+        let shade: [f32; 15] = [0.0, 176.0, 141.0, 209.0, 1.0, 0.4, 138.0, 102.0, 173.0, 1.0, 1.0, 105.0, 74.0, 140.0, 1.0]
+        c.linear_grad_stops(0.0, VERIFY_THROAT, 0.0, VERIFY_SHELL, shade)
+    }
+    c.fill()
+    c.stroke_style(KW_COCOA)
+    c.line_width(2.4)
+    c.line_join(1u8)
+    c.stroke()
+    if top { c.stroke_rgba(255u8, 243u8, 236u8, 0.72) } else { c.stroke_rgba(255u8, 214u8, 230u8, 0.42) }
+    c.line_width(1.8)
+    c.line_cap(1u8)
+    c.begin_path()
+    c.move_to(0.0, side * (VERIFY_SHELL - 3.0))
+    c.line_to(right - 7.0, side * (VERIFY_SHELL - 3.0))
+    c.stroke()
+    c.begin_path()
+    c.move_to(0.0, side * (verify_wall_edge(g, 0.0) + 3.0))
+    x = 3.0
+    while x <= right - 3.0 {
+        c.line_to(x, side * (verify_wall_edge(g, x) + 3.0))
+        x += 3.0
+    }
+    c.stroke()
+    for i in 0..2u64 {
+        let door: f32 = if i == 0u64 { g.inner } else { g.outer }
+        for k in 0..2u64 {
+            let sx: f32 = if k == 0u64 { door - 8.0 } else { door + 8.0 }
+            c.fill_style(KW_COCOA)
+            verify_disc(mut c, sx, side * 69.0, 3.6)
+            c.fill_style(KW_GOLD)
+            verify_disc(mut c, sx, side * 69.0, 2.4)
+            c.fill_style("#fff")
+            verify_disc(mut c, sx - 0.7, side * 69.0 - 0.7, 0.8)
+        }
+        c.fill_rgba(255u8, 147u8, 174u8, 0.22)
+        c.fill_rect(door - VERIFY_COLLAR, side * (VERIFY_THROAT + 4.0), VERIFY_COLLAR * 2.0, side * (VERIFY_SHELL - VERIFY_THROAT - 9.0))
+    }
+    c.stroke_rgba(42u8, 22u8, 38u8, 0.28)
+    c.line_width(1.2)
+    x = 48.0
+    while x < right - 36.0 {
+        if std.f32.abs(x - g.inner) >= VERIFY_COLLAR + 26.0 && std.f32.abs(x - g.outer) >= VERIFY_COLLAR + 26.0 {
+            c.begin_path()
+            c.move_to(x, side * (VERIFY_ROOM + 5.0))
+            c.line_to(x, side * (VERIFY_SHELL - 5.0))
+            c.stroke()
+        }
+        x += 52.0
+    }
+}
+
+priv fn verify_print_hull_kw(mut c: web.Canvas2d, g: VerifyGeo, slot: u32) {
+    verify_plate_begin(mut c, slot, g.w, VERIFY_HEIGHT)
+    c.translate(0.0, VERIFY_MID)
+    verify_print_cabin_kw(mut c, g)
+    verify_print_shell_kw(mut c, g, -1.0)
+    verify_print_shell_kw(mut c, g, 1.0)
+    let clasp: f32 = g.inner * 0.24
+    kw_heart(mut c, clasp, VERIFY_ROOM - 1.0, 5.5, KW_GOLD, KW_COCOA, 0.0)
+    kw_sparkle(mut c, clasp - 11.0, VERIFY_ROOM - 7.0, 3.4, KW_PINK_SOFT, 0.0)
+    kw_sparkle(mut c, (g.inner + g.outer) / 2.0, VERIFY_ROOM - 8.0, 3.0, KW_GOLD, 0.0)
+    c.composite("destination-in")
+    let mask: [f32; 10] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    c.linear_grad_stops(0.0, 0.0, 54.0, 0.0, mask)
+    c.fill_rect(0.0, 0.0 - VERIFY_MID, g.w, VERIFY_HEIGHT)
+    c.composite("source-over")
+    verify_plate_end(mut c)
+}

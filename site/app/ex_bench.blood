@@ -1,0 +1,974 @@
+/// Benchmarks exhibit: exact blood-lang.org #bench band (7 tabs, caustic-void WebGL2 bars,
+/// gliding tab spotlight, rolling digits, text sweeps, row stagger, and page-wide arrow routing).
+/// During Requiem the chart keeps its active benchmark rows and bounces each bar from its
+/// measured length (matching the live blood-lang.org build.ts patch `const shown = active`).
+namespace bl_app
+
+priv const BENCH_TABS_SEL: str = "#bench .bs-chart-tabs"
+priv const BENCH_REQ_RESIZE: u32 = 1u32
+priv const BENCH_REQ_VISIBLE: u32 = 2u32
+priv const BENCH_REQ_REDUCED: u32 = 3u32
+priv const BENCH_REQ_VIS: u32 = 4u32
+priv const BENCH_REQ_PHONE: u32 = 5u32
+priv const BENCH_REQ_KEYDOWN: u32 = 6u32
+priv const BENCH_REQ_KEYUP: u32 = 7u32
+priv const BENCH_REQ_BLUR: u32 = 8u32
+priv const BENCH_REQ_RAF: u32 = 10u32
+priv const BENCH_REQ_SPOT: u32 = 11u32
+priv const BENCH_REQ_FONTS: u32 = 12u32
+priv const BENCH_REQ_POINTER: u32 = 13u32
+priv const BENCH_REQ_HOLD_CAP: u32 = 14u32
+priv const BENCH_REQ_TABS_RESIZE: u32 = 15u32
+priv const BENCH_HOLD_CAP_MS: u32 = 95u32
+
+pub struct BenchRowMot {
+    pub fade: RowFade
+    pub label: RollLine
+    pub gain: MetricRoll
+    pub blood: MetricRoll
+    pub rival: MetricRoll
+}
+
+pub struct BenchState {
+    pub w: f32
+    pub h: f32
+    pub dpr: f32
+    pub tab: u32
+    pub c0: f32
+    pub c1: f32
+    pub c2: f32
+    pub c3: f32
+    pub v0: f32
+    pub v1: f32
+    pub v2: f32
+    pub v3: f32
+    pub t0: f32
+    pub t1: f32
+    pub t2: f32
+    pub t3: f32
+    pub phone: bool
+    pub muted: bool
+    pub kawaii: bool
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+    pub animating: bool
+    pub raf_on: bool
+    pub summoned: bool
+    pub hold_spent: bool
+    pub hold_cooldown: bool
+    pub held_dir: i32
+    pub groove_active: bool
+    pub tabbed: bool
+    pub active_section: str
+    pub chant: u8
+    pub chant_bar: i32
+    pub tab_gain: f32
+    pub tab_age: f32
+    pub dance: DanceClock
+    pub berry: f32
+    pub spot: TabSpot
+    pub head_val: MetricRoll
+    pub head_edge: MotSpring
+    pub col_work: SweepText
+    pub col_rival_head: SweepText
+    pub col_gain: SweepText
+    pub col_blood: SweepText
+    pub col_rival: SweepText
+    pub foot_left: SweepText
+    pub foot_detail: SweepText
+    pub r0: BenchRowMot
+    pub r1: BenchRowMot
+    pub r2: BenchRowMot
+    pub r3: BenchRowMot
+    pub gpu_init: bool, pub live: bool, pub live_frames: u32, pub time: f32
+    pub fracs: [f32; 44], pub vels: [f32; 44], pub alphas: [f32; 44]
+    pub loss_mix: [f32; 44], pub muted_mix: [f32; 44], pub rival_marks: [f32; 44]
+    pub energies: [f32; 44], pub wakes: [f32; 44], pub flows: [f32; 44]
+    pub new_row: [f32; 44], pub viz_shown: [f32; 6], pub viz_on: bool
+    pub meters: [f32; 6], pub beat: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum BenchMsg {
+    Tab(u32)
+    Scroll
+}
+
+pub fn bench_new(init: str) -> BenchState {
+    let parsed = std.num.parse_u64(init.trim()) ?? 0u64
+    let tab = if parsed < 7u64 { parsed.to_u32() } else { 0u32 }
+    let rival = bench_rival_col(tab)
+    let rival_head = "${rival} (100%)"
+    let s = BenchState {
+        w: 640.0, h: 260.0, dpr: 1.0, tab: tab,
+        c0: bench_target(tab, 0u64), c1: bench_target(tab, 1u64),
+        c2: bench_target(tab, 2u64), c3: bench_target(tab, 3u64),
+        v0: 0.0, v1: 0.0, v2: 0.0, v3: 0.0,
+        t0: bench_target(tab, 0u64), t1: bench_target(tab, 1u64),
+        t2: bench_target(tab, 2u64), t3: bench_target(tab, 3u64),
+        phone: false, muted: false, kawaii: false, visible: true, hidden: false,
+        reduced: false, animating: false, raf_on: false,
+        summoned: false, hold_spent: false, hold_cooldown: false, held_dir: 0i32,
+        groove_active: false, tabbed: false, active_section: "bench",
+        chant: 0u8, chant_bar: 0i32, tab_gain: 1.0, tab_age: 0.0,
+        dance: DanceClock.new(), berry: 0.0,
+        spot: TabSpot.new(tab),
+        head_val: MetricRoll.new(bench_headline_val(tab)),
+        head_edge: MotSpring.new(bench_headline_edge(tab), MOT_ROLL_SECS, MOT_BOUNCE).with_eps(0.002),
+        col_work: SweepText.new(bench_workload(tab), false),
+        col_rival_head: SweepText.new(rival_head, true),
+        col_gain: SweepText.new("", true),
+        col_blood: SweepText.new("Blood", true),
+        col_rival: SweepText.new(rival, true),
+        foot_left: SweepText.new("", false),
+        foot_detail: SweepText.new("full results", true),
+        r0: bench_row_mot_new(tab, 0u64),
+        r1: bench_row_mot_new(tab, 1u64),
+        r2: bench_row_mot_new(tab, 2u64),
+        r3: bench_row_mot_new(tab, 3u64),
+        gpu_init: false, live: false, live_frames: 0u32, time: 0.0,
+        fracs: [0.0f32; 44], vels: [0.0f32; 44], alphas: [0.0f32; 44],
+        loss_mix: [0.0f32; 44], muted_mix: [0.0f32; 44], rival_marks: [0.5f32; 44],
+        energies: [0.0f32; 44], wakes: [0.0f32; 44], flows: [0.0f32; 44],
+        new_row: [0.0f32; 44], viz_shown: [0.0f32; 6], viz_on: false,
+        meters: [0.0f32; 6], beat: 0.0,
+    }
+    bench_gpu_seed(mut s)
+    s
+}
+
+pub fn bench_init(mut s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    cmds.observe_resize(BENCH_REQ_RESIZE, "#cv-bench-gl")
+    cmds.observe_resize(BENCH_REQ_TABS_RESIZE, BENCH_TABS_SEL)
+    cmds.observe_visible(BENCH_REQ_VISIBLE, "")
+    cmds.match_media(BENCH_REQ_REDUCED, "(prefers-reduced-motion: reduce)")
+    cmds.subscribe(BENCH_REQ_VIS, "visibility")
+    cmds.match_media(BENCH_REQ_PHONE, "(max-width: 640px)")
+    cmds.subscribe(BENCH_REQ_KEYDOWN, "keydown")
+    cmds.subscribe(BENCH_REQ_KEYUP, "keyup")
+    cmds.subscribe(BENCH_REQ_BLUR, "blur")
+    cmds.subscribe(BENCH_REQ_POINTER, "pointerdown")
+    cmds.fonts_ready(BENCH_REQ_FONTS)
+    bench_measure_spot(s, mut cmds)
+    bench_paint(mut s, mut cmds)
+    bench_wake(mut s, mut cmds)
+}
+
+pub fn bench_on(mut s: BenchState, move msg: BenchMsg, ev: web.Event, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    let changed = false
+    match msg {
+        .Tab(next) => {
+            s.active_section = "bench"
+            cmds.broadcast_sticky("section_active", "bench")
+            let dir = mot_dir(s.tab, next)
+            changed = bench_choose_dir(mut s, next, dir, mut cmds)
+        }
+        .Scroll => {
+            let se = web.ScrollEvent.parse(ev.value)
+            changed = s.spot.on_scroll(se)
+        }
+    }
+    changed
+}
+
+pub fn bench_notify(mut s: BenchState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    if kind == web.HOST_RESIZE.to_u32() {
+        if req_id == BENCH_REQ_RESIZE {
+            let r = web.ResizeEvent.parse(payload)
+            s.w = std.f32.max(100.0, r.width.to_f32())
+            s.h = std.f32.max(80.0, r.height.to_f32())
+            s.dpr = std.f32.min(2.0, std.f32.max(0.25, r.dpr.to_f32()))
+            bench_paint(mut s, mut cmds)
+        }
+        bench_measure_spot(s, mut cmds)
+        return false
+    }
+    if kind == web.HOST_MEASURE_ALL.to_u32() {
+        if req_id == BENCH_REQ_SPOT {
+            let cur_tab = s.tab
+            let redraw = s.spot.apply_measure(payload, cur_tab)
+            if s.spot.left.moving || s.spot.right.moving {
+                bench_wake(mut s, mut cmds)
+            }
+            return redraw
+        }
+        return false
+    }
+    if kind == web.HOST_FONTS_READY.to_u32() {
+        bench_measure_spot(s, mut cmds)
+        return false
+    }
+    if kind == web.HOST_TIMEOUT.to_u32() {
+        if req_id == BENCH_REQ_HOLD_CAP {
+            s.hold_cooldown = false
+        }
+        return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let vv = web.VisibleEvent.parse(payload)
+        s.visible = vv.visible
+        if s.visible { bench_paint(mut s, mut cmds); bench_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        let on = payload.trim() == "1"
+        if req_id == BENCH_REQ_PHONE {
+            if s.phone != on {
+                s.phone = on
+                if on { bench_snap_sweeps(mut s) }
+                bench_measure_spot(s, mut cmds)
+                return true
+            }
+            return false
+        }
+        if req_id == BENCH_REQ_REDUCED && on != s.reduced {
+            s.reduced = on
+            if on {
+                s.live = false
+                s.live_frames = 0u32
+                s.berry = if s.kawaii { 1.0 } else { 0.0 }
+                let _ = s.dance.step(0.0, true)
+                cmds.set_style_sel("#cv-bench-gl", "opacity", "0")
+                cmds.set_style_sel("#bench .bs-fallback-bars", "display", "")
+                bench_snap(mut s)
+                let _ = bench_mot_sync(mut s, 1i32, true)
+                s.animating = false
+                bench_stop_groove(mut s, mut cmds)
+                return true
+            }
+            bench_wake(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        if s.hidden {
+            s.hold_spent = false
+            s.hold_cooldown = false
+            bench_stop_groove(mut s, mut cmds)
+        } else {
+            bench_paint(mut s, mut cmds)
+            bench_wake(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "section_active" || bm.topic == "blood_section" {
+            let id = bm.data.trim()
+            if !id.is_empty() { s.active_section = id.clone() }
+            return false
+        }
+        if bm.topic == "mute" {
+            s.muted = bm.data == "1"
+            if s.muted { bench_stop_groove(mut s, mut cmds) }
+            return false
+        }
+        if bm.topic == "kawaii" {
+            let on = bm.data == "1"
+            let changed = s.kawaii != on
+            s.kawaii = on
+            s.dance.on_kawaii(on)
+            if s.reduced {
+                s.berry = if on { 1.0 } else { 0.0 }
+            } else if changed {
+                bench_wake(mut s, mut cmds)
+            }
+            if changed {
+                bench_measure_spot(s, mut cmds)
+            }
+            return false
+        }
+        if bm.topic == "step_tab" || bm.topic == "groove_step" {
+            let p = bm.data.split(",")
+            let n = p.len()
+            let dir: i32 = if n > 0u64 { std.num.parse_i32(p[0]) ?? 0i32 } else { 0i32 }
+            let gain: f32 = if n > 1u64 { std.num.parse_f32(p[1]) ?? 1.0 } else { 1.0 }
+            if dir != 1i32 && dir != -1i32 { return false }
+            s.tab_gain = gain
+            return bench_route_step(mut s, dir, mut cmds)
+        }
+        if bm.topic == "groove_done" {
+            // Keep hold_spent set until keyup or blur so one hold triggers at most one show.
+            s.summoned = false
+            s.groove_active = false
+            s.tab_gain = 1.0
+            s.dance.on_groove("0")
+            bench_groove_update(mut s, "0")
+            let was = s.chant
+            s.chant = 0u8
+            s.chant_bar = 0i32
+            if was != 0u8 {
+                cmds.broadcast_sticky("chant", "0,0")
+                bench_measure_spot(s, mut cmds)
+                return true
+            }
+            return false
+        }
+        if bm.topic == "groove" {
+            let p = bm.data.split(",")
+            let on = if p.len() > 0u64 { p[0] == "1" } else { false }
+            s.groove_active = on
+            s.dance.on_groove(bm.data)
+            bench_groove_update(mut s, bm.data)
+            if !on {
+                // Keep hold_spent set until keyup or blur so one hold triggers at most one show.
+                s.tab_gain = 1.0
+                s.summoned = false
+            }
+            let (next_chant, chant_bar) = bench_chant_of(bm.data)
+            let was = s.chant
+            let was_odd = s.chant_bar % 2i32 != 0i32
+            s.chant = if on { next_chant } else { 0u8 }
+            s.chant_bar = chant_bar
+            let next_odd = chant_bar % 2i32 != 0i32
+            let chant_changed = s.chant != was || (s.chant == 2u8 && next_odd != was_odd)
+            if chant_changed {
+                cmds.broadcast_sticky("chant", "${s.chant},${s.chant_bar}")
+                bench_measure_spot(s, mut cmds)
+            }
+            if on { bench_wake(mut s, mut cmds) }
+            return chant_changed
+        }
+        return false
+    }
+    if kind == web.HOST_WINDOW_INTERACT.to_u32() {
+        if req_id == BENCH_REQ_POINTER || payload.trim() == "pointerdown" {
+            s.tabbed = false
+        }
+        return false
+    }
+    if kind == web.HOST_WINDOW_BLUR.to_u32() {
+        s.hold_spent = false
+        s.hold_cooldown = false
+        bench_stop_groove(mut s, mut cmds)
+        return false
+    }
+    if kind == web.HOST_WINDOW_KEY.to_u32() {
+        let ke = web.KeyEvent.parse(payload)
+        if req_id == BENCH_REQ_KEYUP {
+            return bench_key_up(mut s, ke.key, mut cmds)
+        }
+        return bench_key(mut s, ke, mut cmds)
+    }
+    if kind == web.HOST_GPU_CONTEXT_LOST.to_u32() {
+        s.gpu_init = false
+        if payload.trim() == "0" { bench_paint(mut s, mut cmds); bench_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false
+        if !s.visible || s.hidden || s.reduced { return false }
+        let fe = web.FrameEvent.parse(payload)
+        let raw_dt = std.f32.max(0.0, fe.dt_ms.to_f32()) / 1000.0
+        let step_dt = std.f32.min(0.033, raw_dt)
+        s.time += raw_dt
+        s.tab_age += raw_dt
+        let was_mot = bench_mot_moving(s)
+        // Closed-form springs and sweeps stay stable on slow frames; cap at 0.25s to track wall time.
+        let mot_step_dt = std.f32.min(0.25, raw_dt)
+        let now_mot = if was_mot { bench_mot_step(mut s, mot_step_dt) } else { false }
+        let mot_dirty = was_mot || now_mot
+        let old0 = s.c0; let old1 = s.c1; let old2 = s.c2; let old3 = s.c3
+        let reduced = s.reduced
+        let df = s.dance.step(fe.now_ms.to_f32(), reduced)
+        let cur_berry = s.berry
+        s.berry = bench_gpu_step_with(mut s, raw_dt, step_dt, df, cur_berry)
+        s.animating = bench_gpu_moving(s) || now_mot
+        if !s.live {
+            s.live_frames += 1u32
+            if s.live_frames >= 2u32 {
+                s.live = true
+                cmds.set_style_sel("#cv-bench-gl", "opacity", "1")
+                cmds.set_style_sel("#bench .bs-fallback-bars", "display", "none")
+            }
+        }
+        bench_paint(mut s, mut cmds)
+        bench_wake(mut s, mut cmds)
+        if s.live { return mot_dirty }
+        return mot_dirty || s.c0 != old0 || s.c1 != old1 || s.c2 != old2 || s.c3 != old3
+    }
+    false
+}
+
+pub fn bench_draw(s: BenchState, mut v: web.View<BenchMsg>) {
+    v.section { v =>
+        v.id("bench")
+        v.class("bs-band bs-band-first")
+        v.aria_label("Benchmarks")
+        bench_rail(s, mut v)
+        bench_body(s, mut v)
+    }
+}
+
+priv fn bench_measure_spot(s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    s.spot.request_measure(BENCH_REQ_SPOT, BENCH_TABS_SEL, mut cmds)
+}
+
+priv fn bench_headline_val(tab: u32) -> RollVal {
+    let lead = bench_headline(tab)
+    RollVal.parse("${lead}×")
+}
+
+priv fn bench_headline_edge(tab: u32) -> f32 {
+    bench_headline(tab).len().to_f32() * 0.5
+}
+
+priv fn bench_row_mot_new(tab: u32, i: u64) -> BenchRowMot {
+    let visible = i < bench_rows(tab)
+    let idx = if visible { i } else { 0u64 }
+    let (label, _frac, gain, blood_val, rival_val) = bench_row(tab, idx)
+    BenchRowMot {
+        fade: RowFade.new(visible),
+        label: RollLine.new(label, false),
+        gain: MetricRoll.new(RollVal.parse(gain)),
+        blood: MetricRoll.new(RollVal.parse(blood_val)),
+        rival: MetricRoll.new(RollVal.parse(rival_val)),
+    }
+}
+
+priv fn bench_metric_snap(mut m: MetricRoll) {
+    let nv = m.num.ticker.val.clone()
+    let ut = m.unit.text.clone()
+    let cells = std.text.char_count(ut)
+    let _ = m.num.set_val(nv, cells, true)
+    let _ = m.unit.set(ut, 1i32, true)
+}
+
+priv fn bench_row_mot_set(mut r: BenchRowMot, tab: u32, i: u64, dir: i32, reduced: bool) -> bool {
+    let visible = i < bench_rows(tab)
+    let delay = i.to_f32() * MOT_STAGGER
+    let mf = r.fade.set(visible, delay, reduced)
+    if !visible {
+        // Leaving rows keep their last text while they fade out.
+        if reduced {
+            let lv = r.label.ticker.val.clone()
+            r.label.ticker.snap(lv)
+            bench_metric_snap(mut r.gain)
+            bench_metric_snap(mut r.blood)
+            bench_metric_snap(mut r.rival)
+        }
+        return mf
+    }
+    let (label, _frac, gain, blood_val, rival_val) = bench_row(tab, i)
+    let ml = r.label.set(label, dir, delay, reduced)
+    let mg = r.gain.set(RollVal.parse(gain), dir, reduced)
+    let mb = r.blood.set(RollVal.parse(blood_val), dir, reduced)
+    let mr = r.rival.set(RollVal.parse(rival_val), dir, reduced)
+    mf || ml || mg || mb || mr
+}
+
+priv fn bench_row_mot_step(mut r: BenchRowMot, dt: f32) -> bool {
+    let mf = r.fade.step(dt)
+    let ml = r.label.step(dt)
+    let mg = r.gain.step(dt)
+    let mb = r.blood.step(dt)
+    let mr = r.rival.step(dt)
+    mf || ml || mg || mb || mr
+}
+
+priv fn bench_row_mot_moving(r: BenchRowMot) -> bool {
+    r.fade.ink.moving
+        || r.label.ticker.live
+        || r.gain.num.is_moving() || r.gain.unit.live
+        || r.blood.num.is_moving() || r.blood.unit.live
+        || r.rival.num.is_moving() || r.rival.unit.live
+}
+
+priv fn bench_snap_sweeps(mut s: BenchState) {
+    let tab = s.tab
+    let rival = bench_rival_col(tab)
+    let rival_head = "${rival} (100%)"
+    let _ = s.col_work.set(bench_workload(tab), 1i32, true)
+    let _ = s.col_rival_head.set(rival_head, 1i32, true)
+    let _ = s.col_gain.set("", 1i32, true)
+    let _ = s.col_blood.set("Blood", 1i32, true)
+    let _ = s.col_rival.set(rival, 1i32, true)
+    let _ = s.foot_left.set("", 1i32, true)
+    let _ = s.foot_detail.set("full results", 1i32, true)
+}
+
+priv fn bench_mot_sync(mut s: BenchState, dir: i32, reduced: bool) -> bool {
+    let tab = s.tab
+    let wrap_snap = reduced || s.phone
+    let rival = bench_rival_col(tab)
+    let rival_head = "${rival} (100%)"
+    let edge = bench_headline_edge(tab)
+    let m_spot = s.spot.select(tab, reduced)
+    if reduced {
+        s.head_edge.snap(edge)
+    } else {
+        s.head_edge.set_target(edge)
+    }
+    let m_edge = s.head_edge.moving
+    let m_head = s.head_val.set(bench_headline_val(tab), dir, reduced)
+    let m_cw = s.col_work.set(bench_workload(tab), dir, wrap_snap)
+    let m_crh = s.col_rival_head.set(rival_head, dir, wrap_snap)
+    let m_cg = s.col_gain.set("", dir, wrap_snap)
+    let m_cb = s.col_blood.set("Blood", dir, wrap_snap)
+    let m_cr = s.col_rival.set(rival, dir, wrap_snap)
+    let m_fl = s.foot_left.set("", dir, wrap_snap)
+    let m_fd = s.foot_detail.set("full results", dir, wrap_snap)
+    let m_r0 = bench_row_mot_set(mut s.r0, tab, 0u64, dir, reduced)
+    let m_r1 = bench_row_mot_set(mut s.r1, tab, 1u64, dir, reduced)
+    let m_r2 = bench_row_mot_set(mut s.r2, tab, 2u64, dir, reduced)
+    let m_r3 = bench_row_mot_set(mut s.r3, tab, 3u64, dir, reduced)
+    m_spot || m_edge || m_head || m_cw || m_crh || m_cg || m_cb || m_cr || m_fl || m_fd || m_r0 || m_r1 || m_r2 || m_r3
+}
+
+priv fn bench_mot_step(mut s: BenchState, dt: f32) -> bool {
+    let reduced = s.reduced
+    let m_spot = s.spot.step(dt, reduced)
+    let m_edge = s.head_edge.step(dt)
+    let m_head = s.head_val.step(dt)
+    let m_cw = s.col_work.step(dt)
+    let m_crh = s.col_rival_head.step(dt)
+    let m_cg = s.col_gain.step(dt)
+    let m_cb = s.col_blood.step(dt)
+    let m_cr = s.col_rival.step(dt)
+    let m_fl = s.foot_left.step(dt)
+    let m_fd = s.foot_detail.step(dt)
+    let m_r0 = bench_row_mot_step(mut s.r0, dt)
+    let m_r1 = bench_row_mot_step(mut s.r1, dt)
+    let m_r2 = bench_row_mot_step(mut s.r2, dt)
+    let m_r3 = bench_row_mot_step(mut s.r3, dt)
+    m_spot || m_edge || m_head || m_cw || m_crh || m_cg || m_cb || m_cr || m_fl || m_fd || m_r0 || m_r1 || m_r2 || m_r3
+}
+
+priv fn bench_mot_moving(s: BenchState) -> bool {
+    s.spot.left.moving || s.spot.right.moving
+        || s.head_edge.moving
+        || s.head_val.num.is_moving() || s.head_val.unit.live
+        || s.col_work.live || s.col_rival_head.live || s.col_gain.live
+        || s.col_blood.live || s.col_rival.live
+        || s.foot_left.live || s.foot_detail.live
+        || bench_row_mot_moving(s.r0)
+        || bench_row_mot_moving(s.r1)
+        || bench_row_mot_moving(s.r2)
+        || bench_row_mot_moving(s.r3)
+}
+
+priv fn bench_is_tabbed_section(id: str) -> bool {
+    id == "hero" || id == "meta" || id == "verify" || id == "ui"
+        || id == "shrinking" || id == "effects" || id == "store"
+        || id == "borrowing" || id == "concurrency" || id == "proof"
+}
+
+priv fn bench_route_step(mut s: BenchState, dir: i32, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    if s.active_section.is_empty() || s.active_section == "bench" {
+        return bench_step(mut s, dir, mut cmds)
+    }
+    if bench_is_tabbed_section(s.active_section) {
+        cmds.broadcast("tab_step", "${s.active_section},${dir}")
+        return false
+    }
+    // Sections without a tablist (refinements, wasm) stay silent on tab stepping.
+    false
+}
+
+priv fn bench_key(mut s: BenchState, ke: web.KeyEvent, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    if ke.key == "Tab" {
+        s.tabbed = true
+        return false
+    }
+    if ke.mods != 0u32 || ke.in_editable { return false }
+    let dir: i32 = if ke.key == "ArrowRight" { 1i32 } else if ke.key == "ArrowLeft" { -1i32 } else { 0i32 }
+    if dir == 0i32 { return false }
+    let groove_on = s.groove_active || s.summoned
+    if s.tabbed && !groove_on && ke.in_control { return false }
+    cmds.prevent_default()
+    if ke.repeat {
+        if !s.muted && !s.reduced {
+            if !s.summoned && !s.hold_spent {
+                s.summoned = true
+                s.hold_spent = true
+                s.held_dir = dir
+                cmds.boot_island("requiem", if dir > 0i32 { "groove_start\n1" } else { "groove_start\n-1" })
+                // First OS repeat steps once immediately while Requiem boots (bloodGroove.ts).
+                return bench_route_step(mut s, dir, mut cmds)
+            } else if s.summoned && dir != s.held_dir {
+                s.held_dir = dir
+                cmds.broadcast("groove_dir", if dir > 0i32 { "1" } else { "-1" })
+            }
+            return false
+        }
+        // Under mute or reduced motion, cap held-arrow stepping at 95 ms.
+        if s.hold_cooldown { return false }
+        s.hold_cooldown = true
+        cmds.timeout(BENCH_REQ_HOLD_CAP, BENCH_HOLD_CAP_MS)
+        return bench_route_step(mut s, dir, mut cmds)
+    }
+    if !groove_on {
+        s.hold_spent = false
+    }
+    if groove_on && s.held_dir != dir {
+        s.held_dir = dir
+        cmds.broadcast("groove_dir", if dir > 0i32 { "1" } else { "-1" })
+    }
+    bench_route_step(mut s, dir, mut cmds)
+}
+
+priv fn bench_step(mut s: BenchState, dir: i32, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    let cur: i32 = s.tab.to_i32()
+    let next: i32 = (cur + dir + 7i32) % 7i32
+    bench_choose_dir(mut s, next.to_u32(), dir, mut cmds)
+}
+
+priv fn bench_key_up(mut s: BenchState, key: str, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    let dir: i32 = if key == "ArrowRight" { 1i32 } else if key == "ArrowLeft" { -1i32 } else { 0i32 }
+    if dir == 0i32 { return false }
+    if s.held_dir == 0i32 || dir == s.held_dir {
+        s.hold_spent = false
+        s.hold_cooldown = false
+        if s.summoned {
+            s.summoned = false
+            s.held_dir = 0i32
+            cmds.boot_island("requiem", "groove_release\n1")
+        } else {
+            s.held_dir = 0i32
+        }
+    }
+    false
+}
+
+priv fn bench_stop_groove(mut s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    if s.summoned || s.groove_active {
+        s.summoned = false
+        s.held_dir = 0i32
+        cmds.boot_island("requiem", "groove_stop\n1")
+    }
+}
+
+priv fn bench_choose_dir(mut s: BenchState, next: u32, dir: i32, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    let target = if next < 7u32 { next } else { 0u32 }
+    if target == s.tab { return false }
+    s.tab = target
+    s.t0 = bench_target(target, 0u64)
+    s.t1 = bench_target(target, 1u64)
+    s.t2 = bench_target(target, 2u64)
+    s.t3 = bench_target(target, 3u64)
+    bench_click(s, mut cmds)
+    s.tab_age = 0.0
+    let reduced = s.reduced
+    let _ = bench_mot_sync(mut s, dir, reduced)
+    if reduced {
+        bench_snap(mut s)
+        s.animating = false
+    } else {
+        bench_gpu_restart(mut s)
+        s.animating = true
+        bench_wake(mut s, mut cmds)
+    }
+    true
+}
+
+priv fn bench_click(s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    if s.tab_gain <= 0.02 { return }
+    sfx_tab(s.tab_gain, s.kawaii, s.muted || s.reduced, mut cmds)
+}
+
+priv fn bench_wake(mut s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    if s.visible && !s.hidden && !s.reduced && !s.raf_on {
+        cmds.raf(BENCH_REQ_RAF)
+        s.raf_on = true
+    }
+}
+
+priv fn bench_paint(mut s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    let g = web.GpuBuf.new()
+    let cur_berry = s.berry
+    bench_gpu_draw_with(mut s, mut g, cur_berry)
+    let gb = g.to_vec()
+    cmds.gpu_bytes("#cv-bench-gl", gb.view_of())
+}
+
+priv fn bench_rail(s: BenchState, mut v: web.View<BenchMsg>) {
+    v.div { v =>
+        v.class("bs-rail")
+        v.h2 { v => v.text("really fast") }
+        bench_headlines(s, mut v)
+        v.a(bench_href(s.tab)) { v =>
+            v.class("bs-rail-link")
+            v.text("full results ")
+            bench_out_arrow(mut v)
+        }
+    }
+}
+
+priv fn bench_headlines(s: BenchState, mut v: web.View<BenchMsg>) {
+    let lead_text = bench_suite_text(s.tab)
+    let edge_off = s.head_edge.x - s.head_edge.target
+    v.div { v =>
+        v.class("bench-headlines")
+        v.p { v =>
+            v.span { v =>
+                v.class("bs-stamp speed-stamp")
+                v.span { v =>
+                    v.class("speed-value")
+                    if std.f32.abs(edge_off) >= 0.003 {
+                        v.style_attr("transform:translate3d(${mot_fix(edge_off, 3u64)}ch,0,0)")
+                    }
+                    s.head_val.draw(mut v)
+                }
+            }
+            v.text(" ${lead_text}")
+        }
+        for i in 0..7u64 {
+            let hn = bench_headline(i.to_u32())
+            let ht = bench_suite_text(i.to_u32())
+            v.p { v =>
+                v.aria_hidden()
+                v.span { v => v.class("bs-stamp speed-stamp"); v.text("${hn}×") }
+                v.text(" ${ht}")
+            }
+        }
+    }
+}
+
+priv fn bench_out_arrow(mut v: web.View<BenchMsg>) {
+    v.svg_el("svg") { v =>
+        v.class("bs-out")
+        v.attr("viewBox", "0 0 12 12")
+        v.attr("fill", "none")
+        v.attr("stroke", "currentColor")
+        v.attr("stroke-width", "1.5")
+        v.attr("stroke-linecap", "square")
+        v.attr("stroke-linejoin", "miter")
+        v.aria_hidden()
+        v.svg_el("path") { v =>
+            v.attr("d", "M2.25 9.75 9.5 2.5")
+            v.attr("vector-effect", "non-scaling-stroke")
+        }
+        v.svg_el("path") { v =>
+            v.attr("d", "M4.25 2.25H9.75V7.75")
+            v.attr("vector-effect", "non-scaling-stroke")
+        }
+    }
+}
+
+priv fn bench_body(s: BenchState, mut v: web.View<BenchMsg>) {
+    v.div { v =>
+        v.class("bs-body tool-charts")
+        v.div { v =>
+            v.class("bs-charts")
+            bench_tabs(s, mut v)
+            bench_col_head(s, mut v)
+            bench_stage(s, mut v)
+            bench_foot(s, mut v)
+        }
+    }
+}
+
+priv fn bench_tabs(s: BenchState, mut v: web.View<BenchMsg>) {
+    v.div { v =>
+        v.class("bs-charts-head bs-charts-head-only")
+        v.div { v =>
+            v.class("bs-chart-tabs")
+            v.role("tablist")
+            v.aria_label("Benchmarks")
+            s.spot.list_attrs(mut v)
+            v.on_scroll(.Scroll)
+            for i in 0..7u64 {
+                let iu = i.to_u32()
+                let active = iu == s.tab
+                v.button { v =>
+                    v.type_attr("button")
+                    v.role("tab")
+                    v.tabindex(if active { "0" } else { "-1" })
+                    v.aria("selected", if active { "true" } else { "false" })
+                    if active { v.attr("data-current", "") }
+                    v.style_attr(s.spot.tab_style(iu, s.tab))
+                    v.on_click(.Tab(iu))
+                    v.text(bench_chant_word(s.chant, s.chant_bar, iu, 7u32, bench_tab_label(iu)))
+                }
+            }
+            s.spot.draw_anchor(mut v)
+        }
+    }
+}
+
+priv fn bench_col_head(s: BenchState, mut v: web.View<BenchMsg>) {
+    v.div { v =>
+        v.class("bs-col-head")
+        v.span { v =>
+            v.class("bs-ch-left")
+            s.col_work.draw(mut v)
+        }
+        v.span { v =>
+            v.class("bs-ch-bar")
+            v.span { v => v.class("bs-ch-blood"); v.text("Blood") }
+            v.span { v =>
+                v.class("bs-ch-rival")
+                s.col_rival_head.draw(mut v)
+            }
+        }
+        v.span { v =>
+            v.class("bs-ch-right")
+            s.col_gain.draw(mut v)
+        }
+        v.span { v =>
+            v.class("bs-ch-right")
+            s.col_blood.draw(mut v)
+        }
+        v.span { v =>
+            v.class("bs-ch-right")
+            s.col_rival.draw(mut v)
+        }
+    }
+}
+
+priv fn bench_stage(s: BenchState, mut v: web.View<BenchMsg>) {
+    v.div { v =>
+        v.class("bs-stage")
+        v.style_attr(if s.phone { "height:248px" } else { "height:184px" })
+        v.div { v =>
+            v.class("bs-bar-anchor")
+            v.div { _d => () }
+            bench_canvas_layer(s, mut v)
+            v.div { _d => () }
+            v.div { _d => () }
+            v.div { _d => () }
+        }
+        bench_rows_layer(s, mut v)
+    }
+}
+
+priv fn bench_canvas_layer(s: BenchState, mut v: web.View<BenchMsg>) {
+    let n = bench_rows(s.tab)
+    let rh: u32 = if s.phone { 62u32 } else { 46u32 }
+    let cy: u32 = if s.phone { 46u32 } else { 23u32 }
+    let bh: u32 = if s.phone { 12u32 } else { 16u32 }
+    let lh: u32 = rh * 4u32
+    let fb_style = if s.live {
+        "display:none;grid-template-rows:repeat(${n}, ${rh}px);--bar-cy:${cy}px;--bar-h:${bh}px"
+    } else {
+        "grid-template-rows:repeat(${n}, ${rh}px);--bar-cy:${cy}px;--bar-h:${bh}px"
+    }
+    v.div { v =>
+        v.class("bs-canvas-layer")
+        v.style_attr("height:${lh}px")
+        v.aria_hidden()
+        v.canvas { v =>
+            v.id("cv-bench-gl")
+            v.style_attr(if s.live { "opacity:1" } else { "opacity:0" })
+        }
+        v.div { v =>
+            v.class("bs-fallback-bars")
+            v.style_attr(fb_style)
+            for i in 0..n {
+                let pct = bench_fmt_pct(bench_cur(s, i))
+                v.div { v =>
+                    v.class("bs-fb-row")
+                    v.div { v =>
+                        v.class("bs-fb-wrap")
+                        v.div { v =>
+                            v.class("bs-fb-fill")
+                            v.style_attr("width:${pct}")
+                        }
+                        v.div { v => v.class("bs-fb-void") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn bench_rows_layer(s: BenchState, mut v: web.View<BenchMsg>) {
+    let n = bench_rows(s.tab)
+    let rh: u32 = if s.phone { 62u32 } else { 46u32 }
+    v.div { v =>
+        v.class("bs-rows-layer")
+        v.style_attr(if s.phone { "height:248px" } else { "height:184px" })
+        bench_row_mot_draw(s.r0, 0u64, 0u64 < n, rh, mut v)
+        bench_row_mot_draw(s.r1, 1u64, 1u64 < n, rh, mut v)
+        bench_row_mot_draw(s.r2, 2u64, 2u64 < n, rh, mut v)
+        bench_row_mot_draw(s.r3, 3u64, 3u64 < n, rh, mut v)
+        bench_row_slot_hidden(s.tab, 4u64, rh, mut v)
+        bench_row_slot_hidden(s.tab, 5u64, rh, mut v)
+    }
+}
+
+priv fn bench_row_mot_draw(r: BenchRowMot, i: u64, visible: bool, rh: u32, mut v: web.View<BenchMsg>) {
+    let top = i.to_u32() * rh
+    let pe = if visible { "auto" } else { "none" }
+    let fs = r.fade.style()
+    v.div { v =>
+        v.class("bs-row-text")
+        if fs.is_empty() {
+            v.style_attr("height:${rh}px;top:${top}px;pointer-events:${pe}")
+        } else {
+            v.style_attr("height:${rh}px;top:${top}px;pointer-events:${pe};${fs}")
+        }
+        v.aria("hidden", if visible { "false" } else { "true" })
+        r.label.draw("bs-lbl", mut v)
+        v.span { v => v.aria_hidden() }
+        v.span { v => v.class("bs-cell-right bs-gain"); r.gain.draw(mut v) }
+        v.span { v => v.class("bs-cell-right bs-val-blood"); r.blood.draw(mut v) }
+        v.span { v => v.class("bs-cell-right bs-val-rival"); r.rival.draw(mut v) }
+    }
+}
+
+priv fn bench_row_slot_hidden(tab: u32, i: u64, rh: u32, mut v: web.View<BenchMsg>) {
+    let (label, _frac, gain, blood_val, rival_val) = bench_row(tab, 0u64)
+    let top = i.to_u32() * rh
+    v.div { v =>
+        v.class("bs-row-text")
+        v.style_attr("height:${rh}px;top:${top}px;pointer-events:none;opacity:0;transform:translate3d(0,-4px,0)")
+        v.aria("hidden", "true")
+        v.span { v =>
+            v.class("bs-roll bs-roll-left bm-host bs-lbl")
+            v.span { v => v.class("bs-roll-sizer"); v.aria_hidden(); v.text(label) }
+            v.span { v => v.class("bm-static"); v.aria_hidden(); v.text(label) }
+            v.span { v => v.class("bm-layer"); v.aria_hidden() }
+            v.span { v => v.class("bs-sr-only"); v.text(label) }
+        }
+        v.span { v => v.aria_hidden() }
+        bench_metric("bs-cell-right bs-gain", true, gain, mut v)
+        bench_metric("bs-cell-right bs-val-blood", false, blood_val, mut v)
+        bench_metric("bs-cell-right bs-val-rival", false, rival_val, mut v)
+    }
+}
+
+priv fn bench_metric(cls: str, is_gain: bool, value: str, mut v: web.View<BenchMsg>) {
+    let (num, suf) = if is_gain {
+        bench_split_at(value, "×")
+    } else {
+        bench_split_last_space(value)
+    }
+    v.span { v =>
+        v.class(cls)
+        v.span { v =>
+            v.class("bn-val")
+            v.span { v =>
+                v.class("bn")
+                v.span { v => v.class("bn-copy"); v.text(num) }
+                v.span { v => v.class("bm-layer bn-layer"); v.aria_hidden() }
+            }
+            v.span { v =>
+                v.class("bs-dec bs-dec-right")
+                v.span { v => v.class("bs-dec-text"); v.text(suf) }
+                v.span { v => v.class("bs-dec-live"); v.aria_hidden() }
+            }
+        }
+    }
+}
+
+priv fn bench_foot(s: BenchState, mut v: web.View<BenchMsg>) {
+    let href = bench_href(s.tab)
+    v.div { v =>
+        v.class("bs-foot")
+        v.span { v =>
+            v.class("bs-foot-left")
+            s.foot_left.draw(mut v)
+        }
+        v.span { v =>
+            v.class("bs-foot-right")
+            v.a(href) { v =>
+                v.class("bs-foot-link bs-foot-detail")
+                s.foot_detail.draw(mut v)
+                bench_out_arrow(mut v)
+            }
+        }
+    }
+}

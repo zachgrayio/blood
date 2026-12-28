@@ -45,8 +45,7 @@ test "statement owns typed slots across CTE and LIMIT, not SQL substitutions" {
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         let sql = "WITH q(x) AS (VALUES(?3)) SELECT ?1 AS a,x,? AS z,?1,'?2' FROM q /* ?42 */ LIMIT ?5; -- ?6"
-        let st = db.prepare(sql)?
-        let run = try {
+        with_prepared(mut db, sql) { mut st, mut db =>
             assert st.parameter_count() == 5
             assert st.column_count() == 5
             assert mu_bytes(st.column_name(0)?, b"a")
@@ -77,9 +76,7 @@ test "statement owns typed slots across CTE and LIMIT, not SQL substitutions" {
             assert st.step(mut db)? == .Row
             for i in 0..4 { assert null_cell(st.column(i.to_u32())?) }
             assert text_is(st.column(4)?, b"?2")
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         assert db.session.pager.observed.compiles == 1
         assert db.session.reading.len() == 0
     }
@@ -155,8 +152,8 @@ test "statement preparation is single, bound, unexecuted, and checks parameter t
         assert !in_transaction(db.session.pager)
         test_close_statement(move ending, mut db)
         assert !std.sys.Fs.exists("/db")?
-        let stmt = db.prepare("SELECT ?32766 AS [??], 'x''?',x'3f',?1 /* ? */ LIMIT 0")?
-        let run = try {
+        with_prepared(mut db,
+            "SELECT ?32766 AS [??], 'x''?',x'3f',?1 /* ? */ LIMIT 0") { mut stmt, mut db =>
             assert stmt.parameter_count() == 32766
             assert stmt.column_count() == 4
             assert mu_bytes(stmt.column_name(0)?, b"??")
@@ -171,9 +168,7 @@ test "statement preparation is single, bound, unexecuted, and checks parameter t
             assert invalid_column(stmt, 0)
             stmt.reset(mut db)?
             assert invalid_column(stmt, 0)
-        }
-        checked_finish(move stmt, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -254,8 +249,7 @@ test "a live prepared reader keeps its pinned index when the -shm name is replac
         let db = Database.open("/db")?
         defer Database.close(move db)
         assert db.session.pager.lease.guard is .Live && std.sys.Fs.exists("/db-shm")?
-        let st = db.prepare("SELECT id FROM t ORDER BY id")?
-        let run = try {
+        with_prepared(mut db, "SELECT id FROM t ORDER BY id") { mut st, mut db =>
             assert (try std.sys.Fs.write("/db-shm", [])) is .Ok
             assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1
             assert (try std.sys.Fs.remove("/db-shm")) is .Ok
@@ -263,9 +257,7 @@ test "a live prepared reader keeps its pinned index when the -shm name is replac
             assert st.step(mut db)? == .Done
             st.reset(mut db)?
             assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1
-        }
-        test_close_statement(move st, mut db)
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -275,8 +267,7 @@ test "a prepared reader rejects a new WAL index both before and between rows" {
         let db = Database.open("/db")?
         defer Database.close(move db)
         watch_as_readonly_dir(mut db)?
-        let st = db.prepare("SELECT id FROM t ORDER BY id")?
-        let run = try {
+        with_prepared(mut db, "SELECT id FROM t ORDER BY id") { mut st, mut db =>
             // A refusal before execution leaves no error for reset.
             assert (try std.sys.Fs.write("/db-shm", [])) is .Ok
             assert (try st.step(mut db)) is .Err(.Busy)
@@ -294,9 +285,7 @@ test "a prepared reader rejects a new WAL index both before and between rows" {
             assert (try st.reset(mut db)) is .Err(.Busy)
             assert st.step(mut db)? == .Row
             assert test_integer(st, 0)? == 1
-        }
-        test_close_statement(move st, mut db)
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -308,8 +297,7 @@ test "the completion after a point hit or a singleton still observes a new WAL i
         watch_as_readonly_dir(mut db)?
         let reads: Vec<str> = ["SELECT id FROM t WHERE id=1", "SELECT 1"]
         for sql in reads.view_of() {
-            let st = db.prepare(sql)?
-            let run = try {
+            with_prepared(mut db, sql) { mut st, mut db =>
                 assert st.step(mut db)? == .Row
                 assert test_integer(st, 0)? == 1
                 assert (try std.sys.Fs.write("/db-shm", [])) is .Ok
@@ -320,9 +308,7 @@ test "the completion after a point hit or a singleton still observes a new WAL i
                 assert (try st.reset(mut db)) is .Err(.Busy)
                 assert st.step(mut db)? == .Row
                 assert st.step(mut db)? == .Done
-            }
-            test_close_statement(move st, mut db)
-            if run is .Err(e) { fail e }
+            }?
         }
     }
 }
@@ -368,8 +354,7 @@ test "statement point rebinds after DDL, rollback and vacuum but not an ordinary
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY,v);INSERT INTO t VALUES(2,77)")?
-        let st = db.prepare("SELECT * FROM t WHERE k=?1")?
-        let run = try {
+        with_prepared(mut db, "SELECT * FROM t WHERE k=?1") { mut st, mut db =>
             st.bind(1, .Int(2))?
             assert st.step(mut db)? == .Row && test_integer(st, 1)? == 77
             st.reset(mut db)?
@@ -399,9 +384,7 @@ test "statement point rebinds after DDL, rollback and vacuum but not an ordinary
             assert (try st.reset(mut db)) is .Err(.NotFound)
             let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY); INSERT INTO t VALUES(2)")?
             assert st.step(mut db)? == .Row && st.column_count() == 1
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -497,28 +480,22 @@ test "statement controls and pragmas publish only on step and return typed cells
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
-        let cmd = db.prepare("PRAGMA journal_mode=WAL")?
-        let run = try {
+        with_prepared(mut db, "PRAGMA journal_mode=WAL") { mut cmd, mut db =>
             assert (try std.sys.Fs.exists("/db")) is .Ok(false)
             assert cmd.column_count() == 1 && mu_bytes(cmd.column_name(0)?, b"journal_mode")
             assert cmd.step(mut db)? == .Row && text_is(cmd.column(0)?, b"wal")
             assert cmd.step(mut db)? == .Done
-        }
-        checked_finish(move cmd, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         assert statement_run(mut db, "PRAGMA user_version=15")? == .Done
         let ver = db.prepare("PRAGMA user_version")?
         let read = try { ver.step(mut db)? == .Row && test_integer(ver, 0)? == 15 }
         checked_finish(move ver, mut db)?
         assert read is .Ok(true)
-        let cp = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)")?
-        let checkpoint = try {
+        with_prepared(mut db, "PRAGMA wal_checkpoint(TRUNCATE)") { mut cp, mut db =>
             assert cp.column_count() == 3 && mu_bytes(cp.column_name(2)?, b"checkpointed")
             assert cp.step(mut db)? == .Row
             for i in 0..3 { assert test_integer(cp, i.to_u32())? == 0 }
-        }
-        checked_finish(move cp, mut db)?
-        if checkpoint is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -529,37 +506,29 @@ test "statement ordered, primary and secondary cursors, aggregate and blocking s
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE w(n INTEGER PRIMARY KEY, k INTEGER) WITHOUT ROWID;CREATE INDEX wx ON w(k DESC);INSERT INTO w SELECT id,k FROM t")?
         for sql in ["SELECT k FROM t ORDER BY id DESC", "SELECT k FROM t INDEXED BY desc_k WHERE k>=?", "SELECT k FROM w INDEXED BY wx WHERE k>=?", "SELECT k FROM w ORDER BY k DESC"] {
-            let st = db.prepare(sql)?
-            let run = try {
+            with_prepared(mut db, sql) { mut st, mut db =>
                 if st.parameter_count() > 0 { st.bind(1, .Int(1))? }
                 for i in 0..300 {
                     assert st.step(mut db)? == .Row
                     assert test_integer(st, 0)? == 300 - i.to_i64()
                 }
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
-        let scan = db.prepare("SELECT * FROM w NOT INDEXED")?
-        let read = try {
+        with_prepared(mut db, "SELECT * FROM w NOT INDEXED") { mut scan, mut db =>
             for n in 1..301 {
                 assert scan.step(mut db)? == .Row
                 assert test_integer(scan, 0)? == n.to_i64()
                 assert db.session.reading.len() == 0 && db.session.frame[0].rows.len() == 0
             }
             assert scan.step(mut db)? == .Done
-        }
-        checked_finish(move scan, mut db)?
-        if read is .Err(e) { fail e }
-        let total = db.prepare("SELECT k%2 AS x,sum(k) FROM w GROUP BY x ORDER BY 1 DESC")?
-        let grouped = try {
+        }?
+        with_prepared(mut db,
+            "SELECT k%2 AS x,sum(k) FROM w GROUP BY x ORDER BY 1 DESC") { mut total, mut db =>
             assert total.step(mut db)? == .Row && test_integer(total, 1)? == 22500
             assert total.step(mut db)? == .Row && test_integer(total, 1)? == 22650
             assert total.step(mut db)? == .Done
-        }
-        checked_finish(move total, mut db)?
-        if grouped is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -573,8 +542,7 @@ test "statement preserves raw text and non-NaN doubles on the read-only handle" 
         let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)")?
         let db = Database.open("/db")?
         defer Database.close(move db)
-        let st = db.prepare("SELECT ?,?2,?3,id FROM t WHERE id=?4")?
-        let run = try {
+        with_prepared(mut db, "SELECT ?,?2,?3,id FROM t WHERE id=?4") { mut st, mut db =>
             st.bind(1, .Text([255, 0, 128]))?
             st.bind(2, .Blob([]))?
             st.bind(4, .Int(1))?
@@ -588,9 +556,7 @@ test "statement preserves raw text and non-NaN doubles on the read-only handle" 
                 assert test_integer(st, 3)? == 1
                 st.reset(mut db)?
             }
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         assert statement_run(mut db, "BEGIN")? == .Done
         assert in_transaction(db.session.pager)
         assert statement_run(mut db, "COMMIT")? == .Done
@@ -634,8 +600,7 @@ test "rowid equality seeks or proves empty for every storage class, in both orde
         let db = Database.open("/db")?
         defer Database.close(move db)
         for sql in ["SELECT k FROM t WHERE id=?1", "SELECT k FROM t WHERE ?1=id", "SELECT k FROM t WHERE id=?1 AND k>=600"] {
-            let st = db.prepare(sql)?
-            let run = try {
+            with_prepared(mut db, sql) { mut st, mut db =>
                 for round in 0..2u64 {
                     for i in 0..18u64 {
                         st.bind(1, rowid_binding(i))?
@@ -654,9 +619,7 @@ test "rowid equality seeks or proves empty for every storage class, in both orde
                     }
                     assert round < 2
                 }
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
             // The direct caller derives the same bound from the same filter.
             for i in 0..18u64 {
                 let rows = db.query_params(sql, [rowid_binding(i)])?
@@ -701,15 +664,12 @@ test "rowid classification stays out of projections, disjunctions, IS, joins and
         }
         let shadow = db.query_params("SELECT v FROM s WHERE rowid=?1", [.Text(own_bytes(b"x"))])?
         assert shadow.rows.len() == 1 && text_is(shadow.rows[0].vals[0], b"s")
-        let st = db.prepare("SELECT k FROM t WHERE id=?1 OR id=?2")?
-        let run = try {
+        with_prepared(mut db, "SELECT k FROM t WHERE id=?1 OR id=?2") { mut st, mut db =>
             st.bind(1, .Blob(own_bytes(b"3")))?
             st.bind(2, .Text(own_bytes(b"5")))?
             assert st.step(mut db)? == .Row && test_integer(st, 0)? == 50
             assert st.step(mut db)? == .Done
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -761,8 +721,7 @@ test "a plan reset drops bounds and position, keeps bindings, and survives a fai
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'x'),(2,'xyz'),(3,'x')")?
-        let st = db.prepare("SELECT k, ?2, 'fixed', ?2 FROM t WHERE k=?1")?
-        let run = try {
+        with_prepared(mut db, "SELECT k, ?2, 'fixed', ?2 FROM t WHERE k=?1") { mut st, mut db =>
             assert plan_access(st) == .Some(.RowidEq)
             st.bind(1, .Text(own_bytes(b"2")))?
             st.bind(2, .Blob([0, 255]))?
@@ -798,9 +757,7 @@ test "a plan reset drops bounds and position, keeps bindings, and survives a fai
             let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v); INSERT INTO t VALUES(9,'n')")?
             st.bind(2, .Text(own_bytes(b"again")))?
             assert st.step(mut db)? == .Row && test_integer(st, 0)? == 9 && text_is(st.column(3)?, b"again")
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -892,8 +849,8 @@ test "repeated and nested rowid keys bind as one bound and agree on the sought r
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v); INSERT INTO t VALUES(1,10),(2,20),(3,30)")?
-        let st = db.prepare("SELECT v FROM t WHERE v>5 AND (k=?1 AND ?2=rowid) AND v<99")?
-        let run = try {
+        with_prepared(mut db,
+            "SELECT v FROM t WHERE v>5 AND (k=?1 AND ?2=rowid) AND v<99") { mut st, mut db =>
             assert plan_access(st) == .Some(.RowidEq)
             st.bind(1, .Int(2))?
             st.bind(2, .Text(own_bytes(b"2.0")))?
@@ -906,9 +863,7 @@ test "repeated and nested rowid keys bind as one bound and agree on the sought r
             st.bind(1, .Null)?
             st.bind(2, .Int(2))?
             assert st.step(mut db)? == .Done
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -917,8 +872,7 @@ test "frameless: a bound scalar lends the binding only while the row is active" 
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
-        let st = db.prepare("SELECT ?3 AS payload LIMIT 1")?
-        let run = try {
+        with_prepared(mut db, "SELECT ?3 AS payload LIMIT 1") { mut st, mut db =>
             st.bind(3, .Blob([1, 0, 255]))?
             assert st.step(mut db)? == .Row && blob_is(st.column(0)?, [1, 0, 255])
             assert db.session.frame.len() == 0
@@ -932,9 +886,7 @@ test "frameless: a bound scalar lends the binding only while the row is active" 
             st.reset(mut db)?
             st.bind(3, .Real(std.f64.NAN))?
             assert st.step(mut db)? == .Row && null_cell(st.column(0)?)
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -948,8 +900,7 @@ test "frameless: a prepared point switches between local rows, misses and overfl
         std.sys.Fs.write("/db", test_bytes(FIXTURE_BASIC))?
         let db = Database.open("/db")?
         defer Database.close(move db)
-        let st = db.prepare("SELECT b FROM t WHERE ?2=rowid")?
-        let run = try {
+        with_prepared(mut db, "SELECT b FROM t WHERE ?2=rowid") { mut st, mut db =>
             st.bind(2, .Int(1))?
             assert st.step(mut db)? == .Row
             assert db.session.frame.len() == 0
@@ -964,9 +915,7 @@ test "frameless: a prepared point switches between local rows, misses and overfl
             st.reset(mut db)?
             st.bind(2, .Int(-3))?
             assert st.step(mut db)? == .Row
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -1021,34 +970,26 @@ test "fast range serves bound and literal rowid ranges with affinity, overflow, 
         assert r3.len() == 0
         let r4 = st_collect_int_rows(mut db, "SELECT id, v FROM r WHERE id BETWEEN 1 AND 5 ORDER BY id DESC LIMIT 2", [])?
         assert r4.len() == 2 && r4[0][0] == 5 && r4[1][0] == 4
-        let check_st = db.prepare("SELECT f, s FROM r WHERE id BETWEEN 1 AND 2")?
-        let run = try {
+        with_prepared(mut db,
+            "SELECT f, s FROM r WHERE id BETWEEN 1 AND 2") { mut check_st, mut db =>
             assert check_st.step(mut db)? == .Row && check_st.column(0)? is .Real && text_width(check_st.column(1)?) == 1
             assert check_st.step(mut db)? == .Row && check_st.column(0)? is .Real && text_width(check_st.column(1)?) == 1600
             assert check_st.step(mut db)? == .Done
-        }
-        checked_finish(move check_st, mut db)?
-        if run is .Err(e) { fail e }
-        let ord = db.prepare("SELECT id, v, f FROM r ORDER BY v DESC")?
-        let orun = try {
+        }?
+        with_prepared(mut db, "SELECT id, v, f FROM r ORDER BY v DESC") { mut ord, mut db =>
             assert ord.step(mut db)? == .Row && abi_integer(ord.column(0)?) == 5
             assert ord.step(mut db)? == .Row && abi_integer(ord.column(0)?) == 4
             ord.reset(mut db)?
             let seen = 0u64
             while ord.step(mut db)? == .Row { seen += 1 }
             assert seen == 5
-        }
-        checked_finish(move ord, mut db)?
-        if orun is .Err(e) { fail e }
+        }?
         let _ = db.exec("CREATE TABLE m(id INTEGER PRIMARY KEY, k INT, t TEXT, b BLOB); INSERT INTO m VALUES(1,3,'hi',x'0102'),(2,1,'lo',x'03'),(3,2,NULL,NULL);")?
-        let om = db.prepare("SELECT id, t, b FROM m ORDER BY k")?
-        let omrun = try {
+        with_prepared(mut db, "SELECT id, t, b FROM m ORDER BY k") { mut om, mut db =>
             assert om.step(mut db)? == .Row && abi_integer(om.column(0)?) == 2 && text_width(om.column(1)?) == 2
             assert om.step(mut db)? == .Row && abi_integer(om.column(0)?) == 3 && om.column(1)? is .Null && om.column(2)? is .Null
             om.reset(mut db)?
-        }
-        checked_finish(move om, mut db)?
-        if omrun is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -1110,14 +1051,11 @@ test "direct point prepare matches general planner across shapes, casing, defaul
         checked_finish(move d2, mut db)?
         assert d2_ok
         // Reversed ?2 = id binds slot 1 and reads the right row.
-        let rev = db.prepare("SELECT a FROM p WHERE ?2 = id")?
-        let rrun = try {
+        with_prepared(mut db, "SELECT a FROM p WHERE ?2 = id") { mut rev, mut db =>
             rev.bind(2, .Int(2))?
             assert rev.step(mut db)? == .Row && test_integer(rev, 0)? == 40
             assert rev.step(mut db)? == .Done
-        }
-        checked_finish(move rev, mut db)?
-        if rrun is .Err(e) { fail e }
+        }?
         // Malformed parameter slots and multi-statement strings still fail with Usage.
         for bad in ["SELECT a FROM p WHERE id = ?0", "SELECT a FROM p WHERE id = ?32767",
             "SELECT a FROM p WHERE id = ?1; SELECT 1"] {
@@ -1133,31 +1071,25 @@ test "direct point prepare matches general planner across shapes, casing, defaul
             }
         }
         // InlineSlots spills cleanly past 4 parameter sites on the general read path.
-        let many = db.prepare("SELECT ?1 + ? + ? + ? + ? + ?")?
-        let mrun = try {
+        with_prepared(mut db, "SELECT ?1 + ? + ? + ? + ? + ?") { mut many, mut db =>
             assert many.parameter_count() == 6
             for i in 1..7 { many.bind(i.to_u32(), .Int(i.to_i64()))? }
             assert many.step(mut db)? == .Row && test_integer(many, 0)? == 21
             assert many.step(mut db)? == .Done
-        }
-        checked_finish(move many, mut db)?
-        if mrun is .Err(e) { fail e }
+        }?
         // Watch reader still rejects a new WAL index on direct point prepare and resumed Pull steps.
         watch_as_readonly_dir(mut db)?
         assert (try std.sys.Fs.write("/db-shm", [])) is .Ok
         assert prepare_error(mut db, "SELECT a FROM p WHERE id = ?1") == .Some(.Busy)
         assert (try std.sys.Fs.remove("/db-shm")) is .Ok
-        let scan = db.prepare("SELECT id FROM p ORDER BY id")?
-        let srun = try {
+        with_prepared(mut db, "SELECT id FROM p ORDER BY id") { mut scan, mut db =>
             assert scan.step(mut db)? == .Row && test_integer(scan, 0)? == 1
             assert (try std.sys.Fs.write("/db-shm", [])) is .Ok
             assert (try scan.step(mut db)) is .Err(.Busy)
             assert (try std.sys.Fs.remove("/db-shm")) is .Ok
             assert (try scan.reset(mut db)) is .Err(.Busy)
             assert scan.step(mut db)? == .Row && scan.step(mut db)? == .Row && scan.step(mut db)? == .Done
-        }
-        checked_finish(move scan, mut db)?
-        if srun is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -1200,14 +1132,11 @@ test "direct point prepare rejects unquoted set operators as column, table, or k
             ("SELECT a FROM uk WHERE \"union\" = ?1", 70i64),
         ] {
             let (sql, want) = entry
-            let st = db.prepare(sql)?
-            let run = try {
+            with_prepared(mut db, sql) { mut st, mut db =>
                 st.bind(1, .Int(1))?
                 assert st.step(mut db)? == .Row && test_integer(st, 0)? == want
                 assert st.step(mut db)? == .Done
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
         }
     }
 }
@@ -1265,15 +1194,12 @@ priv fn plan_tag(mut db: Database, sql: str) -> u8 needs { std.sys.Fs } fails { 
 }
 
 priv fn run_done_params(mut db: Database, sql: str, params: [OwnedVal]) needs { std.sys.Fs } fails { Error } {
-    let st = db.prepare(sql)?
-    let res = try {
+    with_prepared(mut db, sql) { mut st, mut db =>
         for i in 0..params.len {
             st.bind((i + 1).to_u32(), params[i].clone())?
         }
         if st.step(mut db)? != .Done { fail Error.Corrupt }
-    }
-    checked_finish(move st, mut db)?
-    if res is .Err(e) { fail e }
+    }?
 }
 
 test "PRAGMA bsqlite_fast_paths toggles pager flag, plan shapes and rebinds prepared statements" {

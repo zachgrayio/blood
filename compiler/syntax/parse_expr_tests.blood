@@ -922,6 +922,62 @@ test "postfix catch wraps a direct call and leaves a compound operand's own shap
     assert call_ok && dot_ok && sum_ok
 }
 
+test "postfix catch wraps tagged strings in Propagate and keeps other operands' shapes" {
+    let cases: [(str, u64); 8] = [
+        ("tag\"x\" catch { E {} => 0 }", 1),
+        ("ns.tag\"x\" catch { E {} => 0, _ => ? }", 1),
+        ("tag\"a $$x\" catch { E {} => 0 }", 1),
+        ("tag\"\"\"\n    hi\n    \"\"\" catch { E {} => 0 }", 1),
+        ("(tag\"x\") catch { E {} => 0 }", 1),
+        ("r#r\"x\" catch { E {} => 0 }", 1),
+        ("tag\"a $${f()?}\" catch { E {} => 0 }", 1),
+        ("tag\"a $${inner\"b\" catch { E {} => 1 }}\" catch { E {} => 0 }", 2),
+    ]
+    for (src, want_tries) in cases {
+        let (t, id) = expr_fixture(src)?
+        assert t.exprs[id.index()].kind is .Try
+        assert t.exprs[id.index()].span.hi.to_u64() == src.len()
+        let tries: u64 = 0
+        for e in t.exprs {
+            if e.kind is .Try { body, .. } {
+                assert t.exprs[body.index()].kind is .Propagate { operand }
+                    && t.exprs[operand.index()].kind is .TaggedFormat
+                    && t.exprs[body.index()].span.lo == t.exprs[operand.index()].span.lo
+                    && t.exprs[body.index()].span.hi == t.exprs[operand.index()].span.hi
+                    && e.span.lo == t.exprs[body.index()].span.lo
+                tries += 1
+            }
+        }
+        assert tries == want_tries
+    }
+    let (qm, qid) = expr_fixture("tag\"x\"? catch { E {} => 0 }")?
+    assert qm.exprs[qid.index()].kind is .Try { body, .. }
+        && qm.exprs[body.index()].kind is .Propagate { operand }
+        && qm.exprs[operand.index()].kind is .TaggedFormat
+        && qm.exprs[body.index()].span.hi > qm.exprs[operand.index()].span.hi
+    let (co, coid) = expr_fixture("tag\"x\" ?? tag\"y\" catch { E {} => 0 }")?
+    assert co.exprs[coid.index()].kind is .Default { operand, fallback }
+        && co.exprs[operand.index()].kind is .TaggedFormat
+        && co.exprs[fallback.index()].kind is .Try { body, .. }
+        && co.exprs[body.index()].kind is .Propagate { operand: inner }
+        && co.exprs[inner.index()].kind is .TaggedFormat
+    for src in [
+        "try tag\"x\" catch { _ => 0 }",
+        "\"a $${f()?}\" catch { E {} => \"\" }",
+        "r\"x\" catch { E {} => \"\" }",
+        "a + tag\"x\"? catch { E {} => 0 }",
+        "tag\"x\" catch { E1 {} => 1, _ => ? } catch { E2 {} => 2 }",
+    ] {
+        let (t, id) = expr_fixture(src)?
+        assert t.exprs[id.index()].kind is .Try { body, .. } && !(t.exprs[body.index()].kind is .Propagate)
+    }
+    assert !expr_accepts("tag\"x\"\ncatch { _ => 0 }")
+    assert !expr_accepts("tag r\"x\" catch { _ => 0 }")
+    let dm = parse_first_refusal("fn f() { let x = tag\"a\" catch { _ => 0 }\n- 1\nx }")?
+    assert dm.code is .Syntax
+    assert refusal_word(dm) == CATCH_MINUS_STMT_MSG
+}
+
 test "a postfix catch and a leading try catch coexist" {
     let t = parse("fn f() -> u64 { let x = g() catch { .A => 1, _ => ? }\n    let y = try { h()? } catch { .A => 2, _ => ? }\n    x + y }")?
     let tries: u64 = 0

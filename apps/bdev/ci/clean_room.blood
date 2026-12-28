@@ -16,13 +16,7 @@ pub fn ci_clean_room_default_pkgs() -> Vec<str> {
     ["toml", "csv", "ui"]
 }
 
-priv fn ci_clean_room_is_word_byte(b: u8) -> bool {
-    (b >= 'A' && b <= 'Z')
-        || (b >= 'a' && b <= 'z')
-        || (b >= '0' && b <= '9')
-        || b == '_'
-        || b == '.'
-}
+priv fn ci_clean_room_is_word_byte(b: u8) -> bool { kz_isword(b) || b == '.' }
 
 priv fn ci_clean_room_line_has_tag(line: str, needle: str) -> bool {
     if needle.len == 0u64 || needle.len > line.len { return false }
@@ -158,20 +152,52 @@ pub fn ci_clean_room_file_url(dir: str) -> Result<str, str> {
     ci_clean_room_file_url_for(dir, std.os.windows())
 }
 
-/// Environment variables stripped from clean-room child invocations so ambient caches,
-/// daemons, dev-backend overrides, and linker selections never leak into the hermetic run.
-priv const CI_CLEAN_ROOM_ENV_UNSETS: [str; 31] = [
-    "BLOOD_DB", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE", "BLOOD_DAEMON",
-    "BLOOD_DEV_BACKEND", "BLOOD_DEV_CC", "BLOOD_DEV_JIT", "BLOOD_DEV_STANDALONE",
-    "BLOOD_DEV_PROVISION", "BLOOD_DEV_STRICT", "BLOOD_RELEASE_CC",
-    "BLOOD_TOOLCHAIN_REPO", "BLOOD_TOOLCHAIN_ACTIVE",
-    "BLOOD_STD_STORE", "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE",
-    "FORCE_COLOR", "CLICOLOR_FORCE",
-    "BLOOD_LD", "BLOOD_DIRECT_LD", "BLOOD_WIN_DIRECT_LLD", "BLOOD_USE_MOLD",
-    "BLOOD_NO_RELR", "BLOOD_NATIVE_TARGET", "BLOOD_LTO", "BLOOD_NO_LTO",
-    "BLOOD_PGO_GENERATE", "BLOOD_PGO_USE", "BLOOD_EMIT_RELOCS",
-    "BLOOD_KEEP_SYMS", "BLOOD_CODESIGN",
+/// Inherited `BLOOD_*` host-toolchain and concurrency variables retained in clean-room child
+/// invocations. Every other inherited `BLOOD_*` variable (including `BLOOD_OFFLINE`, caches,
+/// daemons, dev-backend and linker overrides, `BLOOD_GIT`, `BLOOD_RT_*`, and future knobs) is
+/// stripped before applying the pinned clean-room overrides. `BLOOD_LIBLLVM` and `BLOOD_LLVM_DLL`
+/// stay allowed because Windows CI exports them for `LLVM-C.dll` discovery.
+priv const CI_CLEAN_ROOM_BLOOD_ENV_ALLOW: [str; 7] = [
+    "BLOOD_CC", "BLOOD_LIBLLVM", "BLOOD_LLVM_DLL", "BLOOD_LLVM_BIN",
+    "BLOOD_JOBS", "BLOOD_THREADS", "BLOOD_CPU",
 ]
+
+/// Non-`BLOOD_*` environment variables stripped from clean-room child invocations.
+priv const CI_CLEAN_ROOM_ENV_UNSETS: [str; 2] = ["FORCE_COLOR", "CLICOLOR_FORCE"]
+
+/// Whether `entry` (`KEY=VALUE`) defines a `BLOOD_`-prefixed key under `casing`.
+priv fn ci_clean_room_is_blood_env(entry: str, casing: EnvCase) -> bool {
+    let eb: [u8] = entry
+    let pb: [u8] = "BLOOD_"
+    if eb.len <= pb.len { return false }
+    let ci: bool = casing is EnvCase.Insensitive
+    for i in 0u64..pb.len {
+        if ci {
+            if std.text.ascii_lower(eb[i]) != std.text.ascii_lower(pb[i]) { return false }
+        } else if eb[i] != pb[i] {
+            return false
+        }
+    }
+    (try std.text.find_from(entry, "=", pb.len)) is .Ok(_)
+}
+
+/// Drops every inherited `BLOOD_*` entry outside [[CI_CLEAN_ROOM_BLOOD_ENV_ALLOW]] under `casing`.
+priv fn ci_clean_room_filter_blood_env(base_env: [str], casing: EnvCase) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(base_env.len)
+    for entry in base_env {
+        if !ci_clean_room_is_blood_env(entry, casing) {
+            out.push(entry.clone())
+            continue
+        }
+        for k in CI_CLEAN_ROOM_BLOOD_ENV_ALLOW {
+            if env_entry_matches_key(entry, k, casing) {
+                out.push(entry.clone())
+                break
+            }
+        }
+    }
+    out
+}
 
 /// Builds the isolated clean-room child environment from `base_env`, stripping ambient knobs
 /// and pinning `BLOOD_CACHE_DIR` under the temp cache directory so Windows never falls through
@@ -206,7 +232,8 @@ priv fn ci_clean_room_build_env_from(base_env: [str], casing: EnvCase, spec: CiC
         keys.push("BLOOD_USE_MOLD")
         vals.push("0")
     }
-    merge_env_overrides(base_env, CI_CLEAN_ROOM_ENV_UNSETS, keys.view_of(), vals.view_of(), casing)
+    let filtered: Vec<str> = ci_clean_room_filter_blood_env(base_env, casing)
+    merge_env_overrides(filtered.view_of(), CI_CLEAN_ROOM_ENV_UNSETS, keys.view_of(), vals.view_of(), casing)
 }
 
 /// Output executable path for the compiled clean-room consumer (`<tmp>/bin/consumer[.exe]`),
@@ -268,15 +295,15 @@ pub fn ci_clean_room_bfd_wrapper(real_cc: str, ld_target: str, use_ld_path: bool
     let stamp_line: str = match stamp_path {
         .Some(sp) => {
             if ci_clean_room_check_shell_path("ld.bfd stamp path", sp) is .Err(e) { return .Err(e) }
-            "    printf 'ok\\n' > ${ci_sh_single_quote(sp)}\n"
+            "    printf 'ok\\n' > ${std.os.shell_quote(sp)}\n"
         },
         .None => "",
     }
-    let quoted_cc: str = ci_sh_single_quote(real_cc)
+    let quoted_cc: str = std.os.shell_quote(real_cc)
     let link_flag: str = if use_ld_path {
-        ci_sh_single_quote("--ld-path=${ld_target}")
+        std.os.shell_quote("--ld-path=${ld_target}")
     } else {
-        "-fuse-ld=bfd ${ci_sh_single_quote("-B${ld_target}")}"
+        "-fuse-ld=bfd ${std.os.shell_quote("-B${ld_target}")}"
     }
     let script: str = "#!/bin/sh\nset -eu\nlink=1\nskip_next=0\nif [ \"$$#\" -eq 0 ]; then link=0; fi\nn=$$#\ni=0\nwhile [ \"$$i\" -lt \"$$n\" ]; do\n    a=$$1\n    shift\n    i=$$((i + 1))\n    if [ \"$$skip_next\" -eq 1 ]; then\n        skip_next=0\n        continue\n    fi\n    case \"$$a\" in\n        -fuse-ld=*|--ld-path=*|-Wl,--no-dependent-libraries)\n            continue\n            ;;\n        -fuse-ld|--ld-path)\n            skip_next=1\n            continue\n            ;;\n        -c|-S|-E|-fsyntax-only|--version|-v|-V|-###|-dumpmachine|-dumpversion|-M|-MM|-print-*|--print-*)\n            link=0\n            ;;\n    esac\n    set -- \"$$@\" \"$$a\"\ndone\nif [ \"$$link\" -eq 1 ]; then\n${stamp_line}    exec ${quoted_cc} \"$$@\" ${link_flag}\nfi\nexec ${quoted_cc} \"$$@\"\n"
     .Ok(script)
@@ -460,15 +487,27 @@ priv fn ci_clean_room_finish(tmp: str, keep_temp: bool, code: u8) -> u8 needs { 
 /// Workspace packages under `pkg/` that are standalone C-ABI cdylib roots, test/example/oracle
 /// harnesses, or local-only `std.Unsafe` bindings (or depend on them) and therefore cannot be
 /// imported as fetched external `.Blood` dependencies.
-priv const CI_CLEAN_ROOM_NON_EXTERNAL_PKGS: [str; 8] = [
+priv const CI_CLEAN_ROOM_NON_EXTERNAL_PKGS: [str; 7] = [
     "abi.export_tests",
     "bsqlite.acid",
     "bsqlite.cabi",
     "jni",
     "objc",
     "ui.examples",
-    "ui.inbox.darwin",
     "watch.cabi",
+]
+
+/// Pure-Blood `pkg/**` wrappers (no `ffi:` block of their own) that forward a direct FFI
+/// dependency's `extern service` in their declared `needs` (`http.h3` -> `quic.Native`,
+/// `ui.android` and `ui.app` -> `ui.WindowHost`). Because that FFI dependency is also a direct
+/// root `Dep` in `<tmp>/all-pkgs`, `provide_external_needs_ok` requires `allow_ffi: true` on the
+/// wrapper's own `Dep` (a `Grant` cannot apply). Other 1-hop dependents of FFI packages (such as
+/// `git` and `ui.web`) stay `allow_ffi: false` so undeclared `extern service` `needs` fail closed
+/// and 2-hop sibling `Dep` edges without `allow_ffi: true` do not trip `pkg update`.
+priv const CI_CLEAN_ROOM_FFI_WRAPPER_PKGS: [str; 3] = [
+    "http.h3",
+    "ui.android",
+    "ui.app",
 ]
 
 @derive(Copy, std.Eq)
@@ -660,11 +699,11 @@ priv fn ci_clean_room_parse_authority_json(
             if !ci_clean_room_safe_ident(cb) { return .Err("${item.name}: unsafe identifier in 'allow_callbacks'") }
         }
         out.push(CiCleanRoomPkgSpec {
-            name: item.name,
+            name: item.name.clone(),
             deps: [],
-            caps: item.caps,
+            caps: item.caps.clone(),
             allow_ffi: item.allow_ffi,
-            allow_callbacks: item.allow_callbacks,
+            allow_callbacks: item.allow_callbacks.clone(),
         })
     }
     .Ok(out)
@@ -694,14 +733,14 @@ priv fn ci_clean_room_parse_pkg_info(json_text: str, expected_name: str) -> Resu
     .Ok((info.caps, info.allow_ffi))
 }
 
-/// Pure-Blood wrappers (e.g. `ui.app` -> `ui`, `http.h3` -> `quic`) whose `extern service`
-/// dependency is also a direct root `Dep` cannot use a `Grant`; per `provide_external_needs_ok`,
-/// their own `Dep` must carry `allow_ffi: true` (does not widen any host capability).
+/// Promotes allowlisted pure-Blood `extern service` wrappers (`CI_CLEAN_ROOM_FFI_WRAPPER_PKGS`)
+/// to `allow_ffi: true` when they directly depend on a package in `ffi_pkgs` (does not widen any
+/// host capability and never seeds `ffi_pkgs` for 2-hop callers).
 priv fn ci_clean_room_propagate_wrapper_ffi(mut specs: Vec<CiCleanRoomPkgSpec>, ffi_pkgs: Set<str>) {
     if ffi_pkgs.len() == 0u64 { return }
     let i: u64 = 0u64
     while i < specs.len() {
-        if !specs[i].allow_ffi {
+        if !specs[i].allow_ffi && ci_vec_contains(CI_CLEAN_ROOM_FFI_WRAPPER_PKGS, specs[i].name) {
             for dep_name in specs[i].deps.view_of() {
                 if ffi_pkgs.contains(dep_name) {
                     specs[i].allow_ffi = true
@@ -721,7 +760,8 @@ priv fn ci_clean_room_propagate_wrapper_ffi(mut specs: Vec<CiCleanRoomPkgSpec>, 
 /// cross-checked against `blood --json pkg info` in `mirror` (which reports each workspace
 /// member's own `manifest.caps ?? []` and `manifest.ffi is .Some`). `ffi_pkgs` is seeded strictly
 /// from packages with `manifest.ffi is .Some`; `allow_ffi: true` on a `!declared_ffi` package is
-/// accepted only if 1-hop `ci_clean_room_propagate_wrapper_ffi` promotes it (never seeding callers).
+/// accepted only if 1-hop `ci_clean_room_propagate_wrapper_ffi` promotes it (allowlisted in
+/// `CI_CLEAN_ROOM_FFI_WRAPPER_PKGS`, never seeding callers).
 /// `blood check` then enforces `provide_external_needs_ok` under `locked_cache`'s external policy.
 priv fn ci_clean_room_run_all_pkgs_check(
     blood_bin: str,
@@ -819,7 +859,7 @@ priv fn ci_clean_room_run_all_pkgs_check(
                 }
             }
             if !promoted {
-                return .Err((1u8, "all-pkgs authority check failed: package '${name}' received 'allow_ffi: true' without declaring an 'ffi:' block or wrapping a direct FFI dependency"))
+                return .Err((1u8, "all-pkgs authority check failed: package '${name}' received 'allow_ffi: true' without declaring an 'ffi:' block or being an allowlisted direct FFI wrapper"))
             }
         }
         if release_write(manifest_path, ci_clean_room_all_pkgs_manifest(specs.view_of())) is .Err(e) {
@@ -840,7 +880,7 @@ priv fn ci_clean_room_run_all_pkgs_check(
 }
 
 /// Runs `bdev ci clean-room`.
-pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let blood_opt: Option<str> = .None
     let std_store_opt: Option<str> = .None
     let root: str = "."
@@ -1055,7 +1095,7 @@ pub fn run_ci_clean_room(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std
         bfd_stamp = .Some(stamp_path)
     }
     let cache_dir: str = std.path.join_in(flavor, xdg, "blood")
-    let inherited: Vec<str> = std.sys.inherited_env()
+    let inherited: Vec<str> = bdev_inherited_env()
     let env: Vec<str> = ci_clean_room_build_env_from(
         inherited.view_of(),
         host_env_case(),

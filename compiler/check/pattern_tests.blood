@@ -281,14 +281,14 @@ test "checker match: a non-exhaustive match names the variants and bools no arm 
     let on: Arm = Arm { pattern: Pat.Ctor { ctor: Ctor.Variant { id: 0, index: 0 }, args: [] }, guarded: false }
     let half: Arm = Arm { pattern: Pat.Ctor { ctor: Ctor.Variant { id: 0, index: 1 }, args: [Pat.Ctor { ctor: Ctor.Bool { value: true }, args: [] }] }, guarded: false }
     assert pat_missing_ctors(e, [on.clone(), half]) == [1u64, 2u64]
-    assert pat_missing_arg(e, [1u64, 2u64], ["Red"]).len() == 0
+    assert pat_missing_arg(e, [1u64, 2u64], ["Red"], .View).len() == 0
     let args: Vec<blood.DiagArg> = try { coverage_naming(e, [on.clone()], [fx_at(2)], fx_at(0), ["Red", "Green", "Blue"])?; [] } catch {
         blood.Rejected { diags } => if diags[0].code is blood.Code.NonExhaustiveMatch { diags[0].args.clone() } else { [] }
     }
     assert args.len() == 1 && (match args[0].clone() { blood.DiagArg.Word { text } => text == "no arm matches `Green`, `Blue`; add an arm for each, or a `_ =>` arm", _ => false })
     let yes: Arm = Arm { pattern: Pat.Ctor { ctor: Ctor.Bool { value: true }, args: [] }, guarded: false }
     assert pat_missing_ctors(ColTy.Bool, [yes]) == [0u64]
-    assert pat_missing_arg(ColTy.Bool, [0u64], []).len() == 1
+    assert pat_missing_arg(ColTy.Bool, [0u64], [], .View).len() == 1
     assert try { coverage(e, [on], [fx_at(2)], fx_at(0))?; false } catch { blood.Rejected { diags } => diags[0].args.len() == 0 }
 }
 
@@ -863,8 +863,10 @@ test "checker match: mixed owned and borrowed linear tuple scrutinees stage each
         nest_bad.push(std.meta.ExprNode.Break { value: fx_e(bi - 1) })
         nest_bad.push(std.meta.ExprNode.TailLoop { inits: [], body: fx_e(bi) })
     }
-    assert pat_fresh(fx_env(nest_ok, empty_sig).d, fx_e(nest_ok.len() - 1))
-    assert !pat_fresh(fx_env(nest_bad, empty_sig).d, fx_e(nest_bad.len() - 1))
+    let ok_env = fx_env(nest_ok, empty_sig)
+    let bad_env = fx_env(nest_bad, empty_sig)
+    assert pat_fresh(ok_env.d, ok_env.sigs, fx_e(nest_ok.len() - 1))
+    assert !pat_fresh(bad_env.d, bad_env.sigs, fx_e(nest_bad.len() - 1))
 
     let q_exprs: Vec<std.meta.ExprNode> = [
         std.meta.ExprNode.Quote { quote: std.meta.Quote { builder: "v0", builders: [], tree: std.meta.QuoteTree.Lit { literal: std.meta.Literal.Unit } } },
@@ -873,7 +875,8 @@ test "checker match: mixed owned and borrowed linear tuple scrutinees stage each
         std.meta.ExprNode.Block { stmts: [fx_e(0)], has_tail: true, tail: fx_e(2) },
         std.meta.ExprNode.TailLoop { inits: [], body: fx_e(3) },
     ]
-    assert !pat_fresh(fx_env(q_exprs, empty_sig).d, fx_e(4))
+    let q_env = fx_env(q_exprs, empty_sig)
+    assert !pat_fresh(q_env.d, q_env.sigs, fx_e(4))
 }
 
 /// C125: `match_row_source` fails closed when `columns` is non-empty and `place.path` matches no
@@ -1032,11 +1035,20 @@ fn entry() -> u64 {
     for i in flag.cfg.header.param_count.to_u64()..flag.cfg.locals.rows.len() {
         let local = flag.cfg.locals.rows[i]
         if !(local.role is blood.LocalRole.User) { continue }
-        let blood.TyNode.View { elem } = flag.cfg.types.nodes[blood.Ordinal.index(local.ty)] else { assert false; return }
-        assert flag.cfg.types.nodes[blood.Ordinal.index(elem)] is blood.TyNode.Bool
+        assert flag.cfg.types.nodes[blood.Ordinal.index(local.ty)] is blood.TyNode.Bool
         bound += 1
     }
     assert bound == 1
+
+    let text = pat_check_pkg_last("namespace p;\nfn f(s: view str) -> bool { match s { \"foo\" => true, other => other == \"bar\" } }\n")?
+    let text_bound: u64 = 0
+    for i in text.cfg.header.param_count.to_u64()..text.cfg.locals.rows.len() {
+        let local = text.cfg.locals.rows[i]
+        if !(local.role is blood.LocalRole.User) { continue }
+        assert is_view_str_ty(text.cfg.types, local.ty)
+        text_bound += 1
+    }
+    assert text_bound == 1
 }
 
 test "checker match: guards reject return, break, continue, and fail as invalid_pattern_guard" {
@@ -1703,7 +1715,7 @@ test "checker match: non-empty fixed arrays of uninhabited types are uninhabited
         assert got == want
     }
 
-    // Multi-hop refinement chain (31 layers, within `refine_domain`'s `0..32` bound) stays uninhabited in `[T; 1]`.
+    // Multi-hop refinement chain (31 layers, within `refine_domain`'s `SIG_WF_NOMINAL_HOPS` bound) stays uninhabited in `[T; 1]`.
     let chain = "namespace p;\nenum Opt<T> { Some(T), None }\ntype R0 = u64 where self > 10 && self < 5\n"
     let top = SIG_WF_NOMINAL_HOPS - 2
     for k in 1..(top + 1) {
@@ -1732,4 +1744,93 @@ test "checker match: non-empty fixed arrays of uninhabited types are uninhabited
     assert column(cenv, mut cs, va1, fx_at(0))? is .Empty
     assert column(cenv, mut cs, va0, fx_at(0))? is .Open
     assert column(cenv, mut cs, ra1, fx_at(0))? is .Open
+}
+
+priv fn pat_sig_field(name: str, t: blood.TyId) -> blood.SigField {
+    blood.SigField { name: name.clone(), ty: t, has_default: false, private: false }
+}
+
+test "checker match: pat_fields handles ordered, wide, reordered, duplicate, unknown, and sole positional fields" {
+    let val_ty: blood.TyId = blood.Ordinal.of(0)
+    let unit_ty: blood.TyId = blood.Ordinal.of(1)
+    let wide_lead: Vec<blood.SigField> = [pat_sig_field("$k", if k == 255 { val_ty } else { unit_ty }) for k in 0..256]
+    let wide_trail: Vec<blood.SigField> = [pat_sig_field("$k", if k == 0 { val_ty } else { unit_ty }) for k in 0..256]
+    let sig = fx_sig([.Bool, .Unit], .Enum {
+        origin: blood.NominalOrigin { a: 91, b: 9 },
+        ownership: .Affine,
+        variants: [
+            blood.SigVariant { name: "Tri", fields: [pat_sig_field("a", val_ty), pat_sig_field("b", val_ty), pat_sig_field("c", val_ty)] },
+            blood.SigVariant { name: "Only", fields: [pat_sig_field("value", val_ty)] },
+            blood.SigVariant { name: "WideLead", fields: wide_lead },
+            blood.SigVariant { name: "WideTrail", fields: wide_trail },
+        ],
+    })
+    let ok_cases: Vec<(str, Vec<str>, Vec<u32>)> = [
+        ("Tri", ["a", "b", "c"], [0, 1, 2]),
+        ("Tri", ["b", "c"], [1, 2]),
+        ("Tri", ["c", "a", "b"], [2, 0, 1]),
+        ("Only", ["0"], [0]),
+    ]
+    for (vname, names, want_idx) in ok_cases {
+        let env = fx_env([], sig)
+        let pats: Vec<std.meta.PatNode> = [.Wildcard]
+        let fs: Vec<std.meta.PatField> = []
+        for k in 0..names.len() {
+            let pid = pats.len()
+            pats.push(.Bind { name: "x$k" })
+            fs.push(std.meta.PatField { name: names[k].clone(), pat: std.meta.Pat { id: pid } })
+        }
+        pats[0] = .Variant { ty: std.meta.Def { id: 0 }, variant: vname.clone(), fields: fs }
+        env.d.pats = pats
+        let s = fx_state(env)
+        let t = ty(mut s, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, fx_at(0))?
+        let got = pattern(env, mut s, std.meta.Pat { id: 0 }, t, fx_at(0))?
+        assert got.bindings.len() == want_idx.len()
+        for k in 0..want_idx.len() {
+            let assert .VariantField { index, .. } = got.bindings[k].path[0]
+            assert index == want_idx[k]
+        }
+    }
+    let bad_cases: Vec<(str, Vec<str>, bool)> = [
+        ("Tri", ["a", "a"], true),
+        ("Tri", ["b", "b"], true),
+        ("Tri", ["b", "a", "b"], true),
+        ("Only", ["0", "value"], true),
+        ("Tri", ["a", "nope"], false),
+        ("WideLead", ["256"], false),
+    ]
+    for (vname, names, is_dup) in bad_cases {
+        let env = fx_env([], sig)
+        let fs: Vec<std.meta.PatField> = [std.meta.PatField { name: n.clone(), pat: std.meta.Pat { id: 1 } } for n in names]
+        env.d.pats = [.Variant { ty: std.meta.Def { id: 0 }, variant: vname.clone(), fields: fs }, .Wildcard]
+        let s = fx_state(env)
+        let t = ty(mut s, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, fx_at(0))?
+        let matched = try { let _ = pattern(env, mut s, std.meta.Pat { id: 0 }, t, fx_at(0))?; false } catch {
+            blood.Rejected { diags } => diags.len() == 1 && (if is_dup { diags[0].code is .UnsupportedPattern } else { diags[0].code is .UnknownField })
+            _ => ?
+        }
+        assert matched
+    }
+    let wide_cases: [(str, u64); 2] = [("WideLead", 255), ("WideTrail", 0)]
+    for (vname, keep) in wide_cases {
+        let env = fx_env([], sig)
+        let fs: Vec<std.meta.PatField> = [
+            std.meta.PatField { name: "$k", pat: std.meta.Pat { id: if k == keep { 2 } else { 1 } } }
+            for k in 0..256
+        ]
+        env.d.pats = [.Variant { ty: std.meta.Def { id: 0 }, variant: vname.clone(), fields: fs }, .Wildcard, .Bind { name: "v" }]
+        let s = fx_state(env)
+        let t = ty(mut s, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, fx_at(0))?
+        let got = pattern(env, mut s, std.meta.Pat { id: 0 }, t, fx_at(0))?
+        assert got.bindings.len() == 1
+        let assert .VariantField { index, .. } = got.bindings[0].path[0]
+        assert index.to_u64() == keep
+        let assert .Ctor { args, .. } = got.normalized
+        assert args.len() == 256
+    }
+}
+
+test "uppercase field on capitalized const struct is not fresh in for-move" {
+    let src = "${CONST_UPPER_CALL_HDR}\npub fn entry() -> u64 { for _ in move CFG.ITEMS {}\n0 }"
+    assert rp_run(src).starts_with("rejected linear_copy")
 }

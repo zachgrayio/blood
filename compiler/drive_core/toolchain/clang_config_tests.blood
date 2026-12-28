@@ -26,11 +26,8 @@ priv fn clang_config_test_from_output(cc_prog: str, text: str) -> ClangConfigPro
     clang_config_probe_from_output(cc_prog, text, clang_config_pre_probe(cc_prog))
 }
 
-priv fn clang_config_test_unverified(result: Option<ClangConfigState>) -> bool {
-    match result {
-        Option.Some { value: state } => state is .Unverified,
-        Option.None => false,
-    }
+priv fn clang_config_test_issue(text: str) -> Option<ClangConfigIssue> needs { std.os.Libc } {
+    (try clang_config_eval_output("", text, clang_config_pre_probe(""))).err()
 }
 
 priv fn clang_config_test_fake_clang(dir: str, count: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
@@ -86,25 +83,31 @@ test "clang_config_probe_from_output parses, hashes, and validates configuration
         let digest_a = clang_config_test_digest(state_a)
         let digest_c = clang_config_test_digest(clang_config_test_from_output("", "Configuration file: $c\n").state)
         assert digest_a is Option.Some && digest_c is Option.Some && digest_a != digest_c
-        assert clang_config_test_from_output("", "Configuration file:\n").state is .Unverified
+        assert clang_config_test_issue("Configuration file:\n") == .Some(.EmptyConfigLine)
         assert clang_config_test_from_output("", "Configuration file: \n").state is .Unverified
-        assert clang_config_test_from_output("", "Configuration file: $dir/missing.cfg\n").state is .Unverified
+        let missing_cfg = "$dir/missing.cfg"
+        let missing_got = clang_config_test_issue("Configuration file: $missing_cfg\n")
+        assert missing_got == .Some(.Unreadable { path: missing_cfg })
         let dir_cfg = path_join_sep(dir, "d.cfg")
         std.os.mkdir_all(dir_cfg)?
-        assert clang_config_test_from_output("", "Configuration file: $dir_cfg\n").state is .Unverified
+        let dir_got = clang_config_test_issue("Configuration file: $dir_cfg\n")
+        assert dir_got == .Some(.NotRegularFile { path: dir_cfg })
         let big = path_join_sep(dir, "big.cfg")
         let big_bytes: Vec<u8> = Vec.filled(262145u64, 97u8)
         clang_config_test_write_bytes(big, big_bytes.view_of())?
-        assert clang_config_test_from_output("", "Configuration file: $big\n").state is .Unverified
+        let big_got = clang_config_test_issue("Configuration file: $big\n")
+        assert big_got == .Some(.TooLarge { path: big })
         let nul_cfg = path_join_sep(dir, "nul.cfg")
         clang_config_test_write_bytes(nul_cfg, b"a\x00b")?
-        assert clang_config_test_from_output("", "Configuration file: $nul_cfg\n").state is .Unverified
+        let nul_got = clang_config_test_issue("Configuration file: $nul_cfg\n")
+        assert nul_got == .Some(.ContainsNul { path: nul_cfg })
         let utf16_cfg = path_join_sep(dir, "utf16.cfg")
         clang_config_test_write_bytes(utf16_cfg, b"\xff\xfe\x00\x00")?
         assert clang_config_test_from_output("", "Configuration file: $utf16_cfg\n").state is .Unverified
         let bad_utf8 = path_join_sep(dir, "bad.cfg")
         clang_config_test_write_bytes(bad_utf8, b"\xc3\x28")?
-        assert clang_config_test_from_output("", "Configuration file: $bad_utf8\n").state is .Unverified
+        let bad_got = clang_config_test_issue("Configuration file: $bad_utf8\n")
+        assert bad_got == .Some(.InvalidUtf8 { path: bad_utf8 })
         let comments = path_join_sep(dir, "comments.cfg")
         write_rsp(comments, "# @sub.cfg\n  # @sub.cfg\n\t# --config=x\n# a\r\n# @b.cfg\r\n")?
         assert clang_config_test_from_output("", "Configuration file: $comments\n").state is .Hashed
@@ -143,7 +146,8 @@ test "clang_config_probe_from_output rejects include directives and unterminated
             "/clang:@file\n", "-clang:@file\n",
         ] {
             write_rsp(cfg, body)?
-            assert clang_config_test_from_output("", "Configuration file: $cfg\n").state is .Unverified
+            let got = clang_config_test_issue("Configuration file: $cfg\n")
+            assert got == .Some(.UnsupportedDirective { path: cfg.clone() })
         }
         for raw in [b"-O2\x0b# @sub.cfg\n", b"-O2\x0c# @sub.cfg\n"] {
             clang_config_test_write_bytes(cfg, raw)?
@@ -209,21 +213,21 @@ test "clang_config_probe_from_output builds and revalidates guards without spawn
         let .Some(d1) = clang_config_test_digest(p1.state) else { assert false; return }
         let .Some(g1) = p1.guard else { assert false; return }
         write_rsp(path_join_sep(user_dir, "note.log"), "noise\n")?
-        let .Some(same_state) = g1.revalidate() else { assert false; return }
+        let .Some(same_state) = g1.revalidate()? else { assert false; return }
         assert clang_config_test_digest(same_state) == .Some(d1)
         write_rsp(cfg, "x=2\n")?
-        let .Some(edited_state) = g1.revalidate() else { assert false; return }
+        let .Some(edited_state) = g1.revalidate()? else { assert false; return }
         let .Some(d2) = clang_config_test_digest(edited_state) else { assert false; return }
         assert d2 != d1
         write_rsp(cfg, "@sub.cfg\n")?
-        assert clang_config_test_unverified(g1.revalidate())
+        assert (try g1.revalidate()) == .Err(.UnsupportedDirective { path: cfg.clone() })
         std.os.unlink(cfg)?
-        assert g1.revalidate() is .None
+        assert g1.revalidate()? is .None
         let p_abs = clang_config_test_from_output(cc, user_line)
         assert p_abs.state is .Absent
         let .Some(g_abs) = p_abs.guard else { assert false; return }
         write_rsp(cfg, "x=1\n")?
-        assert g_abs.revalidate() is .None
+        assert g_abs.revalidate()? is .None
 
         // Directory named `clang.cfg` replaced by a regular file invalidates the guard.
         std.os.unlink(cfg)?
@@ -233,13 +237,13 @@ test "clang_config_probe_from_output builds and revalidates guards without spawn
         let .Some(g_dir) = p_dir.guard else { assert false; return }
         std.os.remove_all(cfg)?
         write_rsp(cfg, "-DFOO=1\n")?
-        assert g_dir.revalidate() is .None
+        assert g_dir.revalidate()? is .None
 
         // `USERPROFILE` change invalidates a guard watching a user config directory.
         let p_prof = clang_config_test_from_output(cc, cfg_text)
         let .Some(g_prof) = p_prof.guard else { assert false; return }
         host_setenv("USERPROFILE", path_join_sep(dir, "profile2"))
-        assert g_prof.revalidate() is .None
+        assert g_prof.revalidate()? is .None
 
         // `CLANG_NO_DEFAULT_CONFIG` guards empty output and declines guards on non-empty files or
         // pre/post mismatches.
@@ -254,16 +258,16 @@ test "clang_config_probe_from_output builds and revalidates guards without spawn
         assert clang_config_probe_from_output(cc, cfg_text, enabled_pre).guard is .None
         let disabled_pre = clang_config_pre_probe(cc)
         host_unsetenv("CLANG_NO_DEFAULT_CONFIG")
-        assert g_dis.revalidate() is .None
+        assert g_dis.revalidate()? is .None
         assert clang_config_probe_from_output(cc, cfg_text, disabled_pre).guard is .None
         std.os.unlink(cfg)?
 
         // `InstalledDir:` is watched even when distinct from the driver directory.
         let p_inst = clang_config_test_from_output(cc, "InstalledDir: $inst_dir\n")
         let .Some(g_inst) = p_inst.guard else { assert false; return }
-        assert g_inst.revalidate() is .Some(.Absent)
+        assert g_inst.revalidate()? is .Some(.Absent)
         write_rsp(path_join_sep(inst_dir, "clang.cfg"), "-DINST=1\n")?
-        assert g_inst.revalidate() is .None
+        assert g_inst.revalidate()? is .None
 
         // Mid-probe `.cfg` creation in a pre-snapshotted driver directory declines the guard.
         let bin_pre = clang_config_pre_probe(cc)
@@ -278,19 +282,19 @@ test "clang_config_probe_from_output builds and revalidates guards without spawn
         write_rsp(other, "-DOTHER=1\n")?
         let sys_text = "System configuration file directory: $sys_dir\n"
         let pre1 = ClangConfigPre { cutoff: (0i64, 0i64), ..clang_config_pre_probe(cc) }
-        let ev1 = clang_config_eval_output(cc, sys_text, pre1)
+        let ev1 = clang_config_eval_output(cc, sys_text, pre1)?
         assert ev1.probe.guard is .None
         assert ev1.retry_dirs == [sys_dir.clone()]
         let extra = [sys_dir.clone()]
         let pre2 = ClangConfigPre { cutoff: (0i64, 0i64), ..clang_config_pre_probe_dirs(cc, extra) }
-        assert clang_config_eval_output(cc, sys_text, pre2).probe.guard is .Some
+        assert clang_config_eval_output(cc, sys_text, pre2)?.probe.guard is .Some
         write_rsp(other, "-DOTHER=changed-length\n")?
-        let ev_mod = clang_config_eval_output(cc, sys_text, pre2)
+        let ev_mod = clang_config_eval_output(cc, sys_text, pre2)?
         assert ev_mod.probe.guard is .None
         assert ev_mod.retry_dirs.len() == 0u64
         let pre3 = ClangConfigPre { cutoff: (0i64, 0i64), ..clang_config_pre_probe_dirs(cc, extra) }
         write_rsp(path_join_sep(sys_dir, "extra.cfg"), "-DEXTRA=1\n")?
-        let ev_add = clang_config_eval_output(cc, sys_text, pre3)
+        let ev_add = clang_config_eval_output(cc, sys_text, pre3)?
         assert ev_add.probe.guard is .None
         assert ev_add.retry_dirs.len() == 0u64
     }
@@ -360,12 +364,12 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
         let cfg = path_join_sep(user_dir, "clang.cfg")
         write_rsp(cfg, "x=1\n")?
 
-        let ClangConfigProbe { state: state1, guard: guard1 } = clang_config_probe(cc, "")
+        let ClangConfigProbe { state: state1, guard: guard1 } = clang_config_probe(cc, "")?
         assert state1 is .Hashed
         let .Some(g1) = guard1 else { assert false; return }
         assert clang_config_test_lines(count) == 1u64
         write_rsp(path_join_sep(user_dir, "w.log"), "noise\n")?
-        assert g1.revalidate() is Option.Some
+        assert g1.revalidate()? is Option.Some
         assert clang_config_test_lines(count) == 1u64
 
         let plus_cfg = path_join_sep(user_dir, "clang++.cfg")
@@ -374,7 +378,9 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
         // An unsettled user_dir holding an unselected `clang.cfg` (not pre-snapshotted) declines
         // the guard so a file created mid-probe cannot be latched as unselected.
         let past_pre = ClangConfigPre { cutoff: (0i64, 0i64), disabled: false, dirs: [] }
-        let ClangConfigProbe { state: plus_state, guard: plus_guard } = clang_config_probe_with(plus_cc, "", CLANG_PROBE_TIMEOUT_NS, past_pre)
+        let ClangConfigProbe { state: plus_state, guard: plus_guard } = clang_config_probe_with(
+            plus_cc, "", CLANG_PROBE_TIMEOUT_NS, past_pre,
+        )
         assert plus_guard is Option.None
         let plus_loaded = match plus_state {
             .Hashed { files, .. } => files.len() == 1u64 && files[0] == plus_cfg,
@@ -390,30 +396,30 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
         assert settled_plus.guard is Option.Some
         std.os.unlink(plus_cfg)?
 
-        let p2 = clang_config_probe(cc, "")
+        let p2 = clang_config_probe(cc, "")?
         let .Some(g2) = p2.guard else { assert false; return }
         let spawns_home = clang_config_test_lines(count)
         host_setenv("HOME", path_join_sep(dir, "home2"))
-        assert g2.revalidate() is Option.None
+        assert g2.revalidate()? is Option.None
         assert clang_config_test_lines(count) == spawns_home
         host_setenv("HOME", home_dir)
 
         let before_disabled = clang_config_test_lines(count)
         host_setenv("CLANG_NO_DEFAULT_CONFIG", "0")
-        let ClangConfigProbe { state: state3, guard: guard3 } = clang_config_probe(cc, "")
+        let ClangConfigProbe { state: state3, guard: guard3 } = clang_config_probe(cc, "")?
         assert state3 is .Absent
         let .Some(g3) = guard3 else { assert false; return }
         assert clang_config_test_lines(count) == before_disabled
         host_unsetenv("CLANG_NO_DEFAULT_CONFIG")
-        assert g3.revalidate() is Option.None
+        assert g3.revalidate()? is Option.None
         assert clang_config_test_lines(count) == before_disabled
 
-        let p4 = clang_config_probe(cc, "")
+        let p4 = clang_config_probe(cc, "")?
         let .Some(old_digest) = clang_config_test_digest(p4.state) else { assert false; return }
         let .Some(g4) = p4.guard else { assert false; return }
         let spawns_edit = clang_config_test_lines(count)
         write_rsp(cfg, "x=2\n")?
-        let edited_digest_opt: Option<blood.Hash> = match g4.revalidate() {
+        let edited_digest_opt: Option<blood.Hash> = match g4.revalidate()? {
             Option.Some { value: state } => clang_config_test_digest(state),
             Option.None => Option.None,
         }
@@ -422,11 +428,11 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
         assert edited_digest != old_digest
         assert clang_config_test_lines(count) == spawns_edit
 
-        let p5 = clang_config_probe(cc, "")
+        let p5 = clang_config_probe(cc, "")?
         let .Some(g5) = p5.guard else { assert false; return }
         let spawns_include = clang_config_test_lines(count)
         write_rsp(cfg, "@sub.cfg\n")?
-        assert clang_config_test_unverified(g5.revalidate())
+        assert (try g5.revalidate()) == .Err(.UnsupportedDirective { path: cfg.clone() })
         assert clang_config_test_lines(count) == spawns_include
 
         std.os.unlink(cfg)?
@@ -434,11 +440,11 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
         std.os.mkdir_all(target_dir)?
         let target = path_join_sep(target_dir, "target")
         std.os.symlink(target, cfg)?
-        let ClangConfigProbe { state: state8, guard: guard8 } = clang_config_probe(cc, "")
+        let ClangConfigProbe { state: state8, guard: guard8 } = clang_config_probe(cc, "")?
         assert state8 is .Absent
         let .Some(g8) = guard8 else { assert false; return }
         write_rsp(target, "x=1\n")?
-        assert g8.revalidate() is Option.None
+        assert g8.revalidate()? is Option.None
 
         // Symlink-to-directory named `clang.cfg` replaced by a regular file misses on the settled
         // fast path.
@@ -451,7 +457,7 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
         let .Some(g10) = p10.guard else { assert false; return }
         std.os.remove_all(sym_target)?
         write_rsp(sym_target, "-DFOO=1\n")?
-        assert g10.revalidate() is .None
+        assert g10.revalidate()? is .None
         std.os.unlink(cfg)?
 
         // Unsettled directory never skips readdir even when its saved stat equals the live stat
@@ -470,7 +476,7 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
             }
         }
         let g11_same_tick = ClangConfigGuard { dirs: patched_dirs, ..g11 }
-        assert g11_same_tick.revalidate() is .None
+        assert g11_same_tick.revalidate()? is .None
         std.os.unlink(cfg)?
 
         // `clang_config_probe` re-probes once to snapshot both `sys_dir` and `user_dir` when they
@@ -480,24 +486,28 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
         std.os.mkdir_all(rp_sys)?
         std.os.mkdir_all(rp_user)?
         let rp_count = path_join_sep(dir, "rp.count")
-        let rp_body: str = "echo x >> '$rp_count'\n"
-        rp_body.push("[ -f '$rp_sys/s.cfg' ] || echo '-DS=1' > '$rp_sys/s.cfg'\n")
-        rp_body.push("[ -f '$rp_user/u.cfg' ] || echo '-DU=1' > '$rp_user/u.cfg'\n")
-        rp_body.push("printf 'System configuration file directory: %s\\n' '$rp_sys' >&2\n")
-        rp_body.push("printf 'User configuration file directory: %s\\n' '$rp_user' >&2\n")
+        let rp_sys_cfg_q = std.os.shell_quote(path_join_sep(rp_sys, "s.cfg"))
+        let rp_user_cfg_q = std.os.shell_quote(path_join_sep(rp_user, "u.cfg"))
+        let rp_body: str = "echo x >> ${std.os.shell_quote(rp_count)}\n"
+        rp_body.push("[ -f $rp_sys_cfg_q ] || echo '-DS=1' > $rp_sys_cfg_q\n")
+        rp_body.push("[ -f $rp_user_cfg_q ] || echo '-DU=1' > $rp_user_cfg_q\n")
+        rp_body.push("printf 'System configuration file directory: %s\\n' ${std.os.shell_quote(rp_sys)} >&2\n")
+        rp_body.push("printf 'User configuration file directory: %s\\n' ${std.os.shell_quote(rp_user)} >&2\n")
         let rp_cc = ltt_fake_tool(dir, "rp-bin", "clang", rp_body)?
-        assert clang_config_probe(rp_cc, "").guard is .Some
+        assert clang_config_probe(rp_cc, "")?.guard is .Some
         assert clang_config_test_lines(rp_count) == 2u64
 
         let race_user = path_join_sep(dir, "race-user")
         std.os.mkdir_all(race_user)?
         let race_count = path_join_sep(dir, "race.count")
-        let race_body: str = "echo x >> '$race_count'\n"
-        race_body.push("if [ ! -f '$race_user/u.cfg' ]; then echo '-DU=1' > '$race_user/u.cfg'; ")
-        race_body.push("else echo '-DL=1' > '$race_user/late.cfg'; fi\n")
-        race_body.push("printf 'User configuration file directory: %s\\n' '$race_user' >&2\n")
+        let race_u_cfg_q = std.os.shell_quote(path_join_sep(race_user, "u.cfg"))
+        let race_late_cfg_q = std.os.shell_quote(path_join_sep(race_user, "late.cfg"))
+        let race_body: str = "echo x >> ${std.os.shell_quote(race_count)}\n"
+        race_body.push("if [ ! -f $race_u_cfg_q ]; then echo '-DU=1' > $race_u_cfg_q; ")
+        race_body.push("else echo '-DL=1' > $race_late_cfg_q; fi\n")
+        race_body.push("printf 'User configuration file directory: %s\\n' ${std.os.shell_quote(race_user)} >&2\n")
         let race_cc = ltt_fake_tool(dir, "race-bin", "clang", race_body)?
-        assert clang_config_probe(race_cc, "").guard is .None
+        assert clang_config_probe(race_cc, "")?.guard is .None
         assert clang_config_test_lines(race_count) == 2u64
 
         // `probe_clang_dumpmachine_cached` invalidates when an active default config changes.
@@ -505,11 +515,14 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
         let dm_cfg = path_join_sep(user_dir, "dm.cfg")
         let dm_log = path_join_sep(dir, "dm.log")
         write_rsp(dm_cfg, "--target=x86_64-redhat-linux-gnu\n")?
-        let dm_body: str = "if [ \"$$1\" = '-v' ]; then echo v >> '$dm_log'; "
-        dm_body.push("printf 'Configuration file: %s\\n' '$dm_cfg' >&2; ")
-        dm_body.push("printf 'User configuration file directory: %s\\n' '$user_dir' >&2; ")
-        dm_body.push("exit 0; fi\necho dm >> '$dm_log'\n")
-        dm_body.push("sed -n 's/^--target=//p' '$dm_cfg'\n")
+        let dm_log_q = std.os.shell_quote(dm_log)
+        let dm_cfg_q = std.os.shell_quote(dm_cfg)
+        let user_dir_q = std.os.shell_quote(user_dir)
+        let dm_body: str = "if [ \"$$1\" = '-v' ]; then echo v >> $dm_log_q; "
+        dm_body.push("printf 'Configuration file: %s\\n' $dm_cfg_q >&2; ")
+        dm_body.push("printf 'User configuration file directory: %s\\n' $user_dir_q >&2; ")
+        dm_body.push("exit 0; fi\necho dm >> $dm_log_q\n")
+        dm_body.push("sed -n 's/^--target=//p' $dm_cfg_q\n")
         let dm_cc = ltt_fake_tool(dir, "dm-bin", "clang", dm_body)?
         assert probe_clang_dumpmachine_cached(dm_cache, dm_cc, CLANG_PROBE_TIMEOUT_NS) == .Some("x86_64-redhat-linux-gnu")
         let dm_n = clang_config_test_lines(dm_log)
@@ -522,9 +535,231 @@ test "clang_config_probe and revalidate guard fake clang configuration" {
 
         // Unlinking a user-dir `.cfg` during `-dumpmachine` must not cache the old triple as `.Absent`.
         let del_cache = path_join_sep(dir, "dm-del-cache")
-        let del_body = "if [ \"$$1\" = '-v' ]; then if [ -f '$dm_cfg' ]; then printf 'Configuration file: %s\\n' '$dm_cfg' >&2; fi; printf 'User configuration file directory: %s\\n' '$user_dir' >&2; exit 0; fi\nif [ -f '$dm_cfg' ]; then rm -f '$dm_cfg'; echo 'x86_64-suse-linux'; else echo 'x86_64-unknown-linux-gnu'; fi\n"
+        let del_body = "if [ \"$$1\" = '-v' ]; then if [ -f $dm_cfg_q ]; then printf 'Configuration file: %s\\n' $dm_cfg_q >&2; fi; printf 'User configuration file directory: %s\\n' $user_dir_q >&2; exit 0; fi\nif [ -f $dm_cfg_q ]; then rm -f $dm_cfg_q; echo 'x86_64-suse-linux'; else echo 'x86_64-unknown-linux-gnu'; fi\n"
         let del_cc = ltt_fake_tool(dir, "dm-del-bin", "clang", del_body)?
         assert probe_clang_dumpmachine_cached(del_cache, del_cc, CLANG_PROBE_TIMEOUT_NS) == .Some("x86_64-suse-linux")
         assert probe_clang_dumpmachine_cached(del_cache, del_cc, CLANG_PROBE_TIMEOUT_NS) == .Some("x86_64-unknown-linux-gnu")
+    }
+}
+
+test "clang_config_probe reports structured issues and quotes warning paths" {
+    provide { std.os.Libc } {
+        let old_disabled = tcm_env_var("CLANG_NO_DEFAULT_CONFIG")
+        defer { tcm_restore_env("CLANG_NO_DEFAULT_CONFIG", old_disabled) }
+        host_unsetenv("CLANG_NO_DEFAULT_CONFIG")
+        let dir = scratch_work_dir("clang-config-issues")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        assert (try clang_config_probe("", "")).err() == .Some(.EmptyCompilerPath)
+        let disabled_pre = ClangConfigPre { cutoff: (0i64, 0i64), disabled: true, dirs: [] }
+        let env_res = try clang_config_probe_once("", "", CLANG_PROBE_TIMEOUT_NS, disabled_pre)
+        assert env_res.err() == .Some(.EnvChanged)
+
+        if !(std.os.target() is .Wasm) {
+            let missing_cc = path_join_sep(dir, "no-such-clang")
+            let missing_res = try clang_config_probe(missing_cc, "")
+            assert missing_res.err() == .Some(.ProbeIo { kind: .NotFound })
+        }
+
+        let changed = ClangConfigIssue.ChangedDuringRead { path: "/tmp/a b\nc.cfg" }
+        assert changed.message() == "\"/tmp/a b\\nc.cfg\" changed while reading"
+        assert "$changed" == changed.message()
+        let sig = ClangConfigIssue.ProbeExited { status: .Signal { number: 9u8 } }
+        assert sig.message() == "-v terminated by signal 9"
+        let unk = ClangConfigIssue.ProbeExited { status: .Unknown }
+        assert unk.message() == "-v exited with unknown status"
+        let timed = ClangConfigIssue.ProbeIo { kind: .TimedOut }
+        assert timed.message() == "-v probe timed out"
+        let nf = ClangConfigIssue.ProbeIo { kind: .NotFound }
+        assert nf.message() == "-v probe failed: No such file or directory"
+        let big_msg = (ClangConfigIssue.TooLarge { path: "x.cfg" }).message()
+        assert big_msg == "\"x.cfg\" exceeds 256 KiB"
+        let unsup = (ClangConfigIssue.UnsupportedDirective { path: "x.cfg" }).message()
+        assert unsup == "\"x.cfg\" contains an unsupported directive or quote/comment syntax"
+
+        if std.os.target() is .Linux | .MacOs {
+            let slow_cc = ltt_fake_tool(dir, "slow-bin", "clang", "exec sleep 5")?
+            let slow_pre = clang_config_pre_probe(slow_cc)
+            let slow_res = try clang_config_probe_once(slow_cc, "", 100_000_000u64, slow_pre)
+            assert slow_res.err() == .Some(.ProbeIo { kind: .TimedOut })
+
+            let exit_cc = ltt_fake_tool(dir, "exit-bin", "clang", "exit 7")?
+            let retry_user = path_join_sep(dir, "retry-user")
+            std.os.mkdir_all(retry_user)?
+            let retry_count = path_join_sep(dir, "retry.count")
+            let retry_cfg_q = std.os.shell_quote(path_join_sep(retry_user, "u.cfg"))
+            let rsh: str = "echo x >> ${std.os.shell_quote(retry_count)}\n"
+            rsh.push("if [ ! -f $retry_cfg_q ]; then echo '-DU=1' > $retry_cfg_q; ")
+            rsh.push("printf 'User configuration file directory: %s\\n' ${std.os.shell_quote(retry_user)} >&2; ")
+            rsh.push("exit 0; fi\nexit 7")
+            let retry_cc = ltt_fake_tool(dir, "retry-bin", "clang", rsh)?
+
+            let rv_user = path_join_sep(dir, "rv-user")
+            std.os.mkdir_all(rv_user)?
+            let rv_cfg = path_join_sep(rv_user, "clang.cfg")
+            write_rsp(rv_cfg, "x=1\n")?
+            let rv_text = "Configuration file: $rv_cfg\n"
+            rv_text.push("User configuration file directory: $rv_user\n")
+            let .Some(rv_guard) = clang_config_test_from_output(exit_cc, rv_text).guard else {
+                assert false
+                return
+            }
+            write_rsp(rv_cfg, "@sub.cfg\n")?
+
+            let missing_cfg = path_join_sep(dir, "missing.cfg")
+            let pre = clang_config_pre_probe("")
+            let exit_pre = clang_config_pre_probe(exit_cc)
+            let pfx = "blood: cannot verify Clang default config for"
+            provide { std.test.TrapChild } {
+                let (st1, err1) = std.test.child_report({ =>
+                    let got = (try clang_config_probe(exit_cc, "")).err()
+                    assert got == .Some(.ProbeExited { status: .Code { code: 7u8 } })
+                })?
+                assert std.sys.wait_exit(st1) is .Code(0)
+                assert err1 == ""
+
+                let (st2, err2) = std.test.child_report({ =>
+                    let got = (try clang_config_probe(retry_cc, "")).err()
+                    assert got == .Some(.ProbeExited { status: .Code { code: 7u8 } })
+                })?
+                assert std.sys.wait_exit(st2) is .Code(0)
+                assert err2 == ""
+                assert clang_config_test_lines(retry_count) == 2u64
+
+                let (st3, err3) = std.test.child_report({ =>
+                    let got = try rv_guard.revalidate()
+                    assert got == .Err(.UnsupportedDirective { path: rv_cfg.clone() })
+                })?
+                assert std.sys.wait_exit(st3) is .Code(0)
+                assert err3 == ""
+
+                let (st4, err4) = std.test.child_report({ =>
+                    let text = "Configuration file: $missing_cfg\n"
+                    let p = clang_config_probe_from_output("/opt/my clang\n1", text, pre)
+                    assert p.state is .Unverified
+                })?
+                assert std.sys.wait_exit(st4) is .Code(0)
+                let q_missing = std.text.fmt_quoted(missing_cfg)
+                let want4 = "$pfx \"/opt/my clang\\n1\" "
+                want4.push("(cannot read $q_missing); caching disabled\n")
+                assert err4 == want4
+
+                let (st5, err5) = std.test.child_report({ =>
+                    let p = clang_config_probe_with(exit_cc, "", CLANG_PROBE_TIMEOUT_NS, exit_pre)
+                    assert p.state is .Unverified
+                })?
+                assert std.sys.wait_exit(st5) is .Code(0)
+                let q_exit = std.text.fmt_quoted(exit_cc)
+                assert err5 == "$pfx $q_exit (-v exited with status 7); caching disabled\n"
+            }
+        }
+    }
+}
+
+test "clang_config_resolve_cc resolves extensionless Windows paths and enforces POSIX lookup" {
+    provide { std.os.Libc } {
+        let old_pathext = tcm_env_var("PATHEXT")
+        defer { tcm_restore_env("PATHEXT", old_pathext) }
+        let old_path = tcm_env_var("PATH")
+        defer { tcm_restore_env("PATH", old_path) }
+        let dir = scratch_work_dir("clang-config-resolve-cc")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        assert clang_config_resolve_cc("", .Windows) is .None
+        assert clang_config_resolve_cc("", .Posix) is .None
+
+        let exe = path_join_sep(dir, "clang.exe")
+        let com = path_join_sep(dir, "clang.com")
+        let cmd = path_join_sep(dir, "wrap.cmd")
+        write_rsp(exe, "exe-stub")?
+        write_rsp(com, "com-stub-2")?
+        write_rsp(cmd, "stub")?
+        let base = path_join_sep(dir, "clang")
+        host_setenv("PATHEXT", ".COM;.EXE;.CMD")
+        let .Some((found_com, canon_com)) = clang_config_resolve_cc(base, .Windows) else {
+            assert false
+            return
+        }
+        assert found_com == com
+        assert canon_com.ends_with("clang.com")
+
+        host_setenv("PATHEXT", ".EXE;.COM;.CMD")
+        let .Some((found_exe, canon_exe)) = clang_config_resolve_cc(base, .Windows) else {
+            assert false
+            return
+        }
+        assert found_exe == exe
+        assert canon_exe.ends_with("clang.exe")
+        assert clang_config_resolve_cc(path_join_sep(dir, "wrap"), .Windows) is .None
+        assert clang_config_resolve_cc(cmd, .Windows) is .None
+
+        if !(std.os.target() is .Windows | .Wasm) {
+            let plain = std.path.join(dir, "plain")
+            write_rsp(plain, "stub")?
+            assert clang_config_resolve_cc(plain, .Posix) is .None
+
+            let bs_name = "clang\\bin"
+            let bs_path = std.path.join(dir, bs_name)
+            dlt_write_exec(bs_path, "#!/bin/sh\n")?
+            host_setenv("PATH", dir)
+            let .Some((bs_found, _)) = clang_config_resolve_cc(bs_name, .Posix) else {
+                assert false
+                return
+            }
+            assert bs_found == bs_path
+            let old_dis = tcm_env_var("CLANG_NO_DEFAULT_CONFIG")
+            defer { tcm_restore_env("CLANG_NO_DEFAULT_CONFIG", old_dis) }
+            host_unsetenv("CLANG_NO_DEFAULT_CONFIG")
+            let bs_probe = clang_config_probe_from_output(bs_name, "", clang_config_pre_probe(bs_name))
+            let .Some(bs_guard) = bs_probe.guard else { assert false; return }
+            assert bs_guard.revalidate()? is .Some(.Absent)
+            write_rsp(std.path.join(dir, "clang.cfg"), "-DFOO=1\n")?
+            assert bs_guard.revalidate()? is .None
+
+            // End-to-end: win_lld discovery stamps, caches, and probes the PATHEXT-selected driver.
+            let old_cp = tcm_env_var("COMPILER_PATH")
+            defer { tcm_restore_env("COMPILER_PATH", old_cp) }
+            let old_gep = tcm_env_var("GCC_EXEC_PREFIX")
+            defer { tcm_restore_env("GCC_EXEC_PREFIX", old_gep) }
+            host_unsetenv("COMPILER_PATH")
+            host_unsetenv("GCC_EXEC_PREFIX")
+            host_setenv("CLANG_NO_DEFAULT_CONFIG", "1")
+            let lib_dir = std.path.join(dir, "lib")
+            let com_dir = std.path.join(dir, "com-lld")
+            let exe_dir = std.path.join(dir, "exe-lld")
+            for d in [lib_dir.clone(), com_dir.clone(), exe_dir.clone()] { std.os.mkdir_all(d)? }
+            for req in WIN_LLD_REQUIRED_LIBS { write_rsp(std.path.join(lib_dir, req), "lib")? }
+            let com_lld = std.path.join(com_dir, "lld-link.exe")
+            let exe_lld = std.path.join(exe_dir, "lld-link.exe")
+            write_rsp(com_lld, "com")?
+            write_rsp(exe_lld, "exe")?
+            let com_log = std.path.join(dir, "com.log")
+            let exe_log = std.path.join(dir, "exe.log")
+            let q_lib = std.os.shell_quote(lib_dir)
+            dlt_write_exec(com, "#!/bin/sh\necho x >> ${std.os.shell_quote(com_log)}\nprintf ' \"%s\" \"-libpath:%s\"\\n' ${std.os.shell_quote(com_lld)} $q_lib\n")?
+            dlt_write_exec(exe, "#!/bin/sh\necho x >> ${std.os.shell_quote(exe_log)}\nprintf ' \"%s\" \"-libpath:%s\"\\n' ${std.os.shell_quote(exe_lld)} $q_lib\n")?
+            let cache_dir = std.path.join(dir, "cache")
+            host_setenv("PATHEXT", ".COM;.EXE;.CMD")
+            let .Some(tc_com) = discover_win_lld_toolchain_cached_for(cache_dir, base, WINDOWS_X64, .Windows) else {
+                assert false
+                return
+            }
+            assert tc_com.lld_link == com_lld
+            assert clang_config_test_lines(com_log) == 1u64
+            let .Some(tc_com_warm) = discover_win_lld_toolchain_cached_for(cache_dir, base, WINDOWS_X64, .Windows) else {
+                assert false
+                return
+            }
+            assert tc_com_warm.lld_link == com_lld
+            assert clang_config_test_lines(com_log) == 1u64
+
+            host_setenv("PATHEXT", ".EXE;.COM;.CMD")
+            let .Some(tc_exe) = discover_win_lld_toolchain_cached_for(cache_dir, base, WINDOWS_X64, .Windows) else {
+                assert false
+                return
+            }
+            assert tc_exe.lld_link == exe_lld
+            assert clang_config_test_lines(exe_log) == 1u64
+        }
     }
 }

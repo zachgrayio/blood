@@ -3193,7 +3193,7 @@ test "stage_private_pack_copy normalizes POSIX modes without native_fd" {
             let src_st = std.sys.Fs.lstat(src)?
             let (tmp, copy_st) = provide { Fs.NoNativeFd } {
                 stage_private_pack_copy(
-                    src, dst, src_st, .Some(.Stable), .AllowMissingDestination,
+                    src, dst, src_st, .Some(.Stable),
                 )?
             }
             let renamed = false
@@ -3227,7 +3227,6 @@ test "stage_private_pack_copy normalizes POSIX modes without native_fd" {
                 provide { Fs.FailFirstRemove } {
                     stage_private_pack_copy(
                         fault_src, fault_dst, fault_src_st, .Some(.Stable),
-                        .AllowMissingDestination,
                     )?
                 }
             }
@@ -3409,7 +3408,7 @@ test "stage_private_pack_copy streams forbidden modes, checks refresh drift, and
             let src_st = std.sys.Fs.lstat(src)?
             assert (src_st.mode & 0o7777) == modes[i].to_u16()
             let (tmp, copy_st) = provide { Fs.ForbidCopyFileWith } {
-                stage_private_pack_copy(src, dst, src_st, .Some(.Stable), .RequireDistinct)?
+                stage_private_pack_copy(src, dst, src_st, .Some(.Stable))?
             }
             let renamed = false
             commit_staged_pack(tmp, dst, copy_st, mut renamed)?
@@ -3429,7 +3428,7 @@ test "stage_private_pack_copy streams forbidden modes, checks refresh drift, and
             let vsrc_st = std.sys.Fs.lstat(vsrc)?
             assert (vsrc_st.mode & 0o7777) == 0o1644
             provide { Fs.ForbidCopyFileWith } {
-                stage_private_pack_copy(vsrc, vdst, vsrc_st, .Some(.Stable), .RequireDistinct)?
+                stage_private_pack_copy(vsrc, vdst, vsrc_st, .Some(.Stable))?
             }
         }
         let vrenamed = false
@@ -3479,7 +3478,7 @@ test "stage_private_pack_copy streams forbidden modes, checks refresh drift, and
                     provide { Fs.OverrideOtherFileMode(pe_id, bad_mode) } {
                         try {
                             let (t, _) = stage_private_pack_copy(
-                                priv_exec, stream_dst, pe_st, .Some(.Stable), .RequireDistinct,
+                                priv_exec, stream_dst, pe_st, .Some(.Stable),
                             )?
                             std.sys.Fs.remove(t) ?? ()
                             false
@@ -3517,7 +3516,7 @@ test "stage_private_pack_copy streams forbidden modes, checks refresh drift, and
             let matched = provide { Fs.DriftAfterChmod(".out.pack.blood-tmp-", kind) } {
                 try {
                     let (t, _) = stage_private_pack_copy(
-                        ro_src, drift_dst, ro_st, .Some(.Stable), .RequireDistinct,
+                        ro_src, drift_dst, ro_st, .Some(.Stable),
                     )?
                     std.sys.Fs.remove(t) ?? ()
                     false
@@ -3537,7 +3536,7 @@ test "stage_private_pack_copy streams forbidden modes, checks refresh drift, and
                 provide { Fs.OverrideOtherFileMode(ro_id, 0o666) } {
                     try {
                         let (t, _) = stage_private_pack_copy(
-                            ro_src, drift_dst, ro_st, .Some(.Stable), .RequireDistinct,
+                            ro_src, drift_dst, ro_st, .Some(.Stable),
                         )?
                         std.sys.Fs.remove(t) ?? ()
                         false
@@ -3551,44 +3550,22 @@ test "stage_private_pack_copy streams forbidden modes, checks refresh drift, and
         assert restage_rejected
         assert std.sys.Fs.list(drift_dir)?.len() == 0
 
-        // 3. `verify_and_sync_private_copy` rejects `0o7000` special mode bits on an existing
-        //    destination (even when `lstat` and `stat_fd` agree on the bit), and
+        // 3. `is_valid_pack_mode` rejects `0o7000` special mode bits, and
         //    `stage_private_pack_copy` clears `0o1000` via `0o7777` masking.
-        let clean_src = "$root/clean-src.pack"
-        let clean_dst = "$root/clean-dst.pack"
-        std.sys.Fs.write(clean_src, payload)?
-        std.sys.Fs.write(clean_dst, payload)?
-        chmod_test_file(clean_src, 0o644)?
-        chmod_test_file(clean_dst, 0o644)?
-        let cs = std.sys.Fs.lstat(clean_src)?
-        let cd = std.sys.Fs.lstat(clean_dst)?
-        let cd_id = cd.file_id() ?? fail DiskFault.Unavailable
-        assert verify_and_sync_private_copy(
-            clean_src, clean_dst, cs, cd, payload.len(), .Some(.Stable),
-        )
-        let specials: Vec<u16> = [0o4000, 0o2000, 0o1000]
-        for special in specials {
-            let reused = provide { Fs.AddModeBits(cd_id, special) } {
-                let bad = std.sys.Fs.lstat(clean_dst)?
-                verify_and_sync_private_copy(
-                    clean_src, clean_dst, cs, bad, payload.len(), .Some(.Stable),
-                )
-            }
-            assert !reused
+        assert is_valid_pack_mode(0o644, 0o644)
+        for special in [0o4000u16, 0o2000u16, 0o1000u16] {
+            assert !is_valid_pack_mode(0o644u16 | special, 0o644)
         }
         if std.os.linux() {
-            chmod_test_file(clean_dst, 0o1644)?
-            let cd_sticky = std.sys.Fs.lstat(clean_dst)?
-            assert (cd_sticky.mode & 0o7777) == 0o1644
-            let sticky_reused = verify_and_sync_private_copy(
-                clean_src, clean_dst, cs, cd_sticky, payload.len(), .Some(.Stable),
-            )
-            assert !sticky_reused
+            let clean_src = "$root/clean-src.pack"
+            std.sys.Fs.write(clean_src, payload)?
+            chmod_test_file(clean_src, 0o644)?
+            let cs = std.sys.Fs.lstat(clean_src)?
             let sticky_dst = "$root/sticky-dst.pack"
             let needle = ".sticky-dst.pack.blood-tmp-"
             let (st_tmp, st_copy) = provide { Fs.StickyCopiedTemp(needle) } {
                 stage_private_pack_copy(
-                    clean_src, sticky_dst, cs, .Some(.Stable), .RequireDistinct,
+                    clean_src, sticky_dst, cs, .Some(.Stable),
                 )?
             }
             let st_renamed = false
@@ -3737,5 +3714,173 @@ test "compacting publish persists staged digests matching attached backing range
                 catch { DiskFault.Corrupt => true, _ => ? }
             assert rejected
         }
+    }
+}
+
+priv struct SyncLinkState {
+    priv tmp_path: str = ""
+    priv peer_path: str = ""
+    priv armed: bool = false
+    priv linked: bool = false
+}
+
+priv shareable service SyncLinkHook {
+    fn arm(peer: str)
+    fn record_tmp(path: str)
+    fn maybe_link() -> Option<(str, str)>
+    fn did_link() -> bool
+}
+
+priv layer SyncLinkStore(): SyncLinkHook {
+    let state: std.sync.Shared<std.sync.Mutex<SyncLinkState>> =
+        std.sync.Shared.new_mutex<SyncLinkState>(SyncLinkState {})
+    fn arm(peer: str) {
+        std.sync.Shared.with_mutex<SyncLinkState, ()>(state) { mut s: SyncLinkState =>
+            s = SyncLinkState { peer_path: peer.clone(), armed: true }
+        }
+    }
+    fn record_tmp(path: str) {
+        std.sync.Shared.with_mutex<SyncLinkState, ()>(state) { mut s: SyncLinkState =>
+            if s.armed && path.contains(".intern.pack.blood-tmp-") {
+                s.tmp_path = path.clone()
+            }
+        }
+    }
+    fn maybe_link() -> Option<(str, str)> {
+        std.sync.Shared.with_mutex<SyncLinkState, Option<(str, str)>>(state) {
+            mut s: SyncLinkState =>
+            if s.armed && !s.linked && s.tmp_path.len() > 0 {
+                s.linked = true
+                .Some((s.tmp_path.clone(), s.peer_path.clone()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn did_link() -> bool {
+        std.sync.Shared.with_mutex<SyncLinkState, bool>(state) { mut s: SyncLinkState => s.linked }
+    }
+}
+
+/// Injects a hard link to the staged temp file during `Fs.sync` to verify that
+/// `sync_regular_pack_with` rechecks private single-link ownership after sync.
+priv layer LinkDuringSyncFs: std.sys.Fs needs { std.sys.Fs, SyncLinkHook } {
+    fn copy_file_with(
+        from: str, to: str, opts: std.sys.CopyOptions,
+    ) -> u64 fails { std.sys.IoError } {
+        SyncLinkHook.record_tmp(to)
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if SyncLinkHook.maybe_link() is .Some((tmp, peer)) {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(peer))?
+        }
+    }
+    ..
+}
+
+test "stage_private_pack_copy reports missing dst dir as IoError and rejects sync-time hard link" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, SyncLinkStore } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-sync-link")?
+        defer { std.os.remove_all(root) ?? () }
+        let src = "$root/src.pack"
+        let dst = "$root/dst/intern.pack"
+        let peer = "$root/sync-peer.pack"
+        std.sys.Fs.make_dir_all("$root/dst")?
+        let bytes = std.bytes.of_str("sync-link-race-bytes")
+        std.sys.Fs.write_atomic(src, bytes.view_of())?
+        if !(std.os.target() is .Windows) {
+            let pfd = std.os.open(src, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+            defer std.os.close_quiet(move pfd)
+            std.os.fchmod(pfd.borrow().raw_fd(), 0o644)?
+        }
+        // Intact source staged into a missing destination dir fails IoError, not Superseded.
+        let src_st = std.sys.Fs.lstat(src)?
+        let missing_dst_io: bool = try {
+            let _ = stage_private_pack_copy(
+                src, "$root/absent-dir/intern.pack", src_st, .Some(.Stable),
+            )?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            err => fail err
+        }
+        assert missing_dst_io
+        // Probe hard-link support on this filesystem.
+        if link_if_supported(src, "$root/probe")? {
+            std.sys.Fs.remove("$root/probe")?
+            let fresh_st = std.sys.Fs.lstat(src)?
+            SyncLinkHook.arm(peer)
+            let rejected: bool = provide { LinkDuringSyncFs } {
+                try {
+                    let _ = stage_private_pack_copy(src, dst, fresh_st, .Some(.Stable))?
+                    false
+                } catch {
+                    DiskFault.Corrupt => true
+                    err => fail err
+                }
+            }
+            assert SyncLinkHook.did_link()
+            assert rejected
+            assert !(std.sys.Fs.exists(dst)?)
+            for entry in std.sys.Fs.list("$root/dst")? {
+                assert !entry.name.starts_with(".intern.pack.blood-tmp-")
+            }
+        }
+    }
+}
+
+test "backing_presence classifies cold, backed, unbacked, and error stores" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            assert backing_presence("")? is .Cold
+            assert backing_presence("/missing")? is .Cold
+            std.sys.Fs.make_dir_all("/empty")?
+            assert backing_presence("/empty")? is .Cold
+
+            let cuts = Cuts {}
+            initialize("/store", 7, "main", mut cuts)?
+            assert backing_presence("/store")? is .Cold
+            // Generation 0 stays .Cold even when leftover pin entries remain from a reset.
+            std.sys.Fs.write("/store/backing", std.bytes.of_str("stray"))?
+            std.sys.Fs.write("/store/backing.seal", std.bytes.of_str("stray"))?
+            assert backing_presence("/store")? is .Cold
+            std.sys.Fs.remove("/store/backing")?
+            std.sys.Fs.remove("/store/backing.seal")?
+
+            let s = recover_tip("/store")?
+            let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+            s.publish(mut cuts)?
+            assert backing_presence("/store")? is .Unbacked
+            for leaf in ["backing", "backing.seal"] {
+                std.sys.Fs.write("/store/$leaf", std.bytes.of_str("unvalidated"))?
+                assert backing_presence("/store")? is .Backed
+                std.sys.Fs.remove("/store/$leaf")?
+            }
+            std.sys.Fs.write("/store/HEAD", std.bytes.of_str("corrupt"))?
+            assert try { let _ = backing_presence("/store")?; false } catch { DiskFault.Corrupt => true, _ => ? }
+        }
+    }
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "blood-backing-presence")?
+        defer { std.os.remove_all(root) ?? () }
+        let file = "$root/not-a-dir"
+        std.sys.Fs.write(file, std.bytes.of_str("x"))?
+        assert try { let _ = backing_presence(file)?; false } catch { std.sys.IoError { kind: .NotDir, .. } => true, _ => ? }
+        let (sdir, cuts) = ("$root/s", Cuts {})
+        initialize(sdir, 7, "main", mut cuts)?
+        let s = recover_tip(sdir)?
+        let .Ok(_) = s.prepare(s.current(), [k2_create(0, "one", b"one", [])])? else { fail damaged() }
+        s.publish(mut cuts)?
+        std.os.symlink("$root/absent-target", "$sdir/backing.seal")?
+        assert backing_presence(sdir)? is .Backed
+        let head_copy = "$root/head-copy"
+        std.sys.Fs.write(head_copy, std.sys.Fs.read("$sdir/HEAD")?)?
+        std.sys.Fs.remove("$sdir/HEAD")?
+        std.os.symlink(head_copy, "$sdir/HEAD")?
+        assert try { let _ = backing_presence(sdir)?; false } catch { DiskFault.Corrupt => true, _ => ? }
     }
 }

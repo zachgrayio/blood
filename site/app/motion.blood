@@ -1,0 +1,746 @@
+/// Shared motion for the page: springs, the gliding tab spotlight, scene and word travel,
+/// the COPIED stamp and row fades. Every type is plain data that lives in island state. A `set`
+/// or `step` answers whether another frame is needed, so an island at rest requests none.
+namespace bl_app
+
+/// Whole-face rolls, bars and row fades (seconds).
+pub const MOT_ROLL_SECS: f32 = 0.3
+/// Digit wheels, column glides and their fades (seconds).
+pub const MOT_DIGIT_SECS: f32 = 0.45
+pub const MOT_BOUNCE: f32 = 0.16
+/// How long a COPIED stamp stays; `bs-copied-in` in landing.css runs as long.
+pub const MOT_COPIED_MS: u32 = 1380u32
+/// Seconds between one chart row starting and the next.
+pub const MOT_STAGGER: f32 = 0.022
+
+priv const MOT_TAU: f32 = 6.2831855
+priv const MOT_SPOT_SECS: f32 = 0.18
+priv const MOT_FRAME_MAX: f32 = 0.033333335
+priv const MOT_TRAVEL_MAX: f32 = 0.032
+
+// ── Numbers as CSS ───────────────────────────────────────────────────────────
+
+/// `v` with at most four decimals and no trailing zeros; anything under half a step is `0`.
+pub fn mot_num(v: f32) -> str {
+    if std.f32.abs(v) < 0.00005 { return "0" }
+    let s = std.text.fmt_f32_fixed(v, 4u64)
+    let e = s.len()
+    while e > 0u64 && s.byte(e - 1u64) == '0' { e -= 1u64 }
+    if e > 0u64 && s.byte(e - 1u64) == '.' { e -= 1u64 }
+    s[0u64..e].clone()
+}
+
+pub fn mot_fix(v: f32, decimals: u64) -> str { std.text.fmt_f32_fixed(v, decimals) }
+
+/// A host frame's milliseconds as a spring step in seconds, at most a thirtieth.
+pub fn mot_dt(dt_ms: f64) -> f32 {
+    std.f32.clamp(dt_ms.to_f32() / 1000.0, 0.0, MOT_FRAME_MAX)
+}
+
+/// The way a step between two tabs runs: 1 forward, -1 back.
+pub fn mot_dir(from: u32, to: u32) -> i32 { if to < from { -1i32 } else { 1i32 } }
+
+// ── Springs ──────────────────────────────────────────────────────────────────
+
+/// One critically damped step of `dt` seconds at angular rate `rate`.
+pub fn mot_glide_step(x: f32, v: f32, target: f32, rate: f32, dt: f32) -> (f32, f32) {
+    let off: f32 = x - target
+    let k: f32 = v + rate * off
+    let decay: f32 = std.f32.exp(0.0 - rate * dt)
+    (target + (off + k * dt) * decay, (v - rate * k * dt) * decay)
+}
+
+/// Position and speed `t` seconds after leaving `x0` at `v0` toward `target`, in closed form for
+/// every damping: the rate is a full turn per `duration`, the damping ratio `1 - bounce`.
+pub fn mot_spring_at(duration: f32, bounce: f32, x0: f32, v0: f32, target: f32, t: f32) -> (f32, f32) {
+    let w: f32 = MOT_TAU / std.f32.max(0.01, duration)
+    let b: f32 = std.f32.max(-0.999, std.f32.min(0.999, bounce))
+    let z: f32 = if b >= 0.0 { 1.0 - b } else { 1.0 / (1.0 + b) }
+    let a: f32 = x0 - target
+    if a == 0.0 && v0 == 0.0 { return (target, 0.0) }
+    if std.f32.abs(z - 1.0) < 0.0001 { return mot_glide_step(x0, v0, target, w, t) }
+    if z < 1.0 {
+        let sigma: f32 = z * w
+        let wd: f32 = w * std.f32.sqrt(1.0 - z * z)
+        let sb: f32 = (v0 + sigma * a) / wd
+        let e: f32 = std.f32.exp(0.0 - sigma * t)
+        let sn: f32 = std.f32.sin(wd * t)
+        let cs: f32 = std.f32.cos(wd * t)
+        let vc: f32 = sb * wd - sigma * a
+        let vs: f32 = 0.0 - a * wd - sigma * sb
+        return (target + e * (a * cs + sb * sn), e * (vc * cs + vs * sn))
+    }
+    let root: f32 = std.f32.sqrt(z * z - 1.0)
+    let sum: f32 = z + root
+    let slow: f32 = 0.0 - w / sum
+    let fast: f32 = 0.0 - w * sum
+    let x_slow: f32 = (v0 - fast * a) / (slow - fast)
+    let x_fast: f32 = a - x_slow
+    let d_slow: f32 = x_slow * std.f32.exp(slow * t)
+    let d_fast: f32 = x_fast * std.f32.exp(fast * t)
+    (target + d_slow + d_fast, d_slow * slow + d_fast * fast)
+}
+
+/// A value on a spring. A new target keeps its position and speed. It lands once it is within
+/// `eps` of the target and slower than `eps` a radian.
+@derive(Copy)
+pub struct MotSpring {
+    pub x: f32
+    pub v: f32
+    pub target: f32
+    pub duration: f32
+    pub bounce: f32
+    pub delay: f32
+    pub eps: f32
+    pub moving: bool
+}
+
+pub fn MotSpring.new(x: f32, duration: f32, bounce: f32) -> MotSpring {
+    MotSpring { x: x, v: 0.0, target: x, duration: duration, bounce: bounce, delay: 0.0, eps: 0.001, moving: false }
+}
+
+/// The same spring with its own landing distance (pixels want a coarser one than fractions).
+pub fn MotSpring.with_eps(s: MotSpring, eps: f32) -> MotSpring {
+    MotSpring { eps: eps, ..s }
+}
+
+pub fn MotSpring.set_target(mut s: MotSpring, target: f32) {
+    let duration: f32 = s.duration
+    let bounce: f32 = s.bounce
+    s.set_target_with(target, duration, bounce, 0.0)
+}
+
+pub fn MotSpring.set_target_with(mut s: MotSpring, target: f32, duration: f32, bounce: f32, delay: f32) {
+    if !s.moving && s.target == target && s.x == target { return }
+    s.target = target
+    s.duration = duration
+    s.bounce = bounce
+    s.delay = delay
+    s.moving = true
+}
+
+/// At `x`, at rest, with no animation.
+pub fn MotSpring.snap(mut s: MotSpring, x: f32) {
+    s.x = x
+    s.v = 0.0
+    s.target = x
+    s.delay = 0.0
+    s.moving = false
+}
+
+/// At `x` with its speed and target kept, for when layout has already moved the thing it draws.
+pub fn MotSpring.place(mut s: MotSpring, x: f32) {
+    s.x = x
+    s.delay = 0.0
+    if x != s.target || s.v != 0.0 { s.moving = true }
+}
+
+pub fn MotSpring.is_settled(s: MotSpring) -> bool { !s.moving }
+
+/// Advances `dt` seconds. True while it still moves (or waits out its delay).
+pub fn MotSpring.step(mut s: MotSpring, dt: f32) -> bool {
+    if !s.moving { return false }
+    if s.delay > 0.0 {
+        s.delay = std.f32.max(0.0, s.delay - dt)
+        return true
+    }
+    let (x, v) = mot_spring_at(s.duration, s.bounce, s.x, s.v, s.target, dt)
+    let slow: f32 = s.eps * MOT_TAU / std.f32.max(0.01, s.duration)
+    if std.f32.abs(x - s.target) <= s.eps && std.f32.abs(v) <= slow {
+        s.x = s.target
+        s.v = 0.0
+        s.moving = false
+        return false
+    }
+    s.x = x
+    s.v = v
+    true
+}
+
+/// The exhibits' critically damped travel. With `fade` it still runs, shorter, under reduced
+/// motion; without it, it jumps there.
+@derive(Copy)
+pub struct MotTravel {
+    pub x: f32
+    pub v: f32
+    pub target: f32
+    pub secs: f32
+    pub fade: bool
+    pub moving: bool
+}
+
+pub fn MotTravel.new(x: f32, secs: f32, fade: bool) -> MotTravel {
+    MotTravel { x: x, v: 0.0, target: x, secs: secs, fade: fade, moving: false }
+}
+
+pub fn MotTravel.set(mut t: MotTravel, target: f32) -> bool {
+    if t.target != target || t.x != target {
+        t.target = target
+        t.moving = true
+    }
+    t.moving
+}
+
+pub fn MotTravel.set_in(mut t: MotTravel, target: f32, secs: f32) -> bool {
+    t.secs = secs
+    t.set(target)
+}
+
+pub fn MotTravel.snap(mut t: MotTravel, x: f32) {
+    t.x = x
+    t.v = 0.0
+    t.target = x
+    t.moving = false
+}
+
+pub fn MotTravel.step(mut t: MotTravel, dt: f32, reduced: bool) -> bool {
+    if !t.moving { return false }
+    let goal: f32 = t.target
+    if reduced && !t.fade {
+        t.snap(goal)
+        return false
+    }
+    let secs: f32 = if reduced { 0.18 } else { t.secs }
+    let h: f32 = std.f32.max(0.0, std.f32.min(MOT_TRAVEL_MAX, dt))
+    let (x, v) = mot_glide_step(t.x, t.v, goal, MOT_TAU / secs, h)
+    if std.f32.abs(x - goal) < 0.0005 && std.f32.abs(v) < 0.008 {
+        t.snap(goal)
+        return false
+    }
+    t.x = x
+    t.v = v
+    true
+}
+
+// ── Tab spotlight ────────────────────────────────────────────────────────────
+
+/// One line of a `measure_all` reply.
+@derive(Copy)
+pub struct MotRect { pub left: f32, pub top: f32, pub width: f32, pub height: f32 }
+
+/// Every `left,top,width,height,id` line of a `HOST_MEASURE_ALL` payload, in document order.
+pub fn mot_rects(payload: str) -> Vec<MotRect> {
+    let out: Vec<MotRect> = []
+    let rows = payload.split("\n")
+    for i in 0..rows.len() {
+        let p = rows[i].split(",")
+        if p.len() >= 4u64 {
+            out.push(MotRect {
+                left: std.num.parse_f32(p[0]) ?? 0.0,
+                top: std.num.parse_f32(p[1]) ?? 0.0,
+                width: std.num.parse_f32(p[2]) ?? 0.0,
+                height: std.num.parse_f32(p[3]) ?? 0.0,
+            })
+        }
+    }
+    out
+}
+
+/// One lit window over a row of tabs. Its two edges ride springs from the old tab to the new one,
+/// and landing.css and home-preview.css light the labels and uncover the red ink from
+/// `--spot-l`/`--spot-r` on the row and `--spot-o` on each tab. Until the row has been measured each
+/// tab carries its own window, all of the selected tab and none of the others, so the server's
+/// markup already looks as the settled row does.
+pub struct TabSpot {
+    pub ready: bool
+    pub active: u32
+    /// Each tab's left edge along the row, from the first tab's.
+    pub offsets: Vec<f32>
+    pub widths: Vec<f32>
+    pub row_width: f32
+    pub scroll: f32
+    /// More tabs lie beyond the right edge, or the left one.
+    pub more: bool
+    pub less: bool
+    pub left: MotSpring
+    pub right: MotSpring
+}
+
+pub fn TabSpot.new(active: u32) -> TabSpot {
+    TabSpot {
+        ready: false, active: active, offsets: [], widths: [], row_width: 0.0, scroll: 0.0,
+        more: false, less: false,
+        left: MotSpring.new(0.0, MOT_SPOT_SECS, 0.0).with_eps(0.05),
+        right: MotSpring.new(0.0, MOT_SPOT_SECS, 0.0).with_eps(0.05),
+    }
+}
+
+/// Asks for the row's box and every tab's. Call on init, resize, fonts ready, and whenever the
+/// labels or their font change.
+pub fn TabSpot.request_measure<M>(_s: TabSpot, req_id: u32, tablist_sel: str, mut cmds: web.Cmds<M>) {
+    cmds.measure_all(req_id, "${tablist_sel}, ${tablist_sel} > [role=tab]")
+}
+
+priv fn TabSpot.aim(mut s: TabSpot, glide: bool) {
+    let i = s.active.to_u64()
+    if i >= s.offsets.len() { return }
+    let l: f32 = s.offsets[i]
+    let r: f32 = l + s.widths[i]
+    if glide {
+        s.left.set_target(l)
+        s.right.set_target(r)
+    } else {
+        s.left.snap(l)
+        s.right.snap(r)
+    }
+}
+
+/// Takes the reply to `request_measure`. The first one, and any that finds the window at rest,
+/// places it with no glide; one mid-glide only corrects where it is going. True when the view has
+/// to be drawn again.
+pub fn TabSpot.apply_measure(mut s: TabSpot, payload: str, active_idx: u32) -> bool {
+    let rects = mot_rects(payload)
+    let n = rects.len()
+    if n < 2u64 { return false }
+    let row: MotRect = rects[0]
+    let first: MotRect = rects[1]
+    if row.width <= 0.0 || first.height <= 0.0 { return false }
+    let changed = !s.ready || s.active != active_idx || s.offsets.len() != n - 1u64
+    let offsets: Vec<f32> = []
+    let widths: Vec<f32> = []
+    for i in 1u64..n {
+        let r: MotRect = rects[i]
+        // A wrapped row reads as one long line, each line laid after the one above it.
+        let line: f32 = std.f32.round((r.top - first.top) / first.height)
+        let at: f32 = r.left - first.left + line * row.width
+        if !changed {
+            if std.f32.abs(s.offsets[i - 1u64] - at) > 0.005 { changed = true }
+            else if std.f32.abs(s.widths[i - 1u64] - r.width) > 0.005 { changed = true }
+        }
+        offsets.push(at)
+        widths.push(r.width)
+    }
+    let last: MotRect = rects[n - 1u64]
+    let more = last.left + last.width > row.left + row.width + 1.0
+    let less = first.left < row.left - 1.0
+    if more != s.more || less != s.less { changed = true }
+    let glide = s.ready && (s.left.moving || s.right.moving)
+    s.ready = true
+    s.active = active_idx
+    s.offsets = move offsets
+    s.widths = move widths
+    s.row_width = row.width
+    s.scroll = std.f32.max(0.0, row.left - first.left)
+    s.more = more
+    s.less = less
+    s.aim(glide)
+    changed
+}
+
+/// The selection moved. True when a glide needs frames.
+pub fn TabSpot.select(mut s: TabSpot, active_idx: u32, reduced: bool) -> bool {
+    let moved = s.active != active_idx
+    s.active = active_idx
+    if !s.ready { return false }
+    if reduced { s.aim(false) } else if moved { s.aim(true) }
+    s.left.moving || s.right.moving
+}
+
+pub fn TabSpot.step(mut s: TabSpot, dt: f32, reduced: bool) -> bool {
+    if reduced {
+        s.aim(false)
+        return false
+    }
+    let a = s.left.step(dt)
+    let b = s.right.step(dt)
+    a || b
+}
+
+/// The row scrolled sideways (`on_scroll` on the tablist). True when an edge fade came or went.
+pub fn TabSpot.on_scroll(mut s: TabSpot, ev: web.ScrollEvent) -> bool {
+    let n = s.offsets.len()
+    if n == 0u64 { return false }
+    s.scroll = ev.left.to_f32()
+    let end: f32 = s.offsets[n - 1u64] + s.widths[n - 1u64]
+    let more = s.scroll + s.row_width < end - 1.0
+    let less = s.scroll > 1.0
+    let changed = more != s.more || less != s.less
+    s.more = more
+    s.less = less
+    changed
+}
+
+pub fn TabSpot.list_style(s: TabSpot) -> str {
+    if !s.ready { return "" }
+    "--spot-l:${mot_fix(s.left.x, 2u64)}px;--spot-r:${mot_fix(s.right.x, 2u64)}px"
+}
+
+/// Tab `idx`'s own style. `active_idx` is the selected tab and only counts before the first measure.
+pub fn TabSpot.tab_style(s: TabSpot, idx: u32, active_idx: u32) -> str {
+    if !s.ready {
+        if idx == active_idx { return "--spot-o:0px;--spot-l:0px;--spot-r:100%" }
+        return "--spot-o:0px;--spot-l:-999px;--spot-r:-999px"
+    }
+    let i = idx.to_u64()
+    let at: f32 = if i < s.offsets.len() { s.offsets[i] } else { 0.0 }
+    "--spot-o:${mot_fix(at, 2u64)}px"
+}
+
+/// Attributes for the open `role="tablist"` element.
+pub fn TabSpot.list_attrs<M>(s: TabSpot, mut v: web.View<M>) {
+    v.attr("data-spot", "")
+    if s.more { v.attr("data-more", "") }
+    if s.less { v.attr("data-less", "") }
+    if s.ready { v.style_attr(s.list_style()) }
+}
+
+/// The hidden span every tab row ends with.
+pub fn TabSpot.draw_anchor<M>(_s: TabSpot, mut v: web.View<M>) {
+    v.span { v =>
+        v.class("bs-spot-anchor")
+        v.aria_hidden()
+        v.bool_attr("hidden", true)
+    }
+}
+
+/// Writes the window's edges straight onto the row, for an island that glides without redrawing.
+pub fn TabSpot.apply_styles<M>(s: TabSpot, tablist_sel: str, mut cmds: web.Cmds<M>) {
+    if !s.ready { return }
+    cmds.set_style_sel(tablist_sel, "--spot-l", "${mot_fix(s.left.x, 2u64)}px")
+    cmds.set_style_sel(tablist_sel, "--spot-r", "${mot_fix(s.right.x, 2u64)}px")
+}
+
+// ── One container, one page of ink at a time ─────────────────────────────────
+
+/// The metaprogramming pages: the container fades out in 0.09 s, swaps its page at no ink, and
+/// fades back in over 0.15 s. A change of mind part way never shows the page between.
+pub struct TravelFade {
+    pub shown: u32
+    pub target: u32
+    /// The ink spring, 1 at rest; `opacity` is what the container shows for it.
+    pub alpha: f32
+    pub vel: f32
+}
+
+pub fn TravelFade.new(index: u32) -> TravelFade {
+    TravelFade { shown: index, target: index, alpha: 1.0, vel: 0.0 }
+}
+
+pub fn TravelFade.opacity(t: TravelFade) -> f32 {
+    std.f32.max(0.0, std.f32.min(1.0, (t.alpha - 0.04) / 0.96))
+}
+
+pub fn TravelFade.is_moving(t: TravelFade) -> bool {
+    t.shown != t.target || t.alpha != 1.0 || t.vel != 0.0
+}
+
+pub fn TravelFade.set(mut t: TravelFade, target: u32, reduced: bool) -> bool {
+    t.target = target
+    if reduced {
+        t.shown = target
+        t.alpha = 1.0
+        t.vel = 0.0
+    }
+    t.is_moving()
+}
+
+pub fn TravelFade.step(mut t: TravelFade, dt: f32, reduced: bool) -> bool {
+    if reduced {
+        let goal = t.target
+        return t.set(goal, true)
+    }
+    if !t.is_moving() { return false }
+    let leaving = t.shown != t.target
+    let goal: f32 = if leaving { 0.0 } else { 1.0 }
+    let secs: f32 = if leaving { 0.09 } else { 0.15 }
+    let h: f32 = std.f32.max(0.0, std.f32.min(MOT_TRAVEL_MAX, dt))
+    let (x, v) = mot_glide_step(t.alpha, t.vel, goal, MOT_TAU / secs, h)
+    let landed = std.f32.abs(x - goal) < 0.0005 && std.f32.abs(v) < 0.008
+    t.alpha = if landed { goal } else { x }
+    t.vel = if landed { 0.0 } else { v }
+    if leaving && t.opacity() <= 0.0 { t.shown = t.target }
+    t.is_moving()
+}
+
+pub fn TravelFade.container_style(t: TravelFade) -> str {
+    let a: f32 = t.opacity()
+    if a >= 1.0 { return "" }
+    "opacity:${mot_num(a)}"
+}
+
+/// Style for the open `ink-pages` element; nothing at rest.
+pub fn TravelFade.container_attrs<M>(t: TravelFade, mut v: web.View<M>) {
+    let style = t.container_style()
+    if !style.is_empty() { v.style_attr(style) }
+}
+
+/// `aria-hidden`, `inert` and visibility for the open `ink-scene` at `idx`.
+pub fn TravelFade.pane_attrs<M>(t: TravelFade, idx: u32, mut v: web.View<M>) {
+    let on = idx == t.shown
+    v.attr("aria-hidden", if on { "false" } else { "true" })
+    v.bool_attr("inert", !on)
+    if !on { v.style_attr("visibility:hidden") }
+}
+
+// ── Stacked layers, each on its own springs ──────────────────────────────────
+
+/// How a stacked layer comes and goes.
+@derive(Copy, Eq, Show)
+pub enum LayerKind {
+    /// Sideways by 24 px (`Pages`).
+    Page
+    /// A small scale and blur in place (`Pages change="replace"`).
+    Replace
+    /// Up or down by its own height (`Roll`).
+    Word
+    /// Out, then in from 3.5 px below (the concurrency panes).
+    Swap
+}
+
+@derive(Copy)
+pub struct MotLayer { pub side: MotTravel, pub ink: MotTravel }
+
+/// Alternatives stacked in one grid cell. Each owns two springs, so a quick return catches it
+/// where it is, and a jump over a layer changes its side without ever showing it.
+pub struct LayerSet {
+    pub kind: LayerKind
+    pub index: u32
+    pub reduced: bool
+    pub layers: Vec<MotLayer>
+}
+
+priv fn mot_side(i: u64, index: u32) -> f32 {
+    let at = index.to_u64()
+    if i < at { -1.0 } else if i > at { 1.0 } else { 0.0 }
+}
+
+priv fn mot_side_secs(kind: LayerKind) -> f32 { if kind is .Word { 0.45 } else { 0.3 } }
+
+priv fn mot_ink_secs(kind: LayerKind, on: bool) -> f32 {
+    match kind {
+        .Word => 0.45,
+        .Swap => if on { 0.24 } else { 0.17 },
+        _ => if on { 0.3 } else { 0.25 },
+    }
+}
+
+pub fn LayerSet.new(kind: LayerKind, count: u64, index: u32) -> LayerSet {
+    let layers: Vec<MotLayer> = []
+    for i in 0..count {
+        let side: f32 = mot_side(i, index)
+        let on: bool = i == index.to_u64()
+        layers.push(MotLayer {
+            side: MotTravel.new(side, mot_side_secs(kind), false),
+            ink: MotTravel.new(if on { 1.0 } else { 0.0 }, mot_ink_secs(kind, on), true),
+        })
+    }
+    LayerSet { kind: kind, index: index, reduced: false, layers: move layers }
+}
+
+pub fn LayerSet.is_moving(s: LayerSet) -> bool {
+    for i in 0..s.layers.len() {
+        if s.layers[i].side.moving || s.layers[i].ink.moving { return true }
+    }
+    false
+}
+
+pub fn LayerSet.set(mut s: LayerSet, index: u32, reduced: bool) -> bool {
+    s.reduced = reduced
+    if index != s.index {
+        s.index = index
+        for i in 0..s.layers.len() {
+            let l: MotLayer = s.layers[i]
+            let side: f32 = mot_side(i, index)
+            let on: bool = side == 0.0
+            // Changing sides while hidden must not carry speed into a later entry.
+            if !on && l.ink.x <= 0.0 { l.side.snap(side) } else { let _ = l.side.set(side) }
+            let _ = l.ink.set_in(if on { 1.0 } else { 0.0 }, mot_ink_secs(s.kind, on))
+            s.layers[i] = l
+        }
+    }
+    s.is_moving()
+}
+
+pub fn LayerSet.step(mut s: LayerSet, dt: f32, reduced: bool) -> bool {
+    s.reduced = reduced
+    let busy = false
+    for i in 0..s.layers.len() {
+        let l: MotLayer = s.layers[i]
+        let a = l.side.step(dt, reduced)
+        let b = l.ink.step(dt, reduced)
+        s.layers[i] = l
+        if a || b { busy = true }
+    }
+    busy
+}
+
+/// Inline style of layer `i`: empty for the one at rest in view, hidden for the rest.
+pub fn LayerSet.style(s: LayerSet, i: u64) -> str {
+    if i >= s.layers.len() { return "" }
+    let l: MotLayer = s.layers[i]
+    let word = s.kind is .Word
+    // compat.css hides every layer but the current one; one still leaving stays in view.
+    let seen: str = if i == s.index.to_u64() { "" } else { ";visibility:inherit" }
+    let a: f32 = std.f32.max(0.0, std.f32.min(1.0, l.ink.x))
+    if a <= 0.0 {
+        if !word { return "visibility:hidden" }
+        return "transform:translate3d(0,${mot_num(l.side.x * 100.0)}%,0);opacity:0;visibility:hidden"
+    }
+    if a >= 1.0 && l.side.x == 0.0 { return "" }
+    if s.reduced { return "opacity:${mot_num(a)}${seen}" }
+    match s.kind {
+        .Word => {
+            let o: f32 = std.f32.min(1.0, a * 3.2)
+            "transform:translate3d(0,${mot_num(l.side.x * 100.0)}%,0);opacity:${mot_num(o)}${seen}"
+        }
+        .Page => {
+            let o: f32 = std.f32.max(0.0, a - 0.5) * 2.0
+            "transform:translate3d(${mot_num(l.side.x * 24.0)}px,0,0);opacity:${mot_num(o)}${seen}"
+        }
+        .Replace => {
+            let o: f32 = std.f32.max(0.0, a - 0.5) * 2.0
+            if a >= 0.995 { return "opacity:${mot_num(o)}${seen}" }
+            "transform:scale(${mot_num(0.96 + 0.04 * a)});filter:blur(${mot_num((1.0 - a) * 4.0)}px);opacity:${mot_num(o)}${seen}"
+        }
+        .Swap => {
+            let o: f32 = std.f32.max(0.0, std.f32.min(1.0, (a - 0.54) / 0.46))
+            if o <= 0.002 { return "opacity:0;visibility:hidden" }
+            if o >= 0.999 && seen.is_empty() { return "" }
+            "transform:translate3d(0,${mot_num((1.0 - o) * 3.5)}px,0);opacity:${mot_num(o)}${seen}"
+        }
+    }
+}
+
+/// `aria-hidden`, `inert` and style for the open element of layer `i`; its class is the caller's.
+pub fn LayerSet.pane_attrs<M>(s: LayerSet, i: u64, mut v: web.View<M>) {
+    let on = i == s.index.to_u64()
+    v.attr("aria-hidden", if on { "false" } else { "true" })
+    v.bool_attr("inert", !on)
+    let style = s.style(i)
+    if !style.is_empty() { v.style_attr(style) }
+}
+
+/// Words that roll in one cell of code (`.source-wordset > .source-word`), 0.45 s each way.
+pub struct WordRoll { pub layers: LayerSet }
+
+pub fn WordRoll.new(count: u64, index: u32) -> WordRoll {
+    WordRoll { layers: LayerSet.new(.Word, count, index) }
+}
+
+pub fn WordRoll.set(mut r: WordRoll, index: u32, reduced: bool) -> bool { r.layers.set(index, reduced) }
+
+pub fn WordRoll.step(mut r: WordRoll, dt: f32, reduced: bool) -> bool { r.layers.step(dt, reduced) }
+
+/// Class, visibility and place for the open `source-word` span at `i`.
+pub fn WordRoll.word_attrs<M>(r: WordRoll, i: u64, mut v: web.View<M>) {
+    v.class("source-word")
+    r.layers.pane_attrs(i, mut v)
+}
+
+/// The same attributes as markup, for source rows drawn from trusted HTML.
+pub fn WordRoll.word_html(r: WordRoll, i: u64) -> str {
+    let on = i == r.layers.index.to_u64()
+    let shown: str = if on { "aria-hidden='false'" } else { "aria-hidden='true' inert=''" }
+    let style = r.layers.style(i)
+    if style.is_empty() { return " class='source-word' ${shown}" }
+    " class='source-word' ${shown} style='${style}'"
+}
+
+/// A whole word set of plain text.
+pub fn WordRoll.draw<M>(r: WordRoll, words: Vec<str>, mut v: web.View<M>) {
+    let _ = v.open("span")
+    v.class("source-wordset")
+    for i in 0..words.len() {
+        let _ = v.open("span")
+        r.word_attrs(i, mut v)
+        v.text(words[i])
+        v.close()
+    }
+    v.close()
+}
+
+/// A code stamp's width in cells rides `MotTravel.new(width, 0.37, false)`; these place its ink,
+/// its lettering's edge and its closing punctuation.
+pub fn mot_stamp_ink(width: f32) -> str { "transform:scaleX(${mot_num((width + 0.52) / 10.0)})" }
+pub fn mot_stamp_words(width: f32) -> str { "--word-end:${mot_num(width + 0.18)}ch" }
+pub fn mot_stamp_end(width: f32) -> str { "transform:translate3d(${mot_num(width)}ch,0,0)" }
+
+// ── The COPIED stamp ─────────────────────────────────────────────────────────
+
+/// How many times the text was copied while the stamp shows (0 is no stamp). Each copy strikes a
+/// fresh stamp and starts its time again: every strike sets one timer, and only the last to
+/// answer clears the stamp.
+@derive(Copy)
+pub struct CopyStamp { pub count: u32, pub pending: u32 }
+
+pub fn CopyStamp.new() -> CopyStamp { CopyStamp { count: 0u32, pending: 0u32 } }
+
+pub fn CopyStamp.strike<M>(mut c: CopyStamp, req_id: u32, mut cmds: web.Cmds<M>) {
+    c.count += 1u32
+    c.pending += 1u32
+    cmds.timeout(req_id, MOT_COPIED_MS)
+}
+
+/// One of the stamp's timers answered. True when the stamp has to go.
+pub fn CopyStamp.expire(mut c: CopyStamp) -> bool {
+    if c.pending > 0u32 { c.pending -= 1u32 }
+    if c.pending > 0u32 || c.count == 0u32 { return false }
+    c.count = 0u32
+    true
+}
+
+/// Takes the stamp off now (a tab change); timers already set stay harmless.
+pub fn CopyStamp.clear(mut c: CopyStamp) { c.count = 0u32 }
+
+priv fn mot_tilt(n: u32) -> str {
+    match n % 6u32 {
+        1u32 => "1.5deg",
+        2u32 => "-1.3deg",
+        3u32 => "2.2deg",
+        4u32 => "-1.9deg",
+        5u32 => "1.1deg",
+        _ => "-2.4deg",
+    }
+}
+
+/// The word "copy" and, once struck, the stamp over it. The key makes each strike a new element,
+/// so its landing plays again.
+pub fn CopyStamp.draw<M>(c: CopyStamp, mut v: web.View<M>) {
+    v.span { v =>
+        v.class("bs-copy")
+        if c.count > 0u32 {
+            v.attr("data-copied", "")
+            if c.count % 2u32 == 1u32 { v.attr("data-odd", "") }
+        }
+        v.span { v =>
+            v.class("bs-dec bs-dec-left")
+            v.span { v => v.class("bs-dec-text"); v.text("copy") }
+            v.span { v => v.class("bs-dec-live"); v.aria_hidden() }
+        }
+        if c.count > 0u32 {
+            v.span { v =>
+                v.key("copied-${c.count}")
+                v.class("bs-stamp bs-copied")
+                v.role("status")
+                v.style_attr("--bs-tilt:${mot_tilt(c.count)}")
+                v.text("COPIED")
+            }
+        }
+    }
+}
+
+// ── Chart rows that come and go ──────────────────────────────────────────────
+
+/// A row that fades with a 4 px lift when its slot fills or empties.
+@derive(Copy)
+pub struct RowFade { pub ink: MotSpring }
+
+pub fn RowFade.new(visible: bool) -> RowFade {
+    RowFade { ink: MotSpring.new(if visible { 1.0 } else { 0.0 }, MOT_ROLL_SECS, MOT_BOUNCE) }
+}
+
+pub fn RowFade.set(mut r: RowFade, visible: bool, delay: f32, reduced: bool) -> bool {
+    let goal: f32 = if visible { 1.0 } else { 0.0 }
+    if reduced { r.ink.snap(goal) }
+    else if r.ink.target != goal { r.ink.set_target_with(goal, MOT_ROLL_SECS, MOT_BOUNCE, delay) }
+    r.ink.moving
+}
+
+pub fn RowFade.step(mut r: RowFade, dt: f32) -> bool { r.ink.step(dt) }
+
+/// Empty for a row in full view; add it to the row's own height and place.
+pub fn RowFade.style(r: RowFade) -> str {
+    let a: f32 = std.f32.max(0.0, std.f32.min(1.0, r.ink.x))
+    if a >= 0.999 { return "" }
+    "opacity:${mot_num(a)};transform:translate3d(0,${mot_num((1.0 - a) * -4.0)}px,0)"
+}

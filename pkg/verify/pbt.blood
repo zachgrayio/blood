@@ -42,7 +42,8 @@ pub struct TrialOptions {
 ///
 /// `std.Tape.show` notes are captured on a single final strict replay of a failing witness
 /// (with `t.tracing == false` during normal trials and shrinking) and appended to
-/// `Proof.Violated.detail` before `; seed`; empty or drifting replays leave `detail` unchanged.
+/// `Proof.Violated.detail` before `; seed`; empty reproducing replays leave `detail` unchanged,
+/// and non-reproducing replays append `; trace: did not reproduce (<reason>)` instead of notes.
 ///
 /// Marked `@inline` with no `from {}` ceiling so trailing blocks can capture caller locals cleanly
 /// under `block_expand` without duplicating the trial/shrink driver.
@@ -65,7 +66,8 @@ pub fn check(
 /// Fail-by-default property-test shell: runs `body` according to `options` (capturing
 /// `std.Tape.show` notes on a single final strict replay of a failing witness, with
 /// `t.tracing == false` during normal trials and shrinking, appended to `Proof.Violated.detail`
-/// before `; seed`) and calls `Proof.assert_ok` on the resulting `Proof<()>`.
+/// before `; seed`, or `; trace: did not reproduce (<reason>)` when that replay does not
+/// reproduce) and calls `Proof.assert_ok` on the resulting `Proof<()>`.
 @inline
 pub fn property(
     options: TrialOptions,
@@ -114,6 +116,48 @@ priv fn format_seed_tail(seed: u64, token: Option<str>) -> str {
         .Some(tok) if tok.len() > 0u64 => "; seed ${seed}; replay ${tok}",
         _ => "; seed ${seed}",
     }
+}
+
+priv fn pbt_failure_witness(
+    move failure: PbtFailure,
+    campaign_seed: u64,
+    move token: Option<str>,
+    move rendered: Option<RenderedInput>,
+    protocol: TapeProtocol,
+) -> TapeWitness {
+    let draws_after: u64 = failure.draws.len()
+    let shrink = ShrinkReport {
+        draws_before: failure.found,
+        draws_after,
+        replays: failure.replays,
+        stopped: failure.stopped,
+    }
+    let origin = WitnessOrigin.Trial {
+        attempt: failure.trial,
+        trial_seed: failure.trial_seed,
+        campaign_seed,
+        rejected_before: failure.rejected,
+        draws: failure.draws,
+        token,
+        steps: .None,
+    }
+    make_tape_witness(move origin, shrink, 0u64, move rendered, protocol)
+}
+
+priv fn pbt_replay_witness(
+    index: u64,
+    seed: u64,
+    move draws: Vec<u64>,
+    move token: Option<str>,
+    move rendered: Option<RenderedInput>,
+    protocol: TapeProtocol,
+) -> TapeWitness {
+    let found: u64 = draws.len()
+    let failure = PbtFailure {
+        trial: index, trial_seed: seed, rejected: 0u64, found,
+        draws, replays: 0u64, stopped: false,
+    }
+    pbt_failure_witness(move failure, seed, move token, move rendered, protocol)
 }
 
 @derive(Copy)
@@ -193,11 +237,13 @@ priv fn pbt_trace_tape_for_runner(r: PbtRunner) -> Option<(std.Tape, u64)> {
 }
 
 /// Formats captured `std.Tape.show` notes from the final strict replay as `"; trace: k=v, ..."`,
-/// returning `""` when the replay passed, rejected, drifted, hit its draw limit, or recorded none.
+/// an explicit `"; trace: did not reproduce (<reason>)"` suffix when the replay hit its draw
+/// limit, drifted, rejected, or passed, or `""` when it reproduced with no recorded notes.
 priv fn pbt_format_trace_notes(t: std.Tape, limit: u64, held: bool) -> str {
-    if held || t.rejected || t.draw_limit_triggered || strict_replay_drift(t, limit) is .Some {
-        return ""
-    }
+    if t.draw_limit_triggered { return "; trace: did not reproduce (draw limit)" }
+    if strict_replay_drift(t, limit) is .Some { return "; trace: did not reproduce (drifted)" }
+    if t.rejected { return "; trace: did not reproduce (rejected)" }
+    if held { return "; trace: did not reproduce (passed)" }
     let notes: [std.tape.Note] = t.trace()
     if notes.len == 0u64 { return "" }
     let out: str = "; trace: "
@@ -222,25 +268,8 @@ priv fn pbt_outcome_to_proof(suite: str, resolved_seed: u64, configured_trials: 
             let budget: str = if failure.stopped { " [shrink budget ran out: not proven minimal]" } else { "" }
             let detail: str = "property: ${suite} failed at trial ${failure.trial + 1u64} of ${configured_trials}${rej}: draws ${failure.draws} (${draws_after} draws, ${failure.replays} shrink replays)${budget}${trace_suffix}${tail}"
             let id: FailureId = FailureId.in_suite(suite, "property", FailureKind.Custom("falsified"))
-            let witness: TapeWitness = make_tape_witness(
-                WitnessOrigin.Trial {
-                    attempt: failure.trial,
-                    trial_seed: failure.trial_seed,
-                    campaign_seed: resolved_seed,
-                    rejected_before: failure.rejected,
-                    draws: failure.draws,
-                    token,
-                    steps: .None,
-                },
-                ShrinkReport {
-                    draws_before: failure.found,
-                    draws_after,
-                    replays: failure.replays,
-                    stopped: failure.stopped,
-                },
-                0u64,
-                .None,
-                TapeProtocol.Custom,
+            let witness: TapeWitness = pbt_failure_witness(
+                move failure, resolved_seed, move token, .None, TapeProtocol.Custom,
             )
             Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
         },
@@ -252,25 +281,8 @@ priv fn pbt_outcome_to_proof(suite: str, resolved_seed: u64, configured_trials: 
             let tail: str = format_seed_tail(rp_seed, token)
             let detail: str = "property: ${prefix}failed on ${label}: draws ${draws} (${draws_len} draws)${trace_suffix}${tail}"
             let id: FailureId = FailureId.in_suite(rp_suite, "property", FailureKind.Custom("falsified"))
-            let witness: TapeWitness = make_tape_witness(
-                WitnessOrigin.Trial {
-                    attempt: index,
-                    trial_seed: rp_seed,
-                    campaign_seed: rp_seed,
-                    rejected_before: 0u64,
-                    draws,
-                    token,
-                    steps: .None,
-                },
-                ShrinkReport {
-                    draws_before: draws_len,
-                    draws_after: draws_len,
-                    replays: 0u64,
-                    stopped: false,
-                },
-                0u64,
-                .None,
-                TapeProtocol.Custom,
+            let witness: TapeWitness = pbt_replay_witness(
+                index, rp_seed, move draws, move token, .None, TapeProtocol.Custom,
             )
             Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
         },

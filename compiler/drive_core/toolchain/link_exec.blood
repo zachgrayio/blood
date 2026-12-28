@@ -5,8 +5,13 @@ namespace blood.drive_core;
 /// Why a link refused: cc could not be started, or ran and answered nonzero.
 pub enum LinkFault { Spawn { at: str, path: str }, Cc { at: str, exit: u32, stderr: str } }
 
-/// One finished link: the binary, how many objects went into it, and the cost.
-pub struct LinkReceipt { bin_path: str, objects: u64, link_ms: u64 }
+/// One finished link: the binary, object count, cost, and any non-fatal warnings.
+pub struct LinkReceipt {
+    bin_path: str
+    objects: u64
+    link_ms: u64
+    pub warnings: Vec<str> = []
+}
 
 /// Link `plan` with the native objects and library inputs `inputs` names: cc reads the object
 /// list from a PID+nonce response file and writes a PID+nonce temp binary (a macOS image goes in
@@ -823,6 +828,13 @@ priv fn link_objects_staged(
     started_ns: u64,
 ) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     if link_is_archive(plan.kind) { return link_static_archive(plan, inputs, resolved_cc, scratch, started_ns)? }
+    if link_inputs_refused(inputs) is .Some(bad) {
+        fail LinkFault.Cc {
+            at: "link ${plan.out_path}",
+            exit: 1u32,
+            stderr: "refused unsafe link $bad: must be a plain name and not a reserved linker option",
+        }
+    }
     let target = plan.target
     let fmt = target.obj_format()
     let wasm = fmt is compiler.ObjFormat.Wasm
@@ -1067,11 +1079,12 @@ priv fn link_objects_staged(
     }
     if link_is_image(plan.kind) && apple { link_sign_apple(plan, link_out)? }
     let dsym_stage: Option<str> = Option<str>.None
+    let warnings: Vec<str> = []
     if plan.debug_symbols && apple && std.os.target() is .MacOs && link_is_image(plan.kind) {
         let (staged, warn) = link_stage_dsym_apple(link_out)
         dsym_stage = staged
         if warn is Option.Some(msg) {
-            std.os.eprint("$msg\n") ?? ()
+            warnings.push(msg)
         }
     }
     link_publish(plan, LinkScratch {
@@ -1083,7 +1096,13 @@ priv fn link_objects_staged(
         dsym_stage,
     })?
     let native_count = if plan.kind is LinkKind.Dylib { 0u64 } else { inputs.native_objs.len() }
-    LinkReceipt { bin_path: plan.out_path.clone(), objects: plan.objects.len() + native_count, link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000 }
+    let link_ms = (std.rt.monotonic_ns() - started_ns) / 1000000
+    LinkReceipt {
+        bin_path: plan.out_path.clone(),
+        objects: plan.objects.len() + native_count,
+        link_ms,
+        warnings,
+    }
 }
 
 /// Environment variables that can alter Clang's target or target-scoped config lookup.

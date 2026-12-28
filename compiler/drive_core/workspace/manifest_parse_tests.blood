@@ -207,15 +207,47 @@ test "workspace discovery rejects default member absent from expanded wildcard" 
         std.sys.Fs.make_dir_all("$rwild/real")?
         std.sys.Fs.write("$rwild/real/package.blood", std.bytes.of_str("Package { name: \"real\" }\n"))?
         std.sys.Fs.write("$rwild/real/main.blood", std.bytes.of_str("namespace real\npub fn main() {}\n"))?
-        for root_wild in ["./*", "./*/", "././*", "*"] {
-            std.sys.Fs.write("$rwild/workspace.blood", std.bytes.of_str("Workspace { members: [\"./*\"], default: [\"$root_wild\"] }\n"))?
-            let ok_rw = pkg_discover(mut disk, rwild)?
-            assert ok_rw.member_dirs == ["real"]
-            provide { SystemManifestWorkspaceReader } {
-                let snap_rw = manifest_workspace_snapshot_with(rwild, "", Option.None)?
-                assert snap_rw.found.len() == 1
+        std.sys.Fs.make_dir_all("$rwild/real/nested")?
+        let nested_pkg = std.bytes.of_str("Package { name: \"nested\" }\n")
+        std.sys.Fs.write("$rwild/real/nested/package.blood", nested_pkg)?
+        std.sys.Fs.make_dir_all("$rwild/.hidden")?
+        let hidden_pkg = std.bytes.of_str("Package { name: \"hidden\" }\n")
+        std.sys.Fs.write("$rwild/.hidden/package.blood", hidden_pkg)?
+        for mw in ["./*", "*"] {
+            for rw in ["./*", "./*/", "././*", "*", "real"] {
+                let ws_text = "Workspace { members: [\"$mw\"], default: [\"$rw\"] }\n"
+                std.sys.Fs.write("$rwild/workspace.blood", std.bytes.of_str(ws_text))?
+                let ok_rw = pkg_discover(mut disk, rwild)?
+                assert ok_rw.member_dirs == ["real"]
+                provide { SystemManifestWorkspaceReader } {
+                    let snap_rw = manifest_workspace_snapshot_with(rwild, "", Option.None)?
+                    assert snap_rw.found.len() == 1
+                    assert snap_rw.wildcard_member_dirs is .Some(dirs) && dirs == ["real"]
+                }
             }
         }
+        let dup_ws = "Workspace { members: [\"*\", \"./*\"] }\n"
+        std.sys.Fs.write("$rwild/workspace.blood", std.bytes.of_str(dup_ws))?
+        assert pkg_discover(mut disk, rwild)?.member_dirs == ["real"]
+        provide { SystemManifestWorkspaceReader } {
+            let snap_dup = manifest_workspace_snapshot_with(rwild, "", Option.None)?
+            assert snap_dup.found.len() == 1
+            assert snap_dup.wildcard_member_dirs is .Some(dirs) && dirs == ["real"]
+        }
+        assert pkg_workspace_member_covers(["*"], "real")
+        assert !pkg_workspace_member_covers(["*"], "real/nested")
+        assert !pkg_workspace_member_covers(["*"], ".hidden")
+        assert !pkg_workspace_member_covers(["*"], ".")
+        assert !pkg_workspace_member_covers(["*"], "")
+        let bad_nested = "Workspace { members: [\"*\"], default: [\"real/nested\"] }\n"
+        let nested_refused = try {
+            let _ = pkg_workspace_decode(bad_nested)?
+            false
+        } catch {
+            ManifestError.WrongShape { field, .. } => field == "default"
+            _ => ?
+        }
+        assert nested_refused
 
         std.sys.Fs.write("$root/workspace.blood", std.bytes.of_str("Workspace { members: [\"apps/*\"], default: [\"apps/missing\"] }\n"))?
         let refused = try {
@@ -574,4 +606,43 @@ test "workspace relative-path checks match segment rules with zero heap allocati
     assert pkg_home_of(empty_found, long_clean) is .None
     assert probe_add_walk_dir(mut walk, long_dir) && walk.len() == 4
     assert std.perf.heap_allocs() == before
+}
+
+test "non-constructor manifest entries name the field, expected tag, and span" {
+    for (field, item, want_msg) in [
+        ("deps", "\"regex\"", "1:31: 'deps' wants Dep { .. }"),
+        ("deps", "123", "1:31: 'deps' wants Dep { .. }"),
+        ("test_deps", "\"regex\"", "1:36: 'test_deps' wants Dep { .. }"),
+        ("grants", "\"walk\"", "1:33: 'grants' wants Grant { .. }"),
+    ] {
+        let src = "Package { name: \"app\", ${field}: [${item}] }\n"
+        let msg = try {
+            let _ = pkg_decode(src)?
+            ""
+        } catch {
+            ManifestError.WrongShape { at, field: f, want } =>
+                pkg_error_at(src, .WrongShape { at, field: f, want })
+            _ => ?
+        }
+        assert msg == want_msg
+    }
+    let root_bad = try { let _ = pkg_decode("\"nope\"\n")?; false } catch {
+        ManifestError.ExpectedTag { want, .. } => want == "Package"
+        _ => ?
+    }
+    assert root_bad
+    let wrong_tag = try {
+        let _ = pkg_decode("Package { name: \"app\", deps: [Other {}] }\n")?
+        false
+    } catch {
+        ManifestError.ExpectedTag { want, .. } => want == "Dep"
+        _ => ?
+    }
+    assert wrong_tag
+    let inner_src = "Package { name: \"app\", deps: [Dep { name: \"a\", source: \"bad\" }] }\n"
+    let bad_inner = try { let _ = pkg_decode(inner_src)?; false } catch {
+        ManifestError.WrongShape { field, .. } => field == "source"
+        _ => ?
+    }
+    assert bad_inner
 }

@@ -38,15 +38,34 @@ pub fn quote_handles(m: compiler.BirModule) -> QuoteHandles {
 pub struct EvalPc { bb: u32 = 0, ip: u64 = 0 }
 /// `frame` is the id of the frame that made the closure (`EvalFrame.id`).
 pub struct StackEnvResume { owner_depth: u64, frame: u64, captures: Vec<compiler.BirCallArg> }
-pub struct EvalResume { caller: EvalFrame, pc: EvalPc, dst: u32, has_args: bool, saved_chain: u64 = 0, saved_step_chain: u64 = 0, saved_copy_chain: u64 = 0, stack_env: Option<StackEnvResume> = Option.None }
+@derive(Copy)
+priv enum ForkResume {
+    Ignore, Seal { raw_task: u32, cell: u64 },
+    Finish { cell: u64, cleanup: Option<u32> }, Release { cell: u64, prev: u64 },
+}
+pub struct EvalResume {
+    caller: EvalFrame, pc: EvalPc, dst: u32, has_args: bool, saved_chain: u64 = 0,
+    saved_step_chain: u64 = 0, saved_copy_chain: u64 = 0,
+    stack_env: Option<StackEnvResume> = Option.None, priv fork: Option<ForkResume> = .None,
+}
 /// `Fiber`: a `Park` the scheduler serves (`vm_fibers.blood`).
-priv enum EvalStep { Call { dst: u32, func: u32, has_args: bool, captures: Vec<Val>, stack_env: Option<StackEnvResume> = .None }, Return { value: Val, lent: u64 = 0 }, Fiber { act: FiberAct }, Interrupt, Gc, Swap { a: compiler.BirPlace, b: compiler.BirPlace, origin: Option<u32> } }
+priv enum EvalStep {
+    Call {
+        dst: u32, func: u32, has_args: bool, captures: Vec<Val>,
+        stack_env: Option<StackEnvResume> = .None, fork: Option<ForkResume> = .None,
+    },
+    Return { value: Val, lent: u64 = 0 }, Fiber { act: FiberAct }, Interrupt, Gc,
+    Swap { a: compiler.BirPlace, b: compiler.BirPlace, origin: Option<u32> },
+}
 pub struct EvalAnswer { value: Val, steps: u64, reached: Vec<blood.Hash> = [] }
 /// What one instruction asks of the run loop, one word wide: a call's captures go in its `EvalCallee`.
 @derive(Copy)
 pub enum EvalNext { Continue, Call { dst: u32, func: u32 }, Fiber { act: FiberAct } }
 /// What a call needs beyond its callee and the instruction's own args: a closure's captures or the stack env it reads.
-priv struct EvalCallee { captures: Vec<Val> = [], stack_env: Option<StackEnvResume> = Option.None }
+priv struct EvalCallee {
+    captures: Vec<Val> = [], stack_env: Option<StackEnvResume> = .None,
+    fork: Option<ForkResume> = .None,
+}
 pub struct EvalRun { budget: Budget, target_os: Option<u8> = Option<u8>.None, sealed: Vec<blood.Hash> = [], quotes: QuoteHandles = QuoteHandles {}, hosts: MetaHostTable = meta_hosts_empty(), ptr_width: compiler.PtrWidth = compiler.PtrWidth.B64 }
 
 priv fn rt_raw_gap() -> Gap { Gap { what: "rt: raw memory answers only a program run, not compile-time evaluation" } }
@@ -130,17 +149,145 @@ priv fn eval_frame_prep(fn_: compiler.BirFunction, i: u32, mut clock: EvalClock,
     f.func = i; f.steps = clock.steps; clock.frames = clock.frames + 1; f.id = clock.frames
 }
 
+/// Validates that every parameter slot of `fn_` is inside `fn_.slots` and unique across parameters.
+priv fn eval_check_param_slots(fn_: compiler.BirFunction) fails { Gap } {
+    let ns = fn_.slots.len()
+    let seen_bits: u64 = 0
+    let seen_hi: Map<u64, bool> = Map.new<u64, bool>()
+    for p in fn_.params {
+        let at = p.slot.to_u64()
+        if !in_frame(at, ns) { fail Gap { what: "parameter slot outside frame" } }
+        if at < 64 {
+            let bit: u64 = 1 << at
+            if (seen_bits & bit) != 0 { fail Gap { what: "duplicate parameter slot" } }
+            seen_bits |= bit
+        } else {
+            if seen_hi.contains(at) { fail Gap { what: "duplicate parameter slot" } }
+            seen_hi.insert(at, true)
+        }
+    }
+}
+
 /// `fn_`'s frame for function `i`, refilled in `spare`'s vectors.
 priv fn eval_frame_in(fn_: compiler.BirFunction, i: u32, args: Vec<Val>, mut clock: EvalClock, move spare: EvalFrame) -> EvalFrame fails { Gap } {
     if fn_.params.len() != args.len() { fail Gap { what: "function $i argument count" } }
-    for k in 0..args.len() {
-        if !in_frame(fn_.params[k].slot.to_u64(), fn_.slots.len()) { fail Gap { what: "parameter slot outside frame" } }
-    }
+    eval_check_param_slots(fn_)?
     eval_frame_prep(fn_, i, mut clock, mut spare)
     for k in 0..args.len() {
         spare.slots[fn_.params[k].slot.to_u64()] = args[k].clone()
     }
     spare
+}
+
+/// Whether `ty` names `BirTypeNode.Str` in `m`.
+priv fn eval_ty_is_str(m: compiler.BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Str
+}
+
+/// Whether the cell addressed by `place` in function or const-init `func` peels to `view str`.
+priv fn eval_place_cell_is_view_str(
+    m: compiler.BirModule,
+    func: u32,
+    place: compiler.BirPlace,
+) -> bool {
+    let root = place.root.to_u64()
+    let cty = match eval_entry_fn(m, func) {
+        .Some(.Func(index)) => {
+            let fn_ = m.functions[index].function
+            if root >= fn_.slots.len() { return false }
+            compiler.place_cell_ty(m, fn_, place, compiler.place_ty(fn_, place))
+        }
+        .Some(.Const(index)) => {
+            let fn_ = m.consts[index].init_fn
+            if root >= fn_.slots.len() { return false }
+            compiler.place_cell_ty(m, fn_, place, compiler.place_ty(fn_, place))
+        }
+        .None => return false
+    }
+    compiler.peels_to_view_str(m, cty)
+}
+
+/// Whether passing `arg` from `caller_func` to `param` widens a `view str` into a read `str`,
+/// matching native `CallStage.ViewStrAsStr` (including `ByPlace` trailing-`Deref` cells and thin
+/// `view` wrappers, since `eval_load_view` reads through `Deref` without staging).
+priv fn eval_call_arg_stages_view_str(
+    m: compiler.BirModule,
+    caller_func: u32,
+    arg: compiler.BirCallArg,
+    param: compiler.BirParam,
+) -> bool {
+    if !(param.convention is .Read) || !eval_ty_is_str(m, param.ty) { return false }
+    match arg {
+        .ByValue { reg, convention: .Read } =>
+            eval_reg_type_of(m, caller_func, reg) is .Some(ty)
+                && compiler.peels_to_view_str(m, ty)
+        .ByPlace { place, convention: .Read } =>
+            eval_place_cell_is_view_str(m, caller_func, place)
+        .ByValue | .ByPlace => false
+    }
+}
+
+/// Tags a widened `view str` with `STR_CAP_BORROWED` when it is a `Val.StrRef` (any length, so
+/// cloning a short reserved bank inlines it instead of pinning its `CellId`) or a non-inline
+/// `Val.Str`, and `0` for an inline `Val.Str`. Matches native `stage_str_view_slot` and
+/// `push_view_str_as_owned` so cloning charges its allocation and drops a lender's capacity.
+priv fn eval_stage_view_str(move v: Val) -> Val {
+    match move v {
+        .Str { s, meta, .. } => {
+            let cap = if s.len() > compiler.SSO_MAX_LEN { std.rt.STR_CAP_BORROWED } else { 0 }
+            .Str { s, meta, cap }
+        }
+        .StrRef { id, meta, start, len, .. } => {
+            .StrRef { id, meta, start, len, cap: std.rt.STR_CAP_BORROWED }
+        }
+        other => other
+    }
+}
+
+/// Drops lent-byte tracking once cloning promotes a borrowed string to an owned heap block,
+/// avoiding double-billing against `clk.bytes_max` while the destination stays live.
+priv fn eval_cloned_str_lent(out: Val, lb: u64) -> u64 {
+    if lb != 0 && str_cap_is_owned(val_str_cap(out)) { 0 } else { lb }
+}
+
+priv fn eval_stage_call_args_in(
+    m: compiler.BirModule,
+    caller_func: u32,
+    fn_: compiler.BirFunction,
+    param_offset: u64,
+    args: Vec<compiler.BirCallArg>,
+    mut vals: Vec<Val>,
+) {
+    if param_offset >= fn_.params.len() { return }
+    let n = std.num.min(args.len(), fn_.params.len() - param_offset)
+    let lim = std.num.min(n, vals.len())
+    for k in 0..lim {
+        if eval_call_arg_stages_view_str(m, caller_func, args[k], fn_.params[param_offset + k]) {
+            let raw = std.mem.replace<Val>(mut vals[k], .Unit)
+            vals[k] = eval_stage_view_str(move raw)
+        }
+    }
+}
+
+/// Stages `view str` call arguments or captures widened to read `str` parameters on `callee`
+/// starting at `param_offset`.
+priv fn eval_stage_call_args(
+    m: compiler.BirModule,
+    caller_func: u32,
+    callee: u32,
+    param_offset: u64,
+    args: Vec<compiler.BirCallArg>,
+    mut vals: Vec<Val>,
+) {
+    match eval_entry_fn(m, callee) {
+        .Some(.Func(index)) => eval_stage_call_args_in(
+            m, caller_func, m.functions[index].function, param_offset, args, mut vals,
+        )
+        .Some(.Const(index)) => eval_stage_call_args_in(
+            m, caller_func, m.consts[index].init_fn, param_offset, args, mut vals,
+        )
+        .None => ()
+    }
 }
 
 /// Reads call argument `k` of `caller` at instruction `(bb, ip)`: a non-`Read` `ByValue`
@@ -188,13 +335,7 @@ priv fn eval_args_read_call(m: compiler.BirModule, mut bc: ByteCode, caller: Eva
 /// clock scopes.
 priv fn eval_frame_direct_in(m: compiler.BirModule, mut bc: ByteCode, fn_: compiler.BirFunction, i: u32, call_args: Vec<compiler.BirCallArg>, caller: EvalFrame, bb: u64, ip: u64, mut h: Heap, mut clock: EvalClock, mut child: EvalFrame) fails { Trap, Gap } {
     if fn_.params.len() != call_args.len() { fail Gap { what: "function $i argument count" } }
-    let seen_slots: Map<u64, bool> = Map.new<u64, bool>()
-    for k in 0..fn_.params.len() {
-        let at = fn_.params[k].slot.to_u64()
-        if !in_frame(at, fn_.slots.len()) { fail Gap { what: "parameter slot outside frame" } }
-        if seen_slots.contains(at) { fail Gap { what: "duplicate parameter slot" } }
-        seen_slots.insert(at, true)
-    }
+    eval_check_param_slots(fn_)?
     let hmk = heap_mark(h); let cmk = eval_clock_mark(clock)
     let orig_frames = clock.frames
     let added_lent = 0u64
@@ -210,6 +351,9 @@ priv fn eval_frame_direct_in(m: compiler.BirModule, mut bc: ByteCode, fn_: compi
             }
             if child_lent != 0u64 { clock.lent_bytes = clock.lent_bytes + child_lent; added_lent = child_lent }
             let v = eval_call_arg_read(m, mut bc, caller, call_args, k, bb, ip, mut h, mut clock)?
+            if eval_call_arg_stages_view_str(m, caller.func, call_args[k], fn_.params[k]) {
+                v = eval_stage_view_str(move v)
+            }
             if added_lent != 0u64 { clock.lent_bytes = clock.lent_bytes - added_lent; added_lent = 0u64 }
             vals.push(v); lbs.push(lb)
             child_lent = child_lent + lb
@@ -362,9 +506,22 @@ priv fn eval_load_view(p: compiler.BirPlace, f: EvalFrame, h: Heap) -> Val fails
     v
 }
 
-priv fn eval_inputs(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64, args: Vec<compiler.BirCallArg>, caps: Vec<Val>, f: EvalFrame, mut h: Heap, mut clock: EvalClock) -> Vec<Val> fails { Trap, Gap } {
+priv fn eval_inputs(
+    m: compiler.BirModule,
+    mut bc: ByteCode,
+    callee: u32,
+    bb: u64,
+    ip: u64,
+    args: Vec<compiler.BirCallArg>,
+    caps: Vec<Val>,
+    f: EvalFrame,
+    mut h: Heap,
+    mut clock: EvalClock,
+) -> Vec<Val> fails { Trap, Gap } {
     let vals = eval_args_read_call(m, mut bc, f, args, bb, ip, mut h, mut clock)?
-    vals.append_cloned(caps); vals
+    eval_stage_call_args(m, f.func, callee, 0, args, mut vals)
+    vals.append_cloned(caps)
+    vals
 }
 
 /// Whether every projection of `projs` is a `Deref`. A place that only dereferences its root
@@ -490,13 +647,28 @@ priv fn eval_stack_owner(env: StackEnvResume, top: EvalFrame, stack: Vec<EvalRes
     fail Gap { what: "stack closure outlived its frame" }
 }
 
-priv fn eval_stack_env_inputs(env: StackEnvResume, f: EvalFrame, stack: Vec<EvalResume>, fib: Fibers, h: Heap) -> Vec<Val> fails { Trap, Gap } {
-    match eval_stack_owner(env, f, stack, fib)? {
-        StackOwnerAt.Caller { at } => eval_args_read(env.captures, stack[at].caller, h)?
-        StackOwnerAt.Top => eval_args_read(env.captures, f, h)?
-        StackOwnerAt.Fiber { fiber, at: Option.Some(d) } => eval_args_read(env.captures, fib.all[fiber].stack[d].caller, h)?
-        StackOwnerAt.Fiber { fiber, at: Option.None } => eval_args_read(env.captures, fib.all[fiber].f, h)?
+priv fn eval_stack_env_inputs(
+    m: compiler.BirModule,
+    callee: u32,
+    param_offset: u64,
+    env: StackEnvResume,
+    f: EvalFrame,
+    stack: Vec<EvalResume>,
+    fib: Fibers,
+    h: Heap,
+) -> Vec<Val> fails { Trap, Gap } {
+    let (owner_func, vals) = match eval_stack_owner(env, f, stack, fib)? {
+        .Caller(at) => (stack[at].caller.func, eval_args_read(env.captures, stack[at].caller, h)?)
+        .Top => (f.func, eval_args_read(env.captures, f, h)?)
+        .Fiber { fiber, at: .Some(d) } => (
+            fib.all[fiber].stack[d].caller.func,
+            eval_args_read(env.captures, fib.all[fiber].stack[d].caller, h)?,
+        )
+        .Fiber { fiber, at: .None } =>
+            (fib.all[fiber].f.func, eval_args_read(env.captures, fib.all[fiber].f, h)?)
     }
+    eval_stage_call_args(m, owner_func, callee, param_offset, env.captures, mut vals)
+    vals
 }
 
 /// Per-capture lent bytes for a stack closure's captures, read from their owner frame, or empty.
@@ -561,6 +733,26 @@ priv fn eval_const_enter(mut clk: EvalClock, k: u64, mark: u64, bank_mark: u64) 
     clk.const_stack.push(k.to_u32())
     clk.const_marks.push(mark)
     clk.const_bank_marks.push(bank_mark)
+}
+
+/// Commits a returning const initializer's lent-string charge to `clk.bytes` and promotes a
+/// non-inline host `Val.Str` (such as a lent `BufStrView`) to `Val.StrRef` before
+/// `eval_const_leave` seals the initializer's cells, keeping top-level and nested const
+/// memoization identical regardless of evaluation order.
+priv fn eval_const_settle_lent(
+    move out: Val,
+    lent: u64,
+    active_lent: u64,
+    mut h: Heap,
+    mut clk: EvalClock,
+) -> Val fails { Gap } {
+    if lent == 0 { return out }
+    let out_str = val_host_str_bytes(out)
+    let promote = out_str > 0 && out_str <= lent
+    if promote { heap_check_str_tables(h, out_str)? }
+    heap_check_bytes(clk, active_lent, lent)?
+    clk.bytes += lent
+    if promote { heap_promote_str(mut h, out).0 } else { out }
 }
 
 /// Pops const row `ck` off the stack of initializers in flight, sealing and cap-normalizing the cells
@@ -666,24 +858,30 @@ priv fn eval_inst_call(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, 
     }
 }
 
-/// Clones boxed recursive-enum cells (`BC_CLONE_CELL`) produced by `LoadConstDef` so each read
-/// in a counted frame matches native `retained_load` (`compiler/llvm/body/values.blood`),
-/// which unconditionally deep-copies `is_cell` variants (including baked/memoized consts; recursive-enum
-/// cells are headerless since #11370) while leaving sealed static `buf<T>` / `buf<u8>` and `cap == 0`
+/// Clones boxed recursive-enum cells (`BC_CLONE_CELL`) and `std.Box<T>` handles (`BC_CLONE_BOX`)
+/// produced by `LoadConstDef` so each read in a counted frame matches native `retained_load`
+/// (`compiler/llvm/body/values.blood`), which unconditionally deep-copies `is_cell` variants and
+/// `std.Box<T>` slots (including baked/memoized consts; both are headerless on native) while
+/// leaving sealed static `buf<T>` / `buf<u8>` and `cap == 0`
 /// `str` handles shared. Native also detaches a `cap == 0 && len > 0` `buf<T>` holding recursive cells
 /// at retain (`compiler/llvm/llvm_type_glue.blood`). All three
 /// `const_memo` writers strip `Val.Str.cap` to `0` at the const boundary (matching native baked
-/// consts), and `want_str = false` stays as defense-in-depth: it avoids cloning and
+/// consts), and omitting `BC_CLONE_STR` from `mode` stays as defense-in-depth: it avoids cloning and
 /// `native_allocs` for any `cap > 0` string that still reaches here while still billing
 /// `kept_str_bytes` host bytes on rebuilt cells. A baked fixed array copied once into a staged
 /// read-only slot stays shared (`eval_is_staged_const_array`), matching
 /// `compiler/llvm/body/places.blood:plan_staged_consts`.
 priv fn eval_clone_const_cells(m: compiler.BirModule, mut bc: ByteCode, mut h: Heap, move v: Val, dst: u32, k: u64, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
-    if !h.has_enum_cell || !(v is Val.Cell) || !eval_fn_has_counted(m, f.func) { return v }
-    let .Some(ty) = eval_reg_type_of(m, f.func, dst) else { return v }
-    if (bc_ty_clone_mask(mut bc, m, ty) & BC_CLONE_CELL) == 0u8 { return v }
-    if eval_is_staged_const_array(m, mut bc, f.func, dst, ty, k, mut clk) { return v }
-    eval_clone_owned_val_with_str(m, mut h, move v, ty, true, false, mut clk, f)?
+    let .Cell(id) = v else { return v }
+    if !eval_fn_has_counted(m, f.func) { return .Cell(id) }
+    let .Some(ty) = eval_reg_type_of(m, f.func, dst) else { return .Cell(id) }
+    let mask = bc_ty_clone_mask(mut bc, m, ty)
+    let want_cell = h.has_enum_cell && (mask & BC_CLONE_CELL) != 0u8
+    let want_box = (mask & BC_CLONE_BOX) != 0u8
+    if !want_cell && !want_box { return .Cell(id) }
+    if eval_is_staged_const_array(m, mut bc, f.func, dst, ty, k, mut clk) { return .Cell(id) }
+    let mode = BC_CLONE_U8_BUF | (if want_cell { BC_CLONE_CELL } else { 0u8 }) | (if want_box { BC_CLONE_BOX } else { 0u8 })
+    heap_clone_cell_mode(m, mut h, id, ty, mode, mut clk, f)?
 }
 
 priv fn eval_loc_clear(mut loc: compiler.LocalOperands) {
@@ -961,8 +1159,8 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
                 } else {
                     .Assert
                 }
-                t.detail = if fk < m.functions.len() { eval_check_detail(m, m.functions[fk].function, f, ok, check_mode, mut clk.test_skip) }
-                    else if fk - m.functions.len() < m.consts.len() { eval_check_detail(m, m.consts[fk - m.functions.len()].init_fn, f, ok, .Assert, mut clk.test_skip) }
+                t.detail = if fk < m.functions.len() { eval_check_detail(m, m.functions[fk].function, f, h, ok, check_mode, mut clk.test_skip) }
+                    else if fk - m.functions.len() < m.consts.len() { eval_check_detail(m, m.consts[fk - m.functions.len()].init_fn, f, h, ok, .Assert, mut clk.test_skip) }
                     else { "" }
                 fail t
             }
@@ -978,6 +1176,15 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
                 lb
             } else { 0u64 }
             let loaded = eval_load_view(place, f, h)?
+            // Verified `LoadPlace` widens `view str` to `str` only through a trailing `Deref`,
+            // which `bc_inst` already routes to `BC_SLOW`.
+            if op is .LoadPlace
+                && eval_reg_type_of(m, f.func, dst) is .Some(dty)
+                && eval_ty_is_str(m, dty)
+                && eval_place_cell_is_view_str(m, f.func, place)
+            {
+                loaded = eval_stage_view_str(move loaded)
+            }
             let copy = own is Option.Some(compiler.OwnershipOp.Copy { .. })
             if copy {
                 let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
@@ -986,7 +1193,8 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
                         eval_clone_owned_val(m, mut h, move loaded, ty, want_buf, mut clk, f)?
                     } else { loaded }
                     let out = eval_detach_tape_val(m, mut bc, f.func, dst, move out, mut h, mut clk, f)?
-                    eval_put_lent(mut f, di, move out, lb)
+                    let out_lb = eval_cloned_str_lent(out, lb)
+                    eval_put_lent(mut f, di, move out, out_lb)
                 } catch {
                     Trap { kind, func, steps, site, detail } => {
                         heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
@@ -1028,7 +1236,8 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
                         eval_clone_owned_val(m, mut h, move v, ty, want_buf, mut clk, f)?
                     } else { v }
                     let out = eval_detach_tape_val(m, mut bc, f.func, dst, move out, mut h, mut clk, f)?
-                    eval_put_lent(mut f, di, move out, lb)
+                    let out_lb = eval_cloned_str_lent(out, lb)
+                    eval_put_lent(mut f, di, move out, out_lb)
                 } catch {
                     Trap { kind, func, steps, site, detail } => {
                         heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
@@ -1070,7 +1279,7 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
             let acquire = match own {
                 .Some(.Fill { access, src: .Acquire { reg } }) => {
                     let ap = compiler.access_place(access)
-                    // `staged_const_arr` is populated on `BC_CLONE_CELL` loads (`eval_clone_const_cells`);
+                    // `staged_const_arr` is populated on `BC_CLONE_CELL` / `BC_CLONE_BOX` loads (`eval_clone_const_cells`);
                     // baked `str` carries `cap == 0` (cost-free) and baked consts carry no heap bufs/tapes.
                     let staged_fill = flat && reg == src && ap.root == place.root && ap.projections.len() == 0
                         && clk.staged_const_arr.get_cloned((f.func.to_u64() << 32) | src.to_u64()) is .Some(true)
@@ -1086,6 +1295,7 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
                         eval_clone_owned_val(m, mut h, move v, ty, want_buf, mut clk, f)?
                     } else { v }
                     let out = eval_detach_tape_val(m, mut bc, f.func, src, move cloned, mut h, mut clk, f)?
+                    lb = eval_cloned_str_lent(out, lb)
                     eval_store(place, out, mut f, mut h, mut clk)?
                 } catch {
                     Trap { kind, func, steps, site, detail } => {
@@ -1187,6 +1397,8 @@ priv fn eval_inst(m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u
         // `fiber_spawn` as after it, and the same refusal `CurrentTid` answers at compile time.
         compiler.BirOp.AtomicLoad { dst, target: compiler.AtomTarget.Place { place }, .. } if fiber_tls_tid(m, f.func, place) => { eval_set(mut f, dst, move Val.Bits { bits: eval_current_tid(clk)? })?; EvalNext.Continue }
         compiler.BirOp.CellStore { addr, val } => { eval_inst_cell_store(m, mut bc, bb, ip, addr, val, mut f, mut h, mut clk)?; EvalNext.Continue }
+        .Fork { step } =>
+            eval_inst_fork(m, index, bb, ip, step, mut f, mut h, mut clk, mut pending, mut bc)?
         compiler.BirOp.AtomicLoad { .. } | compiler.BirOp.AtomicStore { .. } | compiler.BirOp.AtomicRmw { .. }
         | compiler.BirOp.AtomicCmpXchg { .. } | compiler.BirOp.AtomicFence { .. } | compiler.BirOp.AtomicAddr { .. }
         | compiler.BirOp.CellLoad { .. }
@@ -1314,9 +1526,22 @@ priv fn eval_drop_direct(at: compiler.BirPlace) -> bool {
     for p in at.projections { if p is compiler.BirProj.Deref { break false } } else { true }
 }
 
+priv fn eval_reg_str_opt(f: EvalFrame, h: Heap, reg: u32) -> Option<str> {
+    let .Some(v) = (try eval_reg(f, reg)).ok() else { return .None }
+    (try heap_str_to_owned(h, v)).ok()
+}
+
 /// What a failed check compared: the relation that held instead (`41 != 42`) when a comparison or
 /// string equality in `fn_` (`f`'s function) wrote `ok`, both operands read from `f`; empty otherwise.
-priv fn eval_check_detail(m: compiler.BirModule, fn_: compiler.BirFunction, f: EvalFrame, ok: u32, mode: compiler.TestCheckMode, mut test_skip: Option<str>) -> str {
+priv fn eval_check_detail(
+    m: compiler.BirModule,
+    fn_: compiler.BirFunction,
+    f: EvalFrame,
+    h: Heap,
+    ok: u32,
+    mode: compiler.TestCheckMode,
+    mut test_skip: Option<str>,
+) -> str {
     let cond = ok
     let inverted = false
     for _hop in 0..4 {
@@ -1329,24 +1554,18 @@ priv fn eval_check_detail(m: compiler.BirModule, fn_: compiler.BirFunction, f: E
     }
     for b in fn_.blocks { for inst in b.insts {
         if inst.op is compiler.BirOp.StrEq { dst, lhs, rhs } && dst == cond {
-            match (try eval_reg(f, lhs)).ok() {
-                Option.Some { value: Val.Str { s: ls, .. } } => match (try eval_reg(f, rhs)).ok() {
-                    .Some(.Str { s: rs, .. }) => {
-                        if mode is .Skip && !inverted && rs.len() == 0 && blood.test_skip_reason_ok(ls) {
-                            test_skip = .Some(blood.format_fail_msg(ls))
-                        }
-                        return blood.format_assert_str_cmp(ls, rs, if inverted { "==" } else { "!=" })
-                    }
-                    _ => ()
+            if eval_reg_str_opt(f, h, lhs) is .Some(ls) && eval_reg_str_opt(f, h, rhs) is .Some(rs) {
+                if mode is .Skip && !inverted && rs.len() == 0 && blood.test_skip_reason_ok(ls) {
+                    test_skip = .Some(blood.format_fail_msg(ls))
                 }
-                _ => ()
+                return blood.format_assert_str_cmp(ls, rs, if inverted { "==" } else { "!=" })
             }
-            return "${eval_val_text(m, std.u32.MAX, f, lhs)} ${if inverted { "==" } else { "!=" }} ${eval_val_text(m, std.u32.MAX, f, rhs)}"
+            return "${eval_val_text(m, std.u32.MAX, f, h, lhs)} ${if inverted { "==" } else { "!=" }} ${eval_val_text(m, std.u32.MAX, f, h, rhs)}"
         }
         if inst.op is compiler.BirOp.Binary { dst, operand_ty, op, lhs, rhs } && dst == cond {
             let Option.Some(held) = eval_binop_held(op, inverted) else { return "" }
             if eval_float_nan_operand(m, operand_ty, f, lhs) || eval_float_nan_operand(m, operand_ty, f, rhs) { return "" }
-            return "${eval_val_text(m, operand_ty, f, lhs)} $held ${eval_val_text(m, operand_ty, f, rhs)}"
+            return "${eval_val_text(m, operand_ty, f, h, lhs)} $held ${eval_val_text(m, operand_ty, f, h, rhs)}"
         }
     } }
     ""
@@ -1376,7 +1595,7 @@ priv fn eval_float_nan_operand(m: compiler.BirModule, ty: u32, f: EvalFrame, reg
     }
 }
 
-priv fn eval_val_text(m: compiler.BirModule, ty: u32, f: EvalFrame, reg: u32) -> str {
+priv fn eval_val_text(m: compiler.BirModule, ty: u32, f: EvalFrame, h: Heap, reg: u32) -> str {
     match (try eval_reg(f, reg)).ok() {
         Option.Some(Val.Bits { bits }) => {
             if ty.to_u64() < m.types.len() {
@@ -1392,6 +1611,10 @@ priv fn eval_val_text(m: compiler.BirModule, ty: u32, f: EvalFrame, reg: u32) ->
         }
         Option.Some(Val.Bool { b }) => if b { "true" } else { "false" }
         Option.Some { value: Val.Str { s, .. } } => blood.format_assert_str(s)
+        .Some(.StrRef { id, start, len, .. }) => match (try heap_str_ref_to_owned(h, id, start, len)).ok() {
+            .Some(s) => blood.format_assert_str(s)
+            .None => "?"
+        }
         _ => "?"
     }
 }
@@ -2214,6 +2437,13 @@ priv fn eval_inst_buf_filled(m: compiler.BirModule, mut bc: ByteCode, dst: u32, 
 /// counted frame, with heap/clock rollback on Trap/Gap.
 priv fn eval_inst_cell_store(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64, addr: u32, val: u32, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
     let id = eval_atom_cell(compiler.AtomTarget.Addr { addr }, f, h)?
+    eval_cell_store_id(m, mut bc, bb, ip, id, val, mut f, mut h, mut clk)?
+}
+
+priv fn eval_cell_store_id(
+    m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64, id: CellId, val: u32,
+    mut f: EvalFrame, mut h: Heap, mut clk: EvalClock,
+) fails { Trap, Gap } {
     if eval_has_harness_tape(clk) && eval_fn_has_counted(m, f.func) && !eval_can_move_in(m, f.func, bb, ip, val) && eval_reg_may_hold_tape(m, mut bc, f.func, val) {
         let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
         {
@@ -2229,6 +2459,104 @@ priv fn eval_inst_cell_store(m: compiler.BirModule, mut bc: ByteCode, bb: u64, i
     }
     let held = if eval_reg_is_slice(m, f.func, val) { heap_share_slice(mut h, eval_reg(f, val)?, mut clk, f)? } else { eval_reg(f, val)? }
     eval_atom_write(mut h, id, move held, f, mut clk)?
+}
+
+priv fn eval_rt_helper(
+    m: compiler.BirModule, index: Vec<Option<u32>>, kind: compiler.ForkHelper,
+) -> u32 fails { Gap } {
+    let name = kind.symbol()
+    for r in m.runtime { if r.name == name { return eval_callee(m, index, r.def)? } }
+    fail Gap { what: "missing runtime helper $name" }
+}
+
+priv fn eval_inst_fork(
+    m: compiler.BirModule, index: Vec<Option<u32>>, bb: u64, ip: u64, step: compiler.BirForkOp,
+    mut f: EvalFrame, mut h: Heap, mut clk: EvalClock, mut pending: EvalCallee, mut bc: ByteCode,
+) -> EvalNext fails { Trap, Gap } {
+    if !eval_in_program(clk) {
+        fail Gap { what: "op Fork: task fork answers only a program run" }
+    }
+    let pay = std.tasks.TASK_BOX_PAYLOAD
+    match step {
+        .Open { dst, payload_ty, token, .. } => {
+            let tls = eval_tls_block(mut h, mut clk, false)?
+            if tls != 0 {
+                let dc = eval_rt_addr_cell(h, tls, std.sync.TLS_EXPORT_DEPTH)?
+                if eval_bits(heap_field(h, Val.Cell { id: dc }, 1, 0)?)? != 0 {
+                    fail Gap { what: "fork inside @export unwind is unsupported in the VM" }
+                }
+            }
+            let sz = cached_layout_query(mut bc, m, payload_ty, .Size, clk.ptr_width)
+                ?? fail Gap { what: "op Fork.Open layout" }
+            let al = cached_layout_query(mut bc, m, payload_ty, .Align, clk.ptr_width)
+                ?? fail Gap { what: "op Fork.Open layout" }
+            let func = eval_rt_helper(m, index, .Open)?
+            let align = if al == 0 { 1 } else { al }
+            pending.captures = [.Bits(sz), .Bits(align), eval_reg(f, token)?, .Bits(0)]
+            .Call { dst, func }
+        }
+        .Seal { dst, raw_task, ticket, .. } => {
+            let func = eval_rt_helper(m, index, .Handoff)?
+            let tv = eval_reg(f, ticket)?
+            pending.captures = [heap_record_at(h, tv, i)? for i in 0..4u64]
+            pending.fork = .Some(.Seal { raw_task, cell: eval_bits(pending.captures[0])? })
+            .Call { dst, func }
+        }
+        .ReadToken { dst, cell } => {
+            let id = eval_rt_addr_cell(h, eval_bits(eval_reg(f, cell)?)?, pay)?
+            eval_set(mut f, dst, move heap_field(h, Val.Cell { id }, 1, 0)?)?
+            .Continue
+        }
+        .Publish { cell, outcome, cleanup, .. } => {
+            let func = eval_rt_helper(m, index, .Finish)?
+            let cb = eval_bits(eval_reg(f, cell)?)?
+            let mark = if outcome is .Value { reg } {
+                let id = eval_rt_addr_cell(h, cb, pay)?
+                eval_cell_store_id(m, mut bc, bb, ip, id, reg, mut f, mut h, mut clk)?
+                std.tasks.TASK_BOX_DONE
+            } else { std.tasks.TASK_BOX_INTERRUPTED }
+            pending.captures = [.Bits(cb), .Bits(mark)]
+            pending.fork = .Some(.Finish {
+                cell: cb, cleanup: if outcome is .Value { cleanup } else { .None },
+            })
+            .Call { dst: 0, func }
+        }
+        .DropBox { cell, .. } => {
+            let id = eval_rt_addr_cell(h, eval_bits(eval_reg(f, cell)?)?, pay)?
+            eval_atom_write(mut h, id, move Val.Bits { bits: 0 }, f, mut clk)?
+            .Continue
+        }
+    }
+}
+
+priv fn eval_fork_resume(
+    m: compiler.BirModule, index: Vec<Option<u32>>, fork: ForkResume, dst: u32, out: Val,
+    mut caller: EvalFrame, mut h: Heap, mut clk: EvalClock,
+) -> Option<(u32, Vec<Val>, ForkResume)> fails { Trap, Gap } {
+    match fork {
+        .Seal { raw_task, cell } => {
+            let ri = heap_record_at(h, eval_reg(caller, raw_task)?, 0)?
+            let none = eval_own_cell(1, 0, [], mut h, mut clk, caller)?
+            let fs: Vec<Val> = [
+                heap_record_at(h, ri, 0)?, heap_record_at(h, ri, 1)?, .Bits(cell), none,
+            ]
+            let inner = eval_own_cell(0, 0, move fs, mut h, mut clk, caller)?
+            let task = eval_own_cell(0, 0, [inner], mut h, mut clk, caller)?
+            eval_set(mut caller, dst, move task)?
+            .None
+        }
+        .Finish { cell, cleanup } => {
+            let prev = eval_bits(out)?
+            if prev == 0 { return .None }
+            if cleanup is .Some(cfn) {
+                return .Some((eval_callee(m, index, cfn)?, [.Bits(cell)], .Release { cell, prev }))
+            }
+            .Some((eval_rt_helper(m, index, .Release)?, [.Bits(cell), .Bits(prev)], .Ignore))
+        }
+        .Release { cell, prev } =>
+            .Some((eval_rt_helper(m, index, .Release)?, [.Bits(cell), .Bits(prev)], .Ignore))
+        .Ignore => .None
+    }
 }
 
 pub fn interp_guest_os(triple: str) -> Option<u8> {
@@ -2834,7 +3162,7 @@ priv fn eval_loop<C: EvalDeadline, H: TextHost>(
                 Gap { what } => { eval_fault_gap(m, f, pc, stack, h, clk.trace, mut cap); fail Gap { what } }
             }
         } else { match step {
-            EvalStep.Call { dst, func, has_args, captures, stack_env } => {
+            EvalStep.Call { dst, func, has_args, captures, stack_env, fork } => {
                 let gc_call_mk: Option<GcRetryMark> = if has_args && pc.ip > 0 && clk.steps > 0 {
                     heap_gc_retry_mark_at(h, clk, f, clk.steps - 1, .None)
                 } else {
@@ -2853,16 +3181,24 @@ priv fn eval_loop<C: EvalDeadline, H: TextHost>(
                     let pending_lent = eval_lents_total(val_lent)
                     if pending_lent != 0u64 { heap_check_bytes(clk, f.lent_bytes, pending_lent)?; clk.lent_bytes = clk.lent_bytes + pending_lent }
                     defer { if pending_lent != 0u64 { clk.lent_bytes = clk.lent_bytes - pending_lent } }
-                    let cap_vals = match stack_env { Option.Some(se) => eval_stack_env_inputs(se, f, stack, fib, h)?, Option.None => captures }
+                    let cap_vals = match stack_env {
+                        .Some(se) => eval_stack_env_inputs(
+                            m, func, call_args.len(), se, f, stack, fib, h,
+                        )?
+                        .None => captures
+                    }
                     let call_bb = pc.bb.to_u64(); let call_ip = if pc.ip > 0u64 { pc.ip - 1u64 } else { 0u64 }
                     if is_special {
                         // Intercepted calls bypass eval_call_enter, but a link gap still refuses the call.
                         if bc_gap(bc, func) is .Some(what) { fail Gap { what } }
                         let mk = eval_call_mark(h, clk, cap, fib)
                         try {
-                            let vals = eval_inputs(m, mut bc, call_bb, call_ip, call_args, cap_vals, f, mut h, mut clk)?
+                            let vals = eval_inputs(
+                                m, mut bc, func, call_bb, call_ip,
+                                call_args, cap_vals, f, mut h, mut clk,
+                            )?
                             if hosted && callbacks[func.to_u64()] is .Some(name) {
-                                guest_call(mut host, name, vals, dst, mut f, mut clk)?
+                                guest_call(mut host, name, vals, dst, mut f, mut h, mut clk)?
                                 false
                             } else if tape_pick(m, h, mut fib, func, vals, mut cap)? is Option.Some(v) {
                                 let dst_i = eval_at(f, dst)?
@@ -2907,14 +3243,22 @@ priv fn eval_loop<C: EvalDeadline, H: TextHost>(
                             }
                         }
                     } else if !eval_has_harness_tape(clk) {
-                        let vals = eval_inputs(m, mut bc, call_bb, call_ip, call_args, cap_vals, f, mut h, mut clk)?
+                        let vals = eval_inputs(
+                            m, mut bc, func, call_bb, call_ip,
+                            call_args, cap_vals, f, mut h, mut clk,
+                        )?
                         eval_call_enter(m, mut bc, func, dst, has_args, move Option<Vec<Val>>.Some(vals), move val_lent, move stack_env, mut f, mut pc, mut stack, mut pool, mut fib, mut h, mut clk, mut cap)?
+                        if fork is .Some { stack[stack.len() - 1].fork = fork }
                         false
                     } else {
                         let mk = eval_call_mark(h, clk, cap, fib)
                         try {
-                            let vals = eval_inputs(m, mut bc, call_bb, call_ip, call_args, cap_vals, f, mut h, mut clk)?
+                            let vals = eval_inputs(
+                                m, mut bc, func, call_bb, call_ip,
+                                call_args, cap_vals, f, mut h, mut clk,
+                            )?
                             eval_call_enter(m, mut bc, func, dst, has_args, move Option<Vec<Val>>.Some(vals), move val_lent, move stack_env, mut f, mut pc, mut stack, mut pool, mut fib, mut h, mut clk, mut cap)?
+                            if fork is .Some { stack[stack.len() - 1].fork = fork }
                             false
                         } catch {
                             Trap { kind: tk, func: tf, steps, site, detail } => {
@@ -2956,6 +3300,8 @@ priv fn eval_loop<C: EvalDeadline, H: TextHost>(
                 if stack.len() == 0 {
                     if entered_const && !clk.wrote {
                         try {
+                            let raw_out = std.mem.replace(mut out, .Unit)
+                            out = eval_const_settle_lent(move raw_out, lent, 0, mut h, mut clk)?
                             eval_const_leave(mut clk, mut h, entry_ck)?
                         } catch {
                             Gap { what } => { eval_fault_gap(m, f, pc, stack, h, clk.trace, mut cap); fail Gap { what } }
@@ -2984,10 +3330,10 @@ priv fn eval_loop<C: EvalDeadline, H: TextHost>(
                     if f.func.to_u64() >= m.functions.len() {
                         let ck = f.func.to_u64() - m.functions.len()
                         if const_slot_ok(clk, ck) {
-                            if lent != 0u64 {
-                                heap_check_bytes(clk, saved.caller.lent_bytes, lent)?
-                                heap_reserve(mut clk, saved.caller, Spend { host_bytes: lent, native_allocs: 0 })?
-                                lent = 0u64
+                            if lent != 0 {
+                                let raw_out = std.mem.replace(mut out, .Unit)
+                                out = eval_const_settle_lent(move raw_out, lent, saved.caller.lent_bytes, mut h, mut clk)?
+                                lent = 0
                             }
                             eval_const_leave(mut clk, mut h, ck)?
                             out = val_strip_str_cap(move out)
@@ -3006,7 +3352,22 @@ priv fn eval_loop<C: EvalDeadline, H: TextHost>(
                     let written = if was_const {
                         heap_gc_clone_const_ret(m, mut bc, mut h, move out, dst, const_k, mut clk, mut saved.caller, mut stack, mut fib)?
                     } else { out }
-                    if lent != 0 {
+                    if saved.fork is .Some(fork_resume) {
+                        let next_call = eval_fork_resume(
+                            m, index, fork_resume, dst, written, mut saved.caller, mut h, mut clk,
+                        )?
+                        if move next_call is .Some((nf, nvals, nfork)) {
+                            let spc = saved.pc
+                            eval_call_enter(
+                                m, mut bc, nf, 0, false, move Option<Vec<Val>>.Some(nvals), [],
+                                move Option<StackEnvResume>.None, mut saved.caller, mut spc,
+                                mut stack, mut pool, mut fib, mut h, mut clk, mut cap,
+                            )?
+                            saved.pc = spc
+                            let top = stack.len() - 1
+                            stack[top].fork = .Some(nfork)
+                        }
+                    } else if lent != 0 {
                         let di = eval_at(saved.caller, dst)?
                         let base_lent = saved.caller.lent_bytes - eval_lent_at(saved.caller, di)
                         if !heap_bytes_fit(clk, base_lent, lent) && heap_gc_can_retry_at(h, clk, clk.steps, clk.bytes) {
@@ -3046,7 +3407,9 @@ priv fn eval_loop<C: EvalDeadline, H: TextHost>(
                     let ret_func = f.func
                     let no_ret: Val = .Unit
                     eval_return_writebacks(m, ret_func, saved.has_args, saved.stack_env, saved.pc, mut f, mut saved.caller, mut no_ret, mut stack, mut fib, mut h, mut clk)?
-                    let dst = saved.dst; eval_set(mut saved.caller, dst, move Val.Unit)?
+                    if saved.fork is .None {
+                        eval_set(mut saved.caller, saved.dst, move Val.Unit)?
+                    }
                 } catch {
                     Trap { kind, func, steps, site, detail } => {
                         let t = eval_fault_trap_after_return(m, saved.caller, saved.pc, stack, h, clk.trace, mut cap, kind, func, steps, site, detail)

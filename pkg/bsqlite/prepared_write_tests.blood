@@ -46,8 +46,8 @@ test "prepared UPDATE and DELETE re-evaluate comparisons and see savepoint rollb
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT UNIQUE,tag TEXT,b BLOB);BEGIN;INSERT INTO t VALUES(1,10,'a',x'00ff'),(2,20,'b',x'')")?
         assert statement_run(mut db, "SAVEPOINT a")? == .Done
-        let st = db.prepare("UPDATE t SET v=v+?2 WHERE id>=?1 RETURNING id,v,?+id")?
-        let run = try {
+        with_prepared(mut db,
+            "UPDATE t SET v=v+?2 WHERE id>=?1 RETURNING id,v,?+id") { mut st, mut db =>
             st.bind(1, .Int(1))?
             st.bind(2, .Int(1))?
             st.bind(3, .Int(100))?
@@ -67,19 +67,14 @@ test "prepared UPDATE and DELETE re-evaluate comparisons and see savepoint rollb
             st.bind(2, .Int(2))?
             assert st.step(mut db)? == .Row && test_integer(st, 1)? == 22
             assert st.step(mut db)? == .Done
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         assert statement_run(mut db, "COMMIT")? == .Done
         assert connection_int(mut db, "SELECT sum(v) FROM t")? == 32
-        let del = db.prepare("DELETE FROM t WHERE id=? RETURNING *,?1")?
-        let deleted = try {
+        with_prepared(mut db, "DELETE FROM t WHERE id=? RETURNING *,?1") { mut del, mut db =>
             del.bind(1, .Text([50]))?
             assert del.step(mut db)? == .Row && test_integer(del, 1)? == 22
             assert blob_is(del.column(3)?, b"") && text_is(del.column(4)?, b"2")
-        }
-        checked_finish(move del, mut db)?
-        if deleted is .Err(e) { fail e }
+        }?
         assert connection_int(mut db, "SELECT v FROM t")? == 10
     }
 }
@@ -127,8 +122,7 @@ test "prepared DDL decodes without effects; index rebuild and schema rollback in
                     "INSERT INTO t VALUES(1,(unknown))", "UPDATE t SET v=?1 WHERE nope=?2", "DELETE FROM t RETURNING nope"] {
             assert prepare_error(mut db, bad) is .Some
         }
-        let st = db.prepare("UPDATE t SET v=? WHERE k=? RETURNING *")?
-        let run = try {
+        with_prepared(mut db, "UPDATE t SET v=? WHERE k=? RETURNING *") { mut st, mut db =>
             st.bind(1, .Text([99]))?
             st.bind(2, .Int(2))?
             assert statement_run(mut db, "CREATE UNIQUE INDEX ix ON t(v)")? == .Done
@@ -151,9 +145,7 @@ test "prepared DDL decodes without effects; index rebuild and schema rollback in
             assert statement_run(mut db, "INSERT INTO t VALUES('x',88,2)")? == .Done
             assert st.step(mut db)? == .Row && st.column_count() == 3
             assert text_is(st.column(0)?, b"a") && test_integer(st, 1)? == 88 && test_integer(st, 2)? == 2
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -207,11 +199,11 @@ priv fn check_drain(mut db: Database, mut st: Statement, mut idle: Statement) ne
     idle.bind(1, .Int(8))?
 }
 
-priv fn exercise_drain(mut db: Database, mut st: Statement, exit: DrainExit) needs { std.sys.Fs } fails { Error } {
-    let idle = db.prepare("SELECT ?")?
-    let running = try check_drain(mut db, mut st, mut idle)
-    checked_finish(move idle, mut db)?
-    if running is .Err(e) { fail e }
+priv fn exercise_drain(mut db: Database, mut st: Statement, exit: DrainExit)
+    needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    with_prepared(mut db, "SELECT ?") { mut idle, mut db =>
+        check_drain(mut db, mut st, mut idle)?
+    }?
     assert test_integer(st, 0)? == 1 && test_integer(st, 1)? == 2
     if exit == .Reset || exit == .Undo {
         st.reset(mut db)?
@@ -235,13 +227,10 @@ test "prepared spilled RETURNING completes 257 updates once on DONE reset and fi
             defer Database.close(move db)
             let explicit = exit == .Commit || exit == .Undo
             if explicit { let _ = db.exec("BEGIN")? }
-            let st = db.prepare("UPDATE t SET k=k+?1 RETURNING id,k-?3,?2")?
-            let run = try {
+            with_prepared(mut db, "UPDATE t SET k=k+?1 RETURNING id,k-?3,?2") { mut st, mut db =>
                 st.bind(3, .Int(plus))?
                 exercise_drain(mut db, mut st, exit)?
-            }
-            checked_finish(move st, mut db)?
-            if run is .Err(e) { fail e }
+            }?
             assert db.session.pager.work.spool_top == 0 && db.session.draining.len() == 0
             assert in_transaction(db.session.pager) == explicit
             if exit == .Commit { let _ = db.exec("COMMIT")? }
@@ -297,7 +286,9 @@ priv fn step_and_rewind(mut st: Statement, mut db: Database) needs { std.sys.Fs 
     st.reset(mut db)?
 }
 
-priv fn repeated_steps(mut db: Database, mut start: Statement, mut edit: Statement, mut stop: Statement) needs { std.sys.Fs } fails { Error } {
+priv fn repeated_steps(
+    mut db: Database, mut start: Statement, mut edit: Statement, mut stop: Statement,
+) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
     let seen = db.session.pager.observed
     assert seen.admissions == 1 && seen.closed == 1 && seen.compiles == 3
     assert seen.visits >= seen.claims && seen.claims > 3
@@ -317,18 +308,18 @@ priv fn repeated_steps(mut db: Database, mut start: Statement, mut edit: Stateme
     assert db.session.pager.observed.successors == 32
 }
 
-priv fn edit_repeatedly(mut db: Database, mut start: Statement, mut edit: Statement) needs { std.sys.Fs } fails { Error } {
+priv fn edit_repeatedly(mut db: Database, mut start: Statement, mut edit: Statement)
+    needs { std.sys.Fs, std.test.Asserts } fails { Error } {
     let stop = db.prepare("COMMIT")?
-    let run = try repeated_steps(mut db, mut start, mut edit, mut stop)
-    checked_finish(move stop, mut db)?
-    if run is .Err(e) { fail e }
+    defer checked_finish(move stop, mut db)?
+    repeated_steps(mut db, mut start, mut edit, mut stop)?
 }
 
-priv fn prepared_cycle(mut db: Database, mut start: Statement) needs { std.sys.Fs } fails { Error } {
+priv fn prepared_cycle(mut db: Database, mut start: Statement)
+    needs { std.sys.Fs, std.test.Asserts } fails { Error } {
     let edit = db.prepare("UPDATE t SET k=k+1 WHERE id=?1")?
-    let run = try edit_repeatedly(mut db, mut start, mut edit)
-    checked_finish(move edit, mut db)?
-    if run is .Err(e) { fail e }
+    defer checked_finish(move edit, mut db)?
+    edit_repeatedly(mut db, mut start, mut edit)?
 }
 
 test "prepared point commits transfer admission through checkpoint, no-op and rebind" {
@@ -338,10 +329,9 @@ test "prepared point commits transfer admission through checkpoint, no-op and re
             let db = Database.open_writer("/db", "")?
             defer Database.close(move db)
             let _ = db.exec("PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=$n")?
-            let start = db.prepare("BEGIN IMMEDIATE")?
-            let run = try prepared_cycle(mut db, mut start)
-            checked_finish(move start, mut db)?
-            if run is .Err(e) { fail e }
+            with_prepared(mut db, "BEGIN IMMEDIATE") { mut start, mut db =>
+                prepared_cycle(mut db, mut start)?
+            }?
             let expected = if n == 0 { 1i64 } else { 2i64 }
             assert connection_int(mut db, "SELECT min(k-id) FROM t")? == expected
             assert connection_int(mut db, "SELECT max(k-id) FROM t")? == expected
@@ -363,8 +353,7 @@ test "prepared writes cannot escalate a reader, and a WAL writer edits its pinne
         }
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
-        let st = db.prepare("UPDATE t SET k=? RETURNING id")?
-        let run = try {
+        with_prepared(mut db, "UPDATE t SET k=? RETURNING id") { mut st, mut db =>
             st.bind(1, .Int(6))?
             assert (try std.sys.Fs.rename("/db", "/old")) is .Ok
             assert (try std.sys.Fs.write("/db", [])) is .Ok
@@ -376,9 +365,7 @@ test "prepared writes cannot escalate a reader, and a WAL writer edits its pinne
             assert db.session.pager.observed.successors == 1 && (try std.sys.Fs.stat("/db")) is .Ok(meta) && meta.len == 0
             assert (try std.sys.Fs.remove("/db")) is .Ok && (try std.sys.Fs.rename("/old", "/db")) is .Ok
             assert connection_int(mut db, "SELECT sum(k) FROM t")? == 18
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
     }
 }
 
@@ -389,8 +376,7 @@ test "prepared late CHECK failure drops spilled rows and only its private statem
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE q(id INTEGER PRIMARY KEY,k INT CHECK(k<=257),s TEXT DEFAULT 'abc'); BEGIN; SAVEPOINT a")?
         assert statement_run(mut db, "INSERT INTO q(id,k) SELECT id,k FROM t")? == .Done
-        let st = db.prepare("UPDATE q SET k=k+1 RETURNING k,?1")?
-        let run = try {
+        with_prepared(mut db, "UPDATE q SET k=k+1 RETURNING k,?1") { mut st, mut db =>
             st.bind(1, .Blob(Vec.filled(300, 0x44u8)))?
             for _ in 0..2 {
                 assert (try st.step(mut db)) is .Err(.Constraint)
@@ -399,9 +385,7 @@ test "prepared late CHECK failure drops spilled rows and only its private statem
                 assert in_transaction(db.session.pager)
                 assert connection_int(mut db, "SELECT count(*) FROM q WHERE k=id AND s='abc'")? == 257
             }
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
         assert statement_run(mut db, "UPDATE OR IGNORE q SET k=k+1 RETURNING k")? == .Row
         assert connection_int(mut db, "SELECT sum(k-id) FROM q")? == 256
         let _ = db.exec("ROLLBACK TO a; RELEASE a; COMMIT")?

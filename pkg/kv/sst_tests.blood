@@ -5,10 +5,7 @@ priv fn discard_owned(move v: Vec<u8>) -> u64 { v.len() }
 
 priv fn sst_iter_fails_closed(move clean: Vec<u8>, row1_off: u64) -> bool {
     provide { std.sys.Fs.Empty } {
-        let opened: Result<SstReader, Error> = try {
-            Result.Ok { value: SstReader.open_mem(move flipped_at(clean, row1_off + 2u64), VerifyMode.Fast)? }
-        } catch { e => Result.Err { error: e } }
-        match opened {
+        match (try SstReader.open_mem(move flipped_at(clean, row1_off + 2), .Fast)) {
             Result.Err { .. } => false,
             Result.Ok { value: r_bad } => {
                 let it: TableIter = TableIter.new(100u64)
@@ -18,26 +15,14 @@ priv fn sst_iter_fails_closed(move clean: Vec<u8>, row1_off: u64) -> bool {
                     Result.Ok { value: true }
                 } catch { e => Result.Err { error: e } }
                 close_quiet(move r_bad)
-                match scan {
-                    Result.Err { error: Error.Corrupt } => !it.valid(),
-                    _ => false,
-                }
+                scan is .Err(.Corrupt) && !it.valid()
             }
         }
     }
 }
 
 priv fn sst_builder_rejects_bits(bpk: u32) -> bool {
-    let r: Result<SstBuilder, Error> = try {
-        Result.Ok { value: SstBuilder.new(SstOptions { bits_per_key: bpk })? }
-    } catch { e => Result.Err { error: e } }
-    match r {
-        Result.Err { error } => error is Error.InvalidOption,
-        Result.Ok { value } => {
-            let _ = discard_owned(SstBuilder.finish_vec(move value))
-            false
-        }
-    }
+    (try SstBuilder.new(SstOptions { bits_per_key: bpk })) is .Err(.InvalidOption)
 }
 
 priv fn make_key_16(i: u64, mut dst: std.bytes.Bytes) {
@@ -85,8 +70,7 @@ priv fn unwrap_ok(res: Result<bool, Error>) -> bool fails { Error } {
 }
 
 priv fn assert_corrupt_open(move bytes: Vec<u8>, mode: VerifyMode) needs { std.r#test.Asserts } {
-    let res: Result<SstReader, Error> = try { Result.Ok { value: SstReader.open_mem(move bytes, mode)? } } catch { e => Result.Err { error: e } }
-    match res {
+    match (try SstReader.open_mem(move bytes, mode)) {
         Result.Err { error } => assert error == Error.Corrupt
         Result.Ok { value: r } => { close_mem(move r); assert false }
     }
@@ -103,27 +87,27 @@ test "xxh64 matches published empty and short RFC 8878 vectors" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn check_bloom_10k_zero_alloc(buf: [u8], blocks: u32, mut k: std.bytes.Bytes) -> u64 needs { std.r#test.Asserts } {
+priv fn check_bloom_10k_zero_alloc(buf: [u8], blocks: u32, mut k: std.bytes.Bytes) -> u64 needs { std.r#test.Asserts } fails { Error } {
     for i in 0u64..10000u64 {
         make_key_16(i, mut k)
-        assert bloom_may_contain_slice(buf, blocks, k.view_of())
+        assert bloom_may_contain_slice_hashed(buf, 0u64, blocks, key_hash(k.view_of()))?
     }
     let fps: u64 = 0u64
     for i in 0u64..10000u64 {
         make_miss_key_16(i, mut k)
-        if bloom_may_contain_slice(buf, blocks, k.view_of()) { fps = fps + 1u64 }
+        if bloom_may_contain_slice_hashed(buf, 0u64, blocks, key_hash(k.view_of()))? { fps = fps + 1u64 }
     }
     fps
 }
 
 test "split-block bloom has zero false negatives and <= 1.5% FP at 10 bits/key" {
-    let fb: BloomBuilder = bloom_builder_new(10u32)
+    let fb: BloomBuilder = bloom_builder_with_capacity(10u32, 0u64)
     let k: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
     for i in 0u64..10000u64 { make_key_16(i, mut k); bloom_builder_add(mut fb, k.view_of()) }
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let blocks: u32 = bloom_builder_finish_into(fb, mut buf)
     assert blocks > 0u32 && buf.len() == blocks.to_u64() * 64u64
-    let fps: u64 = check_bloom_10k_zero_alloc(buf.view_of(), blocks, mut k)
+    let fps: u64 = check_bloom_10k_zero_alloc(buf.view_of(), blocks, mut k)?
     assert fps <= 150u64
 }
 
@@ -144,7 +128,7 @@ priv fn check_10k_pair(r: SstReader, rz: SstReader) -> bool needs { std.sys.Fs, 
     }
     make_key_16(9990u64, mut k)
     let _ = sst_reader_get_cached_into(rz, mut cache, 1u64, k.view_of(), 20000u64, mut scratch, mut out)?
-    block_cache_stats(cache).hits > 0u64 && block_cache_stats(cache).evictions > 0u64
+    cache.stats.hits > 0u64 && cache.stats.evictions > 0u64
 }
 
 test "round-trip 10000 sorted keys uncompressed and zstd compressed" {
@@ -637,9 +621,7 @@ test "adversarial SST footer entries, seq bounds, oversized delta key, and bloom
     blk.push_u64_le(pack_trailer(1u64, ValueKind.Put)); blk.push_byte(50u8)
     blk.push_u32_le(0u32); blk.push_u32_le(1u32)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let br: Result<LookupHit, Error> = try { Result.Ok { value: block_get_into(blk.view_of(), b"B", MAX_SEQ, mut out)? } }
-    catch { e => Result.Err { error: e } }
-    assert br is Result.Err { error: Error.Corrupt }
+    assert (try block_get_into(blk.view_of(), b"B", MAX_SEQ, mut out)) is .Err(.Corrupt)
     // Extreme block_size rejected cleanly; bloom_block_count saturates without overflow.
     assert (try { let _ = SstBuilder.new(SstOptions { block_size: 0xffff_ffff_ffff_ffffu64 })?; false } catch { e => e is Error.InvalidOption })
     assert bloom_block_count(0x2_0000_0000u64, 0xffff_ffffu32) == 0xffff_ffffu32
@@ -692,16 +674,12 @@ test "SST rejects huge bits_per_key, padded empty footer, mismatched slice lengt
     // Corrupt second block so seek_first succeeds, then stepping into block 1 fails and clears valid().
     let r_probe: SstReader = SstReader.open_mem(move dup_vec(clean), VerifyMode.Fast)?
     let rscratch: std.bytes.Bytes = std.bytes.Bytes.new()
-    let row1: Result<BlockIndexRow, Error> = provide { std.sys.Fs.Empty } {
-        try { Result.Ok { value: sst_read_row_parts(r_probe.backing, r_probe.meta, 1u32, mut rscratch)? } }
-        catch { e => Result.Err { error: e } }
+    let row1 = provide { std.sys.Fs.Empty } {
+        try sst_read_row_parts(r_probe.backing, r_probe.meta, 1, mut rscratch)
     }
     close_mem(move r_probe)
-    let iter_closed: bool = match row1 {
-        Result.Err { .. } => false,
-        Result.Ok { value: r1 } => sst_iter_fails_closed(move clean, r1.block_off),
-    }
-    assert iter_closed
+    let assert .Ok(r1) = row1
+    assert sst_iter_fails_closed(move clean, r1.block_off)
 }
 
 test "verified-block bits skip a repeat block checksum while a clear bit still refuses a flipped payload" {
@@ -720,14 +698,8 @@ test "verified-block bits skip a repeat block checksum while a clear bit still r
 
     // 1. A clear bit re-hashes the frame, so the flipped payload byte is caught.
     let bits: Vec<u64> = [0u64]
-    let first: Result<u64, Error> = try {
-        Result.Ok { value: sst_frame_check(frame_bad, 0u64, mut bits, ChecksumKind.Xxh64)?.0 }
-    } catch { e => Result.Err { error: e } }
-    let refused: bool = match first {
-        Result.Err { error: Error.Corrupt } => true
-        _ => false,
-    }
-    assert refused && !bit_test(bits.view_of(), 0u64)
+    assert (try sst_frame_check(frame_bad, 0, mut bits, .Xxh64)) is .Err(.Corrupt)
+    assert !bit_test(bits.view_of(), 0)
 
     // 2. Once the bit is set the same corrupt frame returns its payload without re-hashing: that
     //    is the verified-block skip, and it is only safe because the mapping is immutable.
@@ -766,10 +738,7 @@ test "in-place verified reads return exactly the scratch-path hits for every key
             Result.Ok { value: () }
         } catch { e => Result.Err { error: e } }
         close_quiet(move r)
-        match scanned {
-            Result.Ok { .. } => ()
-            Result.Err { error } => fail error,
-        }
+        if scanned is .Err(e) { fail e }
         assert checked == 10000u64 && bit_test(bits.view_of(), 0u64)
     }
 }
@@ -1018,10 +987,7 @@ test "block_get_into matches an entry-order reference across restarts, prefix ke
 /// caller's comparison fails loudly without an early return out of the provided layer.
 priv fn test_block_first_key(s: [u8], m: TableMeta, i: u64) -> [u8] {
     let rows_base: u64 = m.index_off + FANOUT_BYTES
-    let decoded: Result<BlockIndexRow, Error> = try {
-        Result.Ok { value: decode_row_at(s, rows_base + i * BLOCK_INDEX_ROW_LEN, m.filter_off)? }
-    } catch { e => Result.Err { error: e } }
-    match decoded {
+    match (try decode_row_at(s, rows_base + i * BLOCK_INDEX_ROW_LEN, m.filter_off)) {
         Result.Err { .. } => s[0u64..0u64]
         Result.Ok { value: row } => {
             let fence_base: u64 = rows_base + m.block_count.to_u64() * BLOCK_INDEX_ROW_LEN
@@ -1116,22 +1082,12 @@ test "find_lower_slice matches a linear scan when every block shares one 8-byte 
 // ---- Columnar v3 block, compact index, corruption, cache eviction, and 12k-op differential tests ----
 
 priv fn block_parse_is_corrupt(payload: [u8]) -> bool {
-    let r: Result<BlockView, Error> = try { Result.Ok { value: block_parse(payload)? } }
-    catch { e => Result.Err { error: e } }
-    match r {
-        Result.Err { error: Error.Corrupt } => true
-        _ => false
-    }
+    (try block_parse(payload)) is .Err(.Corrupt)
 }
 
 priv fn block_get_is_corrupt(payload: [u8], key: [u8]) -> bool {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let r: Result<LookupHit, Error> = try { Result.Ok { value: block_get_into(payload, key, MAX_SEQ, mut out)? } }
-    catch { e => Result.Err { error: e } }
-    match r {
-        Result.Err { error: Error.Corrupt } => true
-        _ => false
-    }
+    (try block_get_into(payload, key, MAX_SEQ, mut out)) is .Err(.Corrupt)
 }
 
 priv fn make_hdr_bytes(count: u32, flags: u16, cpfx: u16, fkrem: u16, res: u16, fvlen: u32) -> std.bytes.Bytes {
@@ -1257,7 +1213,7 @@ test "columnar v3 block modes: fixed/var, NUL tag ties, empty key/val, >64 KiB w
     }
 }
 
-test "columnar v3 rejects corrupt headers, bad offsets, bad plain tags, and SST_VERSION 2" {
+test "columnar v3 rejects corrupt headers, bad offsets, bad plain tags, and SST_VERSION 2 and 3" {
     assert block_parse_is_corrupt(b"short")
     let h0 = make_hdr_bytes(0u32, 3u16, 0u16, 0u16, 0u16, 0u32); assert block_parse_is_corrupt(h0.view_of())
     let h1 = make_hdr_bytes(1u32, 16u16, 0u16, 0u16, 0u16, 0u32); assert block_parse_is_corrupt(h1.view_of())
@@ -1293,20 +1249,23 @@ test "columnar v3 rejects corrupt headers, bad offsets, bad plain tags, and SST_
     let zcrc: u64 = xxh64(zf.view_of())
     zf.push_u64_le(zcrc)
     let bits: Vec<u64> = [0u64]
-    let zres: Result<u64, Error> = try {
-        Result.Ok { value: sst_check_plain_frame(zf.view_of(), 0u64, mut bits, ChecksumKind.Xxh64)? }
-    } catch { e => Result.Err { error: e } }
-    assert (zres is Result.Err { error: Error.Corrupt }) && !bit_test(bits.view_of(), 0u64)
+    assert (try sst_check_plain_frame(zf.view_of(), 0, mut bits, .Xxh64)) is .Err(.Corrupt)
+    assert !bit_test(bits.view_of(), 0)
 
-    // SST_VERSION == 2 is rejected as Corrupt even with a matching footer CRC.
+    // Older SST_VERSION values (2 and 3) are rejected as Corrupt even with a matching footer CRC.
+    assert SST_VERSION == 4
     let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?
     sb.add(b"k", 1u64, ValueKind.Put, b"v")?
-    let v2: Vec<u8> = SstBuilder.finish_vec(move sb)
-    let foff: u64 = v2.len() - SST_FOOTER_LEN
-    std.bytes.store_u32_le(mut v2.items, foff + 8u64, 2u32)
-    let fcrc: u64 = xxh64(v2.items.slice_u8(foff, foff + 64u64))
-    std.bytes.store_u64_le(mut v2.items, foff + 64u64, fcrc)
-    assert_corrupt_open(move v2, VerifyMode.Fast)
+    let base_sst: Vec<u8> = SstBuilder.finish_vec(move sb)
+    let foff: u64 = base_sst.len() - SST_FOOTER_LEN
+    assert std.bytes.load_u32_le(base_sst.view_of(), foff + SST_FOOTER_VERSION_AT) == 4
+    for old_ver in [2u32, 3] {
+        let old: Vec<u8> = base_sst.clone()
+        std.bytes.store_u32_le(mut old.items, foff + SST_FOOTER_VERSION_AT, old_ver)
+        let fcrc: u64 = xxh64(old.items.slice_u8(foff, foff + SST_FOOTER_CRC_SPAN))
+        std.bytes.store_u64_le(mut old.items, foff + SST_FOOTER_CRC_AT, fcrc)
+        assert_corrupt_open(move old, .Fast)
+    }
 }
 
 test "compact OpenTable index and packed spans match brute-force fence scan and handle unsorted fences" {
@@ -1568,11 +1527,12 @@ test "Zstd table with plain-fallback block over MAX_DECOMPRESS_BYTES reopens whi
     std.bytes.store_u32_le(mut mix.items, mix_rows + BLOCK_INDEX_ROW_LEN + 16u64, min_span)
     let mix_f_at: u64 = mix_foff + mix_meta_len
     let mcrc_mix: u64 = xxh64(mix.view_of()[mix_foff..mix_f_at])
-    let body: Vec<u8> = sst_footer_encode_body(SstFooter {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SST_FOOTER_CRC_SPAN)
+    sst_footer_encode_body_into(SstFooter {
         magic: SST_MAGIC, version: SST_VERSION, flags: FLAG_COMP_ZSTD | FLAG_SPLIT_KEY, filter_off: mix_foff,
         entries: mix_cap, min_seq: 1u64, max_seq: mix_cap, filter_blocks: 0u32, block_count: 2u32, meta_crc: mcrc_mix,
-    })
-    for i in 0u64..SST_FOOTER_CRC_SPAN { mix[mix_f_at + i] = body[i] }
+    }, mut body)
+    for i in 0u64..SST_FOOTER_CRC_SPAN { mix[mix_f_at + i] = body.byte(i) }
     let mix_crc: u64 = xxh64(body.view_of())
     std.bytes.store_u64_le(mut mix.items, mix_f_at + SST_FOOTER_CRC_AT, mix_crc)
     let r_mix: SstReader = SstReader.open_mem(move dup_vec(mix), VerifyMode.Fast)?
@@ -1709,12 +1669,11 @@ test "zero-common-prefix index rejects bad interior fence offset, length, and st
     assert_corrupt_open(move bad_pfx, VerifyMode.Full)
 }
 
-priv fn assert_corrupt_pread(path: str, raw: Vec<u8>, mode: VerifyMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn assert_corrupt_pread(path: str, raw: Vec<u8>, mode: VerifyMode)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError }
+{
     std.sys.Fs.write(path, dup_vec(raw))?
-    let res: Result<SstReader, Error> = try {
-        Result.Ok { value: SstReader.open_pread(path, mode)? }
-    } catch { e => Result.Err { error: e } }
-    match res {
+    match (try SstReader.open_pread(path, mode)) {
         Result.Err { error } => assert error == Error.Corrupt
         Result.Ok { value: r } => { close_quiet(move r); assert false }
     }
@@ -1726,14 +1685,9 @@ priv fn assert_corrupt_all_backings(path: str, raw: Vec<u8>) needs { std.sys.Fs,
         let mode: VerifyMode = modes[mi]
         assert_corrupt_open(move dup_vec(raw), mode)
         let b_map: TableBacking = backing_from_map(std.ReadMap.from_vec(dup_vec(raw)))
-        let r_map: Result<TableMeta, Error> = try {
-            Result.Ok { value: sst_validate_backing(b_map, mode)? }
-        } catch { e => Result.Err { error: e } }
+        let r_map = try sst_validate_backing(b_map, mode)
         let _ = (try backing_close(move b_map)).ok()
-        assert match r_map {
-            Result.Err { error } => error == Error.Corrupt
-            Result.Ok { .. } => false
-        }
+        assert r_map is .Err(.Corrupt)
         assert_corrupt_pread(path, raw, mode)?
     }
 }
@@ -2101,9 +2055,8 @@ priv fn validate_pread_stream_res(path: str, mode: VerifyMode, bound: u64, chunk
         .Ok(v) => v
         .Err(e) => return Result.Err { error: e }
     }
-    let res: Result<TableMeta, Error> = try {
-        Result.Ok { value: sst_validate_pread_with(tb, mode, bound, chunk)? }
-    } catch { e => Result.Err { error: e } }
+    let unused: std.bytes.Bytes = std.bytes.Bytes.new()
+    let res = try sst_validate_pread_into(tb, mode, bound, chunk, .Drop, mut unused)
     let _ = (try backing_close(move tb)).ok()
     res
 }
@@ -2115,27 +2068,20 @@ priv fn assert_corrupt_all_and_stream(path: str, raw: Vec<u8>) needs { std.sys.F
     let modes: [VerifyMode; 2] = [VerifyMode.Fast, VerifyMode.Full]
     for mi in 0u64..2u64 {
         for ci in 0u64..3u64 {
-            let r = validate_pread_stream_res(path, modes[mi], 0u64, chunks[ci])
-            assert match r {
-                Result.Err { error } => error == Error.Corrupt
-                Result.Ok { .. } => false
-            }
+            assert validate_pread_stream_res(path, modes[mi], 0, chunks[ci]) is .Err(.Corrupt)
         }
     }
 }
 
-priv fn assert_valid_all_and_stream(path: str, raw: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+priv fn assert_valid_all_and_stream(path: str, raw: Vec<u8>)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, Error }
+{
     let rm: SstReader = SstReader.open_mem(move dup_vec(raw), VerifyMode.Full)?
     close_mem(move rm)
     let bm: TableBacking = backing_from_map(std.ReadMap.from_vec(dup_vec(raw)))
-    let m_res: Result<TableMeta, Error> = try {
-        Result.Ok { value: sst_validate_backing(bm, VerifyMode.Full)? }
-    } catch { e => Result.Err { error: e } }
+    let m_res = try sst_validate_backing(bm, .Full)
     let _ = (try backing_close(move bm)).ok()
-    match m_res {
-        Result.Ok { .. } => ()
-        Result.Err { error } => fail error
-    }
+    if m_res is .Err(e) { fail e }
     assert_valid_pread(path, raw)?
     let chunks: [u64; 3] = [1u64, 7u64, 64u64]
     for ci in 0u64..3u64 {
@@ -2145,14 +2091,7 @@ priv fn assert_valid_all_and_stream(path: str, raw: Vec<u8>) needs { std.sys.Fs 
 }
 
 priv fn verify_parts_corrupt(b: TableBacking, meta: TableMeta) -> bool needs { std.sys.Fs } {
-    let res: Result<(), Error> = try {
-        sst_verify_parts(b, meta)?
-        Result.Ok { value: () }
-    } catch { e => Result.Err { error: e } }
-    match res {
-        Result.Err { error } => error == Error.Corrupt
-        Result.Ok { .. } => false
-    }
+    (try sst_verify_parts(b, meta)) is .Err(.Corrupt)
 }
 
 priv fn swap_index_rows(mut v: Vec<u8>, rows_base: u64, a: u64, b: u64) {
@@ -2191,13 +2130,7 @@ priv fn build_oversized_tie_sst(base: Vec<u8>, m: TableMeta, last0: u8, last1: u
 
 priv fn read_row_parts_corrupt(b: TableBacking, meta: TableMeta, idx: u32) -> bool needs { std.sys.Fs } {
     let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
-    let rr: Result<BlockIndexRow, Error> = try {
-        Result.Ok { value: sst_read_row_parts(b, meta, idx, mut scratch)? }
-    } catch { e => Result.Err { error: e } }
-    match rr {
-        Result.Err { error } => error == Error.Corrupt
-        Result.Ok { .. } => false
-    }
+    (try sst_read_row_parts(b, meta, idx, mut scratch)) is .Err(.Corrupt)
 }
 
 test "SST rejects out-of-order equal-prefix fences and unflagged equal fences across all paths" {
@@ -2502,25 +2435,14 @@ test "sst_verify_parts and sst_read_row_parts reject length mismatch and offset 
 
 priv fn find_lower_eq_corrupt(b: TableBacking, meta: TableMeta, target: [u8]) -> bool needs { std.sys.Fs } {
     let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
-    let rr: Result<(u32, bool), Error> = try {
-        Result.Ok { value: sst_find_block_lower_eq(b, meta, target, key_prefix_be(target), mut scratch)? }
-    } catch { e => Result.Err { error: e } }
-    match rr {
-        Result.Err { error } => error == Error.Corrupt
-        Result.Ok { .. } => false
-    }
+    let pfx = key_prefix_be(target)
+    (try sst_find_block_lower_eq(b, meta, target, pfx, mut scratch)) is .Err(.Corrupt)
 }
 
 priv fn find_lower_indexed_corrupt(
     s: [u8], meta: TableMeta, pfx: [u8], idx_table: [u64], bc: u64, target: [u8],
 ) -> bool {
-    let rr: Result<(u32, bool), Error> = try {
-        Result.Ok { value: find_lower_indexed(s, meta, pfx, idx_table, bc, target)? }
-    } catch { e => Result.Err { error: e } }
-    match rr {
-        Result.Err { error } => error == Error.Corrupt
-        Result.Ok { .. } => false
-    }
+    (try find_lower_indexed(s, meta, pfx, idx_table, bc, target)) is .Err(.Corrupt)
 }
 
 priv fn synth_meta(filter_off: u64, index_off: u64, block_count: u32, file_len: u64) -> TableMeta {
@@ -2669,14 +2591,16 @@ test "sst_find_block_lower_eq and has_next_split reject unvalidated TableMeta on
     }
 }
 
-test "block_decode_tag rejects payload_len past scratch.len and sst_footer_seal copies seal bytes" {
+test "block_decode_tag_bufs rejects payload_len past scratch.len and sst_footer_seal copies seal bytes" {
     let plain: std.bytes.Bytes = std.bytes.Bytes.new()
     plain.push_bytes(b"abcd")
-    assert (try block_decode_tag(mut plain, 5u64, COMP_TAG_NONE)) is .Err(Error.Corrupt)
-    assert (try block_decode_tag(mut plain, std.u64.MAX, COMP_TAG_NONE)) is .Err(Error.Corrupt)
-    assert (try block_decode_tag(mut plain, 5u64, COMP_TAG_ZSTD)) is .Err(Error.Corrupt)
-    assert (try block_decode_tag(mut plain, std.u64.MAX, COMP_TAG_ZSTD)) is .Err(Error.Corrupt)
-    let ok_len: u64 = block_decode_tag(mut plain, 4u64, COMP_TAG_NONE)?
+    let dscratch = std.compress.zstd.DecompressScratch.new()
+    let decoded: Vec<u8> = []
+    assert (try block_decode_tag_bufs(mut plain, 5u64, COMP_TAG_NONE, .Zstd, mut dscratch, mut decoded)) is .Err(Error.Corrupt)
+    assert (try block_decode_tag_bufs(mut plain, std.u64.MAX, COMP_TAG_NONE, .Zstd, mut dscratch, mut decoded)) is .Err(Error.Corrupt)
+    assert (try block_decode_tag_bufs(mut plain, 5u64, COMP_TAG_ZSTD, .Zstd, mut dscratch, mut decoded)) is .Err(Error.Corrupt)
+    assert (try block_decode_tag_bufs(mut plain, std.u64.MAX, COMP_TAG_ZSTD, .Zstd, mut dscratch, mut decoded)) is .Err(Error.Corrupt)
+    let ok_len: u64 = block_decode_tag_bufs(mut plain, 4u64, COMP_TAG_NONE, .Zstd, mut dscratch, mut decoded)?
     assert ok_len == 4u64
     let footer: Vec<u8> = Vec.filled<u8>(SST_FOOTER_LEN, 0u8)
     for i: u64 in 0u64..SST_SEAL_LEN { footer[SST_FOOTER_SEAL_AT + i] = (i + 1u64).to_u8() }
@@ -2696,10 +2620,7 @@ test "MergeIter.step stops at hi without reading a corrupt following SST block" 
     let seal: [u8; 32] = built.seal
     assert meta.block_count == 2u32
     // Flip the first byte of block 1 (from index row 1's block_off) while leaving block 0 intact.
-    let raw: Vec<u8> = match BuiltSst.into_memory_bytes(move built) {
-        Option.Some { value } => value
-        Option.None => { assert false; Vec.new<u8>() }
-    }
+    let assert .Some(raw) = BuiltSst.into_memory_bytes(move built)
     let row1_off: u64 = meta.index_off + FANOUT_BYTES + BLOCK_INDEX_ROW_LEN
     let b1_off: u64 = std.bytes.load_u64_le(raw.view_of(), row1_off + 8u64)
     assert b1_off > 0u64 && b1_off < meta.filter_off
@@ -2828,13 +2749,96 @@ test "VerifyMode.Full rejects overlapping or undersized block rows and Clock cac
         assert_corrupt_all_and_stream(path, bad_short)?
     }
 
-    let c: BlockCache = block_cache_new(64u64)
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    block_cache_put(mut c, 1u64, 0u64, 64u32, b"full")
-    assert block_cache_get_into(mut c, 1u64, 0u64, 64u32, mut out)
-    assert std.bytes.eq(out.view_of(), b"full")
-    assert !block_cache_get_into(mut c, 1u64, 0u64, 0u32, mut out)
-    block_cache_put(mut c, 1u64, 0u64, 32u32, b"half")
-    assert block_cache_get_into(mut c, 1u64, 0u64, 64u32, mut out) && std.bytes.eq(out.view_of(), b"full")
-    assert block_cache_get_into(mut c, 1u64, 0u64, 32u32, mut out) && std.bytes.eq(out.view_of(), b"half")
+    let c: BlockCache = block_cache_new(64)
+    block_cache_put(mut c, 1, 0, 64, b"full")
+    assert cache_slot_eq(mut c, 1, 0, 64, b"full")
+    assert block_cache_find_slot(mut c, 1, 0, 0) is .None
+    block_cache_put(mut c, 1, 0, 32, b"half")
+    assert cache_slot_eq(mut c, 1, 0, 64, b"full")
+    assert cache_slot_eq(mut c, 1, 0, 32, b"half")
+}
+
+priv fn cache_slot_eq(mut c: BlockCache, table_id: u64, off: u64, len: u32, want: [u8]) -> bool {
+    let .Some((si, i)) = block_cache_find_slot(mut c, table_id, off, len) else { return false }
+    std.bytes.eq(c.stripes[si].slots[i].data.view_of(), want)
+}
+
+priv fn verify_and_decode_block(
+    mut scratch: std.bytes.Bytes, frame_len: u64, csum: ChecksumKind,
+) -> u64 fails { Error } {
+    let dscratch: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    let decoded: Vec<u8> = Vec.new<u8>()
+    verify_and_decode_block_bufs(mut scratch, frame_len, csum, .Zstd, mut dscratch, mut decoded)?
+}
+
+test "CompressionKind.None rejects valid-checksum COMP_TAG_ZSTD block on Pread, Mapped, and Mem" {
+    provide { std.sys.MemFs } {
+        let sb: SstBuilder = SstBuilder.new(SstOptions { block_size: 4096, compression: .Zstd })?
+        let va: Vec<u8> = Vec.filled<u8>(1024, 0x61)
+        let vb: Vec<u8> = Vec.filled<u8>(1024, 0x62)
+        sb.add(b"alpha_key_01", 1, .Put, va.view_of())?
+        sb.add(b"beta_key_002", 2, .Put, vb.view_of())?
+        let raw: Vec<u8> = SstBuilder.finish_vec(move sb)
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+        // Confirm block 0 is a real, decodable COMP_TAG_ZSTD frame before clearing the footer flag.
+        let r_ok: SstReader = SstReader.open_mem(dup_vec(raw), .Full)?
+        let m_ok: TableMeta = r_ok.meta()
+        let ok_hit = try r_ok.get_into(b"alpha_key_01", 10, mut scratch, mut out)
+        SstReader.close(move r_ok)?
+        assert m_ok.block_count == 1
+        assert ok_hit is .Ok(LookupHit.Put { seq: 1 })
+        let row0: BlockIndexRow = decode_row_at(
+            raw.view_of(), m_ok.index_off + FANOUT_BYTES, m_ok.filter_off,
+        )?
+        let tag_at: u64 = row0.block_off + row0.block_len.to_u64() - BLOCK_TRAILER_LEN
+        assert raw[tag_at] == COMP_TAG_ZSTD
+
+        let f_at: u64 = raw.len() - SST_FOOTER_LEN
+        let flags: u32 = std.bytes.load_u32_le(raw.view_of(), f_at + SST_FOOTER_FLAGS_AT)
+        assert (flags & FLAG_COMP_ZSTD) != 0
+        std.bytes.store_u32_le(mut raw.items, f_at + SST_FOOTER_FLAGS_AT, flags ^ FLAG_COMP_ZSTD)
+        reseal_sst(mut raw)
+
+        let path: str = "/plain_zstd.sst"
+        std.sys.Fs.write(path, dup_vec(raw))?
+
+        let r_mem: SstReader = SstReader.open_mem(dup_vec(raw), .Full)?
+        let mem_none: bool = r_mem.meta().compression is .None
+        let mem_get = try r_mem.get_into(b"alpha_key_01", 10, mut scratch, mut out)
+        let it_mem: TableIter = TableIter.new_raw()
+        let mem_iter = try sst_reader_seek_first(r_mem, mut it_mem)
+        SstReader.close(move r_mem)?
+        assert mem_none
+        assert mem_get is .Err(.Corrupt)
+        assert mem_iter is .Err(.Corrupt)
+
+        let r_map: SstReader = SstReader.open_mapped(path, .Full)?
+        let map_get = try r_map.get_into(b"alpha_key_01", 10, mut scratch, mut out)
+        SstReader.close(move r_map)?
+        assert map_get is .Err(.Corrupt)
+
+        let r_pre: SstReader = SstReader.open_pread(path, .Full)?
+        let pre_none: bool = r_pre.meta().compression is .None
+        // Covers sst_load_block_verified_bufs, sst_load_block_parts, and sst_probe_block_into.
+        let pre_get = try r_pre.get_into(b"alpha_key_01", 10, mut scratch, mut out)
+        let it_pre: TableIter = TableIter.new_raw()
+        let pre_iter = try sst_reader_seek_first(r_pre, mut it_pre)
+        let cache: BlockCache = block_cache_new(16)
+        let pre_cached = try sst_reader_get_cached_into(
+            r_pre, mut cache, 1, b"alpha_key_01", 10, mut scratch, mut out,
+        )
+        let pre_bypass = try sst_probe_block_into(
+            r_pre.backing, r_pre.meta, mut cache, .Bypass, 1,
+            row0.block_off, row0.block_len, b"alpha_key_01", 10, mut scratch, mut out,
+        )
+        SstReader.close(move r_pre)?
+        assert pre_none
+        assert pre_get is .Err(.Corrupt)
+        assert pre_iter is .Err(.Corrupt)
+        assert pre_cached is .Err(.Corrupt)
+        assert pre_bypass is .Err(.Corrupt)
+        assert block_cache_find_slot(mut cache, 1, row0.block_off, row0.block_len) is .None
+    }
 }

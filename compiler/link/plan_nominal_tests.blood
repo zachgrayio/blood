@@ -230,3 +230,39 @@ test "plan_nominal and PlanForeign reject parameterized refined aliases" {
     let ok_ty = plan_nominal(mut cx, env, nominal_bucket_path(0), [], [], 0)?
     assert cx.types[ok_ty.to_u64()] is .Scalar { scalar: .U8 }
 }
+
+test "plan_ref cached tables, u64 bucket collisions, and zero_arg row_paths shortening" {
+    let h_a = blood.Hash { a: 8_300, b: 0, c: 0, d: 0 }
+    let h_b = blood.Hash { a: 8_301, b: 0, c: 0, d: 0 }
+    let env = blood.Sigs {
+        lineages: [.Definition { hi: 8, lo: 300 }, .Definition { hi: 8, lo: 301 }],
+        slot: [0, 1],
+        defs: [h_a, h_b],
+        sigs: [nominal_bucket_struct_sig(h_a, 0), nominal_bucket_struct_sig(h_b, 0)],
+        edges: [[.Some(1)], []],
+    }
+    assert plan_ref(env, 0, .Here, .Code)?.eq(plan_symbol_ref("plan.here"))
+    let s0 = blood.UnitRef.Slot { slot: nominal_bucket_path(0), type_args: [], evidence: [] }
+    let s1 = blood.UnitRef.Slot { slot: nominal_bucket_path(1), type_args: [], evidence: [] }
+    for id in [0u64, 1, 63, 64, 127, 128, 200] {
+        assert plan_ref(env, id, s0, .Layout)?.eq(plan_layout_ref("plan.nominal.$id"))
+        assert plan_ref(env, id, s0, .Code)?.eq(plan_symbol_ref("plan.slot.$id"))
+    }
+    // Forced u64 bucket collision appends without clobbering the existing entry.
+    let ps = PlanTyState {}
+    let id0 = plan_intern_ref(mut ps, env, s0, .Layout)?
+    let k1 = plan_ref_key(env, s1, .Layout)
+    ps.ref_index.insert(k1, [id0])
+    let id1 = plan_intern_ref(mut ps, env, s1, .Layout)?
+    assert id1 != id0
+    assert plan_intern_ref(mut ps, env, s1, .Layout)? == id1
+    assert (ps.ref_index.lookup(k1) ?? []).len() == 2
+    // A zero_arg cache hit still records a strictly shorter SlotPath in row_paths.
+    let cx = cx_layouts()
+    let long_p = blood.SlotPath { slots: [0, 0] }
+    let short_p = blood.SlotPath { slots: [1] }
+    let t1 = plan_nominal(mut cx, env, long_p, [], [], 0)?
+    let t2 = plan_nominal(mut cx, env, short_p, [], [], 0)?
+    assert t1 == t2
+    assert (cx.plan.row_paths.lookup(1u32) ?? long_p).slots.len() == 1
+}

@@ -423,6 +423,7 @@ static inline void UIAccessibilityPostNotification(UIAccessibilityNotifications 
 @property(nonatomic, copy) NSString *accessibilityLabel, *accessibilityValue;
 @property(nonatomic) UIAccessibilityTraits accessibilityTraits;
 @property(nonatomic) CGRect accessibilityFrameInContainerSpace;
+@property(nonatomic, weak) id accessibilityTextInputResponder;
 - (instancetype)initWithAccessibilityContainer:(id)container;
 - (BOOL)accessibilityActivate;
 @end
@@ -438,6 +439,8 @@ static inline void UIAccessibilityPostNotification(UIAccessibilityNotifications 
 - (BOOL)textField:(UITextField *)field shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)replacement;
 - (BOOL)textFieldShouldReturn:(UITextField *)field;
 - (void)textFieldDidChangeSelection:(UITextField *)field;
+- (void)textFieldDidBeginEditing:(UITextField *)field;
+- (void)textFieldDidEndEditing:(UITextField *)field;
 @end
 @interface UITextField : UIView
 @property(nonatomic, copy) NSString *text;
@@ -534,8 +537,11 @@ static inline void UIAccessibilityPostNotification(UIAccessibilityNotifications 
 - (void)setNeedsLayout {}
 - (void)layoutSubviews {}
 @end
-@implementation UIAccessibilityElement
+static size_t g_responder_sets = 0;
+@implementation UIAccessibilityElement { __weak id _textInputResponder; }
 - (instancetype)initWithAccessibilityContainer:(id)c { if ((self = [super init])) _accessibilityContainer = c; return self; }
+- (id)accessibilityTextInputResponder { return _textInputResponder; }
+- (void)setAccessibilityTextInputResponder:(id)r { _textInputResponder = r; g_responder_sets++; }
 - (BOOL)accessibilityActivate { return NO; }
 @end
 @implementation UITextPosition @end
@@ -627,6 +633,10 @@ uint64_t ui_metal_render_frame(UiMetal *m, const QuadInst *q, uint32_t nq, const
 }
 void ui_metal_trace_sync_tx(UiMetal *m, uint32_t k, bool f, uint64_t t) { (void)m; (void)k; (void)f; (void)t; }
 
+#ifdef __IPHONE_OS_VERSION_MAX_ALLOWED
+#undef __IPHONE_OS_VERSION_MAX_ALLOWED
+#endif
+#define __IPHONE_OS_VERSION_MAX_ALLOWED 180100
 #import "pkg/ui/ios/BloodViewController.m"
 
 typedef struct { uint32_t kind, mods; int32_t a, b; char text[128]; size_t text_len; } RecEv;
@@ -646,7 +656,8 @@ static size_t g_custom_a11y_text_len = 0;
 uint64_t blood_ios_open(const void *p, uint64_t n) { (void)p; (void)n; return 77; }
 bool blood_ios_close(uint64_t h) { (void)h; return true; }
 uint64_t blood_ios_snapshot(uint64_t h, void *out, uint64_t cap) { (void)h; (void)out; (void)cap; return 0; }
-uint64_t blood_last_trap_code(void) { return 0; }
+static uint64_t g_trap_code = 0;
+uint64_t blood_last_trap_code(void) { return g_trap_code; }
 const char *blood_last_trap_msg(void) { return ""; }
 
 uint32_t blood_ios_event(uint64_t h, uint32_t k, uint32_t m, int32_t a, int32_t b, uint64_t now, bool r, const void *t, uint64_t tn) {
@@ -956,6 +967,223 @@ int main(void) {
         assert(g_ev_count == 0);
         // Keep s alive under ARC so the weak container was non-nil during the stale activation.
         assert(button_element.accessibilityContainer == s);
+
+        // #10661: Text-field traits, focus activation, reuse, and responder attach/detach.
+        // On this macOS host harness, @available(iOS 18.1, *) matches the wildcard branch.
+        const uint64_t field_a_id = 0x800000048000000BULL;
+        const uint64_t field_b_id = 0x000000050000000CULL;
+        UiA11yNode field_nodes[4] = {
+            {
+                .id = field_a_id, .x = 0, .y = 0, .w = 120, .h = 30,
+                .role = UI_A11Y_ROLE_TEXT_FIELD,
+            },
+            {
+                .id = field_b_id, .x = 0, .y = 30, .w = 120, .h = 30,
+                .role = UI_A11Y_ROLE_TEXT_FIELD,
+            },
+            {
+                .id = 22, .x = 0, .y = 60, .w = 120, .h = 30,
+                .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_READ_ONLY,
+            },
+            {
+                .id = 23, .x = 0, .y = 90, .w = 120, .h = 30,
+                .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_DISABLED,
+            },
+        };
+        g_custom_a11y = field_nodes;
+        g_custom_a11y_count = 4;
+        g_push_field_id = 0;
+        g_next_requests = 0;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(s.accessibilityElements.count == 4);
+
+        UIAccessibilityElement *field_a = s.accessibilityElements[0];
+        UIAccessibilityElement *field_b = s.accessibilityElements[1];
+        UIAccessibilityElement *field_ro = s.accessibilityElements[2];
+        UIAccessibilityElement *field_dis = s.accessibilityElements[3];
+        assert(field_a.accessibilityTraits == 0);
+        assert((field_a.accessibilityTraits & UIAccessibilityTraitStaticText) == 0);
+        assert(field_ro.accessibilityTraits == UIAccessibilityTraitStaticText);
+        assert(field_dis.accessibilityTraits == UIAccessibilityTraitNotEnabled);
+        assert(field_a.accessibilityTextInputResponder == nil);
+        assert(field_b.accessibilityTextInputResponder == nil);
+
+        g_ev_count = 0;
+        assert(![field_ro accessibilityActivate]);
+        assert(![field_dis accessibilityActivate]);
+        assert(g_ev_count == 0);
+
+        assert([field_a accessibilityActivate]);
+        assert(g_ev_count == 1);
+        assert(g_evs[0].kind == UI_EV_A11Y_ACTION);
+        assert(g_evs[0].mods == UI_A11Y_ACT_FOCUS);
+        assert((uint32_t)g_evs[0].a == 0x8000000Bu);
+        assert((uint32_t)g_evs[0].b == 0x80000004u);
+
+        // Element reuse refreshes role and readOnly: editable -> read-only -> label -> editable.
+        field_nodes[0].flags = UI_A11Y_FLAG_READ_ONLY;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(s.accessibilityElements[0] == field_a);
+        assert(field_a.accessibilityTraits == UIAccessibilityTraitStaticText);
+        g_ev_count = 0;
+        assert(![field_a accessibilityActivate]);
+        assert(g_ev_count == 0);
+
+        field_nodes[0].flags = 0;
+        field_nodes[0].role = UI_A11Y_ROLE_LABEL;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(s.accessibilityElements[0] == field_a);
+        assert(field_a.accessibilityTraits == UIAccessibilityTraitStaticText);
+        g_ev_count = 0;
+        assert(![field_a accessibilityActivate]);
+        assert(g_ev_count == 0);
+
+        field_nodes[0].role = UI_A11Y_ROLE_TEXT_FIELD;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(s.accessibilityElements[0] == field_a);
+        assert(field_a.accessibilityTraits == 0);
+        g_ev_count = 0;
+        assert([field_a accessibilityActivate]);
+        assert(g_ev_count == 1);
+        assert(g_evs[0].mods == UI_A11Y_ACT_FOCUS);
+
+        // Attach requires first responder (deferred while a touch is down), focus, and mirroring.
+        g_push_field_id = field_a_id;
+        strcpy(g_push_text, "abc");
+        g_push_sel_lo = g_push_sel_hi = 3;
+        g_next_requests = WantsKeyboard | (80u << 8);
+        t.pt = CGPointMake(20, 10);
+        [s touchesBegan:ts withEvent:nil];
+        assert(!s.input.isFirstResponder);
+        assert(field_a.accessibilityTextInputResponder == nil);
+        [s touchesEnded:ts withEvent:nil];
+        assert(s.input.isFirstResponder);
+        assert(s.mirrored == field_a_id);
+        assert(field_a.accessibilityTextInputResponder == s.input);
+        assert(field_b.accessibilityTextInputResponder == nil);
+
+        // Isolate the first-responder guard while already focused, mirrored, and wanting keyboard.
+        [s.input resignFirstResponder];
+        [s touchesBegan:ts withEvent:nil];
+        assert(!s.input.isFirstResponder);
+        assert(s.wantsKeyboard);
+        assert(s.field == field_a_id);
+        assert(s.mirrored == field_a_id);
+        assert(field_a.accessibilityTextInputResponder == nil);
+        [s touchesEnded:ts withEvent:nil];
+        assert(s.input.isFirstResponder);
+        assert(field_a.accessibilityTextInputResponder == s.input);
+
+        // Unmirrored or unfocused state does not attach even while first responder.
+        NSString *saved_text = s.fieldText;
+        s.fieldText = nil;
+        s.mirrored = 0;
+        [s syncKeyboard:NO];
+        assert(s.mirrored == 0);
+        assert(field_a.accessibilityTextInputResponder == nil);
+        s.fieldText = saved_text;
+        [s syncKeyboard:NO];
+        assert(s.mirrored == field_a_id);
+        assert(field_a.accessibilityTextInputResponder == s.input);
+        g_push_field_id = 0;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_a.accessibilityTextInputResponder == nil);
+        g_push_field_id = field_a_id;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_a.accessibilityTextInputResponder == s.input);
+
+        // Steady-state frame does not toggle responder nil -> _input.
+        size_t sets_before = g_responder_sets;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(g_responder_sets == sets_before);
+        assert(field_a.accessibilityTextInputResponder == s.input);
+
+        // Field switch detaches the previous field and attaches the new one.
+        g_push_field_id = field_b_id;
+        strcpy(g_push_text, "xyz");
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_a.accessibilityTextInputResponder == nil);
+        assert(field_b.accessibilityTextInputResponder == s.input);
+
+        // Detach on READ_ONLY, DISABLED, and removal (plus stale activation returns NO).
+        field_nodes[1].flags = UI_A11Y_FLAG_READ_ONLY;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_b.accessibilityTextInputResponder == nil);
+        field_nodes[1].flags = 0;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_b.accessibilityTextInputResponder == s.input);
+
+        field_nodes[1].flags = UI_A11Y_FLAG_DISABLED;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_b.accessibilityTextInputResponder == nil);
+        field_nodes[1].flags = 0;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_b.accessibilityTextInputResponder == s.input);
+
+        g_custom_a11y_count = 1;
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_b.accessibilityTextInputResponder == nil);
+        g_ev_count = 0;
+        assert(![field_b accessibilityActivate]);
+        assert(g_ev_count == 0);
+
+        // External end/begin editing detaches and restores without a send: (ignoring other fields).
+        // Match the stub becomeFirstResponder select-all range so it does not emit EV_SELECT.
+        g_push_field_id = field_a_id;
+        g_push_sel_lo = 0;
+        g_push_sel_hi = (uint32_t)strlen(g_push_text);
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_a.accessibilityTextInputResponder == s.input);
+        UITextField *other_input = [[UITextField alloc] initWithFrame:CGRectZero];
+        g_ev_count = 0;
+        [s textFieldDidEndEditing:other_input];
+        assert(field_a.accessibilityTextInputResponder == s.input);
+        [s.input resignFirstResponder];
+        [s textFieldDidEndEditing:s.input];
+        assert(field_a.accessibilityTextInputResponder == nil);
+        [s.input becomeFirstResponder];
+        assert(g_ev_count == 0);
+        assert(field_a.accessibilityTextInputResponder == nil);
+        [s textFieldDidBeginEditing:other_input];
+        assert(field_a.accessibilityTextInputResponder == nil);
+        [s textFieldDidBeginEditing:s.input];
+        assert(g_ev_count == 0);
+        assert(field_a.accessibilityTextInputResponder == s.input);
+        // textFieldDidEndEditing: also clears while isFirstResponder is still YES.
+        [s textFieldDidEndEditing:s.input];
+        assert(field_a.accessibilityTextInputResponder == nil);
+        [s textFieldDidBeginEditing:s.input];
+        assert(field_a.accessibilityTextInputResponder == s.input);
+
+        // Trap early-return in send: clears the active responder.
+        g_trap_code = 1;
+        assert(![s send:Tick mods:0 a:0 b:0 text:nil]);
+        g_trap_code = 0;
+        assert(field_a.accessibilityTextInputResponder == nil);
+        assert([s send:Tick mods:0 a:0 b:0 text:nil]);
+        assert(field_a.accessibilityTextInputResponder == s.input);
+
+        // Window removal detaches.
+        s.window = nil;
+        [s didMoveToWindow];
+        assert(field_a.accessibilityTextInputResponder == nil);
+
+        // dealloc detaches while keeping both element and UITextField strongly alive.
+        UIAccessibilityElement *kept_field = nil;
+        UITextField *kept_input = nil;
+        __weak BloodSurface *weak_s2 = nil;
+        @autoreleasepool {
+            BloodSurface *s2 = [[BloodSurface alloc] initWithFrame:CGRectMake(0, 0, 390, 800)];
+            weak_s2 = s2;
+            s2.window = win;
+            [s2 layoutSubviews];
+            kept_field = s2.accessibilityElements[0];
+            kept_input = s2.input;
+            assert(kept_field.accessibilityTextInputResponder == kept_input);
+        }
+        assert(weak_s2 == nil);
+        assert(kept_field.accessibilityTextInputResponder == nil);
+        assert(kept_input != nil);
 
         printf("bvc_runtime_test: ok\n");
         return 0;

@@ -362,9 +362,32 @@ priv fn child_has_star(child: Query) -> bool {
     false
 }
 
-priv fn col_is_virtual(cols: [ColSpec], name: str) -> bool {
+/// True when reading `c` in `read_col` can fail on column metadata
+/// (`generated_virtual`, `slot < 0`, or a short-row-unsupported `dflt`).
+/// Real rowid aliases (`c.integer_pk`, cleared on `WITHOUT ROWID` and
+/// non-alias PKs by `table_columns_with_options` and `read_table_with_key`)
+/// are served from `row.rowid` (or materialized join `row.values`). Excludes
+/// `is_json_tvf_val`'s `tmp` copy (kept in `guard_col_may_fail` while
+/// `Val.JsonText` only indexes `Buf.agg`) and record-level errors
+/// (`row.values` bounds and `val_from_serial`).
+@inline
+priv fn col_spec_may_fail(c: ColSpec) -> bool {
+    !c.integer_pk && (c.generated_virtual || c.slot < 0 || dflt_short_unsupported(c.dflt))
+}
+
+@inline
+priv fn col_index_may_fail(cols: [ColSpec], ci: u32) -> bool {
+    ci != ROWID_COL && (ci.to_u64() >= cols.len || col_spec_may_fail(cols[ci]))
+}
+
+priv fn any_col_may_fail(cols: [ColSpec]) -> bool {
+    for c in cols { if col_spec_may_fail(c) { return true } }
+    false
+}
+
+priv fn col_name_may_fail(cols: [ColSpec], name: str) -> bool {
     for c in cols {
-        if c.generated_virtual && name_eq(c.name, name) { return true }
+        if col_spec_may_fail(c) && name_eq(c.name, name) { return true }
     }
     false
 }
@@ -374,15 +397,12 @@ priv fn expr_args_in_bounds(args_len: u64, base: u64, count: u64) -> bool {
     count <= args_len && base <= args_len - count
 }
 
-priv fn expr_col_is_virtual(q: Query, kind: ExprKind, cols: [ColSpec]) -> Option<bool> {
+priv fn expr_col_may_fail(q: Query, kind: ExprKind, cols: [ColSpec]) -> Option<bool> {
     match kind {
-        .CmpCol(x) => .Some(col_index_is_virtual(cols, x.col)),
-        .Col(ci) => .Some(col_index_is_virtual(cols, ci)),
-        .Name(span) => .Some(col_is_virtual(cols, span_str(q.lits.view_of(), span))),
-        .Star => {
-            for c in cols { if c.generated_virtual { return .Some(true) } }
-            .Some(false)
-        }
+        .CmpCol(x) => .Some(col_index_may_fail(cols, x.col)),
+        .Col(ci) => .Some(col_index_may_fail(cols, ci)),
+        .Name(span) => .Some(col_name_may_fail(cols, span_str(q.lits.view_of(), span))),
+        .Star => .Some(any_col_may_fail(cols)),
         _ => .None,
     }
 }
@@ -431,14 +451,15 @@ priv fn expr_any_std_child(q: Query, kind: ExprKind, mode: ExprWalk, depth: u32,
 
 priv fn expr_may_fail_mode(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fails: bool) -> bool {
     if depth >= MAX_EXPR_DEPTH { return true }
-    let kind = q.exprs[e.raw].kind
-    if expr_col_is_virtual(q, kind, cols) is .Some(v) { return v }
-    match kind {
-        .Lit(_) | .Truth(_) | .Rowid => false,
+    let node = q.exprs[e.raw]
+    if expr_col_may_fail(q, node.kind, cols) is .Some(v) { return v }
+    match node.kind {
+        .Lit(v) => lit_node_may_fail(node.json_lit, v),
+        .Truth(_) | .Rowid => false,
         .Extension(_) => param_fails,
-        .Like(_) | .Call(_) | .SetTest(_) | .Agg(_) | .Win(_) => true,
-        .Bin(x) if x.op == OP_CONCAT || x.op == OP_ARROW || x.op == OP_ARROW2 => true,
-        _ => expr_any_std_child(q, kind, if param_fails { .MayFailParam } else { .MayFail }, depth + 1, cols, []),
+        _ if expr_op_is_infallible(node.kind, .Absent) =>
+            expr_any_std_child(q, node.kind, if param_fails { .MayFailParam } else { .MayFail }, depth + 1, cols, []),
+        _ => true,
     }
 }
 
@@ -459,7 +480,7 @@ priv fn child_proj_may_fail(child: Query, s: Schema) -> bool {
             let cols: [ColSpec] = s.tables[ti].cols.view_of()
             for c in child.cols {
                 if c.is_star {
-                    for tc in cols { if tc.generated_virtual { return true } }
+                    if any_col_may_fail(cols) { return true }
                 } else if expr_may_fail_mode(child, c.expr, cols, 0, false) { return true }
             }
             return false
@@ -905,6 +926,48 @@ priv fn expr_kind_is_fn(kind: ExprKind) -> bool {
         .Call(c) => !(c.func is .Cast | .SearchedCase | .SimpleCase | .BitNot),
         .Bin(x) => x.op == OP_ARROW || x.op == OP_ARROW2,
         _ => false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum InfallibleCalls { Absent, Coalesce, JsonValid1 }
+
+/// True when `ExprBin` operator `op` can raise a runtime error on its own
+/// (excluding operands). Uses an explicit allowlist of infallible operators so
+/// any newly added operator fails closed.
+priv fn bin_op_may_fail(op: u8) -> bool {
+    match op {
+        OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_MOD |
+        OP_AND | OP_OR | OP_SHL | OP_SHR |
+        CMP_EQ | CMP_NE | CMP_LT | CMP_LE | CMP_GT | CMP_GE | CMP_IS | CMP_IS_NOT => false,
+        _ => true,
+    }
+}
+
+/// True when a `.Lit(v)` node with `json_lit` can raise a runtime error on
+/// evaluation (`.Tvf`/`.Fn` text literals append to `tmp` via `computed_json`
+/// and can raise `Error.ResourceLimit`).
+priv fn lit_node_may_fail(json_lit: JsonLit, v: Val) -> bool {
+    match json_lit {
+        .None | .FnPlain => false,
+        .Tvf | .Fn => v is .LitText,
+    }
+}
+
+/// True when a non-leaf `ExprKind` cannot raise a runtime error beyond
+/// evaluating its own children, under the caller's `InfallibleCalls` policy.
+priv fn expr_op_is_infallible(kind: ExprKind, calls: InfallibleCalls) -> bool {
+    match kind {
+        .Alias(_) | .Positive(_) | .Neg(_) | .Not(_) | .IsNull(_) |
+        .And(_, _) | .Or(_, _) | .Between(_) | .InList(_) => true,
+        .Bin(x) => !bin_op_may_fail(x.op),
+        .Call(c) => match calls {
+            .Absent => false,
+            .Coalesce => c.func is .Coalesce,
+            .JsonValid1 => c.func is .Json(.JsonValid) && c.count == 1u32,
+        },
+        .Lit(_) | .Extension(_) | .Col(_) | .Rowid | .Star | .CmpCol(_) |
+        .SetTest(_) | .Like(_) | .Truth(_) | .Agg(_) | .Win(_) | .Name(_) => false,
     }
 }
 

@@ -11,31 +11,31 @@ priv fn err_encode_depth(max: u64) -> Error {
     Error { at: 0u64, fault: .DepthLimit { max } }
 }
 
-/// Incremental, reusable MessagePack encoder backed by `std.bytes.Bytes`.
+/// Incremental, reusable MessagePack encoder backed by `Vec<u8>`.
 ///
 /// Pre-allocate with `Writer.with_capacity` and reuse with `Writer.clear` for zero-allocation
 /// encoding on hot paths. All integer, string, binary, array, map, extension, and timestamp
 /// writers emit the canonical shortest MessagePack wire representation.
 pub struct Writer {
-    priv out: std.bytes.Bytes
+    priv out: Vec<u8>
 }
 
 /// Creates an empty writer with no initial allocation.
 @inline(always)
 pub fn Writer.new() -> Writer {
-    Writer { out: std.bytes.Bytes.new() }
+    Writer { out: Vec.new<u8>() }
 }
 
 /// Creates an empty writer with capacity reserved for at least `cap` bytes.
 @inline(always)
 pub fn Writer.with_capacity(cap: u64) -> Writer {
-    Writer { out: std.bytes.Bytes.with_capacity(cap) }
+    Writer { out: Vec.with_capacity<u8>(cap) }
 }
 
 /// Creates a writer that appends MessagePack bytes after the existing contents of `out`.
 @inline(always)
 pub fn Writer.from_bytes(move out: std.bytes.Bytes) -> Writer {
-    Writer { out }
+    Writer { out: out.into_vec() }
 }
 
 /// Number of encoded bytes currently in the buffer.
@@ -72,41 +72,41 @@ pub fn Writer.clear(mut w: Writer) {
 @inline(always)
 pub fn Writer.finish(move w: Writer) -> Vec<u8> {
     let Writer { out } = move w
-    out.into_vec()
+    out
 }
 
-/// Consumes `w` and returns the underlying `std.bytes.Bytes` without copying.
+/// Consumes `w` and returns its encoded bytes as a `std.bytes.Bytes` without copying.
 @inline(always)
 pub fn Writer.finish_bytes(move w: Writer) -> std.bytes.Bytes {
     let Writer { out } = move w
-    out
+    std.bytes.Bytes.from_vec(move out)
 }
 
 /// Appends `[tag, b0]` in one capacity check and one 16-bit store.
 @inline(always)
 @overflow(wrap)
-priv fn push_tag_u8(mut out: std.bytes.Bytes, tag: u8, b0: u8) {
+priv fn push_tag_u8(mut out: Vec<u8>, tag: u8, b0: u8) {
     let word: u16 = tag.to_u16() | (b0.to_u16() << 8u16)
     out.push_u16_le(word)
 }
 
 /// Appends `[tag, be16(v)]` (3 bytes) using inline intrinsic stores (avoids out-of-line `store_u24_le`).
 @inline(always)
-priv fn push_tag_u16_be(mut out: std.bytes.Bytes, tag: u8, v: u16) {
+priv fn push_tag_u16_be(mut out: Vec<u8>, tag: u8, v: u16) {
     out.push_byte(tag)
     out.push_u16_be(v)
 }
 
 /// Appends `[tag, be32(v)]` (5 bytes).
 @inline(always)
-priv fn push_tag_u32_be(mut out: std.bytes.Bytes, tag: u8, v: u32) {
+priv fn push_tag_u32_be(mut out: Vec<u8>, tag: u8, v: u32) {
     out.push_byte(tag)
     out.push_u32_be(v)
 }
 
 /// Appends `[tag, be64(v)]` (9 bytes).
 @inline(always)
-priv fn push_tag_u64_be(mut out: std.bytes.Bytes, tag: u8, v: u64) {
+priv fn push_tag_u64_be(mut out: Vec<u8>, tag: u8, v: u64) {
     out.push_byte(tag)
     out.push_u64_be(v)
 }
@@ -302,7 +302,7 @@ priv fn Writer.write_str_bytes_long(mut w: Writer, raw: [u8]) fails { Error } {
 /// Writes a short `fixstr` (`1..=31` bytes) using word stores instead of calling `memmove`.
 @inline(always)
 @overflow(wrap)
-priv fn push_fixstr_short(mut out: std.bytes.Bytes, raw: [u8])
+priv fn push_fixstr_short(mut out: Vec<u8>, raw: [u8])
     requires raw.len >= 1u64 && raw.len <= 31u64
 {
     let n: u64 = raw.len
@@ -459,6 +459,7 @@ pub fn Writer.write_ext_header(mut w: Writer, kind: i8, len: u32) {
 }
 
 /// Writes a MessagePack extension value in canonical shortest format.
+/// Does not special-case or validate reserved timestamp type `-1`; writes `data` verbatim.
 /// Fails `Fault.LengthOverflow` if `data.len > 2^32 - 1`.
 @inline
 pub fn Writer.write_ext(mut w: Writer, kind: i8, data: [u8]) fails { Error } {
@@ -515,7 +516,13 @@ priv fn write_value_rec(mut w: Writer, v: Value, depth: u64, max_depth: u64) fai
         .F64(x) => w.write_f64(x),
         .Str(s) => w.write_str_bytes(s)?,
         .Bin(b) => w.write_bin(b.view_of())?,
-        .Ext(e) => w.write_ext(e.kind, e.data.view_of())?,
+        .Ext(e) => {
+            let data = e.data.view_of()
+            if e.kind == EXT_TYPE_TIMESTAMP {
+                let _ = Timestamp.decode_payload(data)?
+            }
+            w.write_ext(e.kind, data)?
+        },
         .Timestamp(ts) => w.write_timestamp(ts),
         .Array(items) => {
             if depth >= max_depth { fail err_encode_depth(max_depth) }
@@ -546,12 +553,14 @@ priv fn write_value_rec(mut w: Writer, v: Value, depth: u64, max_depth: u64) fai
 }
 
 /// Encodes a dynamic `Value` into `w` with default depth limit (`DEFAULT_MAX_DEPTH`).
+/// Rejects invalid reserved timestamp (`-1`) `Value.Ext` payloads (`Fault.InvalidTimestamp`).
 /// Restores the writer buffer to its prior length on failure.
 pub fn Writer.write_value(mut w: Writer, v: Value) fails { Error } {
     w.write_value_with_depth(v, DEFAULT_MAX_DEPTH.to_u64())?
 }
 
-/// Encodes a dynamic `Value` into `w`, rejecting container nesting deeper than `max_depth`.
+/// Encodes a dynamic `Value` into `w`, rejecting container nesting deeper than `max_depth` and
+/// invalid `Value.Ext` payloads for reserved timestamp type `-1` (`Fault.InvalidTimestamp`).
 /// Restores the writer buffer to its prior length on failure.
 pub fn Writer.write_value_with_depth(mut w: Writer, v: Value, max_depth: u64) fails { Error } {
     let start: u64 = w.out.len()
@@ -560,6 +569,7 @@ pub fn Writer.write_value_with_depth(mut w: Writer, v: Value, max_depth: u64) fa
 }
 
 /// Encodes `v` into a fresh `Vec<u8>`.
+/// Rejects invalid reserved timestamp (`-1`) `Value.Ext` payloads (`Fault.InvalidTimestamp`).
 pub fn encode_value(v: Value) -> Vec<u8> fails { Error } {
     let w: Writer = Writer.new()
     write_value_rec(mut w, v, 0u64, DEFAULT_MAX_DEPTH.to_u64())?
@@ -567,6 +577,7 @@ pub fn encode_value(v: Value) -> Vec<u8> fails { Error } {
 }
 
 /// Encodes `v` into a fresh `std.bytes.Bytes`.
+/// Rejects invalid reserved timestamp (`-1`) `Value.Ext` payloads (`Fault.InvalidTimestamp`).
 pub fn encode_value_bytes(v: Value) -> std.bytes.Bytes fails { Error } {
     let w: Writer = Writer.new()
     write_value_rec(mut w, v, 0u64, DEFAULT_MAX_DEPTH.to_u64())?
@@ -574,6 +585,7 @@ pub fn encode_value_bytes(v: Value) -> std.bytes.Bytes fails { Error } {
 }
 
 /// Appends the MessagePack encoding of `v` onto `out`. Restores `out` to its prior length on failure.
+/// Rejects invalid reserved timestamp (`-1`) `Value.Ext` payloads (`Fault.InvalidTimestamp`).
 pub fn encode_value_into(v: Value, mut out: std.bytes.Bytes) fails { Error } {
     let start_len: u64 = out.len()
     let moved: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut out, std.bytes.Bytes.new())

@@ -1644,7 +1644,8 @@ priv fn primary_spec(t: Table, primary: [IndexKey], tid: TableId, id: TreeId, ro
     }
     if slots.len() == 0 { fail Error.Corrupt }
     let kind = if t.without_rowid { TreeKind.Clustered(tid) } else { TreeKind.Rowids(tid) }
-    TreeSpec { id, root, kind, slots, order, unique: .None, partial: .None }
+    let unique: UniquePrefix = if t.without_rowid { .Terms(order.len().to_u32()) } else { .None }
+    TreeSpec { id, root, kind, slots, order, unique, partial: .None }
 }
 
 /// `keys` is the physical layout, including any missing clustered PK terms.
@@ -1697,7 +1698,11 @@ priv fn admit_stat_table(def: WriteDef) fails { Error } {
 /// Decode tables first, keying internal name maps with `hash_key`. An implicit
 /// index must consume exactly one DDL reservation with the right owner.
 /// Repetition is detected before removal.
-priv fn bind_catalog_with_key(rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<WriteDef>, mut fts: Vec<FtsTable>, hash_key: std.crypto.SipKey) -> Vec<DbIndex> fails { Error } {
+priv fn bind_catalog_with_key(
+    rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<WriteDef>, mut fts: Vec<FtsTable>,
+    mut ref_sites: Vec<(TableId, Vec<ReferenceSite>)>, mut ref_retained: u64,
+    hash_key: std.crypto.SipKey,
+) -> Vec<DbIndex> fails { Error } {
     if rows.len != 0 && format != 4 { fail Error.Unsupported }
     let use_idx: bool = rows.len >= ADMIT_INDEX_MIN
     let def_idx: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(hash_key)
@@ -1728,13 +1733,22 @@ priv fn bind_catalog_with_key(rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<
             fts.push(move ft)
             continue
         }
-        let def = try { write_table_with_key_mode(sql, hash_key, .DeferUnsupported)? } catch { e => fail catalog_error(e) }
+        let sites = DefinitionSites {}
+        let def = try {
+            table_definition_with_key_mode(sql, mut sites, hash_key, .DeferUnsupported)?
+        } catch { e => fail catalog_error(e) }
         if !name_eq(name, def.table.name) || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
         if admit_has_fts_name(fts.view_of(), fts_set, use_idx, name) { fail Error.Corrupt }
         if is_stat_table(name) { admit_stat_table(def)? }
         def.table.sql = move sql
         def.table.root = int_field(row, 3)
         if def.table.root < 2 { fail Error.Corrupt }
+        if def.has_references {
+            for site in sites.references {
+                charge_reference_base(mut ref_retained, site.columns.len())?
+            }
+            ref_sites.push((TableId { raw: defs.len().to_u32() }, move sites.references))
+        }
         if use_idx { def_idx.insert(admit_fold_name(def.table.name), defs.len()) }
         defs.push(move def)
     }

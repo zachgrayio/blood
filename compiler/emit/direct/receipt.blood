@@ -28,6 +28,9 @@ priv struct ReceiptPartialWork {
     priv host_corrupt: bool = false
     priv backing_objs: Option<str> = Option<str>.None
     priv hit_pgo_notes: Vec<PgoNote> = []
+    priv presealed_glue: Option<SealedBuiltGlue> = .None
+    priv pending_glue_set: Option<PendingGlueSet> = .None
+    priv touch_host: HostTouch = .Skip
 }
 
 priv enum ReceiptPartialPlan {
@@ -116,9 +119,12 @@ priv fn emit_receipt_real_dir_exists(path: str) -> bool needs { std.os.Libc } {
     true
 }
 
-/// Whether any `(kind, spec_digest)` pair in `keys` has a valid host receipt whose object exists
-/// on disk yet fails verification. Used when a previously local-hitting shard is demoted or a cold
-/// fallback drops local hits, so raw staging never reads an unverified corrupt host object.
+/// Whether any `(kind, spec_digest)` pair in `keys` has an obstructed host or receipt directory, a
+/// present-but-invalid host receipt, or a valid host receipt whose `o*` object (or companion `.pgo`
+/// note under `pgo_use`) is present under `host_dir` yet fails verification. Missing and
+/// concurrently unlinked (`nlink == 0`) entries answer `false`. Used when a previously local-hitting
+/// shard is demoted or a cold fallback drops local hits, delegating receipt and object checks to
+/// [[obj_receipt_ask_many_roots]].
 priv fn emit_host_any_key_corrupt(
     host: Option<(str, ObjectReceipts)>,
     scope: blood.Hash,
@@ -126,8 +132,18 @@ priv fn emit_host_any_key_corrupt(
     pgo_use: bool,
 ) -> bool needs { std.os.Libc } {
     let Option.Some { value: (host_dir, host_rcpts) } = host else { return false }
-    for i: u64 in 0..keys.len() {
-        if emit_host_entry_corrupt(host_dir, host_rcpts, scope, keys[i].0, keys[i].1, true, pgo_use) {
+    if keys.len() == 0u64 { return false }
+    let asks: Vec<(ShardKind, blood.Hash)> = [k for k in keys]
+    let corrupt = false
+    let got = obj_receipt_ask_many_roots(host_rcpts, host_dir, .Host, scope, asks, mut corrupt)
+    if corrupt { return true }
+    if !pgo_use { return false }
+    for slot in got {
+        let .Some((r, _)) = slot else { continue }
+        let Option.Some { value: pk } = emit_pgo_obj_key(r.obj_name) else { return true }
+        let pgo_name = blob_name(BlobKind.Pgo, pk)
+        if emit_pgo_note_read("$host_dir/$pgo_name", pk) is Option.None
+            && emit_host_obj_present_nofollow(host_dir, pgo_name) {
             return true
         }
     }
@@ -166,35 +182,6 @@ priv fn emit_host_obj_present_nofollow(host_dir: str, name: str) -> bool needs {
     }
 }
 
-/// Whether `(scope, kind, spec)` has a valid host receipt whose named object physically exists
-/// under `host_dir` yet failed verification (not an `ENOENT` eviction). When `verify_obj` is true
-/// (for shards not already rejected by `host_rcpts.ask_many`, such as a local hit demoted for
-/// missing glue), re-checks `obj_receipt_object` before treating an existing file as corrupt.
-priv fn emit_host_entry_corrupt(
-    host_dir: str,
-    host_rcpts: ObjectReceipts,
-    scope: blood.Hash,
-    kind: ShardKind,
-    spec: blood.Hash,
-    verify_obj: bool,
-    pgo_use: bool,
-) -> bool needs { std.os.Libc } {
-    let Option.Some { value: r } = host_rcpts.load(obj_receipt_key(scope, kind, spec)) else { return false }
-    if !obj_receipt_header_ok(r, scope, kind, spec) || !r.obj_name.starts_with("o") || !emit_obj_name_ok(r.obj_name) { return false }
-    if verify_obj && emit_host_obj_ok("$host_dir/${r.obj_name}")
-        && obj_receipt_object(host_dir, r) is Option.Some { .. } {
-        if pgo_use {
-            let Option.Some { value: pk } = emit_pgo_obj_key(r.obj_name) else { return true }
-            let pgo_name = blob_name(BlobKind.Pgo, pk)
-            if emit_host_obj_present_nofollow(host_dir, pgo_name) && emit_pgo_note_read("$host_dir/$pgo_name", pk) is Option.None {
-                return true
-            }
-        }
-        return false
-    }
-    emit_host_obj_present_nofollow(host_dir, r.obj_name)
-}
-
 /// Open `receipts`'s optional read-only seed object store and its `object_receipt` directory as
 /// real directories distinct from `objs_dir`.
 priv fn emit_receipt_seed_open(
@@ -218,7 +205,9 @@ priv fn obj_receipt_glue_read_frame(
 
 /// Validate backing-object eligibility and (under `pgo_use`) the sealed `.pgo` companion note in
 /// the exact root (`primary_dir` or `host_blob_dir`) that supplied each hit's `.o`, and refresh
-/// `mtime` on surviving host-backed blobs when `touch_host` is `.TouchStale`.
+/// `mtime` on surviving host-backed `.pgo` notes when `touch_host` is `.TouchStale`. Host `.o`
+/// touches are deferred to [[emit_receipt_touch_host_objs]] after the final fence so `obj_stat`
+/// is not self-invalidated before fencing.
 priv fn emit_receipt_filter_root_hits(
     mut got: Vec<Option<(ObjReceipt, str)>>,
     primary_dir: str,
@@ -264,9 +253,8 @@ priv fn emit_receipt_filter_root_hits(
                 }
             }
         }
-        if from_host && touch_host is .TouchStale {
-            emit_touch_host_hit(obj_path)
-            if pgo_use && pgo_path != "" { emit_touch_host_hit(pgo_path) }
+        if from_host && touch_host is .TouchStale && pgo_use && pgo_path != "" {
+            emit_touch_host_hit(pgo_path)
         }
     }
 }
@@ -388,7 +376,7 @@ priv fn emit_receipt_ask_many_tiered(
     let got = match eff_host_blob {
         .None => local.ask_many(objs_dir, scope, asks)
         .Some(hd) => obj_receipt_ask_many_roots(
-            local, objs_dir, .LocalThenHost { host: hd.clone() }, scope, asks, mut host_corrupt,
+            local, objs_dir, .LocalThenHost { host: hd.clone() }, scope, asks, mut host_corrupt, .TrustAndUpgrade, touch_host,
         )
     }
     emit_receipt_filter_root_hits(
@@ -403,7 +391,7 @@ priv fn emit_receipt_ask_many_tiered(
                 .None => .Local
             }
             let sgot = obj_receipt_ask_many_roots(
-                seed_rcpts, seed_dir, s_roots, scope, s_asks, mut host_corrupt,
+                seed_rcpts, seed_dir, s_roots, scope, s_asks, mut host_corrupt, .Ignore,
             )
             emit_receipt_filter_root_hits(
                 mut sgot, seed_dir, eff_host_blob, eff_backing, pgo_use, .Skip,
@@ -422,7 +410,7 @@ priv fn emit_receipt_ask_many_tiered(
     let (miss_idx, miss_asks) = emit_receipt_collect_misses(got, asks)
     if miss_idx.len() == 0u64 { return got }
     let hgot = obj_receipt_ask_many_roots(
-        host_rcpts, host_dir, .Host, scope, miss_asks, mut host_corrupt,
+        host_rcpts, host_dir, .Host, scope, miss_asks, mut host_corrupt, .Ignore,
     )
     let mat_objs: Map<str, (u64, blood.Hash)> = Map.new()
     let mat_glues = Set.new<blood.Hash>()
@@ -440,16 +428,7 @@ priv fn emit_receipt_ask_many_tiered(
                     got[miss_idx[k]] = .Some((move receipt, accepted))
                 }
             }
-            .None => {
-                if !host_corrupt {
-                    let (miss_kind, miss_spec) = miss_asks[k]
-                    if emit_host_entry_corrupt(
-                        host_dir, host_rcpts, scope, miss_kind, miss_spec, false, pgo_use,
-                    ) {
-                        host_corrupt = true
-                    }
-                }
-            }
+            .None => ()
         }
         k += 1u64
     }
@@ -662,22 +641,13 @@ priv fn emit_receipt_resolve_glue_specs(
         folded.shards, glue_refs, pool.defs, pool.types, pool.decls, pool.attrs,
         folded.target, inp.table.emitter, inp.locate,
     )
-    let glue_asks: Vec<(ShardKind, blood.Hash)> = []
-    let glue_ask_at: Vec<u64> = []
-    for i: u64 in 0..folded.shards.len() {
-        if answered[i] is Option.Some { .. } { continue }
-        if folded.shards[i].kind is ShardKind.GlueShard { bucket } {
-            let Option.Some { value: glue } = glue_specs.get_view(bucket) else { return Option.None }
-            glue_asks.push((folded.shards[i].kind, glue.0))
-            glue_ask_at.push(i)
-        }
-    }
-    if glue_asks.len() > 0u64 {
-        let glue_got = emit_receipt_ask_many_tiered(
-            ctx.receipts, inp.objs_dir, host, ctx.scope, glue_asks, ctx.eff_backing, pgo_use,
-            mut pgo_notes, mut host_corrupt, host_blob_dir, touch_host, seed,
-        )
-        let _ = emit_receipt_apply_answers(move glue_got, glue_ask_at, mut answered)
+    if emit_shards_have_glue(folded.shards) {
+        let entries = emit_receipt_glue_set_entries(folded.shards.view_of(), glue_specs) ?? return .None
+        if !emit_receipt_ask_glue_shards(
+            folded.shards.view_of(), entries.view_of(), .ApplyAll, ctx.receipts, inp,
+            host, ctx.scope, ctx.eff_backing, pgo_use, mut pgo_notes, mut host_corrupt,
+            mut answered, host_blob_dir, touch_host, seed,
+        ) { return .None }
     }
     Option.Some { value: glue_specs }
 }
@@ -796,6 +766,9 @@ priv struct ReceiptAssembleState {
     priv verified_glue: Map<blood.Hash, str>
     priv pgo_use: bool = false
     priv pgo_notes: Map<str, PgoNote> = Map.new()
+    priv presealed_glue: Option<SealedBuiltGlue> = .None
+    priv pending_glue_set: Option<PendingGlueSet> = .None
+    priv touch_host: HostTouch = .Skip
 }
 
 /// Fence every reused hit object and assemble either `ReceiptPartialPlan.Done` (all hits) or
@@ -813,7 +786,7 @@ priv fn emit_receipt_assemble_partial_plan(
     t_done_render: u64,
     mut bd: blood.drive_core.EmitProfile,
 ) -> Option<ReceiptPartialPlan> needs { std.os.Libc } {
-    let ReceiptAssembleState { missed, answered, built, built_at, verified_glue, pgo_use, pgo_notes } = move state
+    let ReceiptAssembleState { missed, answered, built, built_at, verified_glue, pgo_use, pgo_notes, presealed_glue, pending_glue_set, touch_host } = move state
     let n = answered.len()
     let ReceiptMissedShards { units, idx, kinds, digests, renders } = move missed
     let n_missed = units.len()
@@ -823,6 +796,7 @@ priv fn emit_receipt_assemble_partial_plan(
         if !emit_receipt_fence_pairs_ok(
             inp.objs_dir, host_blob_dir, seed_dir, all_receipts, objects,
         ) { return Option.None }
+        emit_receipt_touch_host_objs(host_blob_dir, all_receipts, objects, touch_host)
         let hit_pgo: PgoReport = PgoReport {}
         if pgo_use {
             let Option.Some { value: collected } = emit_receipt_collect_hit_pgo_notes(all_receipts, pgo_notes) else { return Option.None }
@@ -881,6 +855,7 @@ priv fn emit_receipt_assemble_partial_plan(
         answered, built: built_shards, built_at, verified_glue,
         host_pub_cache, host_fence_dir: eff_host, seed_fence_dir: seed_dir.clone(),
         host_corrupt, backing_objs: eff_backing, hit_pgo_notes,
+        presealed_glue, pending_glue_set, touch_host,
     } } }
 }
 
@@ -993,21 +968,34 @@ priv fn emit_receipt_prepare_partial_with(
         return Option.None
     }
 
-    // Merge hitting function shards' glue first so a receipt disagreement falls back cold before
-    // lowering misses, and strip each hit receipt's glue key right after merging (the fence only
-    // checks `obj_name` and `obj_len`). A hit whose glue bundle is missing, truncated or damaged
-    // is a miss: that shard alone is lowered and republished with a fresh bundle.
+    // When the workspace-local `.glueset` fast path is eligible, verify only outer `.k2g` seals
+    // before lowering misses and defer full merging until a memo or `GlueShard` receipt misses;
+    // otherwise merge hitting function shards' glue up front and strip each hit's glue key (the
+    // fence only checks `obj_name` and `obj_len`). A hit whose `.k2g` is missing, truncated or
+    // damaged is demoted to a miss so that shard alone is lowered and republished.
     let pool = GluePool {}
     let glue_refs = Map.new<str, blood.Hash>()
     let verified_glue = Map.new<blood.Hash, str>()
+    let probed_glue = Map.new<blood.Hash, GlueStore>()
     let miss_fn_idxs: Vec<u64> = []
     let was_hit: Vec<bool> = [a is Option.Some { .. } for a in answered]
+    let has_glue_shards = emit_shards_have_glue(folded.shards)
+    let memo_ok = has_glue_shards && receipts.dir != "" && !bypass_host
+    let deferred_merge = memo_ok && !verify_hits
     let hit_glues = if verify_hits { emit_receipt_capture_hit_glues(answered.view_of()) } else { [] }
-    let merged = emit_receipt_merge_hit_glues(
-        folded.shards, mut answered, receipts, inp.workers, mut pool, mut glue_refs,
-        mut verified_glue, mut miss_fn_idxs, mut bd, seed_rcpts, host_rcpts_opt, touch_host,
-    )?
-    if !merged && !host_corrupt && host is Option.Some { .. } && emit_shards_have_glue(folded.shards) {
+    let merged = if deferred_merge {
+        emit_receipt_probe_hit_glues(
+            folded.shards, mut answered, receipts, inp.workers, mut probed_glue,
+            mut miss_fn_idxs, mut bd, seed_rcpts, host_rcpts_opt,
+        )
+        true
+    } else {
+        emit_receipt_merge_hit_glues(
+            folded.shards, mut answered, receipts, inp.workers, mut pool, mut glue_refs,
+            mut verified_glue, mut miss_fn_idxs, mut bd, seed_rcpts, host_rcpts_opt, touch_host,
+        )?
+    }
+    if !merged && !host_corrupt && host is Option.Some { .. } && has_glue_shards {
         // Glue shards have not been asked against the host tier yet; suppress raw host reuse on
         // cold fallback when any glue shard exists (preserving ReadWrite post-fence healing).
         host_corrupt = true
@@ -1048,21 +1036,91 @@ priv fn emit_receipt_prepare_partial_with(
     let t_glue = std.rt.monotonic_ns()
     bd.ir_ns += blood.drive_core.profile_since_ns(t_ir, t_glue)
 
-    let glue_ctx = ReceiptGlueResolveCtx { scope, eff_backing, receipts, miss_fn_idxs, built, built_at }
-    let Option.Some { value: glue_specs } = emit_receipt_resolve_glue_specs(
-        folded, inp, glue_ctx, host, pgo_use, mut pgo_notes, mut host_corrupt,
-        mut pool, mut glue_refs, mut answered, host_blob_dir, touch_host, seed,
-    )? else {
-        if !host_corrupt && host is Option.Some { .. } {
-            if emit_shards_have_glue(folded.shards) {
-                host_corrupt = true
+    let presealed_glue: Option<SealedBuiltGlue> = if memo_ok && built.len() > 0 {
+        .Some(emit_receipt_seal_built_glue_keep(mut built))
+    } else { .None }
+    let glue_set_key: Option<blood.Hash> = if memo_ok {
+        match emit_receipt_glue_set_blobs(
+            folded.shards.view_of(), answered.view_of(), hit_glues.view_of(),
+            miss_fn_idxs.view_of(), built_at, presealed_glue,
+        ) {
+            .Some(blobs) => .Some(emit_receipt_glue_set_key_for(
+                folded.target, inp.table.emitter, inp.locate, blobs.view_of(),
+            ))
+            .None => .None
+        }
+    } else { .None }
+
+    let fast_hit = false
+    let held_memo: Option<Vec<ObjGlueSetEntry>> = .None
+    if deferred_merge && glue_set_key is .Some(set_key) {
+        if obj_receipt_read_glue_set_tiered(receipts, seed_rcpts, set_key) is .Some(memo_buckets) {
+            if emit_receipt_glue_set_covers(folded.shards.view_of(), memo_buckets.view_of())
+                && emit_receipt_ask_glue_shards(
+                    folded.shards.view_of(), memo_buckets.view_of(), .RequireAllHit, receipts, inp,
+                    host, scope, eff_backing, pgo_use, mut pgo_notes, mut host_corrupt,
+                    mut answered, host_blob_dir, touch_host, seed,
+                )
+            {
+                emit_receipt_commit_probed_glues(
+                    folded.shards.view_of(), mut answered, probed_glue, receipts,
+                    seed_rcpts, host_rcpts_opt, touch_host, mut verified_glue,
+                )
+                fast_hit = true
             } else {
-                let keys = emit_hit_keys_for_cold_check(folded.shards, was_hit, answered)
-                if emit_host_any_key_corrupt(host, scope, keys.view_of(), pgo_use) { host_corrupt = true }
+                held_memo = .Some(move memo_buckets)
             }
         }
-        if verify_hits { emit_receipt_verify_report_empty() }
-        return Option.None
+    }
+
+    let glue_specs: Map<u8, (blood.Hash, Vec<ParGlueRef>)> = Map.new()
+    let pending_glue_set: Option<PendingGlueSet> = .None
+    if !fast_hit {
+        if deferred_merge {
+            let late_miss_fn_idxs: Vec<u64> = []
+            let late_merged = emit_receipt_merge_hit_glues(
+                folded.shards, mut answered, receipts, inp.workers, mut pool, mut glue_refs,
+                mut verified_glue, mut late_miss_fn_idxs, mut bd, seed_rcpts, host_rcpts_opt, touch_host,
+            )?
+            if !late_merged || late_miss_fn_idxs.len() != miss_fn_idxs.len() {
+                // `deferred_merge` implies `has_glue_shards`; suppress raw host reuse on cold
+                // fallback before all glue shards are verified, matching the conflict path above.
+                if !host_corrupt && host is .Some { host_corrupt = true }
+                return .None
+            }
+        }
+        let glue_ctx = ReceiptGlueResolveCtx { scope, eff_backing, receipts, miss_fn_idxs, built, built_at }
+        let Option.Some { value: resolved } = emit_receipt_resolve_glue_specs(
+            folded, inp, glue_ctx, host, pgo_use, mut pgo_notes, mut host_corrupt,
+            mut pool, mut glue_refs, mut answered, host_blob_dir, touch_host, seed,
+        )? else {
+            if !host_corrupt && host is Option.Some { .. } {
+                if has_glue_shards {
+                    host_corrupt = true
+                } else {
+                    let keys = emit_hit_keys_for_cold_check(folded.shards, was_hit, answered)
+                    if emit_host_any_key_corrupt(host, scope, keys.view_of(), pgo_use) { host_corrupt = true }
+                }
+            }
+            if verify_hits { emit_receipt_verify_report_empty() }
+            return Option.None
+        }
+        glue_specs = move resolved
+        if glue_set_key is .Some(set_key) {
+            if verify_hits {
+                emit_receipt_verify_glue_set(receipts, seed_rcpts, set_key, glue_specs)?
+            } else if emit_receipt_glue_set_entries(folded.shards.view_of(), glue_specs) is .Some(buckets) {
+                let matches_held = held_memo is .Some(held) && held == buckets
+                if !matches_held {
+                    pending_glue_set = .Some(PendingGlueSet { key: set_key, buckets })
+                }
+            }
+        }
+    }
+    if presealed_glue is .Some {
+        // Neither `emit_receipt_render_missed` nor `emit_receipt_verify_hits` reads `built`'s
+        // hoisted glue; release it once here so `compile.blood` only publishes `presealed_glue`.
+        emit_receipt_release_built_glue(mut built, inp.workers)
     }
     let t_render = std.rt.monotonic_ns()
     bd.glue_ns += blood.drive_core.profile_since_ns(t_glue, t_render)
@@ -1089,10 +1147,13 @@ priv fn emit_receipt_prepare_partial_with(
     let cold_keys: Vec<(ShardKind, blood.Hash)> = if !host_corrupt && host is Option.Some { .. } {
         emit_hit_keys_for_cold_check(folded.shards, was_hit, answered)
     } else { [] }
+    let done_glue_set: Option<PendingGlueSet> = if missed.units.len() == 0 {
+        std.mem.replace<Option<PendingGlueSet>>(mut pending_glue_set, .None)
+    } else { .None }
     let state = ReceiptAssembleState {
         missed: move missed, answered: move answered,
         built: move built, built_at: move built_at, verified_glue: move verified_glue,
-        pgo_use, pgo_notes,
+        pgo_use, pgo_notes, presealed_glue, pending_glue_set, touch_host,
     }
     let plan_out = emit_receipt_assemble_partial_plan(
         folded.target, inp, move eff_backing, move state,
@@ -1101,5 +1162,76 @@ priv fn emit_receipt_prepare_partial_with(
     if plan_out is Option.None && !host_corrupt && cold_keys.len() > 0u64 {
         if emit_host_any_key_corrupt(host, scope, cold_keys.view_of(), pgo_use) { host_corrupt = true }
     }
+    if done_glue_set is .Some(memo) {
+        let .Some(plan) = move plan_out else { return .None }
+        return match move plan {
+            .Done { result } => {
+                let t_save = std.rt.monotonic_ns()
+                let _ = receipts.ensure_dir()
+                let _ = obj_receipt_publish_glue_set(receipts, memo.key, memo.buckets.view_of())
+                let res = result
+                res.breakdown.publish_ns += blood.drive_core.profile_since_ns(t_save, std.rt.monotonic_ns())
+                .Some(.Done { result: res })
+            }
+            .Compile { work } => .Some(.Compile { work })
+        }
+    }
     plan_out
+}
+
+/// Whether [[emit_receipt_ask_glue_shards]] commits partial hits or requires every `GlueShard` to
+/// hit before mutating `answered` and `pgo_notes`.
+@derive(Copy, std.Eq)
+priv enum GlueAskPolicy { ApplyAll, RequireAllHit }
+
+/// Ask receipts for every unanswered `GlueShard` from `specs` (shared by the `.glueset` fast path
+/// and [[emit_receipt_resolve_glue_specs]]).
+priv fn emit_receipt_ask_glue_shards(
+    shards: [ShardSpec],
+    specs: [ObjGlueSetEntry],
+    policy: GlueAskPolicy,
+    receipts: ObjectReceipts,
+    inp: DirectEmitInput,
+    host: Option<(str, ObjectReceipts)>,
+    scope: blood.Hash,
+    eff_backing: Option<str>,
+    pgo_use: bool,
+    mut pgo_notes: Map<str, PgoNote>,
+    mut host_corrupt: bool,
+    mut answered: Vec<Option<(ObjReceipt, str)>>,
+    host_blob_dir: Option<str>,
+    touch_host: HostTouch,
+    seed: Option<(str, ObjectReceipts)>,
+) -> bool needs { std.os.Libc } {
+    let glue_asks: Vec<(ShardKind, blood.Hash)> = []
+    let glue_ask_at: Vec<u64> = []
+    for i in 0..shards.len() {
+        if answered[i] is .Some { continue }
+        if shards[i].kind is .GlueShard { bucket } {
+            let spec = emit_receipt_glue_set_lookup(specs, bucket) ?? return false
+            glue_asks.push((shards[i].kind, spec))
+            glue_ask_at.push(i)
+        }
+    }
+    if glue_asks.len() == 0 { return true }
+    let staged_pgo: Map<str, PgoNote> = Map.new()
+    let glue_got = emit_receipt_ask_many_tiered(
+        receipts, inp.objs_dir, host, scope, glue_asks, eff_backing, pgo_use,
+        mut staged_pgo, mut host_corrupt, host_blob_dir, touch_host, seed,
+    )
+    if policy is .RequireAllHit {
+        if glue_got.len() != glue_ask_at.len() { return false }
+        for slot in glue_got {
+            if slot is .None { return false }
+        }
+    }
+    let _ = emit_receipt_apply_answers(move glue_got, glue_ask_at, mut answered)
+    if pgo_use && staged_pgo.len() > 0 {
+        let entries = Map.into_entries(move staged_pgo)
+        for entry in move entries {
+            let (name, note) = move entry
+            pgo_notes.insert(move name, move note)
+        }
+    }
+    true
 }

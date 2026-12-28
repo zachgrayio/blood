@@ -97,7 +97,7 @@ pub struct Forest {
     priv table: Vec<u8> = []
     priv table_at: Option<(u64, blood_core.SnapshotId)> = .None
     priv std_prefix: Option<StdIndex> = .None
-    priv std_raw: Vec<u8> = []
+    priv std_raw: StdPack = .Lazy
     priv backing: Vec<u8>
     priv ranges: Map<blood_core.ContentDigest, (u64, u64)>
     priv resident_gen: u64 = 0
@@ -139,8 +139,17 @@ pub fn Forest.bytes(f: Forest, h: blood_core.ContentDigest) -> [u8] from { f } f
     if f.objects.get_view(h) is .Some(bytes) { return bytes.view_of() }
     if f.ranges.get_cloned(h) is .Some((lo, hi)) { return f.backing.view_of()[lo..hi] }
     if f.std_prefix is .Some(g) {
-        if std_index_range(g, f.std_raw.view_of(), h)? is .Some((lo, hi)) {
-            return f.std_raw.view_of()[lo..hi]
+        match f.std_raw {
+            .Resident(raw) => {
+                if std_index_range(g, raw.view_of(), h)? is .Some((lo, hi)) {
+                    return raw.view_of()[lo..hi]
+                }
+            }
+            .Lazy => {
+                // Check the slot so a damaged slot still fails closed (`damaged: true`)
+                // instead of reporting a satisfiable miss; a valid unloaded slot demands `h`.
+                let _ = std_index_slot(g, g.stamp.len, h)?
+            }
         }
     }
     fail Demand { address: h }
@@ -214,7 +223,7 @@ priv fn Forest.seal<T: bind.Pack>(mut f: Forest, rows: Vec<T>) -> blood_core.Con
 
 priv fn route(key: [u8]) -> u64 { blood_core.digest("k2.key.v1", key).a & 4095 }
 
-pub fn change(move key: Vec<u8>, move value: Option<Vec<u8>>) -> Change {
+priv fn change(move key: Vec<u8>, move value: Option<Vec<u8>>) -> Change {
     let r = route(key)
     Change { key, value, route: r }
 }
@@ -478,14 +487,39 @@ pub fn Forest.diff(f: Forest, a: blood_core.ContentDigest, b: blood_core.Content
 
 pub fn Forest.mounted(f: Forest) -> bool { f.std_prefix is .Some(_) || f.backing.len() != 0 }
 
+/// Whether a genesis prefix is mounted with frames read on demand (`StdPack.Lazy`).
+priv fn has_lazy_std_prefix(f: Forest) -> bool {
+    f.std_prefix is .Some(_) && f.std_raw is .Lazy
+}
+
+/// Drop a lazy `std_prefix` once publication has pinned or compacted its contents into the
+/// workspace store, keeping already-verified `backing_admitted` entries tracked in `objects`.
+priv fn drop_lazy_std_prefix(mut f: Forest) -> Option<StdIndex> {
+    if !has_lazy_std_prefix(f) { return .None }
+    let taken = std.mem.replace<Option<StdIndex>>(mut f.std_prefix, .None)
+    f.route = PinRoute {}
+    f.resident_gen += 1
+    move taken
+}
+
+/// Whether `h` is resident or listed by a mounted `std_prefix` (including damaged slots).
+priv fn forest_known_in_base(f: Forest, h: blood_core.ContentDigest) -> bool {
+    if f.objects.contains(h) || f.ranges.contains(h) { return true }
+    let .Some(g) = f.std_prefix else { return false }
+    match f.std_raw {
+        .Lazy => !((try std_index_slot(g, g.stamp.len, h)) is .Ok(.None))
+        .Resident(raw) => !((try std_index_range(g, raw.view_of(), h)) is .Ok(.None))
+    }
+}
+
 pub fn Forest.has(f: Forest, h: blood_core.ContentDigest) -> bool {
     if f.objects.contains(h) || f.ranges.contains(h) { return true }
     let .Some(g) = f.std_prefix else { return false }
     // A damaged slot counts as held: the read that follows fails closed
     // instead of a miss sending the caller to admit the page elsewhere.
-    match (try std_index_range(g, f.std_raw.view_of(), h)) {
-        .Ok(hit) => hit is .Some(_)
-        .Err(_) => true
+    match f.std_raw {
+        .Lazy => (try std_index_slot(g, g.stamp.len, h)).is_err()
+        .Resident(raw) => !((try std_index_range(g, raw.view_of(), h)) is .Ok(.None))
     }
 }
 

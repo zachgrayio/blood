@@ -2624,6 +2624,118 @@ test "fast paths cover non-global literals, icase, prefix filters, identity, ran
     }
 }
 
+test "quiet -n s///p stays on fast path E1 and matches the VM across edge cases" {
+    let bre = CliConfig {}
+    let quiet = CliConfig { quiet: true }
+    let q_ere = CliConfig { quiet: true, dialect: .Ere }
+    let q_nul = CliConfig { quiet: true, sep: .Nul }
+    let q_posix = CliConfig { quiet: true, posix: true }
+    let q_unbuf = CliConfig { quiet: true, buffering: .Unbuffered }
+
+    let fast_bre: [str; 12] = [
+        "s/ERROR/FATAL/p", "s/ERROR/FATAL/gp", "s/ERROR/FATAL/2p", "s/ERROR/FATAL/2gp",
+        "s/ERROR/ERROR/p", "s/ERROR//p", "s/ERROR/X\\n/p", "s/error/FATAL/Ip",
+        "s/error/FATAL/gIp", "s/ERROR/[&]/p", "s/a*/X/gp", "s/^/>/p",
+    ]
+    for s in fast_bre {
+        assert parse_prog(s, quiet)?.fast_plan is .SingleRegexSubst { .. }
+    }
+    assert parse_prog("#n\ns/ERROR/FATAL/p", bre)?.fast_plan is .SingleRegexSubst { .. }
+    assert parse_prog("s/$$/!/p", quiet)?.fast_plan is .SingleRegexSubst { .. }
+    assert parse_prog("s/ms=([0-9]+)/lat=\\1/p", q_ere)?.fast_plan is .SingleRegexSubst { .. }
+    assert parse_prog("s/\\([a-z]\\)\\1/[\\1]/gp", quiet)?.fast_plan is .SingleRegexSubst { .. }
+    assert parse_prog("s/ERROR/FATAL/p", q_posix)?.fast_plan is .SingleRegexSubst { .. }
+    assert parse_prog("s/ERROR/FATAL/p", q_nul)?.fast_plan is .SingleRegexSubst { .. }
+
+    // Excluded shapes stay on the VM (and `e` remains rejected by the parser).
+    assert parse_prog("s/ERROR/FATAL/p", bre)?.fast_plan is .None
+    assert parse_prog("s/ERROR/FATAL/", quiet)?.fast_plan is .None
+    assert parse_prog("s/ERROR/FATAL/p", q_unbuf)?.fast_plan is .None
+    assert parse_prog("s/ERROR/FATAL/pw /out.txt", quiet)?.fast_plan is .None
+    assert parse_prog("s/a/b/p;s/c/d/p", quiet)?.fast_plan is .None
+    assert parse_prog("2s/a/b/p", quiet)?.fast_plan is .None
+    assert parse_prog("/x/s/a/b/p", quiet)?.fast_plan is .None
+    assert parse_prog("!s/a/b/p", quiet)?.fast_plan is .None
+    assert parse_prog("s//b/p", quiet)?.fast_plan is .None
+    assert_parse_err("s/a/b/ep", quiet)
+
+    let samples: [str; 6] = [
+        "",
+        "ok\nstill ok\n",
+        "ok\nERROR one\nERROR a ERROR b ERROR\nerror ErRoR\n",
+        "ok\r\nERROR one ERROR\r\nERROR\r\n",
+        "ERROR",
+        "ERROR\n\nno hit",
+    ]
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        for s in fast_bre {
+            for inp in samples { assert_fast_matches_vm(s, inp, quiet)? }
+        }
+        for s in ["s/a/X/p", "s/a/X/gp", "s/a/X/Ip", "s/a/X/gIp", "s/a*/X/p", "s/$$/!/p", "s/a\\nb/X/p"] {
+            assert_fast_matches_vm(s, "a\r\nbaaA\n\nzzz\na", quiet)?
+        }
+        assert_fast_matches_vm("s/ms=([0-9]+)/lat=\\1/p", "ok\nms=12 ms=34\nms=5", q_ere)?
+        assert_fast_matches_vm("s/ms=([0-9]+)/lat=\\1/gp", "ok\nms=12 ms=34\nms=5", q_ere)?
+        assert_fast_matches_vm("s/\\([a-z]\\)\\1/[\\1]/gp", "ab\naabcc\ndd", quiet)?
+        assert_fast_matches_vm("s/ERROR/FATAL/p", "ok\nERROR 1\nERROR 2", q_posix)?
+        assert_fast_matches_vm("s/ERROR/FATAL/gp", b"\xff\xfeERROR\x80ERROR\nok\xc0\n\xe0ERROR", quiet)?
+        assert_fast_matches_vm("s/error/FATAL/gIp", b"\xc0error\xe0\nERROR\xff", quiet)?
+        assert_fast_matches_vm("s/ERROR/FATAL/gp", b"a\nERROR\nERROR\0ok\n\0ERROR", q_nul)?
+        assert_fast_matches_vm("s/ERROR/FATAL/2p", b"ERROR\0ERROR x ERROR\0ERROR y ERROR", q_nul)?
+
+        // Cross a FAST_CHUNK (256 KiB) boundary with a trailing unterminated match.
+        let big = std.bytes.Bytes.with_capacity(FAST_CHUNK + 256)
+        let pad = std.text.repeat("x", 63)
+        for _ in 0..4100 {
+            big.push_str(pad)
+            big.push_byte('\n')
+        }
+        big.push_str("head ERROR mid ERROR\nskip\ntail ERROR")
+        assert_fast_eq("s/ERROR/FATAL/p", big.view_of(), b"head FATAL mid ERROR\ntail FATAL", quiet)?
+        assert_fast_eq("s/ERROR/FATAL/gp", big.view_of(), b"head FATAL mid FATAL\ntail FATAL", quiet)?
+    }
+
+    // Exercise `run_fast_plan` (including equal-length in-place bypass and cross-file `st.pend`).
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("/q1", "ERROR")?
+        std.sys.write_text("/q2", "ok\n")?
+        std.sys.write_text("/q3", "ok")?
+        std.sys.write_text("/q4", "ERROR2")?
+        std.sys.write_text("/q5", "ERROR\n")?
+        std.sys.write_text("/q6", "keep\nERROR x ERROR\nmiss\n")?
+        assert_exec_in_fs_ok(["-n", "s/ERROR/FATAL/p", "/q6"], "", "FATAL x ERROR\n")?
+        assert_exec_in_fs_ok(["-n", "s/ERROR/FATAL/", "/q6"], "", "")?
+        assert_exec_in_fs_ok(["s/ERROR/FATAL/p", "/q6"], "", "keep\nFATAL x ERROR\nFATAL x ERROR\nmiss\n")?
+        assert_exec_in_fs_ok(["-n", "s/ERROR/FATAL/p", "/q1", "/q2"], "", "FATAL")?
+        assert_exec_in_fs_ok(["-n", "s/ERROR/FATAL/p", "/q1", "/q3", "/q4"], "", "FATAL\nFATAL2")?
+        assert_exec_in_fs_ok(["-n", "s/ERROR/FATAL/p", "/q3", "/q5"], "", "FATAL\n")?
+        assert_exec_in_fs_ok(["-n", "s/ERROR//p", "/q1", "/q5"], "", "\n\n")?
+        assert_exec_in_fs_ok(["-n", "s/ERROR/X\\n/p", "/q1", "/q5"], "", "X\n\nX\n\n")?
+        assert_exec_in_fs_ok(["-n", "s/ERROR/[&]/p", "/q1", "/q2"], "", "[ERROR]")?
+        assert_exec_in_fs_ok(["-n", "s/ERROR/[&]/p", "/q1", "/q4"], "", "[ERROR]\n[ERROR]2")?
+    }
+
+    // Reusing `PcreScratch` in `regex_captures_at` preserves captures across hits and misses
+    // and propagates step-limit exhaustion directly.
+    let pcre_prog = parse_prog("s/\\(a\\|a\\)*\\(b\\|b\\)*\\(c\\)\\3/[\\3]/", bre)?
+    assert pcre_prog.regexes[0].engine is .Pcre { .. }
+    let sc = RegexScratch.for_program(pcre_prog)
+    let c_miss = regex_captures_at(pcre_prog.regexes[0], 0, b"xyz", 0, mut sc)?
+    assert !c_miss.matched
+    let c_hit = regex_captures_at(pcre_prog.regexes[0], 0, b"abcc", 0, mut sc)?
+    assert c_hit.matched && c_hit.present[3] && c_hit.starts[3] == 2 && c_hit.ends[3] == 3
+    let lim_err = try {
+        let _ = regex_captures_at(pcre_prog.regexes[0], 0, b"aaaaaaaaaaaaabbbbbbbbbbbbbxcc", 0, mut sc)?
+        ""
+    } catch {
+        SedError { msg, .. } => msg,
+    }
+    assert lim_err.contains("step limit")
+    // Scratch stays usable after a step-limit error.
+    let c_after = regex_captures_at(pcre_prog.regexes[0], 0, b"cc", 0, mut sc)?
+    assert c_after.matched && c_after.present[3]
+}
+
 test "find_literal_icase folds ASCII case with exact edge, boundary, and non-ASCII behavior" {
     let hay = b"Abc DEF ghi"
     let cases: [([u8], u64, [u8], u64); 48] = [
@@ -3951,14 +4063,15 @@ test "seeded fast paths match VM byte-for-byte across generated scripts and conf
             let kind = t.pick(12)
             let pat = pick_str(SEED_PATS, mut t)
             let repl = pick_str(SEED_REPLS, mut t)
+            let pf = if t.pick(2) == 0 { "" } else { "p" }
             let script = if kind == 0 {
-                "s/${pat}/${repl}/"
+                "s/${pat}/${repl}/${pf}"
             } else if kind == 1 {
-                "s/${pat}/${repl}/g"
+                "s/${pat}/${repl}/g${pf}"
             } else if kind == 2 {
-                "s/${pat}/${repl}/2"
+                "s/${pat}/${repl}/2${pf}"
             } else if kind == 3 && !posix {
-                "s/${pat}/${repl}/gI"
+                "s/${pat}/${repl}/gI${pf}"
             } else if kind == 4 {
                 let yi = t.pick(4)
                 "y/${y_srcs[yi]}/${y_dsts[yi]}/"

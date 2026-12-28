@@ -79,9 +79,6 @@ priv struct HdrEmitState {
     priv deferred_defs: Vec<(blood.link.LayoutId, u32)> = []
     priv deferred_lh: Set<blood.link.LayoutId> = Set.new()
     priv draining_deferred: bool = false
-    /// While emitting a `.Wrapped` handle's pointer typedef, defer forwardable record pointees so
-    /// indirect `Ptr<Wrapper>` back-edges cannot forward-declare the wrapper as a `struct`.
-    priv defer_record_pointees: bool = false
     priv nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>
 }
 
@@ -611,10 +608,10 @@ priv fn hdr_try_handle_c_type(mut hs: HdrEmitState, ty: u32, def: u32, lh: blood
 }
 
 /// Whether a BIR type can be emitted by value inside a C11 struct or enum definition on `target`.
-/// Counts one depth step per nominal or array hop to match `compiler/codegen/export.blood`'s
-/// `EXPORT_FLAT_DEPTH` (16); `max_ok` memoizes the deepest passing depth per nominal `def`.
+/// Counts one depth step per nominal or array hop to match `compiler.FOREIGN_DEPTH` (16);
+/// `max_ok` memoizes the deepest passing depth per nominal `def`.
 priv fn hdr_bir_ty_c_emittable_in(m: compiler.BirModule, target: compiler.LlvmTarget, ty: u32, depth: u32, mut max_ok: Map<u32, u32>) -> bool {
-    if depth >= 16u32 || ty.to_u64() >= m.types.len() { return false }
+    if depth >= compiler.FOREIGN_DEPTH || ty.to_u64() >= m.types.len() { return false }
     match m.types[ty.to_u64()] {
         compiler.BirTypeNode.Scalar { .. } | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Simd { .. } => true
         .Array { elem, len } => len > 0u32 && self(m, target, elem, depth + 1u32, mut max_ok)
@@ -626,7 +623,7 @@ priv fn hdr_bir_ty_c_emittable_in(m: compiler.BirModule, target: compiler.LlvmTa
 }
 
 priv fn hdr_nominal_c_emittable_in(m: compiler.BirModule, target: compiler.LlvmTarget, def: u32, depth: u32, mut max_ok: Map<u32, u32>) -> bool {
-    if depth > 16u32 { return false }
+    if depth > compiler.FOREIGN_DEPTH { return false }
     if depth >= 1u32 && max_ok.get_cloned(def) is .Some(ok_d) && depth <= ok_d { return true }
     if compiler.struct_at(m, def) is .Some(at) {
         let s = m.structs[at.to_u64()]
@@ -722,6 +719,124 @@ priv fn hdr_def_reaches_visiting(hs: HdrEmitState, def: u32, mut seen: Set<u32>)
         }
     }
     false
+}
+
+
+/// Whether `lh` is currently active in `hs.visiting_lh` and is a `.Wrapped` transparent handle.
+priv fn hdr_is_visiting_wrapped(hs: HdrEmitState, lh: blood.link.LayoutId) -> bool {
+    hs.visiting_lh.contains(lh)
+        && hs.st.layout_rows.get_cloned(lh) is .Some(vdef)
+        && compiler.classify_transparent_handle(hs.st.module, vdef) is .Wrapped
+}
+
+/// Whether a signature edge can stop at a forwardable record per [[hdr_is_forwardable_record]]
+/// (direct `Ptr`/`MutPtr`/`CFn` slot) or must inspect its fields (by-value or non-zero array).
+@derive(Copy, Eq)
+priv enum HdrSigEdge {
+    Eager
+    DirectPtr
+}
+
+priv fn hdr_sig_edge_key(id: u64, edge: HdrSigEdge) -> u64 {
+    id * 2u64 + (if edge is .DirectPtr { 1u64 } else { 0u64 })
+}
+
+priv fn hdr_sig_ty_reaches_wrapped(
+    mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blood.TyId, edge: HdrSigEdge,
+    mut seen_nodes: Set<u64>, mut seen_rows: Set<u64>,
+) -> bool fails { EmitFault } {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return false }
+    if !seen_nodes.insert(hdr_sig_edge_key(idx, edge)) { return false }
+    match types.nodes[idx] {
+        .Array { elem, len } =>
+            len != 0 && self(mut hs, row, types, elem, .Eager, mut seen_nodes, mut seen_rows)?
+        .Fn { params, ret } => {
+            if self(mut hs, row, types, ret, .DirectPtr, mut seen_nodes, mut seen_rows)? { return true }
+            for p in params {
+                if self(mut hs, row, types, p.ty, .DirectPtr, mut seen_nodes, mut seen_rows)? { return true }
+            }
+            false
+        }
+        blood.TyNode.Named { slot, args } => {
+            let .Some(target) = blood.row_from(hs.sigs, row, slot) else { return false }
+            if target.to_u64() >= hs.sigs.sig_count() { return false }
+            if args.len() == 1u64 && target.to_u64() < hs.sigs.names.len() {
+                let is_ffi = {
+                    let tname = hs.sigs.names[target.to_u64()]
+                    tname == "std.ffi.Ptr" || tname == "std.ffi.MutPtr" || tname == "std.ffi.CFn"
+                }
+                if is_ffi {
+                    return self(mut hs, row, types, args[0], .DirectPtr, mut seen_nodes, mut seen_rows)?
+                }
+                return false
+            }
+            if args.len() != 0u64 { return false }
+            hdr_sig_row_reaches_wrapped(mut hs, target, edge, mut seen_rows)?
+        }
+        _ => false
+    }
+}
+
+priv fn hdr_sig_row_reaches_wrapped(
+    mut hs: HdrEmitState, row: u32, edge: HdrSigEdge, mut seen_rows: Set<u64>,
+) -> bool fails { EmitFault } {
+    if row.to_u64() >= hs.sigs.sig_count() { return false }
+    if !seen_rows.insert(hdr_sig_edge_key(row.to_u64(), edge)) { return false }
+    if hs.sigs.sig_view(row.to_u64()).generics.len() != 0u64 { return false }
+    if hdr_sig_refined_base(hs.sigs, row) is .Some((base, rtypes)) {
+        let seen_nodes = Set.new<u64>()
+        return hdr_sig_ty_reaches_wrapped(mut hs, row, rtypes, base, edge, mut seen_nodes, mut seen_rows)?
+    }
+    let .Some(lh) = hs.lh_by_row.get_cloned(row) else { return false }
+    if hdr_is_visiting_wrapped(hs, lh) { return true }
+    if hs.emitted_lh.contains(lh) || !hs.nominals.contains(lh) { return false }
+    if edge is .DirectPtr {
+        // A direct pointer/CFn slot to any forwardable record (C struct/union, payload enum, or
+        // transparent array/record wrapper) can be forward-declared and deferred on its own.
+        let (def_id, _) = hdr_intern_pointee_nominal(mut hs, lh)?
+        if hdr_is_forwardable_record(mut hs, def_id) { return false }
+        if !seen_rows.insert(hdr_sig_edge_key(row.to_u64(), .Eager)) { return false }
+    }
+    let (types, field_tys): (blood.Types, Vec<blood.TyId>) = {
+        let sig = hs.sigs.sig_view(row.to_u64())
+        let tys: Vec<blood.TyId> = match sig.node {
+            blood.SigNode.Struct { fields, .. } => [f.ty for f in fields]
+            blood.SigNode.Enum { variants, .. } => {
+                let out: Vec<blood.TyId> = []
+                for v in variants {
+                    for f in v.fields { out.push(f.ty) }
+                }
+                out
+            }
+            _ => return false
+        }
+        (sig.types.clone(), tys)
+    }
+    let seen_nodes = Set.new<u64>()
+    for fty in field_tys {
+        if hdr_sig_ty_reaches_wrapped(mut hs, row, types, fty, .Eager, mut seen_nodes, mut seen_rows)? {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether forwardable record `def_id` (signature `row`) can reach an active `.Wrapped` handle in
+/// `hs.visiting_lh` through `Ptr`/`MutPtr`/`CFn` type arguments, non-zero arrays, refined bases,
+/// or non-forwardable nominals (complementing [[hdr_def_reaches_visiting]], which stops at
+/// `.Direct` BIR handles).
+priv fn hdr_def_reaches_visiting_wrapped(
+    mut hs: HdrEmitState, row: u32, def_id: u32,
+) -> bool fails { EmitFault } {
+    for lh in hs.visiting_lh.items_view() {
+        if hdr_is_visiting_wrapped(hs, lh) { break }
+    } else {
+        return false
+    }
+    if !hdr_is_forwardable_record(mut hs, def_id) { return false }
+    let seen_rows = Set.new<u64>()
+    hdr_sig_row_reaches_wrapped(mut hs, row, .Eager, mut seen_rows)?
 }
 
 priv fn hdr_clear_deferred(mut hs: HdrEmitState) {

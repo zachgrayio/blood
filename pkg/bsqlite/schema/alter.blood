@@ -19,6 +19,15 @@ priv struct DefinitionSites {
     priv segments: Vec<(u64, u64)> = [], priv rules: Vec<RuleSite> = [],
 }
 
+/// Trigger policy enforced by `schema_edit` after `plan_alter` validates the
+/// statement. Defaults to `.Refuse` so new `AlterOp` variants fail closed.
+@derive(Copy)
+priv enum AlterTriggerGate {
+    Allow,
+    UnrelatedOnly,
+    Refuse,
+}
+
 /// A failing runtime schema guard is different from invalid statement
 /// syntax. 3.55 also reports the guard's result column at prepare time,
 /// even though it never delivers a row.
@@ -27,6 +36,7 @@ priv struct AlterRule {
     priv label: Option<str> = .None, priv renamed: bool = false, priv reference_default: bool = false,
     priv non_constant_default: bool = false, priv stored_added: bool = false,
     priv rename_from: str = "", priv rename_to: str = "", priv drop_column: bool = false,
+    priv trigger_gate: AlterTriggerGate = .Refuse,
 }
 
 priv fn alter_table_empty(mut p: Pager, cat: Catalog, table: TableId) -> bool needs { std.sys.Fs } fails { Error } {
@@ -36,7 +46,7 @@ priv fn alter_table_empty(mut p: Pager, cat: Catalog, table: TableId) -> bool ne
 }
 
 priv fn shadows_rowid(t: Table, name: str) -> bool {
-    !t.without_rowid && (name_eq(name, "rowid") || name_eq(name, "oid") || name_eq(name, "_rowid_"))
+    !t.without_rowid && is_rowid_alias(name)
 }
 
 priv fn alter_column(t: Table, mut d: Ddl) -> ColumnId fails { Error } {
@@ -216,7 +226,7 @@ priv fn add_definition(t: Table, sites: DefinitionSites, text: str, mut rule: Al
     rule.non_constant_default = dflt_is_dynamic(added.dflt)
     rule.stored_added = added.generated && !added.generated_virtual
     if added.dflt is .Expr(expr) {
-        let q = bind_default_expr(expr)?
+        let q = bind_default_expr(expr.text)?
         q.dup_coll_exprs = []
         let retained: u64 = 0
         ss_charge_default_expr(q, mut retained)?
@@ -277,6 +287,9 @@ priv fn plan_alter(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fa
     let name = object_name(mut d)?
     let target = span_text(sql, name)
     if is_schema_table(target) { fail Error.Unsupported }
+    if cat.schema.fts_index(target) is .Some || fts_is_shadow(cat.schema, target) {
+        fail Error.Unsupported
+    }
     let .Some(ti) = cat.schema.table_index(target) else { fail Error.NotFound }
     if admit_prefix(target, "sqlite_") { fail Error.Unsupported }
     let t = cat.schema.tables[ti]
@@ -292,7 +305,10 @@ priv fn plan_alter(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fa
     let rule = AlterRule { table }
     let rewrite: RowRewrite = .Metadata
     let changed = match op {
-        .AddColumn(text) => add_definition(t, sites, text, mut rule, mut rewrite, cat.schema.hash_key)?,
+        .AddColumn(text) => {
+            rule.trigger_gate = .Allow
+            add_definition(t, sites, text, mut rule, mut rewrite, cat.schema.hash_key)?
+        }
         .AddCheck(text) => {
             rewrite = .Validate(rule.table)
             add_check(t, sites, text, mut rule, cat.schema.hash_key)?
@@ -306,6 +322,7 @@ priv fn plan_alter(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fa
         .DropNotNull(col) => null_rule(t, sites, col, "")?,
         .DropColumn(col) => {
             rule.drop_column = true
+            rule.trigger_gate = .UnrelatedOnly
             let mapping: Vec<ColumnId> = []
             for i in 0..t.cols.len() { if i != col.raw.to_u64() { mapping.push(ColumnId { raw: i.to_u32() }) } }
             rule.dependencies = true

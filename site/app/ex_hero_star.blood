@@ -1,0 +1,676 @@
+/// Hero Star on GitHub button: live star count, 3D ruby star shader (Star.ts) and SVG fallback.
+namespace bl_app
+
+pub const HERO_STAR_SEED: u64 = 17382u64
+pub const HERO_STAR_SEED_UPDATED_AT: str = "2026-12-28T06:52:00.000Z"
+pub const HERO_STAR_REPO: str = "https://github.com/anomalyco/blood"
+
+pub const HERO_STAR_FETCH_REQ: u32 = 32u32
+pub const HERO_STAR_TIMER_REQ: u32 = 33u32
+pub const HERO_STAR_ABORT_REQ: u32 = 38u32
+pub const HERO_STAR_RECHECK_REQ: u32 = 39u32
+
+priv const HERO_STAR_PI: f32 = 3.141592653589793
+priv const HERO_STAR_POLL_MS: u32 = 30000u32
+priv const HERO_STAR_RECHECK_MS: u32 = 3500u32
+priv const HERO_STAR_FETCH_TIMEOUT_MS: u32 = 6000u32
+
+pub struct HeroStarReading {
+    pub stars: u64,
+    pub updated_at: str,
+    pub stale: bool,
+}
+
+pub struct HeroStar {
+    pub stars: u64,
+    pub count_roll: RollNum,
+    pub updated_at: str,
+    pub updated_ms: i64,
+    pub time: f32,
+    pub spray: f32,
+    pub flash: f32,
+    pub x: f32,
+    pub y: f32,
+    pub flip: f32,
+    pub roll: f32,
+    pub hover: bool,
+    pub down: bool,
+    pub pitch_x: f32,
+    pub pitch_v: f32,
+    pub yaw_x: f32,
+    pub yaw_v: f32,
+    pub twist_x: f32,
+    pub twist_v: f32,
+    pub lift_x: f32,
+    pub lift_v: f32,
+    pub program: bool,
+    pub lit: bool,
+    pub lit_synced: bool,
+    pub lost: bool,
+    pub gem_css: f32,
+    pub link_l: f32,
+    pub link_t: f32,
+    pub link_w: f32,
+    pub link_h: f32,
+    pub link_ok: bool,
+    pub timer: bool,
+    pub in_flight: bool,
+    pub is_recheck: bool,
+    pub timer_mode: u8,
+    pub poll_pending: u32,
+    pub recheck_pending: u32,
+    pub abort_pending: u32,
+}
+
+pub fn hero_star_new() -> HeroStar {
+    HeroStar {
+        stars: HERO_STAR_SEED,
+        count_roll: RollNum.new(HERO_STAR_SEED.to_f64(), 0u64),
+        updated_at: HERO_STAR_SEED_UPDATED_AT,
+        updated_ms: hero_star_parse_iso_ms(HERO_STAR_SEED_UPDATED_AT) ?? 0i64,
+        time: 0.0,
+        spray: 1.0,
+        flash: 1.0,
+        x: 0.0,
+        y: 0.0,
+        flip: 0.0,
+        roll: 0.0,
+        hover: false,
+        down: false,
+        pitch_x: 0.0,
+        pitch_v: 0.0,
+        yaw_x: 0.0,
+        yaw_v: 0.0,
+        twist_x: 0.0,
+        twist_v: 0.0,
+        lift_x: 0.0,
+        lift_v: 0.0,
+        program: false,
+        lit: false,
+        lit_synced: false,
+        lost: false,
+        gem_css: 35.0,
+        link_l: 0.0,
+        link_t: 0.0,
+        link_w: 1.0,
+        link_h: 1.0,
+        link_ok: false,
+        timer: false,
+        in_flight: false,
+        is_recheck: false,
+        timer_mode: 0u8,
+        poll_pending: 0u32,
+        recheck_pending: 0u32,
+        abort_pending: 0u32,
+    }
+}
+
+priv fn hero_star_schedule(mut st: HeroStar, again: bool, mut cmds: web.Cmds<HeroMsg>) {
+    st.timer = true
+    if again {
+        st.timer_mode = 2u8
+        st.recheck_pending += 1u32
+        cmds.timeout(HERO_STAR_RECHECK_REQ, HERO_STAR_RECHECK_MS)
+    } else {
+        st.timer_mode = 1u8
+        st.poll_pending += 1u32
+        cmds.timeout(HERO_STAR_TIMER_REQ, HERO_STAR_POLL_MS)
+    }
+}
+
+pub fn hero_star_refresh(mut st: HeroStar, hidden: bool, recheck: bool, mut cmds: web.Cmds<HeroMsg>) {
+    if hidden || st.in_flight { return }
+    st.timer_mode = 0u8
+    st.timer = false
+    st.in_flight = true
+    st.is_recheck = recheck
+    let req = web.FetchReq.new("GET", "./api/stars")
+    req.header("Cache-Control", "no-store")
+    req.header("Pragma", "no-cache")
+    cmds.fetch(HERO_STAR_FETCH_REQ, req)
+    st.abort_pending += 1u32
+    cmds.timeout(HERO_STAR_ABORT_REQ, HERO_STAR_FETCH_TIMEOUT_MS)
+}
+
+pub fn hero_star_stop(mut st: HeroStar, mut cmds: web.Cmds<HeroMsg>) {
+    st.timer_mode = 0u8
+    st.timer = false
+    if st.in_flight {
+        st.in_flight = false
+        st.is_recheck = false
+        cmds.fetch_abort(HERO_STAR_FETCH_REQ)
+    }
+}
+
+pub fn hero_star_on_visibility(mut st: HeroStar, hidden: bool, mut cmds: web.Cmds<HeroMsg>) {
+    if hidden {
+        hero_star_stop(mut st, mut cmds)
+    } else {
+        hero_star_refresh(mut st, false, false, mut cmds)
+    }
+}
+
+pub fn hero_star_on_fetch_ok(
+    mut st: HeroStar,
+    status: u32,
+    body: str,
+    hidden: bool,
+    visible: bool,
+    reduced: bool,
+    mut cmds: web.Cmds<HeroMsg>,
+) -> bool {
+    if !st.in_flight { return false }
+    let was_recheck = st.is_recheck
+    st.in_flight = false
+    st.is_recheck = false
+    let again = false
+    let changed = false
+    if status >= 200u32 && status < 300u32 {
+        let parsed = hero_star_parse_reading(body)
+        if parsed is .Some(r) {
+            // Give the edge one chance to finish a background refresh. Never roll back to an old reading.
+            again = r.stale && !was_recheck
+            let ms_opt = hero_star_parse_iso_ms(r.updated_at)
+            if ms_opt is .Some(ms) {
+                if ms > st.updated_ms && !(r.stale && r.stars < st.stars) {
+                    let gained = r.stars > st.stars
+                    changed = r.stars != st.stars
+                    st.stars = r.stars
+                    st.updated_at = r.updated_at.clone()
+                    st.updated_ms = ms
+                    if changed {
+                        let next_n = st.stars.to_f64()
+                        let _ = st.count_roll.set(next_n, 0u64, reduced)
+                    }
+                    if gained { hero_star_glint(mut st, visible, reduced) }
+                }
+            }
+        }
+    }
+    if !hidden { hero_star_schedule(mut st, again, mut cmds) }
+    changed
+}
+
+pub fn hero_star_on_fetch_err(mut st: HeroStar, hidden: bool, mut cmds: web.Cmds<HeroMsg>) {
+    if !st.in_flight { return }
+    st.in_flight = false
+    st.is_recheck = false
+    if !hidden { hero_star_schedule(mut st, false, mut cmds) }
+}
+
+pub fn hero_star_on_timeout(mut st: HeroStar, req_id: u32, hidden: bool, mut cmds: web.Cmds<HeroMsg>) -> bool {
+    if req_id == HERO_STAR_ABORT_REQ {
+        if st.abort_pending > 0u32 { st.abort_pending -= 1u32 }
+        if st.abort_pending == 0u32 && st.in_flight {
+            st.in_flight = false
+            st.is_recheck = false
+            cmds.fetch_abort(HERO_STAR_FETCH_REQ)
+            if !hidden { hero_star_schedule(mut st, false, mut cmds) }
+        }
+        return true
+    }
+    if req_id == HERO_STAR_TIMER_REQ {
+        if st.poll_pending > 0u32 { st.poll_pending -= 1u32 }
+        if st.poll_pending == 0u32 && st.timer_mode == 1u8 {
+            st.timer_mode = 0u8
+            st.timer = false
+            hero_star_refresh(mut st, hidden, false, mut cmds)
+        }
+        return true
+    }
+    if req_id == HERO_STAR_RECHECK_REQ {
+        if st.recheck_pending > 0u32 { st.recheck_pending -= 1u32 }
+        if st.recheck_pending == 0u32 && st.timer_mode == 2u8 {
+            st.timer_mode = 0u8
+            st.timer = false
+            hero_star_refresh(mut st, hidden, true, mut cmds)
+        }
+        return true
+    }
+    false
+}
+
+pub fn hero_star_fmt(n: u64) -> str {
+    let s = "${n}"
+    let len = s.len()
+    if len <= 3u64 { return s }
+    let b = std.bytes.Bytes.with_capacity(len + len / 3u64 + 1u64)
+    for i in 0..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { b.push_byte(44u8) }
+        b.push_byte(s.byte(i))
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn hero_star_is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn hero_star_find_key(body: str, key: str) -> Option<u64> {
+    let n = body.len()
+    let k = key.len()
+    if n < k + 3u64 { return .None }
+    let i: u64 = 0u64
+    while i + k + 2u64 <= n {
+        if body.byte(i) == 34u8 && body.byte(i + k + 1u64) == 34u8 {
+            let same = true
+            for m in 0u64..k {
+                if body.byte(i + 1u64 + m) != key.byte(m) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                let j: u64 = i + k + 2u64
+                while j < n && hero_star_is_ws(body.byte(j)) { j += 1u64 }
+                if j < n && body.byte(j) == 58u8 {
+                    j += 1u64
+                    while j < n && hero_star_is_ws(body.byte(j)) { j += 1u64 }
+                    return .Some(j)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn hero_star_parse(body: str) -> Option<u64> {
+    let at = hero_star_find_key(body, "stars")
+    if at is .Some(start) {
+        let n = body.len()
+        let j: u64 = start
+        if j < n && body.byte(j) >= 48u8 && body.byte(j) <= 57u8 {
+            let v: u64 = 0u64
+            let digits: u32 = 0u32
+            while j < n && body.byte(j) >= 48u8 && body.byte(j) <= 57u8 {
+                if digits >= 16u32 { return .None }
+                v = v * 10u64 + (body.byte(j) - 48u8).to_u64()
+                digits += 1u32
+                j += 1u64
+            }
+            // Reject floats/exponents and values above Number.MAX_SAFE_INTEGER.
+            if j < n {
+                let ch = body.byte(j)
+                if ch == 46u8 || ch == 101u8 || ch == 69u8 { return .None }
+            }
+            if v > 9007199254740991u64 { return .None }
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn hero_star_parse_str(body: str, key: str) -> Option<str> {
+    let at = hero_star_find_key(body, key)
+    if at is .Some(start) {
+        let n = body.len()
+        if start < n && body.byte(start) == 34u8 {
+            let j: u64 = start + 1u64
+            while j < n && body.byte(j) != 34u8 {
+                if body.byte(j) == 92u8 { return .None }
+                j += 1u64
+            }
+            if j < n {
+                let lo = start + 1u64
+                return .Some(body[lo..j].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn hero_star_parse_bool(body: str, key: str) -> bool {
+    let at = hero_star_find_key(body, key)
+    if at is .Some(j) {
+        let n = body.len()
+        if j + 4u64 <= n && body.byte(j) == 116u8 && body.byte(j + 1u64) == 114u8 && body.byte(j + 2u64) == 117u8 && body.byte(j + 3u64) == 101u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn hero_star_parse_reading(body: str) -> Option<HeroStarReading> {
+    let stars_opt = hero_star_parse(body)
+    if stars_opt is .Some(stars) {
+        let updated_at = hero_star_parse_str(body, "updatedAt") ?? ""
+        let stale = hero_star_parse_bool(body, "stale")
+        return .Some(HeroStarReading { stars: stars, updated_at: updated_at, stale: stale })
+    }
+    .None
+}
+
+/// Parses an RFC 3339 / ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.sss](Z|+HH:MM|-HH:MM)`) to UTC epoch ms.
+pub fn hero_star_parse_iso_ms(s: str) -> Option<i64> {
+    try {
+        let ts = std.time.parse_rfc3339(s)?
+        Option<i64>.Some(std.i64.div_floor(ts.ns, 1000000i64))
+    } catch {
+        std.Malformed { at } => {
+            let _ = at
+            Option<i64>.None
+        }
+    }
+}
+
+pub fn hero_star_set_gem(mut st: HeroStar, w: f32) {
+    if w > 0.0 { st.gem_css = w }
+}
+
+pub fn hero_star_set_link(mut st: HeroStar, l: f32, t: f32, w: f32, h: f32) {
+    if w > 0.0 && h > 0.0 {
+        st.link_l = l
+        st.link_t = t
+        st.link_w = w
+        st.link_h = h
+        st.link_ok = true
+    }
+}
+
+pub fn hero_star_move(mut st: HeroStar, cx: f32, cy: f32) {
+    if st.hover && st.link_ok {
+        st.x = 2.0 * (cx - st.link_l) / st.link_w - 1.0
+        st.y = 2.0 * (cy - st.link_t) / st.link_h - 1.0
+    }
+}
+
+pub fn hero_star_move_local(mut st: HeroStar, lx: f32, ly: f32, w: f32, h: f32) {
+    if st.hover && w > 0.0 && h > 0.0 {
+        st.x = 2.0 * lx / w - 1.0
+        st.y = 2.0 * ly / h - 1.0
+    }
+}
+
+pub fn hero_star_enter(mut st: HeroStar, reduced: bool) {
+    if !st.hover && !reduced && st.flip - st.yaw_x < 0.65 {
+        st.flip += HERO_STAR_PI
+        st.spray = 0.0
+    }
+    st.hover = true
+}
+
+pub fn hero_star_leave(mut st: HeroStar) {
+    st.hover = false
+    st.down = false
+    st.x = 0.0
+    st.y = 0.0
+}
+
+pub fn hero_star_down(mut st: HeroStar) {
+    st.down = true
+}
+
+pub fn hero_star_up(mut st: HeroStar) {
+    st.down = false
+}
+
+pub fn hero_star_click(mut st: HeroStar, reduced: bool) {
+    if reduced { return }
+    st.roll += 6.283185307179586 / 5.0
+    st.lift_v = 24.0
+    st.spray = 0.0
+    st.flash = 0.0
+}
+
+pub fn hero_star_glint(mut st: HeroStar, visible: bool, reduced: bool) {
+    if visible && !reduced { st.flash = 0.0 }
+}
+
+pub fn hero_star_context_lost(mut st: HeroStar, lost: bool, mut cmds: web.Cmds<HeroMsg>) {
+    st.program = false
+    st.lost = lost
+    if lost {
+        st.lit = false
+        st.lit_synced = false
+        cmds.remove_attr_sel("#cv-star", "data-lit")
+    }
+}
+
+priv fn hero_star_advance(x: f32, v: f32, target: f32, dt: f32, duration: f32) -> (f32, f32) {
+    let w = 2.0 * HERO_STAR_PI / duration
+    let offset = x - target
+    let k = v + w * offset
+    let decay = std.f32.exp(-w * dt)
+    (target + (offset + k * dt) * decay, (v - w * k * dt) * decay)
+}
+
+pub fn hero_star_tick(mut st: HeroStar, dt: f32, reduced: bool) {
+    if reduced || dt <= 0.0 { return }
+    let cdt = std.f32.min(0.05, dt)
+    st.time += cdt
+    st.spray = std.f32.min(1.0, st.spray + cdt / 0.57)
+    st.flash = std.f32.min(1.0, st.flash + cdt / 0.46)
+    let (px, pv) = hero_star_advance(st.pitch_x, st.pitch_v, st.y * 0.38, cdt, 0.32)
+    st.pitch_x = px
+    st.pitch_v = pv
+    let (yx, yv) = hero_star_advance(st.yaw_x, st.yaw_v, st.flip + st.x * 0.46, cdt, 0.53)
+    st.yaw_x = yx
+    st.yaw_v = yv
+    let (tx, tv) = hero_star_advance(st.twist_x, st.twist_v, st.roll + st.x * 0.14, cdt, 0.39)
+    st.twist_x = tx
+    st.twist_v = tv
+    let target_lift = if st.down { -1.2 } else if st.hover { 1.0 } else { 0.0 }
+    let (lx, lv) = hero_star_advance(st.lift_x, st.lift_v, target_lift, cdt, 0.25)
+    st.lift_x = lx
+    st.lift_v = lv
+}
+
+pub fn hero_star_link(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.a(HERO_STAR_REPO) { v =>
+        v.class("star-link")
+        v.attr("target", "_blank")
+        v.attr("rel", "noopener")
+        v.attr("aria-label", "Star on GitHub, ${hero_star_fmt(s.star.stars)} stars")
+        v.on_pointer_enter(.StarEnter)
+        v.on_pointer_move(.StarMove)
+        v.on_pointer_leave(.StarLeave)
+        v.on_pointer_down(.StarDown)
+        v.on_pointer_up(.StarUp)
+        v.on_pointer_cancel(.StarLeave)
+        v.on_focus(.StarFocus)
+        v.on_blur(.StarLeave)
+        v.on_click(.StarClick)
+        v.span { v =>
+            v.class("star-gem")
+            v.attr("aria-hidden", "true")
+            v.canvas { v =>
+                v.id("cv-star")
+                if s.star.lit { v.attr("data-lit", "") }
+            }
+            v.svg_el("svg", { v =>
+                v.attr("viewBox", "0 0 100 100")
+                v.svg_el("defs", { v =>
+                    v.svg_el("linearGradient", { v =>
+                        v.attr("id", "star-ruby")
+                        v.attr("x2", ".4")
+                        v.attr("y2", "1")
+                        v.svg_el("stop", { v => v.attr("stop-color", "#ff7c83") })
+                        v.svg_el("stop", { v => v.attr("offset", ".46"); v.attr("stop-color", "#ff1739") })
+                        v.svg_el("stop", { v => v.attr("offset", "1"); v.attr("stop-color", "#80031f") })
+                    })
+                })
+                v.svg_el("g", { v =>
+                    v.attr("transform", "rotate(7 50 50)")
+                    v.attr("stroke-linejoin", "round")
+                    v.svg_el("path", { v =>
+                        v.attr("fill", "url(#star-ruby)")
+                        v.attr("stroke", "#ed2344")
+                        v.attr("stroke-width", "3")
+                        v.attr("d", "M50 19 59 39 81 41 64 56 69 78 50 67 31 78 36 56 19 41 41 39Z")
+                    })
+                    v.svg_el("path", { v =>
+                        v.attr("fill", "#860322")
+                        v.attr("d", "M50 19 59 39 50 51 81 41 64 56 50 51 69 78 50 67 50 51 31 78 36 56 50 51 19 41 41 39 50 51Z")
+                    })
+                    v.svg_el("path", { v =>
+                        v.attr("fill", "none")
+                        v.attr("stroke", "#ffddd4")
+                        v.attr("stroke-width", "2.3")
+                        v.attr("stroke-linecap", "round")
+                        v.attr("d", "M47 27 41 40 26 42")
+                    })
+                })
+            })
+        }
+        v.text("Star on GitHub")
+        v.span { v =>
+            v.class("star-count")
+            s.star.count_roll.draw(mut v)
+        }
+    }
+}
+
+pub fn hero_star_paint(mut st: HeroStar, dpr: f32, reduced: bool, mut cmds: web.Cmds<HeroMsg>) {
+    if st.lost { return }
+    let gs = web.GpuBuf.new()
+    hero_star_draw_gpu(mut st, mut gs, dpr, reduced)
+    let gsb = gs.to_vec()
+    cmds.gpu_bytes("#cv-star", gsb.view_of())
+    if st.lit && !st.lit_synced {
+        st.lit_synced = true
+        cmds.set_attr_sel("#cv-star", "data-lit", "")
+    }
+}
+
+pub fn hero_star_draw_gpu(mut st: HeroStar, mut g: web.GpuBuf, dpr: f32, reduced: bool) {
+    if st.lost { return }
+    let css = std.f32.max(1.0, st.gem_css)
+    let scale = std.f32.min(2.0, if dpr > 0.0 { dpr } else { 1.0 })
+    g.resize(css, css, scale)
+    if !st.program {
+        g.create_frag_program(1u32, hero_star_frag_glsl())
+        st.program = true
+    }
+    st.lit = true
+    let t = if reduced { 0.0 } else { st.time }
+    let h = if reduced { 0.0 } else { st.lift_x }
+    let glint = if reduced { 0.0 } else { std.f32.sin(HERO_STAR_PI * st.flash) }
+    let pitch = if reduced { 0.0 } else { st.pitch_x }
+    let yaw = if reduced { 0.0 } else { st.yaw_x }
+    let twist = if reduced { 0.0 } else { st.twist_x }
+    let wpx = std.f32.max(1.0, std.f32.round(css * scale))
+    g.use_program(1u32)
+    g.set_blend(web.GPU_BLEND_NONE)
+    g.uniform_3f("angles",
+        -0.17 + 0.11 * std.f32.sin(t * 1.57) + pitch,
+        0.19 + 0.18 * std.f32.sin(t * 1.23) + yaw,
+        -0.12 + 0.046 * std.f32.sin(t * 1.76) + twist)
+    g.uniform_4f("pose",
+        0.0,
+        -0.045 + 0.048 * std.f32.sin(t * 2.18) + 0.075 * h,
+        1.0 + 0.12 * h + 0.055 * glint + 0.013 * std.f32.sin(t * 2.18),
+        3.1 / wpx)
+    g.uniform_4f("light", t, h, glint, if reduced { 1.0 } else { st.spray })
+    g.draw_fullscreen()
+}
+
+pub fn hero_star_frag_glsl() -> str {
+    let b = std.bytes.Bytes.with_capacity(6000u64)
+    b.push_str("#version 300 es\n")
+    b.push_str("precision highp float;\n")
+    b.push_str("in vec2 v_uv;\n")
+    b.push_str("out vec4 color;\n")
+    b.push_str("uniform vec3 angles;\n")
+    b.push_str("uniform vec4 pose;\n")
+    b.push_str("uniform vec4 light;\n")
+    b.push_str("mat2 turn(float a) { float c=cos(a), s=sin(a); return mat2(c,s,-s,c); }\n")
+    b.push_str("vec3 local(vec3 p) {\n")
+    b.push_str("  p.xy = turn(-angles.z)*p.xy;\n")
+    b.push_str("  p.yz = turn(-angles.x)*p.yz;\n")
+    b.push_str("  p.xz = turn(-angles.y)*p.xz;\n")
+    b.push_str("  return p;\n")
+    b.push_str("}\n")
+    b.push_str("float jewel(vec3 p) {\n")
+    b.push_str("  vec2 q = vec2(abs(p.x),p.y);\n")
+    b.push_str("  const vec2 a = vec2(-.309017,-.951057), b = vec2(.809017,-.587785);\n")
+    b.push_str("  q -= 2.*max(0.,dot(q,a))*a;\n")
+    b.push_str("  q -= 2.*max(0.,dot(q,b))*b;\n")
+    b.push_str("  q = vec2(sqrt(q.x*q.x+.0006),q.y-.935);\n")
+    b.push_str("  const vec2 edge = vec2(.25,-.591);\n")
+    b.push_str("  float d = length(q-edge*clamp(dot(q,edge)/dot(edge,edge),0.,1.))*sign(dot(q,vec2(.591,.25)));\n")
+    b.push_str("  float crown = .13-.42*d-.065*dot(p.xy,p.xy);\n")
+    b.push_str("  vec2 h = vec2(d,.88*(abs(p.z)-crown));\n")
+    b.push_str("  return min(max(h.x,h.y),0.) + length(max(h,0.)) - .085;\n")
+    b.push_str("}\n")
+    b.push_str("float sq(float x) { return x*x; }\n")
+    b.push_str("float highlight(vec3 v, vec3 dir, float shine) {\n")
+    b.push_str("  return pow(max(0.,dot(v,normalize(dir))),shine);\n")
+    b.push_str("}\n")
+    b.push_str("vec3 ruby(vec3 p, vec3 n, float depth) {\n")
+    b.push_str("  vec3 r = reflect(vec3(0,0,-1),n);\n")
+    b.push_str("  float rim = pow(1.-clamp(n.z,0.,1.),2.);\n")
+    b.push_str("  vec2 back = p.xy + depth*refract(vec3(0,0,-1),n,.67).xy;\n")
+    b.push_str("  float caustic = exp(-22.*sq(length(back+vec2(-.13,.45))-.44));\n")
+    b.push_str("  float red = .44 + .46*dot(n,normalize(vec3(-.7,.9,.5))) + .16*p.y;\n")
+    b.push_str("  vec3 c = mix(vec3(.24,.001,.028),vec3(.99,.10,.19),clamp(red,0.,1.));\n")
+    b.push_str("  c += vec3(.57,.047,.02)*caustic*(.76+.15*sin(light.x*2.3)+.35*light.y);\n")
+    b.push_str("  c += vec3(.42,.036,.01)*highlight(n,vec3(.28,-.68,.65),9.);\n")
+    b.push_str("  float strip = exp(-120.*sq(r.y-.29*r.x-.82))*smoothstep(.12,.6,-r.x);\n")
+    b.push_str("  float edge = exp(-300.*sq(r.x+.24*r.y-.85))*smoothstep(-.65,.5,r.y);\n")
+    b.push_str("  c += vec3(1.,.74,.67)*(strip+.82*edge+1.6*highlight(r,vec3(-.62,.58,.51),56.));\n")
+    b.push_str("  c += vec3(1.,.32,.36)*(.78*rim+.31*highlight(r,vec3(.54,.89,.07),8.));\n")
+    b.push_str("  c += vec3(1.,.84,.73)*light.z*(.14+exp(-24.*sq(p.x-.45*p.y+.12)));\n")
+    b.push_str("  return c;\n")
+    b.push_str("}\n")
+    b.push_str("void main() {\n")
+    b.push_str("  vec2 screen = v_uv * 2. - 1.;\n")
+    b.push_str("  vec2 uv = screen*1.55;\n")
+    b.push_str("  vec2 xy = (uv-pose.xy)/pose.z;\n")
+    b.push_str("  mat3 basis = mat3(local(vec3(1,0,0)),local(vec3(0,1,0)),local(vec3(0,0,1)));\n")
+    b.push_str("  vec3 origin = basis*vec3(xy,1.06), ray = -basis[2];\n")
+    b.push_str("  color = vec4(0.);\n")
+    b.push_str("  if (dot(xy,xy)<1.25) {\n")
+    b.push_str("    float t = 0., closest = 1., hit = 0.;\n")
+    b.push_str("    for (int i=0;i<36;i++) {\n")
+    b.push_str("      float d = jewel(origin + ray*t);\n")
+    b.push_str("      if (d<closest) { closest=d; hit=t; }\n")
+    b.push_str("      if (d<.001 || t>2.12) break;\n")
+    b.push_str("      t += d*.9;\n")
+    b.push_str("    }\n")
+    b.push_str("    float alpha = 1.-smoothstep(.001,pose.w,closest);\n")
+    b.push_str("    if (alpha>0.) {\n")
+    b.push_str("      vec3 p = origin + ray*hit;\n")
+    b.push_str("      vec2 e = vec2(.009,0.);\n")
+    b.push_str("      vec3 n = normalize(vec3(jewel(p+e.xyy)-jewel(p-e.xyy),\n")
+    b.push_str("                              jewel(p+e.yxy)-jewel(p-e.yxy),\n")
+    b.push_str("                              jewel(p+e.yyx)-jewel(p-e.yyx)))*basis;\n")
+    b.push_str("      vec3 c = ruby(vec3(xy,1.06-hit),n,.22+abs(p.z));\n")
+    b.push_str("      color = vec4(min(c,1.)*alpha,alpha);\n")
+    b.push_str("    }\n")
+    b.push_str("  }\n")
+    b.push_str("  float f = light.w;\n")
+    b.push_str("  if (f<1.) for (int i=0;i<5;i++) {\n")
+    b.push_str("    float k = float(i);\n")
+    b.push_str("    vec2 dir = turn(.84+k*1.02+.23*f)*vec2(1.,0.);\n")
+    b.push_str("    vec2 v = uv-dir*(.57+(.87+.07*cos(k*3.))*(1.-sq(1.-f)));\n")
+    b.push_str("    v.y += .42*f*f;\n")
+    b.push_str("    float radius = (.069+.024*cos(k*3.))*sin(3.14159*pow(f,.63));\n")
+    b.push_str("    float mask = 1.-smoothstep(radius-pose.w*.5,radius+pose.w*.5,length(v));\n")
+    b.push_str("    vec3 bead = vec3(.95,.045,.12)+.86*exp(-1800.*dot(v+vec2(.02,-.023),v+vec2(.02,-.023)));\n")
+    b.push_str("    color = mix(color,vec4(min(bead,1.),1.),mask*(1.-smoothstep(.75,1.,f)));\n")
+    b.push_str("  }\n")
+    b.push_str("}\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn hero_out_arrow(mut v: web.View<HeroMsg>) {
+    v.svg_el("svg", { v =>
+        v.class("bs-out")
+        v.attr("viewBox", "0 0 12 12")
+        v.attr("fill", "none")
+        v.attr("stroke", "currentColor")
+        v.attr("stroke-width", "1.5")
+        v.attr("stroke-linecap", "square")
+        v.attr("stroke-linejoin", "miter")
+        v.attr("aria-hidden", "true")
+        v.svg_el("path", { v =>
+            v.attr("d", "M2.25 9.75 9.5 2.5")
+            v.attr("vector-effect", "non-scaling-stroke")
+        })
+        v.svg_el("path", { v =>
+            v.attr("d", "M4.25 2.25H9.75V7.75")
+            v.attr("vector-effect", "non-scaling-stroke")
+        })
+    })
+}

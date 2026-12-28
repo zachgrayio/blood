@@ -815,15 +815,51 @@ pub fn entry(case_id: u64) -> u64 {
 }
 
 test "checker aggregate length is not an arbitrary field or a buffer field" {
-    let types: Vec<blood.TyNode> = [blood.TyNode.Str, blood.TyNode.Slice { elem: blood.Ordinal.of(0) }, blood.TyNode.Array { len: 3, elem: blood.Ordinal.of(0) }, blood.TyNode.Buf { elem: blood.Ordinal.of(0) }]
+    let types: Vec<blood.TyNode> = [
+        .Str, .Slice { elem: blood.Ordinal.of(0) }, .Array { len: 3, elem: blood.Ordinal.of(0) },
+        .Buf { elem: blood.Ordinal.of(0) }, .Int { signed: false, bits: 64 },
+    ]
     for k in 0..types.len() {
         let env = as_length_env(types[k])
         if k != 3 { env.d.exprs[0] = std.meta.ExprNode.Field { base: fx_e(1), field: "size" } }
         let s = fx_state(env)
         assert try { expr(env, mut s, as_root())?; false } catch {
-            blood.Rejected { diags } => diags[0].code is blood.Code.UnknownField && fx_site_is(diags[0].site, 0)
+            blood.Rejected { diags } => {
+                let d = diags[0]
+                let ok_ty = if k < 3 {
+                    d.args.len() == 2 && d.args[1] is .Ty(t)
+                        && match (k, t.types.nodes[blood.Ordinal.index(t.root)]) {
+                            (0, .Str) | (1, .Slice) | (2, .Array) => true
+                            _ => false
+                        }
+                } else { d.args.len() == 1 }
+                d.code is blood.Code.UnknownField && fx_site_is(d.site, 0) && ok_ty
+            }
             _ => ?
         }
+    }
+    let pat_src = """
+        namespace p;
+        struct Box2 { x: u64 }
+        fn f(b: Box2) -> u64 { match b { Box2 { size } => size } }
+        """
+    let (pd, psigs) = wf_source(pat_src, [0u32, 1u32])?
+    assert try { let _ = check(pd, psigs)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is .UnknownField && diags[0].args.len() == 1
+            && diags[0].args[0] is .Word { text } && text == "size"
+        _ => ?
+    }
+    let ref_src = """
+        namespace p
+        type NonEmpty = str where self.len > 0u64
+        fn f(s: NonEmpty) -> u64 { s.size }
+        """
+    let (rd, rsigs) = wf_source(ref_src, [0u32, 1u32])?
+    assert try { let _ = check(rd, rsigs)?; false } catch {
+        blood.Rejected { diags } => diags[0].code is .UnknownField && diags[0].args.len() == 2
+            && diags[0].args[1] is .Ty(t)
+            && t.types.nodes[blood.Ordinal.index(t.root)] is .Named
+        _ => ?
     }
 }
 
@@ -2311,6 +2347,69 @@ test "checker aggregate defers open slice and view defaults and zonks bound ones
     assert s.elab.pending_coerces.len() == 2
 }
 
+test "unsuffixed tuple literals work in view slots and cannot escape" {
+    let hdr = "fn f_tup(v: view (u64, u8)) -> u64 { v.0 }\n"
+    hdr.push("fn f_nest(v: view ([u16; 2], (u8, f32))) -> u16 { v.0[1] }\n")
+    for stmt in [
+        "fn ok() -> u64 { f_tup((1, 'z')) }",
+        "fn ok() -> u16 { f_nest(([1, 2], ('a', 1.5))) }",
+    ] {
+        let _ = cp_source("${hdr}${stmt}\n")?
+    }
+    assert coerce_own_verdict("fn bad() -> view (u64, u64) { (1, 2) }\n", ".bad")? == "view_escapes"
+}
+
+test "view list and repeat defaults materialize at callers and cannot escape" {
+    let std_files: Vec<(str, str)> = [("vec.blood", DFP_STD_CORE), ("rt.blood", DFP_STD_RT)]
+    let src = """
+namespace app
+struct S {
+    empty: view std.Vec<u64> = [],
+    xs: view std.Vec<u64> = [1, 2],
+    arr: view [u64; 2] = [3, 4],
+    rep: view [u8; 3] = [7; 3],
+}
+fn use_def(
+    s: S,
+    ve: view std.Vec<u64> = [],
+    vx: view std.Vec<u64> = [5, 6],
+    va: view [u64; 2] = [8, 9],
+    vr: view [u8; 3] = [4; 3],
+) -> u64 {
+    let r1 = if s.rep[2] == 7u8 { 7u64 } else { 0u64 }
+    let r2 = if vr[1] == 4u8 { 4u64 } else { 0u64 }
+    s.empty.len() + s.xs.len() + s.arr[0] + s.arr[1] + r1 + ve.len() + vx.len() + va[1] + r2
+}
+fn open_vec<T>(_x: T, v: view std.Vec<T> = []) -> u64 { v.len() }
+fn entry() -> u64 {
+    let loc = S {}
+    let l = loc.xs.len() + loc.arr[1] + (if loc.rep[0] == 7u8 { 1u64 } else { 0u64 })
+    let x = 1
+    let ov = open_vec(x)
+    let y: u64 = x
+    use_def(S {}) + l + ov + y
+}
+"""
+    assert dfp_status(std_files, src, "app.entry") == "ok 39"
+
+    let ok_rep = "struct R { x: view [u8; 3] = [7; 3] }\nfn ok() -> u8 { let r = R {}; r.x[2] }\n"
+    assert coerce_own_verdict(ok_rep, ".ok")? == "accepted"
+    let ok_vec = """
+struct S { x: view std.Vec<u64> = [1, 2] }
+fn ok() -> u64 { let s = S {}; let _ = s.x; 0 }
+"""
+    assert coerce_own_verdict(ok_vec, ".ok")? == "accepted"
+    for field in [
+        "x: view std.Vec<u64> = []",
+        "x: view std.Vec<u64> = [1, 2]",
+        "x: view [u8; 3] = [7; 3]",
+        "x: view [u64; 2] = [1, 2]",
+    ] {
+        let esc = "struct S { $field }\nfn bad() -> S { S {} }\n"
+        assert coerce_own_verdict(esc, ".bad")? == "view_escapes"
+    }
+}
+
 priv const GENERIC_UPDATE_HEAD: str = """
 namespace probe
 @derive(Copy)
@@ -2367,6 +2466,9 @@ namespace std
 pub trait Default { fn default() -> Self }
 impl Default for u64 { fn default() -> Self { 0u64 } }
 impl Default for bool { fn default() -> Self { true } }
+impl Default for [u64; 1] { fn default() -> Self { [0u64] } }
+impl Default for Option<u64> { fn default() -> Self { .None } }
+impl Default for Vec<u64> { fn default() -> Self { [] } }
 """
 
 priv fn generic_update_run(body: str, extra: str = "") -> u64 fails {
@@ -2767,4 +2869,249 @@ test "generic struct literal seeds known type arguments from open expected type"
         }
         """
     assert seal_parity(seal_open, seal_explicit)?
+}
+
+test "generic struct update seeds type arguments from move, field, and call bases" {
+    let ok_src = """
+        @derive(Copy)
+        pub struct Inner { pub x: u64 }
+        pub struct Pair<A, B> { pub a: A, pub b: B }
+        pub struct Holder { pub p: Pair<Option<u64>, u64> }
+        pub struct AffHolder { pub p: Pair<Option<u64>, str> }
+        fn as_u64(b: bool) -> u64 { if b { 1 } else { 0 } }
+        fn make_pair() -> Pair<Option<u64>, str> { Pair { a: .Some(1), b: "ok" } }
+        fn make_gen<A>(move a: A) -> Pair<A, str> { Pair { a: move a, b: "ok" } }
+        fn make_holder() -> Holder { Holder { p: Pair { a: .Some(1), b: 2 } } }
+        fn step_pair(mut log: u64, tag: u64) -> Pair<Option<u64>, str> { log = log * 10 + tag; Pair { a: .Some(9), b: "ok" } }
+        fn from_field(h: Holder) -> u64 { let q = Pair { a: .None, ..h.p }; as_u64(q.a is .None && q.b == 2) }
+        fn from_view_holder(h: view Holder) -> u64 { let q = Pair { a: .None, ..h.p }; as_u64(q.a is .None && q.b == 2) }
+        fn entry() -> u64 {
+            let p1: Pair<Option<u64>, str> = Pair { a: .Some(1), b: "ok" }
+            let q1 = Pair { a: .None, ..move p1 }
+            let p2: Pair<Inner, str> = Pair { a: Inner { x: 1 }, b: "ok" }
+            let q2 = Pair { a: .{ x: 2 }, ..move p2 }
+            let p3: Pair<Vec<u64>, str> = Pair { a: [1], b: "ok" }
+            let q3 = Pair { a: [], ..move p3 }
+            let h = Holder { p: Pair { a: .Some(1), b: 2 } }
+            let q4 = Pair { a: .None, ..make_pair() }
+            let q6 = Pair { a: .None, ..make_holder().p }
+            let tup = (Pair { a: Option<u64>.Some(1), b: 4u64 }, true)
+            let q7 = Pair { a: .None, ..tup.0 }
+            let ah = AffHolder { p: Pair { a: .Some(1), b: "ok" } }
+            let q8 = Pair { a: .None, ..move ah.p }
+            let log = 0u64
+            let q9 = Pair { a: { log = log * 10 + 1; .None }, ..step_pair(mut log, 2) }
+            let xs = [Pair { a: Option<u64>.Some(1), b: 5u64 }]
+            let q10 = Pair { a: .None, ..xs[0] }
+            let q12 = Pair { a: .None, ..make_gen(Option<u64>.Some(6)) }
+            let ok = as_u64(q1.a is .None && q1.b == "ok") + as_u64(q2.a.x == 2 && q2.b == "ok")
+                + as_u64(q3.a.len() == 0 && q3.b == "ok") + from_field(h) + from_view_holder(h)
+                + as_u64(q4.a is .None && q4.b == "ok") + as_u64(q6.a is .None && q6.b == 2)
+                + as_u64(q7.a is .None && q7.b == 4) + as_u64(q8.a is .None && q8.b == "ok")
+                + as_u64(q9.a is .None && q9.b == "ok") + as_u64(q10.a is .None && q10.b == 5)
+                + as_u64(q12.a is .None && q12.b == "ok")
+            log * 100 + ok
+        }
+        """
+    let e2e_got = ix_e2e_status(ok_src)
+    let div_src = """
+        pub struct Pair<A, B> { pub a: A, pub b: B }
+        fn mk() -> Pair<Option<u64>, u64> { Pair { a: .Some(1), b: 2 } }
+        fn early(stop: bool) -> u64 {
+            let q = Pair { a: if stop { return 7 } else { .None }, ..mk() }
+            q.b
+        }
+        fn always() -> u64 { (Pair { a: { return 9; .None }, ..mk() }).b }
+        fn entry() -> u64 { early(true) * 100 + early(false) * 10 + always() }
+        """
+    let div_got = ix_e2e_status(div_src)
+    let wrap_head = """
+        namespace s
+        trait MarkA {}
+        trait MarkB {}
+        impl MarkA for u64 {}
+        impl MarkB for u64 {}
+        struct WrapA<X: MarkA> { pub x: X }
+        struct WrapB<X: MarkB> { pub x: X }
+        @derive(Copy)
+        enum Opt<T> { None, Some { value: T } }
+        struct Pair<A, B> { pub a: A, pub b: B }
+        fn mk<X>() -> Pair<u64, u64> { Pair { a: 0u64, b: 1u64 } }
+        fn mk_opt<X>() -> Pair<Opt<u64>, u64> { Pair { a: .Some(0u64), b: 1u64 } }
+        """
+    // Annotate `let _: WrapB<u64>` so sealing the `let` itself does not add a second `check_ty_wf`
+    // evidence entry for `WrapB<u64>` on recheck; also check the unannotated `let _` hash parity.
+    let (wa_d, wa_s) = seal_recheck_traits("${wrap_head}fn probe() -> u64 { let q = Pair { a: { let _: WrapB<u64> = WrapB<u64> { x: 0u64 }; 1u64 }, ..mk<WrapA<u64>>() }; q.a + q.b }\n")?
+    let (wu_d, wu_s) = seal_recheck_traits("${wrap_head}fn probe() -> u64 { let q = Pair { a: { let _ = WrapB<u64> { x: 0u64 }; 1u64 }, ..mk<WrapA<u64>>() }; q.a + q.b }\n")?
+    let (wb_d, wb_s) = seal_recheck_traits("${wrap_head}fn probe() -> u64 { let q = Pair { a: { let _: WrapB<u64> = WrapB<u64> { x: 0u64 }; .None }, ..mk_opt<WrapA<u64>>() }; q.b }\n")?
+    assert e2e_got == "ok 1212"
+    assert div_got == "ok 729"
+    assert wa_d.cfg.header.hash == wa_s.cfg.header.hash
+    assert wa_d.cfg.evidence.len() == wa_s.cfg.evidence.len()
+    assert wa_d.closing == wa_s.closing
+    assert wu_d.cfg.header.hash == wu_s.cfg.header.hash
+    assert wu_d.closing == wu_s.closing
+    assert wb_d.cfg.header.hash == wb_s.cfg.header.hash
+    assert wb_d.cfg.evidence.len() == wb_s.cfg.evidence.len()
+    let bad_view_move = "let b: Pair<u64, bool> = Pair { a: 2, b: true }\nlet v: view Pair<u64, bool> = b\nlet _ = Pair { a: 1u64, ..move v }\n0"
+    assert generic_update_code(bad_view_move)? == "type_mismatch"
+
+    let list_extra = """
+        ${GENERIC_UPDATE_SCOPE_EXTRA}
+        impl MakeCfg for [u64; 1] { fn make() -> Config<[u64; 1]> { Config { a: [0u64], b: true } } }
+        pub fn make_pair_u32() -> Pair<u32, bool> { Pair { a: 0u32, b: true } }
+        """
+    let list_body = """
+        let p1 = Pair { a: [1u64], ..Pair { a: [0], b: true } }
+        let p2 = Pair { a: [0], ..Pair { a: [1u64], b: true } }
+        let p3 = Pair { a: b"hi", ..Pair { a: [0, 0], b: true } }
+        let c = Config { a: [1u64], ..MakeCfg.make() }
+        let w = WithDef { a: [1u64], ..std.Default.default() }
+        let t = try { (WithDef { a: [1u64], ..mk_try_fail()? }).a } catch { E => [0u64] }
+        let u = Pair { a: 2, ..make_pair_u32() }
+        p1.a[0] + p2.a[0] + as_u64(p3.a[0] == 104u8) + c.a[0] + w.a[0] + t[0] + as_u64(u.a == 2u32)
+        """
+    assert generic_update_run(list_body, list_extra)? == 5u64
+    assert generic_update_code("let c = Config { a: 2, ..MakeCfg.make() }; let _ = c; 0u64", list_extra)? == "type_argument"
+    let da_src = """
+        namespace s
+        const CA: u64 = 1u64
+        const CB: bool = true
+        struct DA { pub x: u64 = CA }
+        struct DB { pub x: bool = CB }
+        @derive(Copy)
+        enum Opt<T> { None, Some { value: T } }
+        struct Pair<A, B> { pub a: A, pub b: B }
+        fn mk_opt(_d: DA) -> Pair<Opt<u64>, u64> { Pair { a: .Some(0u64), b: 1u64 } }
+        fn probe() -> u64 { let q = Pair { a: { let _ = DB {}; .None }, ..mk_opt(DA {}) }; q.b }
+        """
+    let (da_d, da_s) = seal_recheck_traits(da_src)?
+    assert da_d.cfg.header.hash == da_s.cfg.header.hash
+
+    let seal_head = """
+        namespace s
+        @derive(Copy)
+        enum Opt<T> { None, Some { value: T } }
+        @derive(Copy)
+        struct Inner { pub x: u64 }
+        struct Aff<A, B> { pub a: A, pub b: B }
+        @derive(Copy)
+        struct Pair<A, B> { pub a: A, pub b: B }
+        @derive(Copy)
+        struct Holder { pub p: Pair<Opt<u64>, u64> }
+        fn mk() -> Aff<Opt<u64>, str> { Aff { a: .Some(1u64), b: "ok" } }
+        """
+    let seal_open = """
+        ${seal_head}
+        fn probe(h: Holder) -> u64 {
+            let p: Aff<Inner, str> = Aff { a: Inner { x: 1u64 }, b: "ok" }
+            let q1 = Aff { a: .{ x: 2u64 }, ..move p }
+            let q2 = Pair { a: .None, ..h.p }
+            let q3 = Aff { a: .None, ..mk() }
+            q1.a.x + q2.b + (if q3.a is .None { 1u64 } else { 0u64 })
+        }
+        """
+    let seal_explicit = """
+        ${seal_head}
+        fn probe(h: Holder) -> u64 {
+            let p: Aff<Inner, str> = Aff<Inner, str> { a: Inner { x: 1u64 }, b: "ok" }
+            let q1: Aff<Inner, str> = Aff<Inner, str> { a: Inner { x: 2u64 }, ..move p }
+            let q2: Pair<Opt<u64>, u64> = Pair<Opt<u64>, u64> { a: Opt<u64>.None, ..h.p }
+            let q3: Aff<Opt<u64>, str> = Aff<Opt<u64>, str> { a: Opt<u64>.None, ..mk() }
+            q1.a.x + q2.b + (if q3.a is .None { 1u64 } else { 0u64 })
+        }
+        """
+    assert seal_parity(seal_open, seal_explicit)?
+}
+
+test "generic struct update keeps typed-sibling branches eager and allows linear provide in deferred field" {
+    let extra = """
+        ${GENERIC_UPDATE_SCOPE_EXTRA}
+        pub struct VBox<A> { pub a: A }
+        impl<A: std.Default> std.Default for VBox<A> { fn default() -> Self { VBox { a: std.Default.default() } } }
+        impl MakeCfg for Option<u64> { fn make() -> Config<Option<u64>> { Config { a: .None, b: true } } }
+        pub fn mk_opt() -> Option<u64> fails { E } { .Some(1u64) }
+        pub fn mk_vec() -> Vec<u64> { [1u64] }
+        pub fn mk_pair_opt() -> Pair<Option<u64>, bool> { Pair { a: .Some(1u64), b: true } }
+        pub fn fail_u8() -> u8 fails { E } { fail E {} }
+        pub linear struct Fd { pub v: u64 }
+        pub fn close_fd(move fd: Fd) { let Fd { v: _ } = fd }
+        pub service Svc { fn get() -> u8 }
+        pub layer L(move fd: Fd, tag: u8): Svc {
+            let held: Fd = move fd
+            defer close_fd(move held)
+            fn get() -> u8 { tag }
+        }
+        """
+    let ok_body = """
+        let c = Config { a: try { mk_opt()? } catch { E => .None }, ..MakeCfg.make() }
+        let w = WithDef { a: try { mk_opt()? } catch { E => .None }, ..std.Default.default() }
+        let p = Pair { a: try { mk_opt()? } catch { E => .None }, ..Pair { a: .None, b: true } }
+        let pl = Pair { a: [try { mk_opt()? } catch { E => .None }], ..Pair { a: [.None], b: true } }
+        let ft = true; let ff = false
+        let bi = VBox { a: if ft { mk_vec() } else { [] }, ..std.Default.default() }
+        let bm = VBox { a: match ff { true => mk_vec(), false => [] }, ..std.Default.default() }
+        let fd = Fd { v: 1u64 }; let pp = Pair { a: provide { L(move fd, 7u8) } { .None }, ..mk_pair_opt() }
+        as_u64(c.a is .Some) + as_u64(w.a is .Some) + as_u64(p.a is .Some) + as_u64(pl.a[0] is .Some) + bi.a.len() + bm.a.len() + as_u64(pp.a is .None)
+        """
+    assert generic_update_run(ok_body, extra)? == 6u64
+    let bad_prov = "let fd = Fd { v: 1u64 }; let _ = try { Pair { a: provide { L(move fd, fail_u8()?) } { .None }, ..mk_pair_opt() } } catch { E => mk_pair_opt() }; 0u64"
+    assert generic_update_code(bad_prov, extra)? == "linear_not_consumed"
+}
+
+test "generic struct update keeps non-nested empty list eager in open let and defers otherwise" {
+    let head = """
+        pub type Pos = u64 where self >= 1u64
+        pub struct Pair<A, B> { pub a: A, pub b: B }
+        pub struct Triple<A, B, C> { pub a: A, pub b: B, pub c: C }
+        fn take_u32(_x: u32) {}
+        fn mk_vec_arr() -> Pair<Vec<u64>, [u32; 1]> { Pair { a: [1u64], b: [0u32] } }
+        fn mk_pos(_x: Pos) -> Pair<Vec<u64>, u64> { Pair { a: [1u64], b: 1u64 } }
+        fn mk_triple(_s: str) -> Triple<Vec<u64>, str, str> { Triple { a: [1u64], b: "x", c: "y" } }
+        """
+    // `in_open_let == 0` empty list and nested `[[]]` under `in_open_let > 0` still defer.
+    let defer_src = """
+        ${head}
+        fn tail_empty() -> u64 {
+            let base: Pair<Vec<u64>, str> = Pair { a: [1u64], b: "ok" }
+            (Pair { a: [], ..move base }).a.len()
+        }
+        fn entry() -> u64 {
+            let base: Pair<Vec<Vec<u64>>, str> = Pair { a: [[1u64]], b: "ok" }
+            let p = Pair { a: [[]], ..move base }
+            tail_empty() * 10 + p.a.len()
+        }
+        """
+    assert ix_e2e_status(defer_src) == "ok 1"
+    // `in_open_let > 0` non-nested `{ stmts; [] }` stays eager via `elab_defer_empty`.
+    let eager_src = """
+        ${head}
+        fn check_pos(x: u64) -> u64 {
+            let p = Pair { a: { if x == 0u64 { return 0u64 }; [] }, ..mk_pos(x) }
+            p.a.len() + p.b
+        }
+        fn entry() -> u64 {
+            let y = 0
+            let p1 = Pair { a: { take_u32(y); [] }, b: [y], ..mk_vec_arr() }
+            let s = "old"
+            let p3 = Triple { a: { s = "new"; [] }, b: s, ..mk_triple(s) }
+            let r1 = if p1.a.len() == 0 && p1.b[0] == 0u32 { 1u64 } else { 0u64 }
+            let r3 = if p3.a.len() == 0 && p3.b == "new" { 1u64 } else { 0u64 }
+            r1 * 100 + check_pos(2u64) * 10 + r3
+        }
+        """
+    assert ix_e2e_status(eager_src) == "ok 111"
+    // (1) `try ... catch` body increments `in_open_let` even outside an open `let`.
+    let try_src = "${head}\nstruct E {}\nfn may_fail(b: bool) fails { E } { if b { fail E {} } }\nfn f() -> u32 { let y = 0; (Pair { a: try { take_u32(y); may_fail(false)?; [] } catch { E => return 9u32 }, b: [y], ..mk_vec_arr() }).b[0] }\nfn entry() -> u64 { if f() == 0u32 { 1u64 } else { 0u64 } }\n"
+    let r_try = ix_e2e_status(try_src)
+    // (2) Earlier deferred field's write must not settle a later eager field ahead of `..base`.
+    let cmark_src = "${head}\nfn mk_to(_s: str) -> Triple<Option<u64>, str, str> { Triple { a: .Some(1u64), b: \"x\", c: \"y\" } }\nfn entry() -> u64 { let s = \"old\"; let p = Triple { a: { s = \"new\"; .None }, b: s, ..mk_to(s) }; if p.a is .None && p.b == \"new\" { 1u64 } else { 0u64 } }\n"
+    let r_cmark = ix_e2e_status(cmark_src)
+    // (3) Deferred `PendingCall` inside a deferred field must not follow active `b.at`'s `open_cont`.
+    let res_src = "${head}\nstruct Aff { pub x: str }\nfn g<T>(_a: Aff, _n: u64) -> Option<T> { .None }\nfn consume(move _a: Aff) {}\nfn mk_po() -> Pair<Option<u64>, u64> { Pair { a: .Some(1u64), b: 2u64 } }\nfn entry() -> u64 { let p = Pair { a: { let s = Aff { x: \"hi\" }; let r = g(s, 1u64); let _: Option<u64> = r; consume(move s); .None }, ..mk_po() }; if p.a is .None { p.b } else { 0u64 } }\n"
+    let r_res = ix_e2e_status(res_src)
+    // (4) Deferred `.Closure` field and `df.gap is .None` (unreachable after diverging field).
+    let cl_src = "${head}\nfn mk_fn() -> Pair<fn(u64) -> u64, u64> { Pair { a: |x: u64| -> u64 { x }, b: 1u64 } }\nfn mk_uo() -> Pair<u64, Option<u64>> { Pair { a: 0u64, b: .Some(1u64) } }\nfn dead_gap() -> u64 { (Pair { a: return 7u64, b: .None, ..mk_uo() }).a }\nfn entry() -> u64 { let p = Pair { a: |x| x + 1u64, ..mk_fn() }; let f = p.a; f(4u64) * 10 + dead_gap() }\n"
+    let r_cl = ix_e2e_status(cl_src)
+    assert "$r_try | $r_cmark | $r_res | $r_cl" == "ok 1 | ok 1 | ok 2 | ok 57"
 }

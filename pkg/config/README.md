@@ -19,7 +19,7 @@ Build a layered loader by chaining consuming `with_*` methods, for example `Load
 
 ## Files
 
-- `dotenv.blood`, `toml_source.blood` — `.env` and TOML source loaders
+- `dotenv/lib.blood`, `toml_source.blood` - `.env` and TOML source loaders
 - `loader.blood`, `snapshot.blood` — layered merge and immutable snapshots
 - `origin.blood`, `error.blood` — provenance tracking and error reporting
 - `derive_config.blood` — `@derive(config.Config)`, `ConfigAttrs`, `Config`, and `Value` decoders

@@ -7,7 +7,6 @@ namespace blood.drive
 
 priv const VERDICT_ENV_ANCHOR: str = "compiler/drive/env_knobs.blood"
 priv const VERDICT_ENV_MODEL: str = "compiler/drive/build/product/model.blood"
-priv const VERDICT_ENV_GUIDE: str = "compiler/drive/guide_data.blood"
 priv const VERDICT_ENV_MAX_FILE_BYTES: u64 = 4_194_304
 
 /// `BLOOD_*` tokens inside decoded string literals that are wire sentinels or generated C
@@ -16,7 +15,7 @@ priv const NON_ENV_BLOOD_TOKENS: [str; 8] = [
     "BLOOD_ALIGN",
     "BLOOD_CDYLIB_H",
     "BLOOD_EXPECT_BEGIN",
-    "BLOOD_EXPECT_V1",
+    "BLOOD_EXPECT_V2",
     "BLOOD_FAIL_MSG_V1",
     "BLOOD_FAIL_TAG_V1",
     "BLOOD_TEST_DONE1",
@@ -33,9 +32,8 @@ priv const ALLOWED_DYNAMIC_ENV_KNOB_SITES: [(str, str); 2] = [
 /// Exact `(file, qualified_fn_name, prefix)` sites allowed to hold a non-interpolated trailing-`_`
 /// `BLOOD_` / `BLOOD_*_` prefix literal (prefix matchers and the two `concat("BLOOD_", ...)`
 /// helpers), preventing unlisted dynamic `BLOOD_*` name builders.
-priv const ALLOWED_BLOOD_PREFIX_SITES: [(str, str, str); 10] = [
+priv const ALLOWED_BLOOD_PREFIX_SITES: [(str, str, str); 9] = [
     ("compiler/drive/cli/run.blood", "run_env_is_blood_profile", "BLOOD_PROFILE_"),
-    ("compiler/drive/daemon/wire.blood", "daemon_env_digest", "BLOOD_"),
     ("compiler/drive/env_knobs.blood", "verdict_blood_env", "BLOOD_"),
     ("compiler/drive/env_knobs.blood", "verdict_blood_env", "BLOOD_RT_"),
     ("compiler/drive/test_run/verdicts.blood", "verdict_env_key_wanted", "BLOOD_"),
@@ -85,14 +83,12 @@ priv fn verdict_env_is_upper_ident(b: u8) -> bool {
 }
 
 priv fn verdict_env_is_test_file(rel: str) -> bool {
-    // `compiler/eval/interp_test.blood` is the shipped VM test runner, not a test file
-    // (`apps/bdev`'s `kaizen_compat_is_test` is outside `compiler/`'s package closure).
-    rel != "compiler/eval/interp_test.blood" && blood.drive_core.is_test_file_path(rel)
+    blood.drive_core.is_test_file_path(rel)
 }
 
 priv fn verdict_env_record_knob(rel: str, move name: str, mut report: VerdictEnvScanReport) {
     if verdict_blood_env(name) is .Some(_) {
-        if rel != VERDICT_ENV_ANCHOR && rel != VERDICT_ENV_MODEL && rel != VERDICT_ENV_GUIDE {
+        if rel != VERDICT_ENV_ANCHOR && rel != VERDICT_ENV_MODEL {
             let _ = report.seen_outside_tables.insert(name.clone())
         }
         report.seen.push(move name)
@@ -192,14 +188,7 @@ priv fn verdict_env_scan_bytes(rel: str, fn_name: str, spelling: str, mut report
 priv fn verdict_env_plain_suffix(tok: blood.LexToken) -> Option<str> {
     if !(tok.kind is .Quoted) { return .None }
     let .Ok(frame) = (try blood.string_frame(tok.text, 0)) else { return .None }
-    let out = ""
-    for piece in frame.pieces {
-        match piece {
-            .Raw { lo, hi } => out.push(tok.text[lo..hi])
-            .Scalar { value } => out.push(std.text.from_scalar(value))
-            .Name { .. } | .Expr { .. } => return .None
-        }
-    }
+    let .Some(out) = blood.string_frame_text(tok.text, frame) else { return .None }
     if out.len() == 0 { return .None }
     for i in 0..out.len() {
         if !verdict_env_is_upper_ident(out.byte(i)) { return .None }
@@ -383,11 +372,13 @@ priv fn verdict_env_repo_root() -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 test "verdict env tables are sorted, disjoint, and classify semantic vs ignored knobs" {
-    let control_count: u64 = 0u64
+    let link_knobs: Vec<str> = []
+    for (knob, _) in provide { std.os.Libc } { blood.emit.native_link_knob_values() } {
+        link_knobs.push(knob.clone())
+    }
     for i in 0..ENV_KNOB_SPECS.len() {
         let name = ENV_KNOB_SPECS[i].name
         let verdict = ENV_KNOB_SPECS[i].verdict
-        let daemon = ENV_KNOB_SPECS[i].daemon
         assert name.starts_with("BLOOD_")
         assert std.text.ascii_upper_str(name) == name
         assert !name.starts_with("BLOOD_RT_")
@@ -395,11 +386,11 @@ test "verdict env tables are sorted, disjoint, and classify semantic vs ignored 
         if i > 0 {
             assert ENV_KNOB_SPECS[i - 1].name.cmp(name) is .Less
         }
-        assert env_knob_policy(name) == .Some((verdict, daemon))
+        assert env_knob_policy(name) == .Some(verdict)
         match verdict {
             .All => {
-                // `BLOOD_STD_SNAPSHOT` is the sole intentional promotion from `BUILD_PRODUCT_ENV_KNOBS`.
-                if k2_name_in(BUILD_PRODUCT_ENV_KNOBS, name) {
+                // `BLOOD_STD_SNAPSHOT` is the sole intentional promotion from the build-product knobs.
+                if k2_name_in(BUILD_PRODUCT_ENV_KNOBS, name) || k2_name_in(link_knobs.view_of(), name) {
                     assert name == "BLOOD_STD_SNAPSHOT"
                 }
                 assert verdict_env_key_wanted(name, .PureVm, .Exact)
@@ -415,17 +406,15 @@ test "verdict env tables are sorted, disjoint, and classify semantic vs ignored 
                 assert !verdict_env_key_wanted(name, .Native, .Exact)
             }
         }
-        if daemon is .Control {
-            assert daemon_in_slice(DAEMON_CONTROL_ENV, name)
-            control_count += 1u64
-        } else {
-            assert !daemon_in_slice(DAEMON_CONTROL_ENV, name)
-        }
     }
-    assert control_count == DAEMON_CONTROL_ENV.len()
-    assert daemon_blood_env(blood.drive_core.TOOLCHAIN_ACTIVE_ENV) is .Unhashed
-    assert daemon_blood_env("BLOOD_STD_STORE") is .HashDisableOrAbsPath
 
+    for name in link_knobs.view_of() {
+        assert name.starts_with("BLOOD_") && std.text.ascii_upper_str(name) == name
+        assert !k2_name_in(BUILD_PRODUCT_ENV_KNOBS, name)
+        assert env_knob_policy(name) is .Some(_)
+        assert verdict_env_key_wanted(name, .Native, .Exact)
+        assert !verdict_env_key_wanted(name, .PureVm, .Exact)
+    }
     for name in BUILD_PRODUCT_ENV_KNOBS {
         if std.text.ascii_upper_str(name).starts_with("BLOOD_") {
             assert std.text.ascii_upper_str(name) == name
@@ -434,11 +423,35 @@ test "verdict env tables are sorted, disjoint, and classify semantic vs ignored 
             assert verdict_env_key_wanted(name, .PureVm, .Exact) == (name == "BLOOD_STD_SNAPSHOT")
         }
     }
+    // Reverse drift check: every `.Native` row in `ENV_KNOB_SPECS` must reach `build_product_base`
+    // (via `native_link_knob_values` or `BUILD_PRODUCT_ENV_KNOBS`) unless explicitly exempted below.
+    let exempt_native: [str; 9] = [
+        "BLOOD_BACKTRACE",       // read at runtime by @__blood_rt_init and dev worker channels
+        "BLOOD_DEV_CAPTURE",     // test-runner capture output path (runner/test_exec.blood)
+        "BLOOD_DEV_CAPTURE_PID", // owner PID paired with BLOOD_DEV_CAPTURE (drive_core/host.blood)
+        "BLOOD_DEV_FRESH",       // cache-bypass flag checked in build_cache_env_bypassed()
+        "BLOOD_LIBLLVM",         // resolved library content hashed in emit_cc_digest_libllvm_with
+        "BLOOD_LLVM_BIN",        // ELF staticlib tools content-hashed in link_proof/prove.blood; else profile/std_archive
+        "BLOOD_LLVM_DLL",        // libLLVM override checked with BLOOD_LIBLLVM and content-hashed
+        "BLOOD_SEED_BATCH",      // test-runner seed-ring batching knob (test_run/exec/batch.blood)
+        "BLOOD_TEST_CC",         // EmitPurpose.Test backend selector, not `blood build` products
+    ]
+    for spec in ENV_KNOB_SPECS {
+        if spec.verdict is .Native {
+            let keyed = k2_name_in(link_knobs.view_of(), spec.name) ||
+                k2_name_in(BUILD_PRODUCT_ENV_KNOBS, spec.name)
+            assert keyed || k2_name_in(exempt_native, spec.name)
+        }
+    }
+    for name in exempt_native {
+        assert verdict_blood_env(name) == .Some(.Native)
+        assert !k2_name_in(link_knobs.view_of(), name)
+        assert !k2_name_in(BUILD_PRODUCT_ENV_KNOBS, name)
+    }
 
-    // Runtime prefix stays semantic in both scopes and bypasses the daemon.
+    // Runtime prefix stays semantic in both scopes.
     for name in ["BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_LOCKDEP", "BLOOD_RT_FUTURE_KNOB"] {
         assert verdict_blood_env(name) == .Some(.All)
-        assert daemon_blood_env(name) is .Bypass
         assert verdict_env_key_wanted(name, .PureVm, .Exact)
         assert verdict_env_key_wanted(name, .Native, .Exact)
     }
@@ -454,14 +467,12 @@ test "verdict env tables are sorted, disjoint, and classify semantic vs ignored 
     assert !verdict_env_key_wanted("BLOOD_MACOSX_SDK", .Native, .Exact)
     for name in ["BLOOD_IOS_SDK", "BLOOD_XROS_SIMULATOR_SDK"] {
         assert verdict_blood_env(name) == .Some(.Native)
-        assert daemon_blood_env(name) is .HashTrimAbsPath
         assert !verdict_env_key_wanted(name, .PureVm, .Exact)
         assert verdict_env_key_wanted(name, .Native, .Exact)
     }
     // Operational knobs stay ignored; removed unread and unrelated external vars return None.
     for name in [
-        "BLOOD_CALLS", "BLOOD_AGENT", "BLOOD_DAEMON",
-        "BLOOD_DAEMON_IDLE_MS", "BLOOD_DAEMON_MAX_MB", "BLOOD_CACHE_DIR", "BLOOD_CACHE_MAX_GB",
+        "BLOOD_CALLS", "BLOOD_AGENT", "BLOOD_CACHE_DIR", "BLOOD_CACHE_MAX_GB",
         "BLOOD_QUERY_CACHE_MB", "BLOOD_JOBSERVER", "BLOOD_JOBSERVER_SLOTS", "BLOOD_LIBLLVM_TRACE",
         "BLOOD_PERF_WARN", "BLOOD_WORKER_IDLE_MS", "BLOOD_PKG_CACHE",
         "BLOOD_OFFLINE", "BLOOD_STD_STORE", "BLOOD_THREADS", "BLOOD_TEST_ALL_REACHING",
@@ -470,7 +481,8 @@ test "verdict env tables are sorted, disjoint, and classify semantic vs ignored 
         assert verdict_blood_env(name) == .Some(.Ignored)
     }
     for name in [
-        "BLOOD_AR", "BLOOD_COLOR", "BLOOD_SYSROOT", "BLOOD_TARGET", "BLOOD_WORKERS",
+        "BLOOD_AR", "BLOOD_COLOR", "BLOOD_DAEMON", "BLOOD_DAEMON_IDLE_MS", "BLOOD_DAEMON_MAX_MB",
+        "BLOOD_SYSROOT", "BLOOD_TARGET", "BLOOD_WORKERS",
         "BLOOD_EXAMPLE_EXTERNAL_TOOL", "BLOOD_CUSTOM_SHELL_NOTE", "UNRELATED_VAR",
         "CC", "CFLAGS", "LDFLAGS",
     ] {
@@ -515,7 +527,7 @@ test "verdict env drift scanner catches literals, escapes, raw/byte/c strings, a
 /// "BLOOD_IN_DOC_COMMENT"
 fn std.sys.env_knob(suffix: str) {}
 let q = '"'
-let v = "$$BLOOD_JOBS $BLOOD_VERSION ${blood.BLOOD_VERSION} BLOOD_TOOLCHAIN=$ver BLOOD_* BLOOD_ATOS_DELIM_7f3a9c \x1eBLOOD_EXPECT_V1\x1f"
+let v = "$$BLOOD_JOBS $BLOOD_VERSION ${blood.BLOOD_VERSION} BLOOD_TOOLCHAIN=$ver BLOOD_* BLOOD_ATOS_DELIM_7f3a9c \x1eBLOOD_EXPECT_V2\x1f"
 "#
     verdict_env_scan_source("compiler/example.blood", clean_src, mut clean)
     assert clean.problems.len() == 0
@@ -532,7 +544,7 @@ let v = "$$BLOOD_JOBS $BLOOD_VERSION ${blood.BLOOD_VERSION} BLOOD_TOOLCHAIN=$ver
         (r#"let x = b"BLOOD_UNLISTED_BYTES""#, "unclassified BLOOD_UNLISTED_BYTES"),
         (r#"let x = c"BLOOD_UNLISTED_CSTR""#, "unclassified BLOOD_UNLISTED_CSTR"),
         (r#"let x = std.sys.env_knob("UNLISTED_SUFFIX")"#, "unclassified BLOOD_UNLISTED_SUFFIX"),
-        (r#"let x = std.sys.env_knob("EXPECT_V1")"#, "unclassified BLOOD_EXPECT_V1"),
+        (r#"let x = std.sys.env_knob("EXPECT_V2")"#, "unclassified BLOOD_EXPECT_V2"),
         (r#"let x = call_env_knob("UNLISTED_CALL")"#, "unclassified BLOOD_UNLISTED_CALL"),
         (r#"let x = build_in_process_for(target, "UNLISTED_CC")"#, "unclassified BLOOD_UNLISTED_CC"),
         (r#"let x = std.sys.env_knob(dynamic_suffix)"#, "non-literal env_knob(...) suffix"),

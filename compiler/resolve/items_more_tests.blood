@@ -30,6 +30,39 @@ test "ensures result binders leave the next level free for the body" {
     }
 }
 
+priv fn is_syntax_word(diags: Vec<blood.Diag>, needle: str) -> bool {
+    if diags.len() != 1 || !(diags[0].code is blood.Code.Syntax) || diags[0].args.len() != 1 { return false }
+    match diags[0].args[0] {
+        blood.DiagArg.Word { text } => text.contains(needle)
+        _ => false
+    }
+}
+
+test "ensures rejects non-closure, annotated, mut/move, and wrong-arity forms with Syntax" {
+    let bad: Vec<str> = [
+        "ensures x > 0u64",
+        "ensures |r: u64| r >= x",
+        "ensures |r| -> bool { r >= x }",
+        "ensures |mut r| r >= x",
+        "ensures |move r| r >= x",
+        "ensures || true",
+        "ensures |a, b| a == b",
+        "ensures { (r: u64) -> bool => r >= x }",
+        "ensures { mut r => r >= x }",
+        "ensures { move r => r >= x }",
+        "ensures { r: u64 => r >= x }",
+    ]
+    for clause in bad {
+        let src = "namespace t; fn f(x: u64) -> u64 ${clause} { x }"
+        let ok = try { let _ = spec_resolve(src, spec_names([]))?; false } catch {
+            blood.Rejected { diags } => is_syntax_word(diags, "`ensures` requires a single-parameter untyped closure") && is_syntax_word(diags, "ensures { r => r > 0 }")
+            blood.Unsupported { .. } => false
+        }
+        assert ok
+    }
+    let _ = spec_resolve("namespace t; fn f(x: u64) -> u64 ensures { r => r >= x } { x }", spec_names([]))?
+}
+
 test "items more service preserves signature order privacy binders and dependencies" {
     let d = spec_resolve("namespace t; service Disk { priv fn z(mut x: Arg) -> Ret fails { Err }; fn a() }", spec_names(["t.Arg", "t.Ret", "t.Err"]))?
     match d.def.kind {
@@ -136,7 +169,95 @@ test "items more impl Self uses its implemented type rather than an illegal Self
 
 test "items more service layer and alias refuse shapes not represented by their wire schema" {
     assert try { spec_resolve("namespace t; service S { fn f<T>() }", spec_names([]))?; false } catch { blood.Unsupported { feature, .. } => feature is blood.Feature.Service, blood.Rejected {} => false }
-    assert try { spec_resolve("namespace t; layer L: S<u64> {}", spec_names(["t.S"]))?; false } catch { blood.Unsupported { feature, .. } => feature is blood.Feature.Service, blood.Rejected {} => false }
+}
+
+test "items more rejects type arguments on layer service, default layer, and bundle member" {
+    let cases = [
+        ("namespace t; layer L: S<u64> {}", "t.S", "S<u64>", "service `S` takes no type arguments"),
+        (
+            "namespace t; service S default L<u64> {}",
+            "t.L",
+            "L<u64>",
+            "default layer `L` takes no type arguments",
+        ),
+        (
+            "namespace t; bundle B = { S<u64> }",
+            "t.S",
+            "S<u64>",
+            "bundle member `S` takes no type arguments",
+        ),
+    ]
+    for (src, dep, span_text, want) in cases {
+        let diags: Vec<blood.Diag> = try {
+            let _ = spec_resolve(src, spec_names([dep.clone()]))?
+            []
+        } catch {
+            blood.Rejected { diags } => diags
+            blood.Unsupported => []
+        }
+        assert diags.len() == 1
+        assert diags[0].code is .TypeArgument
+        assert diags[0].args.len() == 1
+        let .Word { text } = diags[0].args[0] else { assert false; continue }
+        assert text.contains(want)
+        let .Text { lo, hi } = diags[0].site else { assert false; continue }
+        assert src[lo.to_u64()..hi.to_u64()] == span_text
+    }
+    let _ = spec_resolve("namespace t; layer L: S {}", spec_names(["t.S"]))?
+    let _ = spec_resolve("namespace t; service S default L {}", spec_names(["t.L"]))?
+    let _ = spec_resolve("namespace t; bundle B = { S }", spec_names(["t.S"]))?
+}
+
+test "items more rejects bodiless methods in impl and layer with syntax_error" {
+    let cases = [
+        (
+            "namespace t; impl Tr for u64 { fn go(x: Self) -> u64 }",
+            "t.Tr",
+            "impl method `go` must have a body; add `{ ... }`",
+        ),
+        (
+            "namespace t; impl Tr for u64 { fn go<T>(x: Self) -> u64 }",
+            "t.Tr",
+            "impl method `go` must have a body; add `{ ... }`",
+        ),
+        (
+            "namespace t; layer L: S { fn go() -> u64 }",
+            "t.S",
+            "layer operation `go` must have a body; add `{ ... }`",
+        ),
+        (
+            "namespace t; layer L: S { fn go<T>() -> u64 }",
+            "t.S",
+            "layer operation `go` must have a body; add `{ ... }`",
+        ),
+    ]
+    for (src, dep, want) in cases {
+        let diags: Vec<blood.Diag> = try {
+            let _ = spec_resolve(src, spec_names([dep.clone()]))?
+            []
+        } catch {
+            blood.Rejected { diags } => diags
+            blood.Unsupported => []
+        }
+        assert diags.len() == 1
+        assert diags[0].code is .Syntax
+        assert diags[0].args.len() == 1
+        let .Word { text } = diags[0].args[0] else { assert false; continue }
+        assert text == want
+        let .Text { lo, hi } = diags[0].site else { assert false; continue }
+        assert src[lo.to_u64()..hi.to_u64()].contains("fn go")
+    }
+    let intr = "namespace std.x; layer L: S { fn raw() -> u64 = @intrinsic(\"monotonic_ns\"); }"
+    let _ = spec_resolve(intr, spec_names(["std.x.S"]))?
+    let impl_intr = "namespace t; impl Tr for u64 { fn raw(x: Self) -> u64 = @intrinsic(\"x\") }"
+    let impl_intr_gap = try {
+        let _ = spec_resolve(impl_intr, spec_names(["t.Tr"]))?
+        false
+    } catch {
+        blood.Unsupported { feature, .. } => feature is .TraitCall
+        blood.Rejected => false
+    }
+    assert impl_intr_gap
 }
 
 test "items more impl and layer reject priv fn with syntax_error" {
@@ -251,7 +372,6 @@ test "items more service operation needs points to the layer header without catc
     // Combined unsupported service op shapes stay Feature.Service without suggesting a layer rewrite.
     for other in [
         "namespace t; service S { fn f<T>() needs { Io } }",
-        "namespace t; service S { fn f() needs { Io } requires true }",
         "namespace t; service S { fn f() needs { Io } = @intrinsic(\"test_check\") }",
     ] {
         assert try { spec_resolve(other, spec_names(["t.Io"]))?; false } catch {
@@ -284,6 +404,175 @@ test "items more service operation needs points to the layer header without catc
     empty_s.types[uti].kind = .Path { name: "", args: [] }
     assert resolve_service_needs_generic(unk_s, ["t.Io"])
     assert resolve_service_needs_generic(empty_s, ["t.Io"])
+}
+
+test "items more service operation contracts name the clause and point at its condition" {
+    let req_src = "namespace t; service Screen { "
+    req_src.push("fn set_ramp(ramp: [u16]) -> bool requires ramp.len() == 768 }")
+    let req_want = "service operation `set_ramp` cannot declare `requires`: "
+    req_want.push("check the condition inside the implementing layer's body or a wrapper function")
+    assert (service_needs_message(req_src, []) ?? "") == req_want
+    let req_span_ok = try {
+        spec_resolve(req_src, spec_names([]))?
+        false
+    } catch {
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .NotBuiltYet
+            && (match diags[0].site {
+                .Text { lo, hi } => req_src[lo.to_u64()..hi.to_u64()] == "ramp.len() == 768"
+                _ => false
+            })
+        blood.Unsupported => false
+    }
+    assert req_span_ok
+
+    let ens_src = "namespace t; service S { fn get() -> u64 ensures { r => r > 0 } }"
+    let ens_want = "service operation `get` cannot declare `ensures`: "
+    ens_want.push("check the condition inside the implementing layer's body or a wrapper function")
+    assert (service_needs_message(ens_src, []) ?? "") == ens_want
+
+    let def_src = "namespace t; service S { fn f(x: u64) -> u64 requires x > 0 { x } }"
+    let def_want = "service operation `f` cannot declare `requires`: "
+    def_want.push("check the condition inside the method body or a wrapper function")
+    assert (service_needs_message(def_src, []) ?? "") == def_want
+
+    // Combined `needs` + `requires` reports the contract without suggesting a layer rewrite.
+    let both_src = "namespace t; service S { fn f() needs { Io } requires true }"
+    let both = service_needs_message(both_src, ["t.Io"]) ?? ""
+    assert both.contains("cannot declare `requires`")
+    assert !both.contains("layer Live")
+
+    // Multiple contracts report the first clause.
+    let multi_src = "namespace t; service S { "
+    multi_src.push("fn f(x: u64) -> u64 requires x > 0 ensures { r => r > 0 } }")
+    let multi = service_needs_message(multi_src, []) ?? ""
+    assert multi.contains("cannot declare `requires`")
+
+    // Generic or forged extern service ops with contracts stay Feature.Service.
+    let gen_src = "namespace t; service S { fn f<T>() requires true }"
+    assert try { spec_resolve(gen_src, spec_names([]))?; false } catch {
+        blood.Unsupported { feature, .. } => feature is .Service
+        blood.Rejected => false
+    }
+    let ext_s: blood.Surface = blood.parse("namespace t; service S { fn f() requires true }")?
+    let ext_m = ext_s.members[0].clone()
+    ext_s.members[0] = blood.SurfaceItem {
+        extern_binding: .Some(blood.SurfaceSymbol { name: "f", variadic_from: .None }),
+        ..ext_m
+    }
+    assert try { resolve_at(ext_s, 0, spec_names([]), "std/spec.blood")?; false } catch {
+        blood.Unsupported { feature, .. } => feature is .Service
+        blood.Rejected => false
+    }
+}
+
+test "items more trait, impl, and layer contracts report not_built_yet at the condition span" {
+    let cases = [
+        (
+            "namespace t; trait Tr { fn f(x: Self, n: u64) -> u64 requires n > 0 }",
+            "",
+            "n > 0",
+            "trait method `f` cannot declare `requires`: ",
+            "the implementing method's body or a wrapper function",
+        ),
+        (
+            "namespace t; trait Tr { fn f(x: Self) -> u64 ensures { r => r > 0 } { 1 } }",
+            "",
+            "{ r => r > 0 }",
+            "trait method `f` cannot declare `ensures`: ",
+            "the method body or a wrapper function",
+        ),
+        (
+            "namespace t; impl Tr for u64 { fn f(x: Self) -> u64 requires x > 0 { x } }",
+            "t.Tr",
+            "x > 0",
+            "impl method `f` cannot declare `requires`: ",
+            "the method body or a wrapper function",
+        ),
+        (
+            "namespace t; impl Tr for u64 { fn f(x: Self) -> u64 ensures { r => r > 0 } { x } }",
+            "t.Tr",
+            "{ r => r > 0 }",
+            "impl method `f` cannot declare `ensures`: ",
+            "the method body or a wrapper function",
+        ),
+        (
+            "namespace t; layer L: S { fn f(n: u64) -> u64 requires n > 0 { n } }",
+            "t.S",
+            "n > 0",
+            "layer operation `f` cannot declare `requires`: ",
+            "the method body or a wrapper function",
+        ),
+        (
+            "namespace t; layer L: S { fn f() -> u64 ensures { r => r > 0 } { 1 } }",
+            "t.S",
+            "{ r => r > 0 }",
+            "layer operation `f` cannot declare `ensures`: ",
+            "the method body or a wrapper function",
+        ),
+        (
+            "namespace t; trait Tr { fn f<T>(x: Self, n: u64) -> u64 requires n > 0 }",
+            "",
+            "n > 0",
+            "trait method `f` cannot declare `requires`: ",
+            "the implementing method's body or a wrapper function",
+        ),
+        (
+            "namespace t; impl Tr for u64 { fn f<T>(x: Self) -> u64 requires x > 0 { x } }",
+            "t.Tr",
+            "x > 0",
+            "impl method `f` cannot declare `requires`: ",
+            "the method body or a wrapper function",
+        ),
+        (
+            "namespace t; layer L: S { fn f<T>(n: u64) -> u64 requires n > 0 { n } }",
+            "t.S",
+            "n > 0",
+            "layer operation `f` cannot declare `requires`: ",
+            "the method body or a wrapper function",
+        ),
+    ]
+    for (src, dep, cond_text, head, tail) in cases {
+        let deps: Vec<str> = if dep == "" { [] } else { [dep.clone()] }
+        let diags: Vec<blood.Diag> = try {
+            let _ = spec_resolve(src, spec_names(deps))?
+            []
+        } catch {
+            blood.Rejected { diags } => diags
+            blood.Unsupported => []
+        }
+        assert diags.len() == 1
+        assert diags[0].code is .NotBuiltYet
+        assert diags[0].args.len() == 1
+        let want = "${head}check the condition inside ${tail}"
+        let .Word { text } = diags[0].args[0] else { assert false; continue }
+        assert text == want
+        let .Text { lo, hi } = diags[0].site else { assert false; continue }
+        assert src[lo.to_u64()..hi.to_u64()] == cond_text
+    }
+    let intr_s: blood.Surface = blood.parse("namespace std.x; layer L: S { fn f() requires true }")?
+    let intr_m = intr_s.members[0].clone()
+    intr_s.members[0] = blood.SurfaceItem { intrinsic: .Some("monotonic_ns"), ..intr_m }
+    let intr_diags: Vec<blood.Diag> = try {
+        let _ = resolve_at(intr_s, 0, spec_names(["std.x.S"]), "std/spec.blood")?
+        []
+    } catch {
+        blood.Rejected { diags } => diags
+        blood.Unsupported => []
+    }
+    assert intr_diags.len() == 1
+    assert intr_diags[0].code is .NotBuiltYet
+    let .Word { text: intr_text } = intr_diags[0].args[0] else { assert false; return }
+    assert intr_text.contains("check the condition inside a wrapper function")
+    let gen_layer_gap = try {
+        let _ = spec_resolve("namespace t; layer L: S { fn f<T>() {} }", spec_names(["t.S"]))?
+        false
+    } catch {
+        blood.Unsupported { feature, .. } => feature is .Service
+        blood.Rejected => false
+    }
+    assert gen_layer_gap
+    let ok_src = "namespace t; pub fn ok(n: u64) -> u64 requires n > 0 { n }"
+    let _ = spec_resolve(ok_src, spec_names([]))?
 }
 
 test "items more refuses a type with no where and names the struct that wraps its base" {
@@ -360,16 +649,18 @@ test "items more impl generic Self retains its type arguments in every member" {
     assert d.def.slots.len() == 2
 }
 
-test "items more layer member shadowing contracts and locals never leak into siblings" {
-    let d = spec_resolve("namespace t; layer L(n: u64): S { fn z(n: u64) -> u64 requires n > 0 { let x: u64 = n; x } fn a(x: u64) -> u64 { n + x } }", spec_names(["t.S"]))?
+test "items more layer member shadowing and locals never leak into siblings" {
+    let src = "namespace t; layer L(n: u64): S { "
+    src.push("fn z(n: u64) -> u64 { let x: u64 = n; x } fn a(x: u64) -> u64 { n + x } }")
+    let d = spec_resolve(src, spec_names(["t.S"]))?
     assert spec_params(d.def, 0) == 0
     assert spec_locals(d.def, "v0") == 1
-    assert spec_locals(d.def, "v1") == 3
+    assert spec_locals(d.def, "v1") == 2
     assert spec_locals(d.def, "v2") == 1
     match d.def.kind {
         blood.DefKind.Layer { ops, .. } => {
             assert ops[0].func.pre.len() == 0
-            assert ops[1].func.pre.len() == 1
+            assert ops[1].func.pre.len() == 0
         }
         _ => assert false
     }
@@ -693,6 +984,45 @@ test "items more refuses @c_fn internal runtime hook names outside std or compil
     }
 }
 
+/// `@export` and `@c_fn` refuse C runtime symbols owned by the LLVM unit writer at resolve time,
+/// matching `verify_unit_input`, while leaving free names and trusted internal hooks alone.
+test "items more refuses @export and @c_fn names colliding with reserved C runtime symbols" {
+    let ok = spec_resolve(
+        "namespace t; @export(\"open_text\") fn open_text(n: u64) -> u64 { n + 1 }",
+        spec_names([]),
+    )?.def
+    assert ok.kind is blood.DefKind.Fn { func } && func.export_name == .Some("open_text")
+    let hook_ok = spec_resolve(
+        "namespace std.rt; @c_fn(\"blood_restore_abnormal_exit\") fn hook() -> () { () }",
+        spec_names([]),
+    )?.def
+    assert hook_ok.kind is blood.DefKind.Fn { func }
+        && func.export_name == .Some("blood_restore_abnormal_exit")
+    let bad_cases: [(str, str)] = [
+        ("namespace t; @export(\"open\") fn f(n: u64) -> u64 { n }", "open"),
+        ("namespace t; @export(\"read\") fn f() -> () { () }", "read"),
+        ("namespace t; @export(\"malloc\") fn f() -> () { () }", "malloc"),
+        ("namespace t; @export(\"strlen\") fn f() -> () { () }", "strlen"),
+        ("namespace t; @c_fn(\"open\") fn f() -> () { () }", "open"),
+        ("namespace std.rt; @c_fn(\"open\") fn f() -> () { () }", "open"),
+        ("namespace t; @export(\"open\") const X: u32 = 1", "open"),
+    ]
+    for (src, sym) in bad_cases {
+        let rejected = try { spec_resolve(src, spec_names([]))?; false } catch {
+            blood.Rejected { diags } => diags.len() == 1
+                && diags[0].code is .ExternSignature
+                && diags[0].args.len() == 1
+                && match diags[0].args[0] {
+                    .Word { text } => text.contains("`$sym`")
+                        && text.contains("reserved C runtime symbol")
+                    _ => false
+                }
+            blood.Unsupported => false
+        }
+        assert rejected
+    }
+}
+
 /// An item writes each limit, mode and task once; a silent overwrite hides a contradiction.
 test "items more refuses duplicate inline overflow todo and budget attributes" {
     let bad_cases: Vec<str> = [
@@ -804,17 +1134,26 @@ test "items more accepts @budget runtime only with max_heap_allocs and on functi
         blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.DuplicateDefinition
         blood.Unsupported {} => false
     }
-    let bad: Vec<str> = [
-        "namespace t; @budget(runtime: true) fn f() -> u64 { 1 }",
-        "namespace t; @budget(max_heap_allocs: 4, runtime: \"yes\") fn f() -> u64 { 1 }",
-        "namespace t; @budget(max_heap_allocs: 4, runtime: true) const C: u64 = 1;",
+    let bad: Vec<(str, str)> = [
+        ("namespace t; @budget fn f() -> u64 { 1 }", "at least one limit"),
+        ("namespace t; @budget() fn f() -> u64 { 1 }", "at least one limit"),
+        ("namespace t; @budget(runtime: false) fn f() -> u64 { 1 }", "at least one limit"),
+        ("namespace t; @budget const C: u64 = 1", "at least one limit"),
+        ("namespace t; @budget() const C: u64 = 1", "at least one limit"),
+        ("namespace t; @budget(runtime: false) const C: u64 = 1", "at least one limit"),
+        ("namespace t; @budget(runtime: true) fn f() -> u64 { 1 }", "requires `max_heap_allocs`"),
+        ("namespace t; @budget(max_heap_allocs: 4, runtime: \"yes\") fn f() -> u64 { 1 }", "true"),
+        ("namespace t; @budget(max_heap_allocs: 4, runtime: true) const C: u64 = 1;", "const"),
     ]
-    for src in bad {
+    for (src, want) in bad {
         assert try { spec_resolve(src, spec_names([]))?; false } catch {
-            blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.UnsupportedType
-            blood.Unsupported {} => false
+            blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .UnsupportedType
+                && diags[0].args[0] is .Word { text } && text.contains(want)
+            blood.Unsupported => false
         }
     }
+    let steps_off = "namespace t; @budget(max_steps: 1, runtime: false) fn f() -> u64 { 1 }"
+    assert spec_resolve(steps_off, spec_names([]))?.def.kind is .Fn
     assert spec_resolve("namespace t; @budget(max_heap_allocs: 4, runtime: false) const C: u64 = 1;", spec_names([]))?.def.kind is blood.DefKind.Const
 }
 
@@ -1106,14 +1445,33 @@ test "items more @target intersects masks and refuses disjoint service and op ta
     let colon = spec_resolve("namespace app; @target(os: \"windows\", os: \"wasm\") extern service W { fn f() -> i32 = \"f\"; }", spec_names([]))?
     assert match colon.def.kind { blood.DefKind.Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == 12u8, _ => false }
 
-    let non_extern = try {
-        let _ = spec_resolve("namespace app; @target(os = \"linux\") service Plain { fn f() -> i32; }", spec_names([]))?
-        false
-    } catch {
-        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.UnsupportedType
-        blood.Unsupported { .. } => false
+    for src in [
+        "namespace app; @target(os = \"linux\") service Plain { fn f() -> i32; }",
+        "namespace app; @target(os: \"linux\") service Empty {}",
+    ] {
+        let non_extern = try {
+            let _ = spec_resolve(src, spec_names([]))?
+            false
+        } catch {
+            blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .UnsupportedType
+                && diags[0].args[0] is .Word { text } && text.contains("@target marks a foreign op")
+            blood.Unsupported => false
+        }
+        assert non_extern
     }
-    assert non_extern
+    let dup_hdr = "namespace app; @target(os: \"linux\") @target(os: \"macos\") "
+    dup_hdr.push("extern service S { fn f() -> i32 = \"f\" }")
+    let dup_op = "namespace app; extern service S { "
+    dup_op.push("@target(os: \"linux\") @target(os: \"macos\") fn f() -> i32 = \"f\" }")
+    for src in [dup_hdr, dup_op] {
+        let dup = try { let _ = spec_resolve(src, spec_names([]))?; false } catch {
+            blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .DuplicateDefinition
+                && diags[0].args[0] is .Word { text }
+                && text.contains("duplicate @target attribute")
+            blood.Unsupported => false
+        }
+        assert dup
+    }
 }
 
 /// pain #185: `@target(os = ..)` on a top-level `@c_fn` (or `@export`) records the OSes its C entry
@@ -1514,6 +1872,10 @@ test "items more service resolves header attrs into interface and rejects dup/se
         "namespace t; @PS priv service PS { fn ping(); }",
         "namespace t; @t.PS priv service PS { fn ping(); }",
         "namespace t; @Api @PS priv service PS { fn ping(); }",
+        "namespace t; pub service S { @S fn ping() }",
+        "namespace t; pub service S { @t.S fn ping() }",
+        "namespace t; priv service PS { @PS fn ping() }",
+        "namespace t; pub service S { fn ping(@S x: u8) }",
     ] {
         assert imt_rejects_self_attr(bad, 0, names)
     }
@@ -1607,6 +1969,8 @@ test "items more accepts @inline(never) and refuses @cold, @inline, repeats, bad
 test "items more accepts @target_feature in the trusted std realm and refuses bad forms" {
     let d = imt_std_draft("namespace std.x; @target_feature(x86: \"avx512_v4\", x86: \"avx512_vnni\") fn f() -> u64 { 1 }")?.def
     assert match d.kind { blood.DefKind.Fn { func } => func.target_features == (1u16 | 2u16), _ => false }
+    let d_ext = imt_std_draft("namespace std.x; @target_feature(x86: \"avx512_vbmi\", x86: \"aes\", x86: \"vaes\") fn f() -> u64 { 1 }")?.def
+    assert match d_ext.kind { blood.DefKind.Fn { func } => func.target_features == (16u16 | 32u16 | 64u16), _ => false }
     let never = imt_std_draft("namespace std.x; @inline(never) @target_feature(x86: \"avx512_v4\") fn f() -> u64 { 1 }")?.def
     assert match never.kind { blood.DefKind.Fn { func } => func.target_features == 1u16 && func.inline_never, _ => false }
     let cold = imt_std_draft("namespace std.x; @cold @target_feature(x86: \"avx512_v4\", x86: \"avx512_vnni\") fn f() -> u64 { 1 }")?.def
@@ -1701,8 +2065,10 @@ test "items more: @derive on refined type gives DeriveAttr and format_show spans
         blood.Unsupported { .. } => false
     }
     assert try { spec_resolve("namespace t; @unknown type Pct = u32 where self <= 100", spec_names([]))?; false } catch {
-        blood.Unsupported { feature, .. } => feature is blood.Feature.Construct { what: blood.Construct.Malformed }
-        blood.Rejected { .. } => false
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is .Syntax
+            && diags[0].args.len() == 1 && diags[0].args[0] is .Word { text }
+            && text == "attribute `@unknown` is not allowed on a `type` declaration; remove it"
+        blood.Unsupported { .. } => false
     }
 
     let fmt_src = "namespace t; fn f(p: u32, q: u32) -> str { \"a long prefix, then p=$$p and $${q} end\" }"
@@ -1758,6 +2124,63 @@ test "built-in attributes reject invalid literal and mode arguments with user-fa
                 && diags[0].args.len() == 1
                 && diags[0].args[0] is .Word { text }
                 && text.contains(needle)
+            blood.Unsupported {} => false
+        }
+        assert ok
+    }
+}
+
+test "unknown and misplaced function attributes report clear diagnostics" {
+    let mem = "`@inline`, `@cold`, `@overflow`, `@budget`"
+    let top = "${mem}, `@export`, `@c_fn`, `@target`, `@interpolator`, `@derive`"
+    let intr = "`@inline`, `@overflow`, `@budget`"
+    let app_names = spec_names(["t.T", "t.S"])
+    let std_names = spec_names(["std.x.T", "std.x.S"])
+    let cases: Vec<(bool, str, str, blood.Code, str)> = [
+        (false, "namespace t\n@noinline\npriv fn f() -> u64 { 1 }", "@noinline", .Syntax,
+            "attribute `@noinline` is not allowed on a `fn` declaration; use `@inline(never)`"),
+        (false, "namespace t\n@always_inline\npriv fn f() -> u64 { 1 }", "@always_inline", .Syntax,
+            "attribute `@always_inline` is not allowed on a `fn` declaration; use `@inline(always)`"),
+        (false, "namespace t\n@inline @bogus_attr\npriv fn f() -> u64 { 1 }", "@bogus_attr", .Syntax,
+            "attribute `@bogus_attr` is not allowed on a `fn` declaration (allowed: ${top})"),
+        (false, "namespace std.x\n@bogus_attr\nfn f() -> u64 { 1 }", "@bogus_attr", .Syntax,
+            "attribute `@bogus_attr` is not allowed on a `fn` declaration (allowed: ${top})"),
+        (false, "namespace t\nimpl T for S { @bogus_attr fn go(x: Self) -> u64 { 1 } }", "@bogus_attr", .Syntax,
+            "attribute `@bogus_attr` is not allowed on a member function (allowed: ${mem})"),
+        (false, "namespace t\nlayer L: S { @bogus_attr fn go() -> u64 { 1 } }", "@bogus_attr", .Syntax,
+            "attribute `@bogus_attr` is not allowed on a member function (allowed: ${mem})"),
+        (false, "namespace t\nimpl T for S { @derive(T) fn go(x: Self) -> u64 { 1 } }", "@derive(T)", .DeriveAttr,
+            "attribute `@derive` is not allowed on a member function"),
+        (true, "namespace std.x\n@bogus_attr\nfn f() -> u64 { 1 }", "@bogus_attr", .Syntax,
+            "attribute `@bogus_attr` is not allowed on a `fn` declaration (allowed: ${top}, `@target_feature`, `@lang`)"),
+        (true, "namespace std.x\nimpl T for S { @lang(\"rt_root\") fn go(x: Self) -> u64 { 1 } }", "@lang(\"rt_root\")", .Syntax,
+            "attribute `@lang` is not allowed on a member function (allowed: ${mem}, `@target_feature`)"),
+        (true, "namespace std.x\n@bogus_attr\nfn f() -> u64 = @intrinsic(\"cast\")", "@bogus_attr", .Syntax,
+            "attribute `@bogus_attr` is not allowed on an `@intrinsic` function (allowed: ${intr})"),
+        (true, "namespace std.x\nlayer L: S { @noinline fn go() -> u64 = @intrinsic(\"cast\") }", "@noinline", .Syntax,
+            "attribute `@noinline` is not allowed on an `@intrinsic` function (allowed: ${intr})"),
+        (true, "namespace std.x\n@always_inline\nfn f() -> u64 = @intrinsic(\"cast\")", "@always_inline", .Syntax,
+            "attribute `@always_inline` is not allowed on an `@intrinsic` function; use `@inline(always)`"),
+        (true, "namespace std.x\n@derive(T)\nfn f() -> u64 = @intrinsic(\"cast\")", "@derive(T)", .DeriveAttr,
+            "attribute `@derive` is not allowed on an `@intrinsic` function"),
+    ]
+    for (trusted, src, want_span, want_code, want_msg) in cases {
+        let s = blood.parse(src)?
+        let ok = try {
+            if trusted {
+                let snap = DotSnapshot { names: std_names.clone(), path: "std/x.blood", trust: .Some(.Std) }
+                let _ = resolve_indexed(s, 0, doc_index(s), mut snap)?
+            } else {
+                let _ = resolve_at(s, 0, app_names, "apps/t.blood")?
+            }
+            false
+        } catch {
+            blood.Rejected { diags } => diags.len() == 1
+                && blood.code_name(diags[0].code) == blood.code_name(want_code)
+                && diag_site_text(src, diags[0].site) == want_span
+                && diags[0].args.len() == 1
+                && diags[0].args[0] is .Word { text }
+                && text == want_msg
             blood.Unsupported {} => false
         }
         assert ok

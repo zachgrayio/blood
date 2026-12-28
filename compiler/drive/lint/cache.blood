@@ -25,7 +25,11 @@ fn lint_cache_file(db: str, slot: blood_core.ContentDigest) -> CheckoutFile {
 }
 
 /// The K2 owner a lint reads, as the check before it opened it: read-only under `--frozen`.
-fn lint_open_owner(inv: CliInvocation) -> Result<blood.store_v2.Session, str> needs { std.sys.Fs, std.sys.Process } {
+priv fn lint_open_owner(
+    inv: CliInvocation,
+    backing: blood.store_v2.StdBacking,
+    stale: StaleBackingPolicy = .Refuse,
+) -> Result<blood.store_v2.Session, str> needs { std.sys.Fs, std.sys.Process } {
     let store = k2_store_dir(inv.db)
     let policy = if inv.read_only_store { blood.drive.admit.AdmitPolicy.frozen() }
         else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.Incremental) }
@@ -34,7 +38,10 @@ fn lint_open_owner(inv: CliInvocation) -> Result<blood.store_v2.Session, str> ne
             err => return .Err(blood.drive_core.io_error_text(err, inv.db))
         }
     }
-    let opened = admit_open_store_at(policy, store, blood.query.K2_WRITER, inv.branch, .CreateIfMissing, inv.verb)
+    let opened = admit_open_store_at(
+        policy, store, blood.query.K2_WRITER, inv.branch, .CreateIfMissing, inv.verb,
+        backing, stale,
+    )
     match opened {
         .Ok(owner) => .Ok(owner)
         .Err(err) => .Err(admit_open_error_text(err, store))
@@ -158,8 +165,9 @@ fn lint_cache_read(db: str, k: LintCacheKey) -> Option<blood.diag.Rendered> need
 
 /// Keep `answer` for `k`, replacing the call's previous verdict. A failed write costs a later miss.
 fn lint_cache_write(db: str, k: LintCacheKey, answer: blood.diag.Rendered) needs { std.sys.Fs } {
-    std.sys.Fs.make_dir_all(lint_cache_dir(db)) ?? return
+    if db == "" { return }
     let bytes = blood_core.packed(LintCacheEntry { key: k.key, text: answer.text.clone(), code: answer.code, doc: answer.doc.clone(), compact_text: answer.compact_text.clone() })
     let sealed = blood.store_v2.envelope(LINT_CACHE_TAG, bytes.view_of())
-    let _ = lint_cache_file(db, k.slot).save(sealed)
+    let limit = lint_cache_file(db, k.slot).limit
+    let _ = write_store_child_file(lint_cache_dir(db), [], qv2_hex(k.slot), sealed.view_of(), limit)
 }

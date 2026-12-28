@@ -30,6 +30,54 @@ priv fn ascii_eq(buf: [u8], len: u64, want: str) -> bool {
     true
 }
 
+@derive(Copy, Eq)
+priv enum ParseOutcome { Ok, Overflow, Malformed(u64) }
+
+@derive(Copy, Eq)
+priv enum DivOutcome { Ok, Overflow, DivByZero }
+
+priv fn u128_parse_dec(s: str) -> ParseOutcome {
+    try {
+        let _ = uint.U128.parse_dec(s)?
+        .Ok
+    } catch { std.Malformed { at } => .Malformed(at), std.Overflow => .Overflow }
+}
+
+priv fn u256_parse_dec(s: str) -> ParseOutcome {
+    try {
+        let _ = uint.U256.parse_dec(s)?
+        .Ok
+    } catch { std.Malformed { at } => .Malformed(at), std.Overflow => .Overflow }
+}
+
+priv fn u128_parse_radix(s: str, radix: u32) -> ParseOutcome {
+    try {
+        let _ = uint.U128.parse_radix(s, radix)?
+        .Ok
+    } catch { std.Malformed { at } => .Malformed(at), std.Overflow => .Overflow }
+}
+
+priv fn u256_parse_bytes_radix(src: [u8], radix: u32) -> ParseOutcome {
+    try {
+        let _ = uint.U256.parse_bytes_radix(src, radix)?
+        .Ok
+    } catch { std.Malformed { at } => .Malformed(at), std.Overflow => .Overflow }
+}
+
+priv fn div_rem_u128_outcome(a: uint.U256, d: uint.U128) -> DivOutcome {
+    try {
+        let _ = a.div_rem_u128(d)?
+        .Ok
+    } catch { std.DivByZero => .DivByZero, std.Overflow => .Overflow }
+}
+
+priv fn div_rem_u256_outcome(a: uint.U512, d: uint.U256) -> DivOutcome {
+    try {
+        let _ = a.div_rem_u256(d)?
+        .Ok
+    } catch { std.DivByZero => .DivByZero, std.Overflow => .Overflow }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn zero_alloc_pipeline(a: uint.U256, b: uint.U256) -> (uint.U256, uint.U512, u64) fails { std.DivByZero, std.Overflow, std.Malformed } {
     let sum: uint.U256 = a.wrapping_add(b)
@@ -169,11 +217,7 @@ test "width conversions, halves, slices, and byte order roundtrips" {
     let too_long: [u8; 33] = [0u8; 33]
     assert (try uint.U256.from_be_slice(too_long)) is .Err
     assert (try uint.U256.from_le_slice(too_long)) is .Err
-    let m_err: u64 = try {
-        let _ = uint.U256.from_be_slice_exact(short)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert m_err == 3u64
+    assert (try uint.U256.from_be_slice_exact(short)) is .Err(std.Malformed { at: 3 })
 
     // write_be_into / write_le_into.
     let out32: [u8; 32] = [0u8; 32]
@@ -210,35 +254,17 @@ test "text parsing, error classification, and allocation-free formatting boundar
     let max_dec: str = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
     let ov_dec: str = "115792089237316195423570985008687907853269984665640564039457584007913129639936"
     assert uint.U256.parse_dec(max_dec)? == uint.U256.MAX
-    let got_ov: bool = try {
-        let _ = uint.U256.parse_dec(ov_dec)?
-        false
-    } catch {
-        std.Overflow {} => true
-        std.Malformed { .. } => false
-    }
-    assert got_ov
+    assert u256_parse_dec(ov_dec) == .Overflow
 
     // Syntax error beats overflow and reports exact byte offset.
-    let bad_at: u64 = try {
-        let _ = uint.U256.parse_dec("115792089237316195423570985008687907853269984665640564039457584007913129639936z")?
-        0u64
-    } catch {
-        std.Malformed { at } => at
-        std.Overflow {} => 999u64
-    }
-    assert bad_at == 78u64
+    assert u256_parse_dec(std.text.concat(ov_dec, "z")) == .Malformed(78)
 
     // Empty, bare prefix, and signs fail Malformed.
     for bad in ["", "0x", "0b", "0o", "-1", "+1", "12_34"] {
-        let is_malformed: bool = try {
+        assert try {
             let _ = uint.U256.parse(bad)?
             false
-        } catch {
-            std.Malformed { .. } => true
-            std.Overflow {} => false
-        }
-        assert is_malformed
+        } catch { std.Malformed => true, std.Overflow => false }
     }
 
     // Allocation-free formatting boundaries.
@@ -430,14 +456,7 @@ test "wide products, multiplication boundaries, and exponentiation" {
     let r128: uint.U128 = b128.wrapping_sub(uint.U128.ONE)
     let (q128, rem128): (uint.U128, uint.U128) = a128.mul_add_wide(b128, r128).div_rem_u128(b128)?
     assert q128 == a128 && rem128 == r128
-    let got_u128_ov: bool = try {
-        let _ = uint.U256.from_halves(b128, uint.U128.ZERO).div_rem_u128(b128)?
-        false
-    } catch {
-        std.Overflow {} => true
-        std.DivByZero {} => false
-    }
-    assert got_u128_ov
+    assert div_rem_u128_outcome(uint.U256.from_halves(b128, uint.U128.ZERO), b128) == .Overflow
 }
 
 test "division, Knuth Algorithm D adversarial cases, wide division, div_ceil, and isqrt" {
@@ -447,14 +466,7 @@ test "division, Knuth Algorithm D adversarial cases, wide division, div_ceil, an
     assert (try uint.U256.ONE.rem(uint.U256.ZERO)) is .Err
     assert (try uint.U256.ONE.div_rem_u64(0u64)) is .Err
     assert (try uint.U256.ONE.div_ceil(uint.U256.ZERO)) is .Err
-    let got_wide_dbz: bool = try {
-        let _ = uint.U512.ONE.div_rem_u256(uint.U256.ZERO)?
-        false
-    } catch {
-        std.DivByZero {} => true
-        std.Overflow {} => false
-    }
-    assert got_wide_dbz
+    assert div_rem_u256_outcome(uint.U512.ONE, uint.U256.ZERO) == .DivByZero
 
     // Exact identities on extremes.
     let (q1, r1): (uint.U256, uint.U256) = uint.U256.MAX.div_rem(uint.U256.ONE)?
@@ -488,14 +500,7 @@ test "division, Knuth Algorithm D adversarial cases, wide division, div_ceil, an
     let (wq, wrem): (uint.U256, uint.U256) = dividend.div_rem_u256(wb)?
     assert wq == wa && wrem == wr
     let ov_dividend: uint.U512 = uint.U512.from_halves(wb, uint.U256.ZERO)
-    let got_div_ov: bool = try {
-        let _ = ov_dividend.div_rem_u256(wb)?
-        false
-    } catch {
-        std.Overflow {} => true
-        std.DivByZero {} => false
-    }
-    assert got_div_ov
+    assert div_rem_u256_outcome(ov_dividend, wb) == .Overflow
 
     // div_ceil boundaries.
     assert uint.U256.ZERO.div_ceil(uint.U256.from_u64(7u64))? == uint.U256.ZERO
@@ -553,11 +558,7 @@ test "regression: chunked dec/hex codecs and variable-length byte slices at ever
     assert uint.U256.parse_dec("10000000000000000000")? == uint.U256.from_u64(10_000_000_000_000_000_000u64)
     assert uint.U256.parse_dec("00000000000000000000000000000000000000000000000000000000000000000000000000000000042")? == uint.U256.from_u64(42u64)
     assert uint.U128.parse_dec("340282366920938463463374607431768211455")? == uint.U128.MAX
-    let u128_ov: bool = try {
-        let _ = uint.U128.parse_dec("340282366920938463463374607431768211456")?
-        false
-    } catch { std.Overflow {} => true, std.Malformed { .. } => false }
-    assert u128_ov
+    assert u128_parse_dec("340282366920938463463374607431768211456") == .Overflow
 
     // Direct-nibble hex parsing & SWAR hex formatting across every hex length 1..=64 + overflow at 65.
     let hex_all: [u8; 65] = [0u8; 65]
@@ -569,18 +570,10 @@ test "regression: chunked dec/hex codecs and variable-length byte slices at ever
         assert flen == len
         for k in 0u64..len { assert hbuf[k] == hex_all[k] }
     }
-    let hex65_ov: bool = try {
-        let _ = uint.U256.parse_bytes_radix(hex_all[0u64..65u64], 16u32)?
-        false
-    } catch { std.Overflow {} => true, std.Malformed { .. } => false }
-    assert hex65_ov
+    assert u256_parse_bytes_radix(hex_all[0u64..65u64], 16u32) == .Overflow
     // Syntax error past 64 hex digits still fails Malformed at exact offset.
     hex_all[64u64] = 'g'
-    let hex_bad_at: u64 = try {
-        let _ = uint.U256.parse_bytes_radix(hex_all[0u64..65u64], 16u32)?
-        0u64
-    } catch { std.Malformed { at } => at, std.Overflow {} => 999u64 }
-    assert hex_bad_at == 64u64
+    assert u256_parse_bytes_radix(hex_all[0u64..65u64], 16u32) == .Malformed(64)
 }
 
 @budget(max_heap_allocs: 0)
@@ -605,13 +598,6 @@ test "end-to-end U128, U256, and U512 pipelines execute with zero heap allocatio
     let _ = zero_alloc_all_widths(a128, b128, a256, b256)?
 }
 
-priv fn sentinel_aa(buf: [u8]) -> bool {
-    for i in 0u64..buf.len() {
-        if buf[i] != 0xaau8 { return false }
-    }
-    true
-}
-
 test "exact slice codecs report clamped Malformed.at and write/format leave buffers untouched on Overflow" {
     // Exact-slice success roundtrips on U128 and U512.
     let v128: uint.U128 = uint.U128.from_halves(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64)
@@ -626,164 +612,64 @@ test "exact slice codecs report clamped Malformed.at and write/format leave buff
     assert uint.U512.from_be_slice_exact(be512)? == v512
     assert uint.U512.from_le_slice_exact(le512)? == v512
 
-    let bad_at: u64 = 0u64
     let short128: [u8; 15] = [0u8; 15]
-    bad_at = try {
-        let _ = uint.U128.from_be_slice_exact(short128)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 15u64
-    bad_at = try {
-        let _ = uint.U128.from_le_slice_exact(short128)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 15u64
+    assert (try uint.U128.from_be_slice_exact(short128)) is .Err(std.Malformed { at: 15 })
+    assert (try uint.U128.from_le_slice_exact(short128)) is .Err(std.Malformed { at: 15 })
     let long128: [u8; 17] = [0u8; 17]
-    bad_at = try {
-        let _ = uint.U128.from_be_slice_exact(long128)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 16u64
-    bad_at = try {
-        let _ = uint.U128.from_le_slice_exact(long128)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 16u64
+    assert (try uint.U128.from_be_slice_exact(long128)) is .Err(std.Malformed { at: 16 })
+    assert (try uint.U128.from_le_slice_exact(long128)) is .Err(std.Malformed { at: 16 })
 
     let short256: [u8; 31] = [0u8; 31]
-    bad_at = try {
-        let _ = uint.U256.from_be_slice_exact(short256)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 31u64
-    bad_at = try {
-        let _ = uint.U256.from_le_slice_exact(short256)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 31u64
+    assert (try uint.U256.from_be_slice_exact(short256)) is .Err(std.Malformed { at: 31 })
+    assert (try uint.U256.from_le_slice_exact(short256)) is .Err(std.Malformed { at: 31 })
     let long256: [u8; 33] = [0u8; 33]
-    bad_at = try {
-        let _ = uint.U256.from_be_slice_exact(long256)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 32u64
-    bad_at = try {
-        let _ = uint.U256.from_le_slice_exact(long256)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 32u64
+    assert (try uint.U256.from_be_slice_exact(long256)) is .Err(std.Malformed { at: 32 })
+    assert (try uint.U256.from_le_slice_exact(long256)) is .Err(std.Malformed { at: 32 })
 
     let short512: [u8; 63] = [0u8; 63]
-    bad_at = try {
-        let _ = uint.U512.from_be_slice_exact(short512)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 63u64
-    bad_at = try {
-        let _ = uint.U512.from_le_slice_exact(short512)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 63u64
+    assert (try uint.U512.from_be_slice_exact(short512)) is .Err(std.Malformed { at: 63 })
+    assert (try uint.U512.from_le_slice_exact(short512)) is .Err(std.Malformed { at: 63 })
     let long512: [u8; 65] = [0u8; 65]
-    bad_at = try {
-        let _ = uint.U512.from_be_slice_exact(long512)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 64u64
-    bad_at = try {
-        let _ = uint.U512.from_le_slice_exact(long512)?
-        0u64
-    } catch { std.Malformed { at } => at }
-    assert bad_at == 64u64
+    assert (try uint.U512.from_be_slice_exact(long512)) is .Err(std.Malformed { at: 64 })
+    assert (try uint.U512.from_le_slice_exact(long512)) is .Err(std.Malformed { at: 64 })
 
     // write_be_into / write_le_into leave undersized sentinel buffers untouched.
-    let ov_flag: bool = false
     let s128_be: [u8; 15] = [0xaau8; 15]
-    ov_flag = try {
-        let _ = v128.write_be_into(mut s128_be)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(s128_be)
+    assert (try v128.write_be_into(mut s128_be)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(s128_be, 0xaau8)
     let s128_le: [u8; 15] = [0xaau8; 15]
-    ov_flag = try {
-        let _ = v128.write_le_into(mut s128_le)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(s128_le)
+    assert (try v128.write_le_into(mut s128_le)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(s128_le, 0xaau8)
 
+    let v256 = uint.U256.from_limbs([
+        0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64,
+        0x0011_2233_4455_6677u64, 0x8899_aabb_ccdd_eeffu64,
+    ])
     let s256_be: [u8; 31] = [0xaau8; 31]
-    ov_flag = try {
-        let _ = uint.U256.from_limbs([0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64, 0x0011_2233_4455_6677u64, 0x8899_aabb_ccdd_eeffu64]).write_be_into(mut s256_be)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(s256_be)
+    assert (try v256.write_be_into(mut s256_be)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(s256_be, 0xaau8)
     let s256_le: [u8; 31] = [0xaau8; 31]
-    ov_flag = try {
-        let _ = uint.U256.from_limbs([0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64, 0x0011_2233_4455_6677u64, 0x8899_aabb_ccdd_eeffu64]).write_le_into(mut s256_le)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(s256_le)
+    assert (try v256.write_le_into(mut s256_le)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(s256_le, 0xaau8)
 
     let s512_be: [u8; 63] = [0xaau8; 63]
-    ov_flag = try {
-        let _ = v512.write_be_into(mut s512_be)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(s512_be)
+    assert (try v512.write_be_into(mut s512_be)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(s512_be, 0xaau8)
     let s512_le: [u8; 63] = [0xaau8; 63]
-    ov_flag = try {
-        let _ = v512.write_le_into(mut s512_le)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(s512_le)
+    assert (try v512.write_le_into(mut s512_le)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(s512_le, 0xaau8)
 
     // Empty output fails Overflow on ZERO for dec/hex-lower/hex-upper across widths.
     let empty_out: [u8; 0] = []
-    ov_flag = try {
-        let _ = uint.U128.ZERO.format_dec_into(mut empty_out)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U128.ZERO.format_hex_lower_into(mut empty_out)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U128.ZERO.format_hex_upper_into(mut empty_out)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U256.ZERO.format_dec_into(mut empty_out)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U256.ZERO.format_hex_lower_into(mut empty_out)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U256.ZERO.format_hex_upper_into(mut empty_out)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U512.ZERO.format_dec_into(mut empty_out)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U512.ZERO.format_hex_lower_into(mut empty_out)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U512.ZERO.format_hex_upper_into(mut empty_out)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag
+    assert (try uint.U128.ZERO.format_dec_into(mut empty_out)) is .Err(std.Overflow {})
+    assert (try uint.U128.ZERO.format_hex_lower_into(mut empty_out)) is .Err(std.Overflow {})
+    assert (try uint.U128.ZERO.format_hex_upper_into(mut empty_out)) is .Err(std.Overflow {})
+    assert (try uint.U256.ZERO.format_dec_into(mut empty_out)) is .Err(std.Overflow {})
+    assert (try uint.U256.ZERO.format_hex_lower_into(mut empty_out)) is .Err(std.Overflow {})
+    assert (try uint.U256.ZERO.format_hex_upper_into(mut empty_out)) is .Err(std.Overflow {})
+    assert (try uint.U512.ZERO.format_dec_into(mut empty_out)) is .Err(std.Overflow {})
+    assert (try uint.U512.ZERO.format_hex_lower_into(mut empty_out)) is .Err(std.Overflow {})
+    assert (try uint.U512.ZERO.format_hex_upper_into(mut empty_out)) is .Err(std.Overflow {})
 
     // Undersized non-zero output fails Overflow without mutating sentinel bytes.
     // 0x1234 formats as "1234" (4 hex digits) and "4660" (4 decimal digits).
@@ -792,61 +678,34 @@ test "exact slice codecs report clamped Malformed.at and write/format leave buff
     let nz512: uint.U512 = uint.U512.from_u64(0x1234u64)
 
     let h128_lo: [u8; 3] = [0xaau8; 3]
-    ov_flag = try {
-        let _ = nz128.format_hex_lower_into(mut h128_lo)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(h128_lo)
+    assert (try nz128.format_hex_lower_into(mut h128_lo)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(h128_lo, 0xaau8)
     let h128_up: [u8; 3] = [0xaau8; 3]
-    ov_flag = try {
-        let _ = nz128.format_hex_upper_into(mut h128_up)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(h128_up)
+    assert (try nz128.format_hex_upper_into(mut h128_up)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(h128_up, 0xaau8)
     let d128: [u8; 3] = [0xaau8; 3]
-    ov_flag = try {
-        let _ = nz128.format_dec_into(mut d128)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(d128)
+    assert (try nz128.format_dec_into(mut d128)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(d128, 0xaau8)
 
     let h256_lo: [u8; 3] = [0xaau8; 3]
-    ov_flag = try {
-        let _ = nz256.format_hex_lower_into(mut h256_lo)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(h256_lo)
+    assert (try nz256.format_hex_lower_into(mut h256_lo)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(h256_lo, 0xaau8)
     let h256_up: [u8; 3] = [0xaau8; 3]
-    ov_flag = try {
-        let _ = nz256.format_hex_upper_into(mut h256_up)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(h256_up)
+    assert (try nz256.format_hex_upper_into(mut h256_up)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(h256_up, 0xaau8)
     let d256: [u8; 3] = [0xaau8; 3]
-    ov_flag = try {
-        let _ = nz256.format_dec_into(mut d256)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(d256)
+    assert (try nz256.format_dec_into(mut d256)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(d256, 0xaau8)
 
     let h512_lo: [u8; 3] = [0xaau8; 3]
-    ov_flag = try {
-        let _ = nz512.format_hex_lower_into(mut h512_lo)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(h512_lo)
+    assert (try nz512.format_hex_lower_into(mut h512_lo)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(h512_lo, 0xaau8)
     let h512_up: [u8; 3] = [0xaau8; 3]
-    ov_flag = try {
-        let _ = nz512.format_hex_upper_into(mut h512_up)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(h512_up)
+    assert (try nz512.format_hex_upper_into(mut h512_up)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(h512_up, 0xaau8)
     let d512: [u8; 3] = [0xaau8; 3]
-    ov_flag = try {
-        let _ = nz512.format_dec_into(mut d512)?
-        false
-    } catch { std.Overflow {} => true }
-    assert ov_flag && sentinel_aa(d512)
+    assert (try nz512.format_dec_into(mut d512)) is .Err(std.Overflow {})
+    assert sentinel_aa_val(d512, 0xaau8)
 }
 
 test "generic-radix parsing, uppercase prefixes, leading zeros, and precedence" {
@@ -869,11 +728,7 @@ test "generic-radix parsing, uppercase prefixes, leading zeros, and precedence" 
     assert uint.U512.parse_hex("0X000000ff")? == uint.U512.from_u64(255u64)
 
     // A prefix is not accepted when an explicit radix is supplied.
-    let prefix_at: u64 = try {
-        let _ = uint.U128.parse_radix("0x10", 16u32)?
-        0u64
-    } catch { std.Malformed { at } => at, std.Overflow {} => 999u64 }
-    assert prefix_at == 1u64
+    assert u128_parse_radix("0x10", 16u32) == .Malformed(1)
 
     // Uppercase digits and radices 2/8/36.
     assert uint.U128.parse_radix("ZZ", 36u32)? == uint.U128.from_u64(35u64 * 36u64 + 35u64)
@@ -882,52 +737,19 @@ test "generic-radix parsing, uppercase prefixes, leading zeros, and precedence" 
     assert uint.U128.parse_radix("1010", 2u32)? == uint.U128.from_u64(10u64)
 
     // Invalid or out-of-range digits report exact offsets.
-    let bad_at: u64 = 0u64
-    bad_at = try {
-        let _ = uint.U128.parse_radix("102", 2u32)?
-        std.u64.MAX
-    } catch { std.Malformed { at } => at, std.Overflow {} => 999u64 }
-    assert bad_at == 2u64
-    bad_at = try {
-        let _ = uint.U128.parse_radix("8", 8u32)?
-        std.u64.MAX
-    } catch { std.Malformed { at } => at, std.Overflow {} => 999u64 }
-    assert bad_at == 0u64
-    bad_at = try {
-        let _ = uint.U128.parse_radix("!", 36u32)?
-        std.u64.MAX
-    } catch { std.Malformed { at } => at, std.Overflow {} => 999u64 }
-    assert bad_at == 0u64
+    assert u128_parse_radix("102", 2u32) == .Malformed(2)
+    assert u128_parse_radix("8", 8u32) == .Malformed(0)
+    assert u128_parse_radix("!", 36u32) == .Malformed(0)
 
     // Overflow in radix 2, 8, and 36 on U128.
-    let ov_flag: bool = false
-    ov_flag = try {
-        let _ = uint.U128.parse_radix("111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111", 2u32)?
-        false
-    } catch { std.Overflow {} => true, std.Malformed { .. } => false }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U128.parse_radix("77777777777777777777777777777777777777777777", 8u32)?
-        false
-    } catch { std.Overflow {} => true, std.Malformed { .. } => false }
-    assert ov_flag
-    ov_flag = try {
-        let _ = uint.U128.parse_radix("ZZZZZZZZZZZZZZZZZZZZZZZZZZ", 36u32)?
-        false
-    } catch { std.Overflow {} => true, std.Malformed { .. } => false }
-    assert ov_flag
+    assert u128_parse_radix(std.text.repeat("1", 129), 2u32) == .Overflow
+    assert u128_parse_radix("77777777777777777777777777777777777777777777", 8u32) == .Overflow
+    assert u128_parse_radix("ZZZZZZZZZZZZZZZZZZZZZZZZZZ", 36u32) == .Overflow
 
     // Malformed syntax after overflow still wins with Malformed at the bad byte.
-    bad_at = try {
-        let _ = uint.U128.parse_radix("11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111112", 2u32)?
-        0u64
-    } catch { std.Malformed { at } => at, std.Overflow {} => 999u64 }
-    assert bad_at == 130u64
-    bad_at = try {
-        let _ = uint.U128.parse_radix("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ!", 36u32)?
-        0u64
-    } catch { std.Malformed { at } => at, std.Overflow {} => 999u64 }
-    assert bad_at == 30u64
+    let bin_ov_bad = std.text.concat(std.text.repeat("1", 130), "2")
+    assert u128_parse_radix(bin_ov_bad, 2u32) == .Malformed(130)
+    assert u128_parse_radix("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ!", 36u32) == .Malformed(30)
 }
 
 test "U128 and U256 remaining API paths, checked Ok, and shared helpers" {
@@ -1101,11 +923,7 @@ test "U128 and U256 remaining API paths, checked Ok, and shared helpers" {
     assert show_u256(uint.U256.from_u64(987654321u64)) == "987654321"
 
     // U256.div_rem_u128: zero divisor, zero dividend, single-limb divisor, a < d, 2-limb exact, overflow.
-    let dbz_u128: bool = try {
-        let _ = uint.U256.ONE.div_rem_u128(uint.U128.ZERO)?
-        false
-    } catch { std.DivByZero {} => true, std.Overflow {} => false }
-    assert dbz_u128
+    assert div_rem_u128_outcome(uint.U256.ONE, uint.U128.ZERO) == .DivByZero
     let (q_a0, r_a0): (uint.U128, uint.U128) = uint.U256.ZERO.div_rem_u128(uint.U128.ONE)?
     assert q_a0 == uint.U128.ZERO && r_a0 == uint.U128.ZERO
 
@@ -1124,11 +942,7 @@ test "U128 and U256 remaining API paths, checked Ok, and shared helpers" {
     let (q2, r2): (uint.U128, uint.U128) = ad.div_rem_u128(d2)?
     assert q2 == qin && r2 == rin
 
-    let ov_u128_div: bool = try {
-        let _ = uint.U256.from_halves(d2, uint.U128.ZERO).div_rem_u128(d2)?
-        false
-    } catch { std.Overflow {} => true, std.DivByZero {} => false }
-    assert ov_u128_div
+    assert div_rem_u128_outcome(uint.U256.from_halves(d2, uint.U128.ZERO), d2) == .Overflow
 }
 
 test "U512 full API coverage, Hash, bitwise, shifts, arithmetic, and codecs" {
@@ -1360,11 +1174,8 @@ test "decimal 10^19 chunk boundaries, SWAR parse offsets, and exact formatting b
             assert v.format_dec_into(mut exact[0u64..n])? == n
             assert exact[n] == 0x55u8
             let under: [u8; 40] = [0xbbu8; 40]
-            let ov: bool = try {
-                let _ = v.format_dec_into(mut under[0u64..(n - 1u64)])?
-                false
-            } catch { std.Overflow {} => true }
-            assert ov && sentinel_aa_val(under, 0xbbu8)
+            assert (try v.format_dec_into(mut under[0..(n - 1)])) is .Err(std.Overflow {})
+            assert sentinel_aa_val(under, 0xbbu8)
             assert uint.U128.parse_bytes_radix(buf[0u64..n], 10u32)? == v
             assert ascii_eq(buf, n, show_u128(v))
         }
@@ -1380,11 +1191,8 @@ test "decimal 10^19 chunk boundaries, SWAR parse offsets, and exact formatting b
                 let n: u64 = v.format_dec_into(mut buf)?
                 assert buf[n] == 0xaau8
                 let under: [u8; 80] = [0xccu8; 80]
-                let ov: bool = try {
-                    let _ = v.format_dec_into(mut under[0u64..(n - 1u64)])?
-                    false
-                } catch { std.Overflow {} => true }
-                assert ov && sentinel_aa_val(under, 0xccu8)
+                assert (try v.format_dec_into(mut under[0..(n - 1)])) is .Err(std.Overflow {})
+                assert sentinel_aa_val(under, 0xccu8)
                 assert uint.U256.parse_bytes_radix(buf[0u64..n], 10u32)? == v
                 assert ascii_eq(buf, n, show_u256(v))
             }
@@ -1400,11 +1208,8 @@ test "decimal 10^19 chunk boundaries, SWAR parse offsets, and exact formatting b
                 let n: u64 = v.format_dec_into(mut buf)?
                 assert buf[n] == 0xaau8
                 let under: [u8; 160] = [0xddu8; 160]
-                let ov: bool = try {
-                    let _ = v.format_dec_into(mut under[0u64..(n - 1u64)])?
-                    false
-                } catch { std.Overflow {} => true }
-                assert ov && sentinel_aa_val(under, 0xddu8)
+                assert (try v.format_dec_into(mut under[0..(n - 1)])) is .Err(std.Overflow {})
+                assert sentinel_aa_val(under, 0xddu8)
                 assert uint.U512.parse_bytes_radix(buf[0u64..n], 10u32)? == v
                 assert ascii_eq(buf, n, show_u512(v))
             }
@@ -1420,16 +1225,11 @@ test "decimal 10^19 chunk boundaries, SWAR parse offsets, and exact formatting b
     for pos in 0u64..24u64 {
         let bad: [u8; 24] = dec_sample
         bad[pos] = 'a'
-        let at128: u64 = try {
+        assert try {
             let _ = uint.U128.parse_bytes_radix(bad, 10u32)?
-            999u64
-        } catch { std.Malformed { at } => at, std.Overflow {} => 888u64 }
-        assert at128 == pos
-        let at256: u64 = try {
-            let _ = uint.U256.parse_bytes_radix(bad, 10u32)?
-            999u64
-        } catch { std.Malformed { at } => at, std.Overflow {} => 888u64 }
-        assert at256 == pos
+            false
+        } catch { std.Malformed { at } => at == pos, std.Overflow => false }
+        assert u256_parse_bytes_radix(bad, 10u32) == .Malformed(pos)
     }
 
     let hex_sample: [u8; 24] = [
@@ -1439,31 +1239,18 @@ test "decimal 10^19 chunk boundaries, SWAR parse offsets, and exact formatting b
     for pos in 0u64..24u64 {
         let bad: [u8; 24] = hex_sample
         bad[pos] = 'g'
-        let at256: u64 = try {
-            let _ = uint.U256.parse_bytes_radix(bad, 16u32)?
-            999u64
-        } catch { std.Malformed { at } => at, std.Overflow {} => 888u64 }
-        assert at256 == pos
+        assert u256_parse_bytes_radix(bad, 16u32) == .Malformed(pos)
     }
 
     // Overflow + trailing malformed byte: Malformed at exact offset beats Overflow on U128/U256/U512.
-    let u128_ov_bad: u64 = try {
-        let _ = uint.U128.parse_dec("3402823669209384634633746074317682114560000000000x")?
-        0u64
-    } catch { std.Malformed { at } => at, std.Overflow {} => 999u64 }
-    assert u128_ov_bad == 49u64
-    let u128_ov_bad2: u64 = try {
-        let _ = uint.U128.parse_dec("340282366920938463463374607431768211456!")?
-        0u64
-    } catch { std.Malformed { at } => at, std.Overflow {} => 999u64 }
-    assert u128_ov_bad2 == 39u64
+    assert u128_parse_dec("3402823669209384634633746074317682114560000000000x") == .Malformed(49)
+    assert u128_parse_dec("340282366920938463463374607431768211456!") == .Malformed(39)
     let u512_max_dec: str = show_u512(uint.U512.MAX)
     assert uint.U512.parse_dec(u512_max_dec)? == uint.U512.MAX
-    let u512_ov: bool = try {
+    assert try {
         let _ = uint.U512.parse_dec("13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096")?
         false
-    } catch { std.Overflow {} => true, std.Malformed { .. } => false }
-    assert u512_ov
+    } catch { std.Overflow => true, std.Malformed => false }
 }
 
 priv fn sentinel_aa_val(buf: [u8], want: u8) -> bool {

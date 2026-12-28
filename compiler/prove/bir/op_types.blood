@@ -170,6 +170,7 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
         compiler.BirOp.SwapPlaces { a, b } => {
             req_rule(compiler.same_bir_ty(m, compiler.place_ty(f, a), compiler.place_ty(f, b)), compiler.VerifyRule.StoreType)?
             req_rule(!place_derefs_view(m, f, a) && !place_derefs_view(m, f, b), compiler.VerifyRule.WriteBase)?
+            req_rule(!vb_place_is_non_empty_vec_field_in(m, abi, f, a) && !vb_place_is_non_empty_vec_field_in(m, abi, f, b), compiler.VerifyRule.WriteBase)?
         }
         compiler.BirOp.StoreLe { place, width, value, index } => {
             req_rule(!place_derefs_view(m, f, place), compiler.VerifyRule.WriteBase)?
@@ -245,6 +246,7 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
                     compiler.BirBinOp.FloatAdd | compiler.BirBinOp.FloatSub | compiler.BirBinOp.FloatMul
                     | compiler.BirBinOp.FloatDiv | compiler.BirBinOp.FloatRem => compiler.is_float(lane) && regs[dst.to_u64()] == ty
                     compiler.BirBinOp.IntMulHigh | compiler.BirBinOp.Clmul
+                    | .CompressBits | .ExpandBits | .Crc32cRawU64
                     | compiler.BirBinOp.RotateLeft | compiler.BirBinOp.RotateRight => false
                     compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntMulChecked
                     | compiler.BirBinOp.IntDivChecked | compiler.BirBinOp.IntRemChecked | compiler.BirBinOp.IntAddWrap
@@ -350,6 +352,14 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
                     let want = if w <= 32 { compiler.BirScalar.U32 } else { compiler.BirScalar.U64 }
                     req_rule(compiler.node_has_scalar(m.types[type_idx_rule(m, regs[d.to_u64()], compiler.VerifyRule.UnaryResult)?], want), compiler.VerifyRule.UnaryResult)?
                 }
+                compiler.LaneOpKind.FromBitmask => {
+                    let compiler.BirTypeNode.Array { len: w, .. } = tn else { fail compiler.InvalidBir { rule: compiler.VerifyRule.UnaryResult } }
+                    req_rule(is_bvec && blood.intrinsics.simd_from_bitmask_width_ok(w.to_u64()) && args.len() == 1 && place is Option.None, compiler.VerifyRule.UnaryResult)?
+                    let Option.Some { value: d } = dst else { fail compiler.InvalidBir { rule: compiler.VerifyRule.UnaryResult } }
+                    req_rule(regs[d.to_u64()] == ty, compiler.VerifyRule.UnaryResult)?
+                    let want = if w <= 32 { compiler.BirScalar.U32 } else { compiler.BirScalar.U64 }
+                    req_rule(compiler.node_has_scalar(m.types[type_idx_rule(m, regs[args[0].to_u64()], compiler.VerifyRule.UnarySource)?], want), compiler.VerifyRule.UnarySource)?
+                }
                 compiler.LaneOpKind.Select => {
                     let w: u32 = match tn { compiler.BirTypeNode.Simd { width, .. } => width, compiler.BirTypeNode.Array { len, .. } => len, _ => 0 }
                     req_rule(dst is Option.Some { value: d } && regs[d.to_u64()] == ty && args.len() == 3 && place is Option.None, compiler.VerifyRule.BinaryResult)?
@@ -424,12 +434,19 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
                     req_rule(at is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: aw } && aw == n && bt is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: bw } && bw == n, compiler.VerifyRule.BinaryRight)?
                 }
                 compiler.LaneOpKind.Compress => {
-                    let ok = tn is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: w } && (w == 16u32 || w == 32u32 || w == 64u32)
+                    let ok = tn is compiler.BirTypeNode.Simd { lane, width: w } && compiler.simd_compress_shape_ok(lane, w.to_u64())
                     req_rule(ok && dst is Option.Some { value: d } && regs[d.to_u64()] == ty && args.len() == 2 && place is Option.None, compiler.VerifyRule.BinaryResult)?
                     let w = match tn { compiler.BirTypeNode.Simd { width, .. } => width, _ => 0u32 }
                     req_rule(regs[args[0].to_u64()] == ty, compiler.VerifyRule.BinaryLeft)?
                     let mt = regs[args[1].to_u64()]
                     req_rule(is_bool_storage(types, mt) && types[mt.to_u64()] is compiler.BirTypeNode.Array { len } && len == w, compiler.VerifyRule.BinaryRight)?
+                }
+                compiler.LaneOpKind.Bitcast => {
+                    let compiler.BirTypeNode.Simd { lane: dl, width: dw } = tn else { fail compiler.InvalidBir { rule: compiler.VerifyRule.UnaryResult } }
+                    req_rule(dst is Option.Some { value: d } && regs[d.to_u64()] == ty && args.len() == 1 && place is Option.None, compiler.VerifyRule.UnaryResult)?
+                    let at = m.types[type_idx_rule(m, regs[args[0].to_u64()], compiler.VerifyRule.UnarySource)?]
+                    let compiler.BirTypeNode.Simd { lane: sl, width: sw } = at else { fail compiler.InvalidBir { rule: compiler.VerifyRule.UnarySource } }
+                    req_rule(blood.intrinsics.simd_bitcast_shape_ok(compiler.bit_width(sl), sw.to_u64(), compiler.bit_width(dl), dw.to_u64()), compiler.VerifyRule.UnarySource)?
                 }
             }
         }
@@ -576,6 +593,9 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
         }
         compiler.BirOp.BufTruncate { place, len: lr } | compiler.BirOp.BufDropFrom { place, start: lr } => {
             let _ = vb_write_buf_elem(m, f, place)?
+            if inst is compiler.BirOp.BufDropFrom {
+                req_rule(!vb_place_is_non_empty_vec_field_in(m, abi, f, place), compiler.VerifyRule.WriteBase)?
+            }
             req_rule(reg_is_uint(types, regs, lr), compiler.VerifyRule.StoreType)?
         }
         compiler.BirOp.BufCopyBytes { place, at, src, from, count, .. } => {
@@ -675,6 +695,7 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
             rt_u64_regs(m, regs, [addr], .StoreType)?
             req_rule(mmio_width_holds(m.types[reg_ty_idx(m, regs, val, .StoreType)?], width), .StoreType)?
         }
+        .Fork { step } => verify_fork_op_types(m, f, step, abi, call_headers)?
         // A wait parks on the `u32` it expects to see change; only a wake may omit it.
         compiler.BirOp.Park { op: park, addr, expected } => {
             rt_u64_regs(m, regs, [addr], compiler.VerifyRule.LoadType)?
@@ -785,6 +806,9 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
                 _ => false
             }
             req_rule(named, compiler.VerifyRule.LoadType)?
+            if fields.len() == 0 && vb_ty_reaches_non_empty_vec(m, mut abi, regs[dst.to_u64()]) {
+                fail compiler.InvalidBir { rule: compiler.VerifyRule.FieldRange }
+            }
             if fields.len() > 0 {
                 let si = compiler.memo_struct_row(abi, struct_hash) ?? fail compiler.InvalidBir { rule: compiler.VerifyRule.FieldRange }
                 let st = m.structs[si.to_u64()]

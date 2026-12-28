@@ -8,8 +8,8 @@ namespace blood.drive;
 pub enum OutputMode {
     Json
     Agent
-    Plain { color: bool, depth: blood.diag.ColorDepth }
-    Human { depth: blood.diag.ColorDepth, width: u64, motion: bool }
+    Plain { color: bool, depth: std.sys.ColorDepth }
+    Human { depth: std.sys.ColorDepth, width: u64, motion: bool }
 }
 
 priv fn env_is_non_empty(name: str) -> bool needs { std.sys.Env } {
@@ -104,21 +104,21 @@ pub fn scan_explicit_format(args: Vec<str>) -> bool {
 }
 
 /// Detect terminal color depth from `COLORTERM` and `TERM` (`Truecolor` -> `C256` -> `C16`).
-pub fn detect_color_depth() -> blood.diag.ColorDepth needs { std.sys.Env } {
+pub fn detect_color_depth() -> std.sys.ColorDepth needs { std.sys.Env } {
     let ct = std.sys.Env.var("COLORTERM") ?? ""
     if ct == "truecolor" || ct == "24bit" || ct.contains("truecolor") || ct.contains("24bit") {
-        return blood.diag.ColorDepth.Truecolor
+        return std.sys.ColorDepth.Truecolor
     }
     let term = std.sys.Env.var("TERM") ?? ""
     if term == "xterm-direct" || term.ends_with("-direct")
         || term == "xterm-ghostty" || term == "xterm-kitty" || term == "wezterm"
     {
-        return blood.diag.ColorDepth.Truecolor
+        return std.sys.ColorDepth.Truecolor
     }
     if term.contains("256color") || term.contains("256colour") {
-        return blood.diag.ColorDepth.C256
+        return std.sys.ColorDepth.C256
     }
-    blood.diag.ColorDepth.C16
+    std.sys.ColorDepth.C16
 }
 
 /// Detect terminal width for `fd` (preferring `term_winsize`, then `COLUMNS`, then 80), clamped
@@ -184,7 +184,7 @@ pub fn resolve_output_mode(choice: std.sys.ColorMode, fmt: blood.diag.RenderForm
         let explicit_or_forced = forced || choice is std.sys.ColorMode.Always
         let ci_blocks = ci && !explicit_or_forced
         let plain_color = want_color && !ci_blocks
-        return OutputMode.Plain { color: plain_color, depth: if plain_color { detected } else { blood.diag.ColorDepth.Mono } }
+        return OutputMode.Plain { color: plain_color, depth: if plain_color { detected } else { std.sys.ColorDepth.Mono } }
     }
     if !tty {
         // `FORCE_COLOR` / `CLICOLOR_FORCE` turns color on in a pipe without changing format.
@@ -194,19 +194,19 @@ pub fn resolve_output_mode(choice: std.sys.ColorMode, fmt: blood.diag.RenderForm
             return OutputMode.Human { depth: detected, width, motion: false }
         }
         let plain_color = forced && want_color
-        return OutputMode.Plain { color: plain_color, depth: if plain_color { detected } else { blood.diag.ColorDepth.Mono } }
+        return OutputMode.Plain { color: plain_color, depth: if plain_color { detected } else { std.sys.ColorDepth.Mono } }
     }
     let width = detect_terminal_width(fd)
     let stderr_tty = std.sys.Stdio.is_tty(2i32)
     let motion = stderr_tty && !ci && !clicolor_zero
     let depth = if choice is std.sys.ColorMode.Never {
-        blood.diag.ColorDepth.Mono
+        std.sys.ColorDepth.Mono
     } else if clicolor_zero && !forced && !(choice is std.sys.ColorMode.Always) {
-        blood.diag.ColorDepth.Mono
+        std.sys.ColorDepth.Mono
     } else if want_color {
         detected
     } else {
-        blood.diag.ColorDepth.Mono
+        std.sys.ColorDepth.Mono
     }
     OutputMode.Human { depth, width, motion }
 }
@@ -220,10 +220,15 @@ priv fn qv2_push_load_frame(mut frames: Vec<blood.diag.DiagFrame>, lf: blood.ing
 
 /// Build a `HumanDoc` for a non-JSON `qv2_refusal` load/import fault (`Tty` or `Compact`),
 /// sharing `qv2_fold_load_faults` with `qv2_import_text`.
-priv fn qv2_build_import_doc(f: ImportFault, delta: blood.ingest.IngestDelta, errors: blood.diag.ErrorLimit) -> Option<blood.diag.HumanDoc> {
+priv fn qv2_build_import_doc(
+    f: ImportFault,
+    delta: blood.ingest.IngestDelta,
+    errors: blood.diag.ErrorLimit,
+    cascade: ParseCascade = .Complete,
+) -> Option<blood.diag.HumanDoc> {
     match f {
         ImportFault.Rejected(faults) => {
-            let folded = qv2_fold_load_faults(faults, errors)
+            let folded = qv2_fold_load_faults(faults, errors, cascade)
             let frames: Vec<blood.diag.DiagFrame> = []
             for idx in folded.order { qv2_push_load_frame(mut frames, faults[idx], delta) }
             if frames.len() == 0u64 { return Option.None }
@@ -280,10 +285,10 @@ priv fn k2_scan_quoted_end(s: str, start: u64) -> Option<u64> {
 priv fn k2_scan_str_operand_end(s: str, start: u64) -> Option<u64> {
     let n = s.len()
     let i = start
-    if text_starts_at(s, i, "…") { i += 3u64 }
+    if std.text.matches_at(s, i, "…") { i += 3u64 }
     let end = k2_scan_quoted_end(s, i) ?? return Option.None
-    if text_starts_at(s, end, "…") { end += 3u64 }
-    if end + 6u64 < n && text_starts_at(s, end, " (len ") {
+    if std.text.matches_at(s, end, "…") { end += 3u64 }
+    if end + 6u64 < n && std.text.matches_at(s, end, " (len ") {
         let j = end + 6u64
         let digits: u64 = 0u64
         while j < n && s.byte(j) >= '0' && s.byte(j) <= '9' {
@@ -302,11 +307,11 @@ priv fn k2_scan_str_operand_end(s: str, start: u64) -> Option<u64> {
 pub fn k2_split_cmp_line(line: str) -> Option<(str, str, str)> {
     let n = line.len()
     if n < 5u64 { return Option.None }
-    let starts_quoted = line.byte(0u64) == '"' || (n >= 4u64 && text_starts_at(line, 0u64, "…") && line.byte(3u64) == '"')
+    let starts_quoted = line.byte(0u64) == '"' || (n >= 4u64 && std.text.matches_at(line, 0u64, "…") && line.byte(3u64) == '"')
     if starts_quoted {
         let lhs_end = k2_scan_str_operand_end(line, 0u64) ?? return Option.None
-        let op = if text_starts_at(line, lhs_end, " != ") { "!=" }
-            else if text_starts_at(line, lhs_end, " == ") { "==" }
+        let op = if std.text.matches_at(line, lhs_end, " != ") { "!=" }
+            else if std.text.matches_at(line, lhs_end, " == ") { "==" }
             else { return Option.None }
         let rhs_start = lhs_end + 4u64
         let rhs_end = k2_scan_str_operand_end(line, rhs_start) ?? return Option.None
@@ -775,6 +780,7 @@ priv fn pkg_build_mutate_doc(
             new_version: u.new_version.clone(),
             old_rev: pkg_cli_short_rev(u.old_rev),
             new_rev: pkg_cli_short_rev(u.new_rev),
+            authority_delta: pkg_cli_format_update_authority(u),
         }
         for u in delta.updated
     ]
@@ -782,6 +788,10 @@ priv fn pkg_build_mutate_doc(
         blood.diag.PkgMutateRow { name: r.name.clone(), version: r.version.clone() }
         for r in delta.removed
     ]
+    for g in delta.pruned_grants {
+        let label = "grant ${std.text.join(g.via, " -> ")}"
+        removed.push(blood.diag.PkgMutateRow { name: label, version: g.file.clone() })
+    }
     blood.diag.HumanDoc.PkgMutate {
         verb,
         dep: dep.clone(),

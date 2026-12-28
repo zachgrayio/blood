@@ -951,3 +951,33 @@ test "issue 1308: fallible 50-error switch, cold-gated nested switch, RtAlloc op
     assert is_fallible_result_switch(memo_fall, f_fall.blocks[0])
     assert large_switch_arm_blocks_in(f_fall, memo_fall).len() == 0u64
 }
+
+test "large_switch_arm_blocks deduplicates parallel switch and branch edges" {
+    let f = sw1308_switch_caller(60u64)
+    // Duplicate switch case to arm 1 (2 < max_shared) still counts as 1 predecessor (block 0).
+    let BirTerminator.Switch { discr, discr_ty, cases, default_bb } = f.blocks[0].term.clone() else {
+        std.r#test.fail_msg("expected entry switch")
+        return
+    }
+    cases.push(BirSwitchCase { case: 60u64, block: 1u32 })
+    f.blocks[0].term = BirTerminator.Switch { discr, discr_ty, cases, default_bb }
+    // Two parallel edges from arm 1 plus one from arm 2 into sub_bb (64) = 2 distinct preds (<= 2).
+    f.blocks[1].term = BirTerminator.Branch { cond: 1u32, then_bb: 64u32, else_bb: 64u32, weights: Option.None }
+    f.blocks[2].term = BirTerminator.Jump { target: 64u32 }
+    let arms = large_switch_arm_blocks(f)
+    assert arms.contains(1u32)
+    assert arms.contains(64u32)
+    // A third distinct predecessor from arm 3 pushes sub_bb past the 2-predecessor cap.
+    f.blocks[3].term = BirTerminator.Jump { target: 64u32 }
+    let arms3 = large_switch_arm_blocks(f)
+    assert !arms3.contains(64u32)
+
+    // Guard against restoring the duplicate per-block `preds: Vec<Vec<u32>>` table
+    // (200-arm switch: 913 allocs with `preds`, 696 with `pred_idxs` alone).
+    let f200 = sw1308_switch_caller(200u64)
+    let a0 = std.perf.heap_allocs()
+    let arms200 = large_switch_arm_blocks(f200)
+    let a1 = std.perf.heap_allocs()
+    assert arms200.len() == 201u64
+    assert a1 - a0 < 800u64
+}

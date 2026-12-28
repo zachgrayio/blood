@@ -29,23 +29,128 @@ test "Fs.remove_tree names the failing entry instead of the top directory" {
             }
         } else if (std.os.target() is .Linux | .MacOs) && std.os.current_euid() != .Some(0) {
             let shut = std.path.join(root, "shut")
-            let keep = std.path.join(shut, "keep")
-            std.os.mkdir_all(shut)?
-            std.sys.Fs.write(keep, std.bytes.of_str("x"))?
-            let dfd = std.os.DirFd.open_dir_nofollow(shut)?
-            defer {
-                let _ = try std.os.fchmod(dfd.raw_fd(), 493)
-                std.os.DirFd.close_quiet(move dfd)
+            // Root is open_depth 1, so depth RM_TREE_MAX_OPEN_DIRS (64) is deferred.
+            let anchor = root.clone()
+            for _ in 0..RM_TREE_MAX_OPEN_DIRS { anchor.push("/d") }
+            let deep = std.path.join(anchor, "d")
+            for dir in [root.clone(), shut.clone(), deep] {
+                std.os.mkdir_all(dir)?
+                let keep = std.path.join(dir, "keep")
+                std.sys.Fs.write(keep, std.bytes.of_str("x"))?
+                {
+                    let dfd = std.os.DirFd.open_dir_nofollow(dir)?
+                    defer {
+                        let _ = try std.os.fchmod(dfd.raw_fd(), 493)
+                        std.os.DirFd.close_quiet(move dfd)
+                    }
+                    std.os.fchmod(dfd.raw_fd(), 365)?
+                    let .Err(leaf_err) = try std.sys.Fs.remove_tree("$root/") else {
+                        assert false
+                        return
+                    }
+                    assert leaf_err.kind is .Denied
+                    assert leaf_err.path == keep
+                    if dir == shut {
+                        std.os.fchmod(dfd.raw_fd(), 0)?
+                        let .Err(dir_err) = try std.sys.Fs.remove_tree(root) else {
+                            assert false
+                            return
+                        }
+                        assert dir_err.kind is .Denied
+                        assert dir_err.path == shut
+                    }
+                }
+                std.sys.Fs.remove(keep)?
+                if dir == shut { std.os.rmdir(shut)? }
             }
-            std.os.fchmod(dfd.raw_fd(), 365)?
-            let .Err(leaf_err) = try std.sys.Fs.remove_tree("$root/") else { assert false; return }
-            assert leaf_err.kind is .Denied
-            assert leaf_err.path == keep
-            std.os.fchmod(dfd.raw_fd(), 0)?
-            let .Err(dir_err) = try std.sys.Fs.remove_tree(root) else { assert false; return }
-            assert dir_err.kind is .Denied
-            assert dir_err.path == shut
+            // Keep empty deep inside anchor so rmdir sees ENOTEMPTY and defers anchor.
+            let anchor_fd = std.os.DirFd.open_dir_nofollow(anchor)?
+            defer {
+                let _ = try std.os.fchmod(anchor_fd.raw_fd(), 493)
+                std.os.DirFd.close_quiet(move anchor_fd)
+            }
+            std.os.fchmod(anchor_fd.raw_fd(), 0)?
+            let .Err(anchor_err) = try std.sys.Fs.remove_tree("$root/") else {
+                assert false
+                return
+            }
+            assert anchor_err.kind is .Denied
+            assert anchor_err.path == anchor
         }
+    }
+}
+
+test "chain helpers and drain_root_entry report the failing prefix" {
+    if !(std.os.target() is .Linux | .MacOs) || std.os.current_euid() == .Some(0) { return }
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir("/tmp", "rm_tree_chain_err")?
+        defer { let _ = try std.os.remove_all(root) }
+        let a = std.path.join(root, "a")
+        let b = std.path.join(a, "b")
+        let c = std.path.join(b, "c")
+        std.os.mkdir_all(c)?
+        let root_fd = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move root_fd)
+        let a_fd = std.os.DirFd.open_dir_nofollow(a)?
+        defer {
+            let _ = try std.os.fchmod(a_fd.raw_fd(), 493)
+            std.os.DirFd.close_quiet(move a_fd)
+        }
+        let b_fd = std.os.DirFd.open_dir_nofollow(b)?
+        defer {
+            let _ = try std.os.fchmod(b_fd.raw_fd(), 493)
+            std.os.DirFd.close_quiet(move b_fd)
+        }
+        let segs: Vec<Vec<u8>> = [
+            std.slice.to_vec(b"a"), std.slice.to_vec(b"b"), std.slice.to_vec(b"c"),
+        ]
+        let denied = std.os.Errno { code: std.os.EACCES }
+        let failed_len: u64 = 0
+
+        std.os.fchmod(a_fd.raw_fd(), 0)?
+        let open_first = try {
+            let fd = open_dir_chain_bytes(root_fd, segs, segs.len(), mut failed_len)?
+            std.os.DirFd.close_quiet(move fd)
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert open_first == std.os.EACCES
+        assert failed_len == 1
+        std.os.fchmod(a_fd.raw_fd(), 493)?
+
+        std.os.fchmod(b_fd.raw_fd(), 0)?
+        failed_len = 0
+        let open_mid = try {
+            let fd = open_dir_chain_bytes(root_fd, segs, segs.len(), mut failed_len)?
+            std.os.DirFd.close_quiet(move fd)
+            0i32
+        } catch { std.os.Errno { code } => code }
+        assert open_mid == std.os.EACCES
+        assert failed_len == 2
+        failed_len = 0
+        assert (try rmdir_chain_bytes(root_fd, segs, mut failed_len)).err() == .Some(denied)
+        assert failed_len == 2
+        let scratch = std.bytes.Bytes.new()
+        let failed_rel: Vec<Vec<u8>> = []
+        let drain_mid = try drain_root_entry(
+            root_fd, b"a", mut scratch, [clone_byte_segs(segs)], mut failed_rel,
+        )
+        assert drain_mid.err() == .Some(denied)
+        assert remove_tree_error_path_in(.Posix, root, failed_rel.view_of()) == b
+
+        std.os.fchmod(b_fd.raw_fd(), 365)?
+        failed_len = 0
+        assert (try rmdir_chain_bytes(root_fd, segs, mut failed_len)).err() == .Some(denied)
+        assert failed_len == 3
+        failed_len = 0
+        let one: Vec<Vec<u8>> = [std.slice.to_vec(b"c")]
+        assert (try rmdir_chain_bytes(b_fd, one, mut failed_len)).err() == .Some(denied)
+        assert failed_len == 1
+        failed_rel.clear()
+        let drain_leaf = try drain_root_entry(
+            root_fd, b"a", mut scratch, [clone_byte_segs(segs)], mut failed_rel,
+        )
+        assert drain_leaf.err() == .Some(denied)
+        assert remove_tree_error_path_in(.Posix, root, failed_rel.view_of()) == c
     }
 }
 

@@ -742,12 +742,14 @@ priv fn bt_default_root_cwd(proc_cwd: str, flavor: std.path.PathFlavor) -> str n
     if st.kind is std.sys.FileKind.Dir { move home } else { "" }
 }
 
-priv fn dm_open_transport(mode: DmMode, move auth_header: Option<str>, size: vt.GridSize, mut pane: ui.terminal.PaneState, now_ns: u64, mut actions: Vec<ui.terminal.PaneAction>) -> Option<DmTransport>
+priv fn dm_open_transport(mode: DmMode, move auth_header: Option<str>, size: vt.GridSize, mut pane: ui.terminal.PaneState, now_ns: u64, mut actions: Vec<ui.terminal.PaneAction>) -> Result<DmTransport, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     dm_open_transport_in(mode, move auth_header, size, "", false, false, mut pane, now_ns, mut actions)
 }
 
+/// Opens a pane transport, returning a formatted (and for WebSocket, URL-redacted) error message
+/// so fatal startup callers can attach the Windows parent console before printing it.
 priv fn dm_open_transport_in(
     mode: DmMode,
     move auth_header: Option<str>,
@@ -758,7 +760,7 @@ priv fn dm_open_transport_in(
     mut pane: ui.terminal.PaneState,
     now_ns: u64,
     mut actions: Vec<ui.terminal.PaneAction>,
-) -> Option<DmTransport>
+) -> Result<DmTransport, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     match mode {
@@ -766,7 +768,7 @@ priv fn dm_open_transport_in(
             dm_zeroize_auth(move auth_header)
             let sample: str = ui.terminal.build_demo_sample()
             pane.feed(sample, now_ns, mut actions)
-            .Some(DmTransport.Static)
+            .Ok(DmTransport.Static)
         }
         .Local { command } => {
             dm_zeroize_auth(move auth_header)
@@ -835,30 +837,24 @@ priv fn dm_open_transport_in(
                 }
             }
             match move spawn_res {
-                .Ok(local) => .Some(DmTransport.Local(move local)),
-                .Err(err) => {
-                    let msg: str = std.text.show(err)
-                    std.Log.log(.Warn, "bterm", "failed to spawn PTY", [.Str("error", msg)])
-                    .None
-                }
+                .Ok(local) => .Ok(DmTransport.Local(move local)),
+                .Err(err) => .Err("failed to spawn PTY: ${std.text.show(err)}"),
             }
         }
         .Remote { url, allow_insecure, allow_private_ips, .. } => {
             let dial_config: http.WsDialConfig = http.WsDialConfig { allow_insecure, allow_private_ips }
-            let ws_res: Option<ui.terminal.WsSession> = try {
-                .Some(ui.terminal.WsSession.connect(url, dial_config, auth_header)?)
+            let ws_res: Result<ui.terminal.WsSession, str> = try {
+                .Ok(ui.terminal.WsSession.connect(url, dial_config, auth_header)?)
             } catch {
                 std.sys.IoError { kind, path } => {
-                    dm_report_io("failed to connect WebSocket", std.sys.IoError { kind, path })
-                    .None
+                    .Err("failed to connect WebSocket: ${std.text.show(std.sys.IoError { kind, path })}")
                 }
                 err => {
-                    dm_report_ws("failed to connect WebSocket", move err)
-                    .None
+                    .Err("failed to connect WebSocket: ${dm_format_ws_error(move err)}")
                 }
             }
             match move ws_res {
-                .Some(ws) => {
+                .Ok(ws) => {
                     let resize_url: Option<str> = ui.terminal.pty_update_url_from_ws(url)
                     let resize_config: http.ClientFetchConfig = http.ClientFetchConfig {
                         allow_http: allow_insecure,
@@ -871,11 +867,11 @@ priv fn dm_open_transport_in(
                         dm_zeroize_auth(move auth_header)
                         .None
                     }
-                    .Some(DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move kept_auth })
+                    .Ok(DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move kept_auth })
                 }
-                .None => {
+                .Err(msg) => {
                     dm_zeroize_auth(move auth_header)
-                    .None
+                    .Err(msg)
                 }
             }
         }

@@ -118,13 +118,21 @@ priv fn fb_has_unbound_fault(bound: Vec<ParBindOut>) -> bool {
     false
 }
 
+priv fn has_whole_file_fault(faults: Vec<LocatedFault>) -> bool {
+    for f in faults { if f.whole_file { return true } }
+    false
+}
+
+priv fn fb_has_whole_file_fault(bound: Vec<ParBindOut>) -> bool {
+    for bo in bound { if has_whole_file_fault(bo.faults) { return true } }
+    false
+}
+
 /// Skip near-match suggestion scans when any file in the load failed to parse as a whole: its
 /// names are missing from `NameIndex`, and downstream `UnboundName` cascades are folded by default.
 priv fn unbound_hints_for(infos: Vec<M1FileInfo>) -> blood.resolve.UnboundHints {
     for info in infos {
-        for f in info.faults {
-            if f.whole_file { return .Skip }
-        }
+        if has_whole_file_fault(info.faults) { return .Skip }
     }
     .Full
 }
@@ -386,10 +394,21 @@ priv fn fb_diag_realm(
     }
 }
 
-/// Enrich cold `UnboundName` hints from an already-built batch table without rebuilding it.
-priv fn fb_enrich_unbound_with_tbl(mut bound: Vec<ParBindOut>, units: UnitList, ix: NameIndex, tbl: BatchNameTable, trusts: [u8]) {
-    if bound.len() == 0 { return }
-    if !fb_has_unbound_fault(bound) { return }
+/// Enrich cold `UnboundName` hints from `tbl.pub_by_name` when `ix.frozen.keys` has no rows, or
+/// collect `ix` public names lazily via `batch_collect_public_names` when frozen keys are present.
+priv fn fb_enrich_unbound_with_tbl(
+    mut bound: Vec<ParBindOut>,
+    units: UnitList,
+    ix: NameIndex,
+    tbl: BatchNameTable,
+    trusts: [u8],
+) {
+    if bound.len() == 0 || !fb_has_unbound_fault(bound) { return }
+    if frozen_lookup_has_rows(ix.frozen.keys) {
+        let pub_by_name = batch_collect_public_names(ix)
+        fb_enrich_unbound_entries(mut bound, units, ix, pub_by_name, trusts)
+        return
+    }
     fb_enrich_unbound_entries(mut bound, units, ix, tbl.pub_by_name, trusts)
 }
 
@@ -560,14 +579,16 @@ priv fn dot_call_recv_site(parsed: Option<blood.Surface>, site: blood.Site) -> b
 
 /// Private companions are absent from another file's projected names. Only
 /// diagnose an exact match in this package and trust realm, never a near hit.
-/// Delegates to `ix_lookup_other_priv_owner` (which excludes test lineages,
-/// same-file owners, and owners that fail `ix_priv_kin`). Only live `ix.privs`
-/// yields `file_only: true` because `freeze_names` omits `file_only` rows from
-/// `ix.frozen.privs` (`QueryStd.overlay` discards frozen-index faults and
-/// `QueryStd.mount` rejects same-package checkout files).
+/// Delegates to `ix_lookup_other_priv_owner` with `.FileOnly` (excluding test
+/// lineages, same-file owners, non-`file_only` rows, and `ix_priv_kin` misses,
+/// and skipping `ix.frozen.privs`). Only live `ix.privs` yields `file_only: true`
+/// because `freeze_names` omits `file_only` rows from `ix.frozen.privs`
+/// (`QueryStd.overlay` discards frozen-index faults and `QueryStd.mount` rejects
+/// same-package checkout files).
 priv fn fb_file_private_companion(
     ix: NameIndex,
     path: str,
+    pkg: blood.PackageId,
     trust: Option<blood.PackageTrust>,
     own_privs: [str],
     full: str,
@@ -581,8 +602,7 @@ priv fn fb_file_private_companion(
     }
     let ns = full[0..dot]
     let short = full[dot + 1..full.len()]
-    let pkg = pkg_id_of_path(ix.pkgs, path)
-    ix_lookup_other_priv_owner(ix, path, pkg, ns, short, trust) is .Some(owner) && owner.file_only
+    ix_lookup_other_priv_owner(ix, path, pkg, ns, short, trust, .FileOnly) is .Some
 }
 
 priv fn fb_is_public_non_test(ix: NameIndex, pub_by_name: Map<str, Lineage>, name: str) -> bool {
@@ -654,7 +674,8 @@ priv fn fb_qualified_priv_msg(
             && !fb_is_public_non_test(ix, pub_by_name, cand)
             && !fb_is_snippet_own_priv(path, own_privs, cand)
         {
-            if ix_lookup_other_priv_owner(ix, path, pkg, ns, short, trust) is Option.Some(owner) {
+            let found = ix_lookup_other_priv_owner(ix, path, pkg, ns, short, trust, .Any)
+            if found is Option.Some(owner) {
                 if end < missed.len && owner.file != "" && ix.frozen.keys.slots.len() > 0u64 {
                     let full_dot = ing_last_dot(missed)
                     if full_dot < missed.len {
@@ -724,6 +745,7 @@ priv fn mark_private_companions(
         let tb: u8 = if i < trusts.len { trusts[i] } else { 0u8 }
         let trust = fb_owner_trust(tb)
         let path = bound[i].path.clone()
+        let pkg = pkg_id_of_path(ix.pkgs, path)
         let parsed: Option<blood.Surface> = .None
         let parsed_ready = false
         let snippet_privs: Vec<str> = []
@@ -735,7 +757,7 @@ priv fn mark_private_companions(
                 if alen == 0 || alen > 2 { continue }
                 let hit: Option<str> = match bound[i].faults[fi].diags[di].args[0] {
                     blood.DiagArg.Word { text } => {
-                        if fb_file_private_companion(ix, path, trust, [], text) {
+                        if fb_file_private_companion(ix, path, pkg, trust, [], text) {
                             .Some(text.clone())
                         } else { .None }
                     }
@@ -773,6 +795,7 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
         let tb: u8 = if i < trusts.len { trusts[i] } else { 0u8 }
         let trust = fb_owner_trust(tb)
         let path = bound[i].path.clone()
+        let pkg = pkg_id_of_path(ix.pkgs, path)
         let need_unit_lex = need_lex || (has_tests && path == "") || file_suggests_local(bound[i])
         let parsed = fb_parse_unit_for_realm(units, i, trust, need_unit_lex)
         let realm_idx = file_realm_index_new(bound[i], parsed)
@@ -780,14 +803,14 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
         for fi in 0..bound[i].faults.len() {
             for di in 0..bound[i].faults[fi].diags.len() {
                 if !(bound[i].faults[fi].diags[di].code is blood.Code.UnboundName) { continue }
-                let alen = bound[i].faults[fi].diags[di].args.len()
+                let alen = blood.resolve.unbound_arg_len(bound[i].faults[fi].diags[di])
                 let means_local = blood.resolve.unbound_means_local(bound[i].faults[fi].diags[di])
                 if alen == 0 || (alen > 2 && !means_local) { continue }
                 let missed = match bound[i].faults[fi].diags[di].args[0].clone() {
                     blood.DiagArg.Word { text } => text
                     _ => continue
                 }
-                if fb_file_private_companion(ix, path, trust, snippet_privs.view_of(), missed)
+                if fb_file_private_companion(ix, path, pkg, trust, snippet_privs.view_of(), missed)
                     && fb_provider_site(parsed, bound[i].faults[fi].diags[di].site)
                 {
                     set_private_companion_diag(mut bound[i].faults[fi].diags[di], missed)
@@ -869,9 +892,6 @@ priv fn fb_info_digests(infos: Vec<M1FileInfo>) -> Vec<Option<blood.Hash>> {
     [match info.origin { UnitOrigin.File { digest, .. } => Option.Some(digest), UnitOrigin.Snippet { .. } => Option.None } for info in infos]
 }
 
-priv fn frozen_m2_par_inner(units: Vec<SourceUnit>, ix: NameIndex, dot_ix: DotIndex, own_lins: Vec<Vec<Lineage>>, workers: u64, keep_sealed: bool, trusts: [u8]) -> Vec<ParBindOut> {
-    frozen_m2_par_inner_list(UnitList.Units { units: units.view_of() }, ix, dot_ix, own_lins, [], [], workers, keep_sealed, trusts)
-}
 
 /// True when a batch is a handful of files against a large base index, where forking workers or
 /// flattening the whole index costs more than binding directly against `ix`.
@@ -880,8 +900,8 @@ priv fn fb_is_small_batch(n: u64, ix: NameIndex) -> bool {
     n <= 4u64 && total > n * 512u64
 }
 
-/// Minimum files in a batch before eagerly building the shared `batch_dots` index.
-/// `populate_batch_dots` walks every bucket of `dot_ix` (allocating ~2 Vecs per bucket);
+/// Minimum files in a batch before eagerly building the shared batch-dot owner/side-effect index.
+/// `populate_batch_dots` walks every bucket of `dot_ix`;
 /// tiny multi-file batches (e.g. 5–31 files against a full stdlib `dot_ix`) pay far more
 /// to build it than per-file dot projection saves.
 priv const FB_BATCH_DOTS_MIN_FILES: u64 = 32u64
@@ -937,6 +957,11 @@ priv fn fb_m2_enrich_unbound(
         }
         return
     }
+    // `sv3_bind_m2` derives `hints` from `unbound_hints_for(infos)`, so a `whole_file` fault in
+    // `bound` under `.Full` means M2 hit a parse error that a body-skipped M1 missed and
+    // `stage_seeded_once` will discard `bound`. Skip enrichment (and `mark_private_companions`)
+    // so the discarded pass never runs per-miss `s.exprs` scans before retrying.
+    if !fb_has_unbound_fault(bound) || fb_has_whole_file_fault(bound) { return }
     match src {
         .Batch { ix, tbl } => fb_enrich_unbound_with_tbl(mut bound, units, ix, tbl, trusts)
         .Plain { ix } => fb_enrich_unbound_from_ix(mut bound, units, ix, trusts)
@@ -945,7 +970,7 @@ priv fn fb_m2_enrich_unbound(
 
 /// Parallel M2 bind + direct `SlotForm` sealing: up to 32 workers parse and bind their files,
 /// reading `units`, `ix`, `dot_ix`, `imp` and `own_lins` in place. Drops `SlotForm` inside each
-/// worker after encoding `sf_payload` + `form_meta` + `slot_def_stamp` unless `keep_sealed`.
+/// worker after encoding `sf_payload` + `form_tag` + `slot_def_stamp` unless `keep_sealed`.
 priv fn frozen_m2_par_inner_list(
     units: UnitList,
     ix: NameIndex,
@@ -957,6 +982,7 @@ priv fn frozen_m2_par_inner_list(
     keep_sealed: bool,
     trusts: [u8],
     hints: blood.resolve.UnboundHints = .Full,
+    fallback: Option<view blood.resolve.FallbackNames> = .None,
 ) -> Vec<ParBindOut> {
     let n = fb_unit_len(units)
     if n == 0 { return [] }
@@ -971,7 +997,7 @@ priv fn frozen_m2_par_inner_list(
         let ids: Vec<u64> = [i for i in 0..n]
         let job = FrozenM2Job { indices: ids.view_of(), keep_sealed, trusts }
         let rows = fb_m2_chunk_rows_list(
-            job, units, src, dot_ix, imp, own_lins, own_pins, digests, hints,
+            job, units, src, dot_ix, imp, own_lins, own_pins, digests, hints, fallback,
         )
         fb_collect_m2_rows(mut bound, move rows, n)
         fb_m2_enrich_unbound(mut bound, units, src, trusts, hints)
@@ -987,7 +1013,7 @@ priv fn frozen_m2_par_inner_list(
     let parts: Vec<Vec<FbM2Row>> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map(job_slice, |job: FrozenM2Job| -> Vec<FbM2Row> {
             fb_m2_chunk_rows_list(
-                job, units, src, dot_ix, imp, own_lins, own_pins, digests, hints,
+                job, units, src, dot_ix, imp, own_lins, own_pins, digests, hints, fallback,
             )
         })
     }
@@ -1017,6 +1043,7 @@ priv fn frozen_m2_par_cached_list(
     workers: u64,
     trusts: [u8],
     hints: blood.resolve.UnboundHints = .Full,
+    fallback: Option<view blood.resolve.FallbackNames> = .None,
 ) -> Vec<ParBindOut> {
     let n = fb_unit_len(units)
     if infos.len() != n || surfs.len() != n {
@@ -1025,7 +1052,7 @@ priv fn frozen_m2_par_cached_list(
         let digests: Vec<Option<blood.Hash>> = if matched { fb_info_digests(infos) } else { [] }
         return frozen_m2_par_inner_list(
             units, ix, dot_ix, own_lins, pins, digests.view_of(),
-            workers, false, trusts, hints,
+            workers, false, trusts, hints, fallback,
         )
     }
     if n == 0 { return [] }
@@ -1035,21 +1062,14 @@ priv fn frozen_m2_par_cached_list(
     let src = fb_m2_source_of(ix, tbl_opt)
     let imp = fb_m2_implicit_names(n, src, dot_ix)
     if chunks <= 1 || local {
-        let run = FbM2Run { src, dot_ix, imp, units, hints }
+        let run = FbM2Run { src, dot_ix, imp, units, hints, fallback }
         let single = frozen_m2_cached_list(run, infos, move surfs, own_lins, trusts, Set.new())
         fb_m2_enrich_unbound(mut single, units, src, trusts, hints)
         return single
     }
     let pool = surfs
     let bound: Vec<ParBindOut> = Vec.with_capacity<ParBindOut>(n)
-    for i in 0..n {
-        let slot = if pool[i] is .None {
-            fb_m2_failed_out(units, infos, i)
-        } else {
-            ParBindOut { path: "", digest: blood.zero_hash(), ns: "" }
-        }
-        bound.push(move slot)
-    }
+    for _ in 0..n { bound.push(ParBindOut { path: "", digest: blood.zero_hash(), ns: "" }) }
     let (flat_idx, idx_offs) = fb_plan_chunks_list(units, chunks)
     let takes: Vec<FbM2Take> = Vec.with_capacity<FbM2Take>(chunks)
     for c in 0..chunks {
@@ -1065,7 +1085,7 @@ priv fn frozen_m2_par_cached_list(
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_for_chunks_mut<FbM2Take>(mut all, 1, |_c: u64, mut part: [FbM2Take]| -> () {
             for take in mut part {
-                fb_m2_take_run(mut take, units, infos, src, dot_ix, imp, own_lins, trusts, hints)
+                fb_m2_take_run(mut take, units, infos, src, dot_ix, imp, own_lins, trusts, hints, fallback)
             }
         })
     }
@@ -1131,7 +1151,7 @@ priv fn frozen_m2_cached_list<N: NameLookup>(
     let bound: Vec<ParBindOut> = Vec.with_capacity<ParBindOut>(n)
     if n == 0 { return bound }
     let pool = surfs
-    let m2 = fb_m2_scratch_new()
+    let m2 = fb_m2_scratch_new(run.fallback)
     for idx in 0..n {
         let tb: u8 = if idx < trusts.len { trusts[idx] } else { 0u8 }
         let trust = fb_owner_trust(tb)

@@ -589,7 +589,60 @@ priv fn sn_push_src(s: std.meta.ForSource, lp: bool, mut w: Vec<(u64, bool)>) {
 priv fn sn_push_item(it: std.meta.ListItem, lp: bool, mut w: Vec<(u64, bool)>) {
     match it { std.meta.ListItem.Value { expr } => w.push((expr.id, lp)), std.meta.ListItem.Keyed { key, value } => for x in [key, value] { w.push((x.id, lp)) } }
 }
-pub fn sn_push_children(node: std.meta.ExprNode, lp: bool, mut work: Vec<(u64, bool)>) {
+priv fn sn_push_quote_name(name: std.meta.QuoteName, lp: bool, mut work: Vec<(u64, bool)>) {
+    match name {
+        .Ident => ()
+        .Splice { expr } => work.push((expr.id, lp))
+    }
+}
+/// Push every host `Expr` spliced into `tree` onto `work`, matching `quote_tree_in`'s depth cap
+/// (128), including direct `.Splice` bases unwrapped by `quote_variant` and
+/// `quote_method_receiver` without incrementing depth. Returns `false` past depth 128.
+priv fn sn_push_quote_children(tree: std.meta.QuoteTree, lp: bool, depth: u64, mut work: Vec<(u64, bool)>) -> bool {
+    if depth > 128 { return false }
+    let next = depth + 1
+    match tree {
+        .Splice { expr } => { work.push((expr.id, lp)); true }
+        .Lit | .Local => true
+        .Binary { lhs, rhs, .. } => {
+            sn_push_quote_children(lhs, lp, next, mut work)
+                && sn_push_quote_children(rhs, lp, next, mut work)
+        }
+        .Field { base, field } => {
+            if base is .Splice { expr } && field is .Ident {
+                work.push((expr.id, lp))
+                return true
+            }
+            sn_push_quote_name(field, lp, mut work)
+            sn_push_quote_children(base, lp, next, mut work)
+        }
+        .Method { base, member, args } => {
+            sn_push_quote_name(member, lp, mut work)
+            work.push((args.id, lp))
+            if base is .Splice { expr } {
+                work.push((expr.id, lp))
+                return true
+            }
+            sn_push_quote_children(base, lp, next, mut work)
+        }
+        .Call { callee, args } => { work.push((callee.id, lp)); work.push((args.id, lp)); true }
+        .Record { ty, fields } => { work.push((ty.id, lp)); work.push((fields.id, lp)); true }
+        .Block { stmts } => { work.push((stmts.id, lp)); true }
+        .Match { scrutinee, arms } => {
+            work.push((arms.id, lp))
+            sn_push_quote_children(scrutinee, lp, next, mut work)
+        }
+        .Let { ty, value, body, .. } => {
+            work.push((ty.id, lp))
+            sn_push_quote_children(value, lp, next, mut work)
+                && sn_push_quote_children(body, lp, next, mut work)
+        }
+    }
+}
+/// Push every direct child host `Expr` of `node` (including `Quote` splices) onto `work`, setting
+/// the second tuple slot to `true` inside loops and closures. Returns `false` only when a `Quote`
+/// tree exceeds the 128-level depth cap so callers can fail closed.
+priv fn sn_push_children(node: std.meta.ExprNode, lp: bool, mut work: Vec<(u64, bool)>) -> bool {
     match node {
         std.meta.ExprNode.TailLoop { inits, body } => { for x in inits { work.push((x.value.id, lp)) }; work.push((body.id, true)) }
         std.meta.ExprNode.For { each } => { sn_push_src(each.source, lp, mut work); work.push((each.body.id, true)); if each.else_body is Option.Some(value) { work.push((value.id, lp)) } }
@@ -612,8 +665,21 @@ pub fn sn_push_children(node: std.meta.ExprNode, lp: bool, mut work: Vec<(u64, b
             if clause is Option.Some(cl) { sn_push_src(cl.source, lp, mut work); sn_push_item(cl.body, true, mut work)
                 if cl.filter is Option.Some(flt) { work.push((flt.id, true)) } }
         }
-        _ => ()
+        std.meta.ExprNode.Quote { quote } => return sn_push_quote_children(quote.tree, lp, 0, mut work)
+        std.meta.ExprNode.Lit { .. }
+        | std.meta.ExprNode.Local { .. }
+        | std.meta.ExprNode.Def { .. }
+        | std.meta.ExprNode.Hole { .. }
+        | std.meta.ExprNode.Unit
+        | std.meta.ExprNode.Bool { .. }
+        | std.meta.ExprNode.Int { .. }
+        | std.meta.ExprNode.Uint { .. }
+        | std.meta.ExprNode.LitU64 { .. }
+        | std.meta.ExprNode.LitI64 { .. }
+        | std.meta.ExprNode.Str { .. }
+        | std.meta.ExprNode.Param { .. } => ()
     }
+    true
 }
 /// Whether `e` directly names one of the closure parameters flagged in `is_cl` (matching
 /// `callback_local`: `Param` when `param_base == 0`, `Local` when layer params/state precede it).
@@ -628,10 +694,10 @@ priv fn sn_is_closure_param(d: blood.Def, e: std.meta.Expr, param_base: u64, is_
     raw >= param_base && raw < end && is_cl[raw - param_base]
 }
 
-/// Per-parameter `InlineBlockUse` for `@inline` fns/ops, or `.None` when not `@inline` or when a
-/// callback formal is forwarded directly as a call argument (keeping the call out of line while
-/// leaving `DefFn`'s codegen inline hint intact). Rejects `>= 2` direct call sites at sig time
-/// when the body remains splice-eligible.
+/// Per-parameter `InlineBlockUse` for `@inline` fns/ops, or `.None` when not `@inline`, when a
+/// callback formal is forwarded directly as a call argument, or when a `Quote` tree exceeds the
+/// splice depth cap (keeping the call out of line while leaving `DefFn`'s codegen inline hint
+/// intact). Rejects `>= 2` direct call sites at sig time when the body remains splice-eligible.
 priv fn sn_inline_uses_at(d: blood.Def, func: blood.DefFn, param_base: u64) -> Option<Vec<blood.InlineBlockUse>> fails { blood.Rejected } {
     if !(func.always_inline || func.inline_hint) { return .None }
     let n = func.params.len()
@@ -669,7 +735,7 @@ priv fn sn_inline_uses_at(d: blood.Def, func: blood.DefFn, param_base: u64) -> O
             }
             _ => ()
         }
-        sn_push_children(d.exprs[id], lp, mut work)
+        if !sn_push_children(d.exprs[id], lp, mut work) { return .None }
     }
     if multi_site is .Some(id) {
         fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Expr { id: id.to_u32() }, code: blood.Code.BlockExpand, args: [blood.DiagArg.Word { text: "remove @inline to pass a multi-site stack closure, or factor the call into one place" }] }] }
@@ -679,7 +745,8 @@ priv fn sn_inline_uses_at(d: blood.Def, func: blood.DefFn, param_base: u64) -> O
 
 /// The first reference in `root` to any layer constructor parameter `p` with `flagged[p]`,
 /// returning `(p, expr_id)`. Canonical local levels `0..flagged.len()` are never shadowed.
-pub fn layer_expr_local_use(d: blood.Def, root: std.meta.Expr, flagged: Vec<bool>) -> Option<(u64, u64)> {
+/// Descends into `Quote` builders and splices; fails with `Construct.Quote` past depth 128.
+priv fn layer_expr_local_use(d: blood.Def, root: std.meta.Expr, flagged: Vec<bool>) -> Option<(u64, u64)> fails { blood.Unsupported } {
     let n = flagged.len()
     if n == 0 || root.id >= d.exprs.len() { return Option.None }
     let any = for b in flagged { if b { break true } } else { false }
@@ -695,9 +762,15 @@ pub fn layer_expr_local_use(d: blood.Def, root: std.meta.Expr, flagged: Vec<bool
                 let p = blood.codec.expr_level(name, 0u64, n)
                 if p < n && flagged[p] { return Option.Some((p, id)) }
             }
+            std.meta.ExprNode.Quote { quote } => {
+                let p = blood.codec.expr_level(quote.builder, 0u64, n)
+                if p < n && flagged[p] { return Option.Some((p, id)) }
+            }
             _ => ()
         }
-        sn_push_children(d.exprs[id], false, mut work)
+        if !sn_push_children(d.exprs[id], false, mut work) {
+            fail missing(blood.Site.Expr { id: id.to_u32() }, blood.Construct.Quote)
+        }
     }
     Option.None
 }
@@ -880,15 +953,18 @@ pub fn layer_step_gap(
             let ix = type_interner_new()
             let values: Vec<blood.SigValue> = []
             let wants: Vec<blood.SlotPath> = []
-            let out = try {
-                sn_step_call(
+            let out: Option<StepCall> = try {
+                .Some(sn_step_call(
                     d, deps, open, patches, e, sig_params, made, .Diagnose,
                     mut moved, mut types, mut ix, mut values, mut wants,
-                )?
+                )?)
             } catch {
-                blood.Rejected { .. } | blood.Unsupported { .. } => .Other
+                blood.Rejected { .. } | blood.Unsupported { .. } => .None
             }
-            if out is .NestedCall && wants.len() == 0 { blood.LAYER_STEP_NESTED_CALL } else { 0 }
+            if wants.len() != 0 { 0 }
+            else if out is .Some(.NestedCall) { blood.LAYER_STEP_NESTED_CALL }
+            else if out is .Some(.Other) { blood.LAYER_STEP_EXPR }
+            else { 0 }
         }
         _ => 0
     }

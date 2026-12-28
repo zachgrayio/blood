@@ -311,73 +311,8 @@ priv fn stat_same_inode(a: std.sys.CStat, b: std.sys.CStat) -> bool {
     std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
 }
 
-/// Create an exclusive temporary file (requested mode `0600`, masked by `umask`) named
-/// `.<prefix>-<pid>-<nonce>.tmp` beneath `dir` via
-/// `openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)`, making up to 64 attempts
-/// (including the first) on `EEXIST`.
-priv fn create_temp_at(
-    dir: std.os.BorrowedDirFd,
-    prefix: str,
-    label: str,
-) -> (str, std.os.Fd) needs { std.os.Libc } fails { blood.dev.Fallback } {
-    let pid = std.os.current_pid().to_i32()
-    let seed = std.rt.temp_nonce(pid, prefix)
-    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
-    for attempt in 0u64..64u64 {
-        let cand = ".$prefix-${pid.to_i64()}-${std.u64.wrapping_add(seed, attempt)}.tmp"
-        let cand_bytes = std.bytes.of_str(cand)
-        let opened: Result<std.os.Fd, i32> = try {
-            .Ok(dir.open_at_bytes(cand_bytes.view_of(), flags, PRIVATE_FILE_MODE)?)
-        } catch {
-            std.os.Errno { code } => .Err(code)
-        }
-        match move opened {
-            .Ok(fd) => return (cand, move fd)
-            .Err(code) => {
-                if code != std.os.EEXIST {
-                    fail decline("$label (errno $code)")
-                }
-            }
-        }
-    }
-    fail decline(label.clone())
-}
-
 priv fn is_single_leaf(name: str) -> bool {
     (try std.os.validate_single_leaf_bytes_in(false, name)).is_ok()
-}
-
-/// Atomically publish `bytes` at single-entry leaf `name` beneath `dir` via an exclusive temp
-/// file (requested mode `0600`, masked by `umask`; `openat` with
-/// `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`), `write_raw_all`, `close`, and `renameat`
-/// (without `fsync`, matching `std.sys.Fs.write_atomic`). Any failure before `renameat` succeeds
-/// leaves any existing entry at `name` untouched and unlinks the temp file on a best-effort basis.
-priv fn write_atomic_at(
-    dir: std.os.DirFd,
-    name: str,
-    bytes: [u8],
-    label: str,
-) needs { std.os.Libc } fails { blood.dev.Fallback } {
-    if !is_single_leaf(name) {
-        fail decline(label.clone())
-    }
-    let bdir = dir.borrow_dir()
-    let (tmp_name, tmp_fd) = create_temp_at(bdir, "b2-stage", label)?
-    let wrote = try {
-        std.os.write_raw_all(tmp_fd.borrow().raw_fd(), bytes)?
-        true
-    } catch { std.os.Errno { .. } => false }
-    let closed = try { std.os.close(move tmp_fd)?; true } catch { std.os.Errno { .. } => false }
-    if !wrote || !closed {
-        bdir.unlink_at(tmp_name, 0i32) ?? ()
-        fail decline(label.clone())
-    }
-    let tmp_bytes = std.bytes.of_str(tmp_name)
-    let name_bytes = std.bytes.of_str(name)
-    if (try bdir.rename_at_bytes(tmp_bytes.view_of(), bdir, name_bytes.view_of())) is .Err(_) {
-        bdir.unlink_at(tmp_name, 0i32) ?? ()
-        fail decline(label.clone())
-    }
 }
 
 /// Split POSIX `path` into `(parent, leaf)`, requiring a non-empty parent and single-entry `leaf`

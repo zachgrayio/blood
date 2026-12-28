@@ -245,7 +245,7 @@ pub fn std.os.mkdir_all(path: str) needs { std.os.Libc } fails { std.os.Errno } 
     }
     if std.os.target() is .Windows {
         let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
-        if !std.path.win_prefix_is_complete(path, wp) {
+        if !std.path.win_prefix_is_complete(path, wp) || win_has_non_verbatim_alias(path, wp) {
             fail std.os.Errno { code: std.os.EINVAL }
         }
         let end: u64 = std.path.win_trim_end(path, wp)
@@ -432,11 +432,11 @@ priv enum RemovePathKind {
 /// and `\\.\UNC\srv\sh.\b`) and at `wp.root_end` otherwise (plain UNC `\\srv\sh.\b` preserves
 /// server/share dots). Rejects intermediate trailing dots, spaces, and multi-dot runs uniformly,
 /// even though Win32 itself preserves intermediate trailing spaces and `..`/`...` runs.
-priv fn win_has_trailing_dot_or_space(path: str, wp: std.path.WinPrefix) -> bool {
+priv fn win_has_trailing_dot_or_space(path: [u8], wp: std.path.WinPrefix) -> bool {
     let end = std.path.win_trim_end(path, wp)
     let cur = if wp.kind is .Device { 4 } else { wp.root_end }
     while cur < end {
-        while cur < end && std.path.is_sep_in(.Windows, path.byte(cur)) {
+        while cur < end && std.path.is_sep_in(.Windows, path[cur]) {
             cur += 1
         }
         if cur >= end {
@@ -446,11 +446,11 @@ priv fn win_has_trailing_dot_or_space(path: str, wp: std.path.WinPrefix) -> bool
         if seg_end <= cur {
             break
         }
-        let last = path.byte(seg_end - 1)
+        let last = path[seg_end - 1]
         if last == '.' || last == ' ' {
             let seg_len = seg_end - cur
             let is_dot = seg_len == 1 && last == '.'
-            let is_dotdot = seg_len == 2 && path.byte(cur) == '.' && last == '.'
+            let is_dotdot = seg_len == 2 && path[cur] == '.' && last == '.'
             if !is_dot && !is_dotdot {
                 return true
             }
@@ -460,12 +460,49 @@ priv fn win_has_trailing_dot_or_space(path: str, wp: std.path.WinPrefix) -> bool
     false
 }
 
+/// Whether `path` holds an ASCII `':'` past `wp.root_end` (an NTFS default or alternate data
+/// stream suffix such as `keep.txt::$DATA` or `keep.txt:stream`). Drive, UNC, device, and
+/// verbatim prefixes end at or before `wp.root_end`, so `C:\a`, `C:a`, and `\\.\C:\a` stay valid.
+priv fn win_has_stream_colon(path: [u8], wp: std.path.WinPrefix) -> bool {
+    wp.root_end < path.len()
+        && std.bytes.find_byte(path, wp.root_end, path.len(), ':') < path.len()
+}
+
+/// Whether non-verbatim Windows `path` can be silently redirected by Win32 or NTFS to another
+/// entry or stream: any non-`.` / non-`..` component ending in ASCII `'.'` or `' '`, or any ASCII
+/// `':'` past `wp.root_end`. Strict verbatim `\\?\` paths always return `false`.
+priv fn win_has_non_verbatim_alias(path: [u8], wp: std.path.WinPrefix) -> bool {
+    !std.path.win_kind_seps_literal(wp.kind)
+        && (win_has_trailing_dot_or_space(path, wp) || win_has_stream_colon(path, wp))
+}
+
+/// Rejects embedded NUL bytes (including under `\\?\`, since Win32 truncates at the first NUL) and
+/// non-verbatim Windows paths that Win32 or NTFS would silently redirect to a sibling entry or
+/// data stream with `EINVAL`, without allocating or touching disk. Unlike
+/// [[win_require_remove_path]], allows empty input (so callers keep their `ENOENT` or `false`
+/// contract), roots, exact `.` and `..`, and bare device names such as `\\.\NUL`. Strict verbatim
+/// `\\?\` paths without embedded NULs stay allowed so callers can target literal entries or NTFS
+/// streams (including `::$DATA`) explicitly; sibling-staged writers still reject `':'` leaves even
+/// under `\\?\`.
+priv fn win_require_literal_path(path: [u8]) fails { std.os.Errno } {
+    if path.len() == 0 {
+        return
+    }
+    if std.bytes.find_byte(path, 0, path.len(), 0) < path.len() {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let wp = std.path.parse_win_prefix(path)
+    if win_has_non_verbatim_alias(path, wp) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+}
+
 /// Classifies `path` under `flavor` without touching disk: rejects empty paths (`Empty`),
 /// embedded NUL bytes, roots, incomplete Windows prefixes, exact `.`/`..` leaves, and on
 /// non-verbatim Windows paths any non-`.` / non-`..` component (intermediate or final) ending in
-/// ASCII `'.'` or `' '` (`Invalid`). Win32 strips trailing dots and spaces from final components
-/// and a single trailing dot after a non-dot from intermediate components; strict `\\?\` paths
-/// stay verbatim and exact intermediate `.` and `..` remain allowed.
+/// ASCII `'.'` or `' '` or any ASCII `':'` past the prefix (`Invalid`). Win32 strips trailing
+/// dots and spaces and NTFS interprets `':'` as a stream separator; strict `\\?\` paths stay
+/// verbatim and exact intermediate `.` and `..` remain allowed.
 priv fn classify_remove_path_in(flavor: std.path.PathFlavor, path: str) -> RemovePathKind {
     if path.len() == 0 {
         return .Empty
@@ -481,9 +518,7 @@ priv fn classify_remove_path_in(flavor: std.path.PathFlavor, path: str) -> Remov
         if !std.path.win_prefix_is_complete(path, wp) {
             return .Invalid
         }
-        if !std.path.win_kind_seps_literal(wp.kind)
-            && win_has_trailing_dot_or_space(path, wp)
-        {
+        if win_has_non_verbatim_alias(path, wp) {
             return .Invalid
         }
     }
@@ -492,7 +527,8 @@ priv fn classify_remove_path_in(flavor: std.path.PathFlavor, path: str) -> Remov
 
 /// Rejects unsafe Windows removal paths without touching disk: fails `ENOENT` on empty input and
 /// `EINVAL` on embedded NULs, roots, incomplete prefixes, exact `.`/`..` leaves, or non-verbatim
-/// paths with any non-`.` / non-`..` component ending in ASCII `'.'` or `' '`.
+/// paths with any non-`.` / non-`..` component ending in ASCII `'.'` or `' '` or `':'` past the
+/// prefix.
 priv fn win_require_remove_path(path: str) fails { std.os.Errno } {
     match classify_remove_path_in(.Windows, path) {
         .Valid => (),
@@ -503,8 +539,8 @@ priv fn win_require_remove_path(path: str) fails { std.os.Errno } {
 
 /// Validate `path` for `flavor` without resolving anything (including a symlink before "..").
 /// Never pass trailing separators to O_NOFOLLOW: the kernel would first follow a final link. On
-/// Windows, incomplete prefixes and non-verbatim non-'.' / non-'..' components ending in ASCII
-/// '.' or ' ' also fail EINVAL because Win32 strips trailing dots/spaces before opening targets.
+/// Windows, incomplete prefixes and non-verbatim paths with non-'.' / non-'..' components ending
+/// in ASCII '.' or ' ' or with ':' past the prefix also fail EINVAL.
 fn remove_tree_target_in(flavor: std.path.PathFlavor, path: str) -> str fails { std.os.Errno } {
     match classify_remove_path_in(flavor, path) {
         .Valid => std.path.trim_dir_in(flavor, path),
@@ -522,9 +558,10 @@ fn remove_tree_target(path: str) -> str fails { std.os.Errno } {
 /// most `RM_TREE_MAX_OPEN_DIRS` (64) open descriptors at once, unwinding and re-descending on deep
 /// trees or `EMFILE`. A `path` that is already gone is the answer, not a failure.
 /// Roots and final "." or ".." components fail EINVAL. On Windows, incomplete prefixes and
-/// non-verbatim non-'.' / non-'..' components ending in ASCII '.' or ' ' also fail EINVAL (pass
-/// a strict "\\?\" path to target a literal entry). A trailing separator requires a
-/// directory, except that a final symlink is still unlinked without touching its target.
+/// non-verbatim paths with non-'.' / non-'..' components ending in ASCII '.' or ' ' or with ':'
+/// past the prefix also fail EINVAL (pass a strict "\\?\" path to target a literal entry). A
+/// trailing separator requires a directory, except that a final symlink is still unlinked without
+/// touching its target.
 pub fn std.os.remove_all(path: str) needs { std.os.Libc } fails { std.os.Errno } {
     let failed_rel: Vec<Vec<u8>> = []
     remove_all_tracking(path, mut failed_rel)?
@@ -889,6 +926,9 @@ priv fn replace_file_bytes_with_probe(
         fail std.os.Errno { code: std.os.EINVAL }
     }
     std.os.validate_single_leaf_bytes_in(flavor is .Windows, leaf)?
+    if flavor is .Windows {
+        win_require_literal_path(path)?
+    }
     let .Some(dir) = os_p.parent_in(flavor) else {
         fail std.os.Errno { code: std.os.EINVAL }
     }
@@ -1023,13 +1063,8 @@ priv fn read_link_checked(path: str) -> LinkTarget needs { std.os.Libc } fails {
     loop (cap: u64 = 256) {
         let got: Option<LinkTarget> = provide { Arena } {
             let buf: [u8] = std.slice.new<u8>(cap, 0)
-            let rc: i64 = loop {
-                let step: std.os.Attempt<i64> = try {
-                    .Done(provide { std.sys.FsSys } { std.sys.FsSys.readlink(path, mut buf)? })
-                } catch {
-                    std.os.Errno { code } => std.os.interrupted(code),
-                }
-                if std.os.settle(step)? is .Some(n) { break n }
+            let rc: i64 = provide { std.sys.FsSys } {
+                retry_eintr<i64>({ => try std.sys.FsSys.readlink(path, mut buf) })?
             }
             let n: u64 = rc.to_u64()
             if n >= cap {

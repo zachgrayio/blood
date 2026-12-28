@@ -610,11 +610,20 @@ priv fn record_col_strip(n: ColNarrow, mut strip: ExprStripSet) {
     if n.hi_expr is .Some(id) { strip.add(id) }
 }
 
-priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_params: bool,
-                    mut strip: ExprStripSet) -> Option<IndexAccess> {
-    if keys.len == 0 { return .None }
+/// Result of narrowing an index key prefix with at most one `IN`/`OR` slot.
+priv struct NarrowedKeys {
+    priv spec: CompositeSpec,
+    priv in_slot: Option<(u64, Vec<Val>)>,
+}
+
+priv fn narrow_keys(
+    q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_params: bool,
+    disj: Option<DisjunctiveLimit>, mut strip: ExprStripSet,
+) -> Option<NarrowedKeys> {
+    if keys.len() == 0 { return .None }
     let spec = CompositeSpec {}
-    let limit = std.num.min(keys.len, MAX_INDEX_EQ + 1)
+    let in_slot: Option<(u64, Vec<Val>)> = .None
+    let limit = std.num.min(keys.len(), MAX_INDEX_EQ + 1)
     let k = 0u64
     while k < limit {
         let key = keys[k]
@@ -636,6 +645,25 @@ priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_p
             k += 1
             continue
         }
+        if in_slot is .None {
+            if disj is .Some(lim) {
+                if spec.eq_count.to_u64() < MAX_INDEX_EQ {
+                    if extract_col_in_or(q, t, key, aff, fe, lim) is .Some(vals) {
+                        let slot = spec.eq_count.to_u64()
+                        spec.eq_keys[slot] = key
+                        spec.eq_affs[slot] = aff
+                        spec.eq_count += 1
+                        if vals.len() == 0 {
+                            return .Some(NarrowedKeys { spec, in_slot: .Some((slot, [])) })
+                        }
+                        spec.eq_vals[slot] = .Lit(vals[0])
+                        in_slot = .Some((slot, move vals))
+                        k += 1
+                        continue
+                    }
+                }
+            }
+        }
         if n.lo is .Some || n.hi is .Some {
             spec.has_range = true
             spec.range_key = key
@@ -648,5 +676,5 @@ priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_p
         break
     }
     if spec.eq_count == 0 && !spec.has_range { return .None }
-    .Some(pack_access(spec))
+    .Some(NarrowedKeys { spec, in_slot: move in_slot })
 }

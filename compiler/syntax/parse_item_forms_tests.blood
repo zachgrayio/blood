@@ -536,3 +536,135 @@ test "service implementations may state the same from contract as signatures" {
     assert t.members[0].kind is .Fn
     assert t.members[0].from_clause is .Some(names) && names == ["v"]
 }
+
+test "layer let state may share a name with a layer fn op while duplicates stay refused" {
+    let a = parse("layer L: S { let count: u64 = 0; fn count() -> u64 { count } }")?
+    assert a.members.len() == 2
+    assert a.members[0].kind is .LayerLet
+    assert a.members[1].kind is .Fn
+    assert item_accepted("layer L: S { fn count() -> u64 { count } let count: u64 = 0 }")
+    let dup_let = "layer L: S { let count: u64 = 0; let count: u64 = 1 }"
+    assert parse_refused_saying(dup_let, 37, "duplicate member `count`, first declared at byte 17")?
+    let dup_fn = "layer L: S { fn count() {} fn count() {} }"
+    assert parse_refused_saying(dup_fn, 30, "duplicate member `count`, first declared at byte 16")?
+}
+
+test "unnamed const underscore explains there is no const _ instead of suggesting r#_" {
+    let want = "Blood has no unnamed `const _`; use a unique name or put `assert` in a `test`"
+    assert parse_refused_saying("const _: () = assert true", 6, want)?
+    assert parse_refused_saying("const _: u64 = 1", 6, want)?
+    assert parse_refused_saying("const _.x: u64 = 1", 6, "unsupported word in this position: _")?
+}
+
+test "methods and constructors inside struct or enum bodies point to top-level fn" {
+    let sm = "methods cannot be declared inside a struct body; "
+        .concat("write `fn P.method(p: P)` at top level")
+    let sc = "constructors cannot be declared inside a struct body; "
+        .concat("write `fn P.new() -> P` at top level")
+    let em = "methods cannot be declared inside an enum body; "
+        .concat("write `fn E.method(p: E)` at top level")
+    let ec = "constructors cannot be declared inside an enum body; "
+        .concat("write `fn E.new() -> E` at top level")
+    for (src, at) in [
+        ("struct P { fn step() {} }", 11u32),
+        ("struct P { pub fn step() {} }", 15u32),
+        ("struct P { priv fn step() {} }", 16u32),
+        ("struct P { func step() {} }", 11u32),
+        ("struct P { fun step() {} }", 11u32),
+        ("struct P { fun <T> step(x: T) {} }", 11u32),
+    ] {
+        assert parse_refused_saying(src, at, sm)?
+    }
+    for (src, at) in [
+        ("struct P { init(x: u64) {} }", 11u32),
+        ("struct P { pub init() {} }", 15u32),
+        ("struct P { init {} }", 11u32),
+        ("struct P { init?(x: u64) {} }", 11u32),
+        ("struct P { init!<T>() {} }", 11u32),
+    ] {
+        assert parse_refused_saying(src, at, sc)?
+    }
+    for (src, at) in [
+        ("enum E { fn step() {} }", 9u32),
+        ("enum E { pub fn step() {} }", 13u32),
+        ("enum E { priv func step() {} }", 14u32),
+        ("enum E { fun step() {} }", 9u32),
+        ("enum E { V { fn step() {} } }", 13u32),
+    ] {
+        assert parse_refused_saying(src, at, em)?
+    }
+    for (src, at) in [
+        ("enum E { init() {} }", 9u32),
+        ("enum E { init(x: u64) {} }", 9u32),
+        ("enum E { init(x: u64) }", 9u32),
+        ("enum E { init?(x: u64) {} }", 9u32),
+        ("enum E { init?<T>() {} }", 9u32),
+    ] {
+        assert parse_refused_saying(src, at, ec)?
+    }
+    for ok in [
+        "struct S { init: u64, func: u64, fun: u64 }",
+        "enum E { init, func, fun }",
+        "enum E { init\n func\n fun }",
+        "enum E { init(u64), func(u64), fun { x: u64 } }",
+        "enum E { init { x: u64 } }",
+        "enum E { init(fn(u64) -> u64) }",
+        "struct P {}\nfn P.method(p: P) {}\nfn P.new() -> P { P {} }",
+        "struct Box<T> {}\nfn Box.method<T>(p: Box<T>) {}\nfn Box.new<T>() -> Box<T> { Box {} }",
+        "struct r#move {}\nfn r#move.method(p: r#move) {}\nfn r#move.new() -> r#move { r#move {} }",
+        "struct Outer.r#move {}\nfn Outer.r#move.method(p: Outer.r#move) {}",
+        "struct Box<r#match> {}\nfn Box.method<r#match>(p: Box<r#match>) {}",
+    ] {
+        assert item_accepted(ok)
+    }
+    for (src, at, hint) in [
+        ("struct r#move { fn f() {} }", 16u32, "write `fn r#move.method(p: r#move)` at top level"),
+        (
+            "struct Outer.r#move { fn f() {} }",
+            22u32,
+            "write `fn Outer.r#move.method(p: Outer.r#move)` at top level",
+        ),
+        (
+            "struct Box<T> { fn f() {} }",
+            16u32,
+            "write `fn Box.method<T>(p: Box<T>)` at top level",
+        ),
+        (
+            "struct Box<T, U = u64> { fn f() {} }",
+            25u32,
+            "write `fn Box.method<T, U>(p: Box<T, U>)` at top level",
+        ),
+        (
+            "struct Box<r#match> { fn f() {} }",
+            22u32,
+            "write `fn Box.method<r#match>(p: Box<r#match>)` at top level",
+        ),
+        (
+            "struct Box<T: Copy> { fn f() {} }",
+            22u32,
+            "write a top-level `fn`, e.g. `fn Name.method(p: Name)`",
+        ),
+    ] {
+        let want = "methods cannot be declared inside a struct body; $hint"
+        assert parse_refused_saying(src, at, want)?
+    }
+    let box_ctor = "constructors cannot be declared inside a struct body; "
+        .concat("write `fn Box.new<T>() -> Box<T>` at top level")
+    assert parse_refused_saying("struct Box<T> { init() {} }", 16, box_ctor)?
+    let bounded_ctor = "constructors cannot be declared inside a struct body; "
+        .concat("write a top-level `fn`, e.g. `fn Name.new() -> Name`")
+    assert parse_refused_saying("struct Box<T: Copy> { init() {} }", 22, bounded_ctor)?
+    let fn_field = "`fn` is a keyword; use `r#fn` to name it"
+    assert parse_refused_saying("struct S { fn: u64 }", 11, fn_field)?
+    let unclosed = "struct A {\n    x: u64\n\nfn b() -> u64 { 1 }\n"
+    assert pc_code(unclosed) is .Some(.UnclosedDelimiter)
+    assert pc_offset(unclosed) == 9
+    for (src, at) in [("enum E { init([u8) {} }", 14u32), ("enum E { init(u64 } ) {", 13u32)] {
+        assert pc_code(src) is .Some(.UnclosedDelimiter)
+        assert pc_offset(src) == at
+    }
+    let turbo = "enum E { init(Vec::<u64>) }"
+    assert pc_offset(turbo) == 17
+    assert pc_word(turbo).contains("type arguments follow the name directly")
+    assert parse_refused_saying("struct S { init?: u64 }", 15, "expected `:`, found `?`")?
+}

@@ -22,7 +22,11 @@ If you followed an earlier version of this page, first delete the `highlights.sc
 ```lua
 {
   "anomalyco/blood",
-  rtp = "editors/nvim",
+  lazy = false,
+  config = function(plugin)
+    vim.opt.rtp:append(plugin.dir .. "/editors/nvim")
+    vim.cmd("runtime! ftdetect/blood.lua")
+  end,
 }
 ```
 

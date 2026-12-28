@@ -1,0 +1,676 @@
+/// Verify airlock motion: the chamber's geometry, the door springs, the astronaut's jointed rig,
+/// its tethered flight against the bulkheads and its dance, with the astronaut and gates in candy
+/// colours at the end. The halftone figure lives with the plates.
+namespace bl_app
+
+pub const VERIFY_HEIGHT: f32 = 268.0
+/// The chamber's axis. The simulation measures `y` from it.
+pub const VERIFY_MID: f32 = 137.0
+pub const VERIFY_SHELL: f32 = 83.0
+pub const VERIFY_ROOM: f32 = 57.0
+pub const VERIFY_THROAT: f32 = 32.0
+pub const VERIFY_COLLAR: f32 = 15.0
+pub const VERIFY_TAU: f32 = 6.2831855
+/// One step of the simulation, in seconds.
+pub const VERIFY_DT: f32 = 0.004166667
+/// How long a spark burns, in seconds.
+pub const VERIFY_FLASH: f32 = 0.16
+
+pub const VERIFY_CLOTH: u8 = 0u8
+pub const VERIFY_RUBBER: u8 = 1u8
+pub const VERIFY_PACK: u8 = 2u8
+pub const VERIFY_HELMET: u8 = 3u8
+
+pub const VERIFY_CUE_SLIDE: u8 = 0u8
+pub const VERIFY_CUE_SEAT: u8 = 1u8
+pub const VERIFY_CUE_RUSH: u8 = 2u8
+pub const VERIFY_CUE_CALM: u8 = 3u8
+pub const VERIFY_CUE_BONK: u8 = 4u8
+
+priv const VERIFY_CLEARANCE: f32 = 51.0
+
+/// The chamber as drawn: 760 units wide, or 400 on a phone.
+@derive(Copy)
+pub struct VerifyGeo {
+    pub w: f32, pub inner: f32, pub outer: f32, pub radius: f32, pub cx: f32, pub cy: f32,
+}
+
+/// The air between the doors for the current door positions.
+@derive(Copy)
+pub struct VerifyColumn {
+    pub inner: f32, pub outer: f32, pub length: f32, pub x: f32, pub jet: f32, pub spread: f32,
+}
+
+@derive(Copy)
+pub struct VerifyBody {
+    pub x: f32, pub y: f32, pub vx: f32, pub vy: f32, pub roll: f32, pub spin: f32,
+    pub lag: f32, pub lag_rate: f32, pub tuck: f32, pub age: f32,
+}
+
+@derive(Copy)
+pub struct VerifyStrike { pub x: f32, pub y: f32, pub nx: f32, pub ny: f32, pub speed: f32, pub time: f32 }
+
+/// One capsule of the suit, in the astronaut's own frame.
+@derive(Copy)
+pub struct VerifySeg {
+    pub ax: f32, pub ay: f32, pub bx: f32, pub by: f32, pub z: f32, pub r: f32, pub mat: u8,
+}
+
+/// Something the simulation did that has a sound.
+@derive(Copy)
+pub struct VerifyCue { pub kind: u8, pub door: u8, pub opening: bool, pub x: f32, pub speed: f32 }
+
+@derive(Copy)
+pub struct VerifyPose {
+    pub l_swing: f32, pub l_bend: f32, pub l_kick: f32, pub l_shin: f32,
+    pub r_swing: f32, pub r_bend: f32, pub r_kick: f32, pub r_shin: f32,
+    pub roll: f32, pub head_dx: f32, pub head_dy: f32, pub torso_dy: f32, pub hip_dx: f32,
+    pub body_x: f32, pub body_y: f32, pub blend: f32,
+}
+
+/// Six springs (both doors, both signals, both stops), the air and the astronaut.
+pub struct VerifySim {
+    pub x: [f32; 6], pub v: [f32; 6], pub target: [f32; 6], pub heading: [f32; 2],
+    pub t: f32, pub flow: f32, pub air: VerifyColumn, pub body: VerifyBody,
+    pub bursts: Vec<VerifyStrike>, pub cues: Vec<VerifyCue>, pub segs: Vec<VerifySeg>,
+}
+
+priv fn verify_smooth(t: f32) -> f32 {
+    if t <= 0.0 { 0.0 } else if t >= 1.0 { 1.0 } else { t * t * (3.0 - 2.0 * t) }
+}
+
+priv fn verify_mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn verify_bell(n: f32) -> f32 { std.f32.exp(0.0 - n * n) }
+
+priv fn verify_round(v: f32) -> f32 { std.f32.floor(v + 0.5) }
+
+priv fn verify_sign(v: f32) -> f32 { if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 } }
+
+priv fn verify_geo(narrow: bool) -> VerifyGeo {
+    let w: f32 = if narrow { 400.0 } else { 760.0 }
+    let radius: f32 = if narrow { 45.0 } else { 67.0 }
+    VerifyGeo {
+        w: w, inner: verify_round(0.31 * w), outer: verify_round(0.66 * w),
+        radius: radius, cx: w - radius - 6.0, cy: -36.0,
+    }
+}
+
+priv fn verify_rest_x(g: VerifyGeo, a: f32, jet: f32) -> f32 {
+    verify_mix(g.inner * (0.48 + 0.14 * a), g.outer - VERIFY_CLEARANCE - 5.0, jet)
+}
+
+priv fn verify_column(g: VerifyGeo, a: f32, b: f32) -> VerifyColumn {
+    let jet: f32 = a * b
+    let na: f32 = 1.0 - a
+    let nb: f32 = 1.0 - b
+    VerifyColumn {
+        inner: 1.0 - na * na * na,
+        outer: 1.0 - nb * nb * nb,
+        length: verify_mix(verify_mix(g.inner, g.outer, a) - VERIFY_COLLAR - 5.0, g.w, jet),
+        x: verify_rest_x(g, a, jet),
+        jet: jet,
+        spread: a,
+    }
+}
+
+/// Half the height the air fills at `x`: pinched at each door, then a widening plume.
+priv fn verify_streamline(g: VerifyGeo, x: f32, inner: f32, outer: f32) -> f32 {
+    let wide: f32 = VERIFY_ROOM - 5.0
+    let slit: f32 = (VERIFY_THROAT - 4.0) / wide
+    let a: f32 = std.f32.abs(x - g.inner) - VERIFY_COLLAR
+    let b: f32 = std.f32.abs(x - g.outer) - VERIFY_COLLAR
+    let out: f32 = std.f32.max(0.0, x - g.outer - VERIFY_COLLAR)
+    let through: f32 = wide * verify_mix(slit * inner, 1.0, verify_smooth(a / 47.0)) * verify_mix(slit * outer, 1.0, verify_smooth(b / 54.0))
+    through + 0.23 * out * verify_smooth(out / 40.0)
+}
+
+// ── The rig ──────────────────────────────────────────────────────────────────
+
+priv fn verify_seg(mut out: Vec<VerifySeg>, ax: f32, ay: f32, bx: f32, by: f32, z: f32, r: f32, mat: u8) {
+    out.push(VerifySeg { ax: ax, ay: ay, bx: bx, by: by, z: z, r: r, mat: mat })
+}
+
+/// Poses the suit's nineteen capsules for this moment. A pose with no `blend` leaves the drift alone.
+priv fn verify_rig(b: VerifyBody, t: f32, jet: f32, p: VerifyPose, mut out: Vec<VerifySeg>) {
+    out.clear()
+    let k: f32 = p.blend
+    let td: f32 = p.torso_dy * k
+    let hx: f32 = p.hip_dx * k
+    let hdx: f32 = p.head_dx * k
+    let hdy: f32 = p.head_dy * k
+    let tuck: f32 = b.tuck * (1.0 - k * 0.92)
+    let lag: f32 = b.lag
+    verify_seg(mut out, -12.0 + hx * 0.3, -11.0 + td, -12.0 + hx * 0.3, 5.0 + td, -5.0, 6.4, VERIFY_PACK)
+    verify_seg(mut out, -15.0 + hx * 0.3, -12.0 + td, -15.0 + hx * 0.3, 4.0 + td, -3.0, 3.3, VERIFY_PACK)
+    verify_seg(mut out, 0.0, -4.0 + td, hx * 0.6, 6.0 + td, 0.0, 10.0, VERIFY_CLOTH)
+    verify_seg(mut out, -6.0, -8.0 + td, 6.0, -8.0 + td, 6.0, 3.1, VERIFY_PACK)
+    verify_seg(mut out, -2.0, -1.0 + td, 5.0, -1.0 + td, 9.0, 4.0, VERIFY_PACK)
+    verify_seg(mut out, -4.0 + hx * 0.6, 6.0 + td, 6.0 + hx * 0.6, 6.0 + td, 8.0, 1.8, VERIFY_RUBBER)
+    verify_seg(mut out, 1.0 + hdx, -19.0 + td + hdy, 1.0 + hdx, -19.0 + td + hdy, 2.0, 12.4, VERIFY_HELMET)
+    for i in 0..2u64 {
+        let s: f32 = if i == 0u64 { -1.0 } else { 1.0 }
+        let wave: f32 = std.f32.sin(t * 1.25 + s)
+        let kick: f32 = 0.29 + 0.14 * wave + 0.37 * jet * std.f32.sin(t * 4.4 + s) - 0.24 * tuck + s * 0.53 * lag
+        let shin: f32 = kick - 0.24 + 0.24 * jet * std.f32.sin(t * 4.0 + s) + s * 0.85 * lag
+        let swing: f32 = verify_mix(0.78 + 0.16 * wave + jet * (0.23 + 0.46 * std.f32.sin(t * 5.0 + s)) + s * 0.72 * lag, 0.58, tuck)
+        let bend: f32 = verify_mix(swing + 0.38 * s + 0.25 * std.f32.sin(t * 1.3 - s) + jet * 0.68 * std.f32.cos(t * 5.0 + s) + s * 0.63 * lag, -0.3, tuck)
+        if k > 0.0 {
+            let left: bool = i == 0u64
+            swing = verify_mix(swing, if left { p.l_swing } else { p.r_swing }, k)
+            bend = verify_mix(bend, if left { p.l_bend } else { p.r_bend }, k)
+            kick = verify_mix(kick, if left { p.l_kick } else { p.r_kick }, k)
+            shin = verify_mix(shin, if left { p.l_shin } else { p.r_shin }, k)
+        }
+        let reach: f32 = 1.0 + 0.2 * k
+        let hip_x: f32 = s * (5.0 + 1.2 * k) + hx * 0.65
+        let hip_y: f32 = 8.0 + td
+        let knee: f32 = hip_x + s * 10.0 * reach * std.f32.sin(kick)
+        let ky: f32 = hip_y + 10.0 * reach * std.f32.cos(kick)
+        let foot: f32 = knee + 8.0 * reach * s * std.f32.sin(shin)
+        let heel: f32 = ky + (8.0 * reach - 4.0 * tuck) * std.f32.cos(shin)
+        verify_seg(mut out, hip_x, hip_y, knee, ky, 0.0, 5.35, VERIFY_CLOTH)
+        verify_seg(mut out, knee, ky, foot, heel, 1.0, 4.7, VERIFY_CLOTH)
+        verify_seg(mut out, foot, heel, foot + 3.5, heel + 1.0, 3.0, 4.5, VERIFY_RUBBER)
+        let sh_x: f32 = s * (9.0 + 1.2 * k)
+        let sh_y: f32 = -5.0 + td
+        let elbow: f32 = sh_x + s * 9.0 * reach * std.f32.sin(swing)
+        let ey: f32 = sh_y + 9.0 * reach * std.f32.cos(swing)
+        let hand: f32 = elbow + s * 9.0 * reach * std.f32.sin(bend)
+        let hy: f32 = ey + 9.0 * reach * std.f32.cos(bend)
+        verify_seg(mut out, sh_x, sh_y, elbow, ey, s * -3.0, 5.2, VERIFY_CLOTH)
+        verify_seg(mut out, elbow, ey, hand, hy, 1.0 - s * 2.0, 4.5, VERIFY_CLOTH)
+        verify_seg(mut out, hand, hy, hand + 3.0 * s * std.f32.sin(bend), hy + 3.0 * std.f32.cos(bend), 4.0, 3.85, VERIFY_RUBBER)
+    }
+}
+
+// ── Dance ────────────────────────────────────────────────────────────────────
+
+priv fn verify_pose_rest() -> VerifyPose {
+    VerifyPose {
+        l_swing: 0.0, l_bend: 0.0, l_kick: 0.0, l_shin: 0.0,
+        r_swing: 0.0, r_bend: 0.0, r_kick: 0.0, r_shin: 0.0,
+        roll: 0.0, head_dx: 0.0, head_dy: 0.0, torso_dy: 0.0, hip_dx: 0.0,
+        body_x: 0.0, body_y: 0.0, blend: 0.0,
+    }
+}
+
+priv fn verify_alt_wave(beat_pos: f32, sharp: f32) -> f32 {
+    std.f32.tanh(std.f32.sin(beat_pos * std.f32.PI) * sharp) / std.f32.tanh(sharp)
+}
+
+/// Blends the four routines by how far the song has built: step, point, sway, then star jumps.
+priv fn verify_routine(a: f32, b: f32, c: f32, last: f32, wb: f32, wc: f32, wd: f32) -> f32 {
+    verify_mix(verify_mix(verify_mix(a, b, wb), c, wc), last, wd)
+}
+
+/// One side's swing, bend, kick and shin. `s` is -1 for the left side and 1 for the right.
+priv fn verify_dance_side(d: DanceFrame, s: f32, alt: f32, alt_lag: f32, dip: f32, pump: f32) -> (f32, f32, f32, f32) {
+    let hop: f32 = d.bounce
+    // A: a floating head nod and a small step.
+    let a_sw: f32 = 0.84 + s * alt * 0.62 + hop * 0.22
+    let a_bd: f32 = a_sw + 0.88 + s * alt_lag * 0.44
+    let a_kk: f32 = 0.32 + std.f32.max(0.0, s * alt) * 0.48 + dip * 0.2
+    let a_sh: f32 = a_kk - 0.38 - dip * 0.42
+    // B: one arm to the sky, the other hand on the hip.
+    let up: f32 = std.f32.max(0.0, s * alt)
+    let dn: f32 = std.f32.max(0.0, 0.0 - s * alt)
+    let b_sw: f32 = 1.12 + up * 1.52 + dn * 0.24 + d.kick * 0.22 * up
+    let b_bd: f32 = 0.5 + up * 2.18 - dn * 1.38 + s * alt_lag * 0.22
+    let b_kk: f32 = 0.22 + dn * 0.78 - up * 0.08 + dip * 0.26
+    let b_sh: f32 = b_kk - 0.28 - dn * 0.18 - dip * 0.48 + s * alt_lag * 0.24
+    // C: both arms overhead, swaying together.
+    let c_sw: f32 = 2.42 + s * alt * 0.58 + d.kick * 0.28
+    let c_bd: f32 = c_sw + s * alt_lag * 0.66 - 0.08
+    let c_kk: f32 = 0.46 + std.f32.abs(alt) * 0.52 + (if s * alt > 0.0 { 0.34 } else { -0.12 })
+    let c_sh: f32 = c_kk - 0.18 - s * alt_lag * 0.48
+    // D: a wide star jump, then a tight crouch.
+    let d_sw: f32 = verify_mix(0.54, 2.52, pump) + d.kick * 0.22 * pump + s * alt * 0.22
+    let d_bd: f32 = verify_mix(-0.48, 2.62, pump) + s * alt_lag * 0.24
+    let d_kk: f32 = verify_mix(0.14, 1.26, pump) + std.f32.max(0.0, s * alt) * 0.3
+    let d_sh: f32 = verify_mix(-0.56, 1.16, pump) + s * alt_lag * 0.24
+    let wb: f32 = verify_smooth((d.intensity - 0.32) / 0.16)
+    let wc: f32 = verify_smooth((d.intensity - 0.56) / 0.16)
+    let wd: f32 = verify_smooth((d.intensity - 0.78) / 0.14)
+    // The finale trades star jumps and points every four beats.
+    let turn: f32 = verify_smooth(std.f32.sin(d.beat_pos * std.f32.PI * 0.25) * 2.6 + 0.5)
+    let sw: f32 = verify_routine(a_sw, b_sw, c_sw, verify_mix(b_sw + 0.12 * up, d_sw, turn), wb, wc, wd)
+    let bd: f32 = verify_routine(a_bd, b_bd, c_bd, verify_mix(b_bd + 0.1 * up, d_bd, turn), wb, wc, wd)
+    let kk: f32 = verify_routine(a_kk, b_kk, c_kk, verify_mix(b_kk + 0.12 * dn, d_kk, turn), wb, wc, wd)
+    let sh: f32 = verify_routine(a_sh, b_sh, c_sh, verify_mix(b_sh, d_sh, turn), wb, wc, wd)
+    (sw, bd, kk, sh)
+}
+
+priv fn verify_dance_pose(d: DanceFrame) -> VerifyPose {
+    if !d.active { return verify_pose_rest() }
+    let g: f32 = d.gain
+    let pep: f32 = if d.kawaii { 1.12 } else { 1.0 }
+    let sharp: f32 = 1.7 + 1.7 * d.intensity
+    let alt: f32 = verify_alt_wave(d.beat_pos, sharp)
+    let alt_lag: f32 = verify_alt_wave(d.beat_pos - 0.11, sharp * 0.92)
+    // The knees bend just before each beat lands.
+    let pre: f32 = std.f32.sin((d.beat_pos + 0.13) * std.f32.PI)
+    let dip: f32 = std.f32.exp(0.0 - pre * pre / 0.075)
+    let hop: f32 = d.bounce
+    let pump: f32 = 0.5 + 0.5 * std.f32.tanh(std.f32.sin(d.beat_pos * VERIFY_TAU - 0.28) * 2.0) / std.f32.tanh(2.0)
+    let (l_sw, l_bd, l_kk, l_sh) = verify_dance_side(d, -1.0, alt, alt_lag, dip, pump)
+    let (r_sw, r_bd, r_kk, r_sh) = verify_dance_side(d, 1.0, alt, alt_lag, dip, pump)
+    let wb: f32 = verify_smooth((d.intensity - 0.32) / 0.16)
+    let wc: f32 = verify_smooth((d.intensity - 0.56) / 0.16)
+    let wd: f32 = verify_smooth((d.intensity - 0.78) / 0.14)
+    let roll: f32 = verify_routine(alt * -0.16, alt * -0.28, alt * 0.28, alt * 0.32 + d.snare * d.parity.to_f32() * 0.16, wb, wc, wd)
+    let head_lag: f32 = std.f32.sin((d.beat_pos - 0.08) * std.f32.PI)
+    VerifyPose {
+        l_swing: l_sw, l_bend: l_bd, l_kick: l_kk, l_shin: l_sh,
+        r_swing: r_sw, r_bend: r_bd, r_kick: r_kk, r_shin: r_sh,
+        roll: roll * pep,
+        head_dx: alt * (1.6 + 2.6 * g) * pep,
+        head_dy: (d.kick * (3.2 + 3.8 * g) - dip * 1.2 + std.f32.abs(head_lag) * g) * pep,
+        torso_dy: (dip * (2.8 + 3.4 * g) - hop * (2.2 + 3.2 * g)) * pep,
+        hip_dx: alt * (1.8 + 3.6 * g) * pep,
+        body_x: alt * (3.2 + 12.5 * g) * pep,
+        body_y: (dip * (3.2 + 5.8 * g) - hop * (4.8 + 14.5 * g)) * pep,
+        blend: verify_smooth(d.amount * 1.35) * (0.78 + 0.22 * g),
+    }
+}
+
+/// Where the astronaut is drawn: its own place, or upright and in step while the song plays.
+priv fn verify_visual(g: VerifyGeo, b: VerifyBody, jet: f32, p: VerifyPose, d: DanceFrame) -> (f32, f32, f32) {
+    if !d.active { return (b.x, b.y, b.roll) }
+    let amt: f32 = d.amount
+    let in_door: f32 = verify_smooth((30.0 - std.f32.abs(b.x - g.inner)) / 18.0)
+    let y_limit: f32 = verify_mix(25.0, 11.0, in_door)
+    let raw: f32 = std.f32.atan2(std.f32.sin(b.roll), std.f32.cos(b.roll))
+    let roll: f32 = verify_mix(raw, 0.04 * jet, amt * 0.96) + p.roll * amt
+    let x: f32 = std.f32.clamp(b.x + p.body_x * amt * (1.0 - in_door * 0.65), 38.0, g.outer - VERIFY_COLLAR - 24.0)
+    let y: f32 = std.f32.clamp(verify_mix(b.y, 4.0, amt * 0.84) + p.body_y * amt, 0.0 - y_limit, y_limit)
+    (x, y, roll)
+}
+
+// ── Flight ───────────────────────────────────────────────────────────────────
+
+priv fn verify_body_rest(x: f32) -> VerifyBody {
+    VerifyBody { x: x, y: 0.0, vx: 0.0, vy: 0.0, roll: 0.28, spin: 0.0, lag: 0.0, lag_rate: 0.0, tuck: 0.0, age: 0.0 }
+}
+
+/// The deepest overlap between the suit and the bulkheads: point, normal and depth (0 for none).
+priv fn verify_contact(g: VerifyGeo, b: VerifyBody, segs: Vec<VerifySeg>) -> (f32, f32, f32, f32, f32) {
+    let cosr: f32 = std.f32.cos(b.roll)
+    let sinr: f32 = std.f32.sin(b.roll)
+    let between: f32 = (g.inner + g.outer) / 2.0
+    let depth: f32 = 0.0
+    let nx: f32 = 0.0
+    let ny: f32 = 0.0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for k in 0..segs.len() {
+        let q: VerifySeg = segs[k]
+        let n: u64 = std.f32.max(1.0, std.f32.ceil(std.f32.hypot(q.bx - q.ax, q.by - q.ay) / 3.0)).to_u64()
+        let r: f32 = q.r + 0.34
+        for i in 0..n + 1u64 {
+            let f: f32 = i.to_f32() / n.to_f32()
+            let u: f32 = verify_mix(q.ax, q.bx, f)
+            let w: f32 = verify_mix(q.ay, q.by, f)
+            let px: f32 = b.x + u * cosr - w * sinr
+            let py: f32 = b.y + u * sinr + w * cosr
+            let door: f32 = if px < between { g.inner } else { g.outer }
+            let d: f32 = std.f32.abs(px - door) - VERIFY_COLLAR
+            let slope: f32 = std.f32.min(0.70710677, std.f32.max(0.0, d / r))
+            let rise: f32 = std.f32.sqrt(1.0 - slope * slope)
+            let lip: f32 = VERIFY_THROAT + std.f32.max(0.0, d - r * slope) - r * rise
+            let edge: f32 = std.f32.min(VERIFY_ROOM - r, lip)
+            let overlap: f32 = std.f32.abs(py) - edge
+            if overlap > depth {
+                let on_lip: bool = lip < VERIFY_ROOM - r
+                let side: f32 = verify_sign(py)
+                depth = overlap
+                nx = if on_lip { verify_sign(px - door) * slope } else { 0.0 }
+                ny = 0.0 - side * (if on_lip { rise } else { 1.0 })
+                x = px - r * nx
+                y = side * edge - r * ny
+            }
+        }
+    }
+    (x, y, nx, ny, depth)
+}
+
+priv fn verify_hit(mut m: VerifySim, hit: VerifyStrike) {
+    for i in 0..m.bursts.len() {
+        let p: VerifyStrike = m.bursts[i]
+        if hit.time - p.time < 0.09 && std.f32.hypot(hit.x - p.x, hit.y - p.y) < 16.0 { return }
+    }
+    m.bursts.push(hit)
+    m.cues.push(VerifyCue { kind: VERIFY_CUE_BONK, door: 0u8, opening: false, x: hit.x, speed: hit.speed })
+}
+
+priv fn verify_flight(mut m: VerifySim, g: VerifyGeo) {
+    let dt: f32 = VERIFY_DT
+    let t: f32 = m.t
+    let jet: f32 = m.air.jet
+    let spread: f32 = m.target[0]
+    let b: VerifyBody = m.body
+    let wind: f32 = verify_smooth((b.x - g.inner - 15.0) / 42.0) * jet
+    b.age = if wind > 0.05 { b.age + dt } else { 0.0 }
+    let age: f32 = b.age
+    let drift: f32 = 5.0 * std.f32.sin(3.7 * age) - 16.0 * verify_bell((age - 0.96) * 4.0)
+    let x: f32 = verify_rest_x(g, spread, jet) + verify_mix(3.0 * std.f32.sin(t * 1.8), drift, jet)
+    let ax: f32 = 112.0 * (x - b.x) - 19.0 * b.vx
+    b.vx += dt * ax
+    b.x += dt * b.vx
+    let limit: f32 = g.outer - VERIFY_CLEARANCE
+    if b.x > limit {
+        b.x = limit
+        b.vx = std.f32.abs(b.vx) * -0.35
+    }
+    b.tuck = verify_smooth((58.0 - std.f32.abs(b.x - g.inner)) / 32.0)
+    let wave: f32 = 16.0 * std.f32.sin(4.3 * age) + 12.0 * std.f32.sin(6.7 * age + 0.4)
+    let y: f32 = verify_mix(5.0 * std.f32.sin(t * 1.2) + 4.0 * spread, wave - 4.0, wind) * (1.0 - b.tuck)
+    let blast: f32 = wind * std.f32.exp(-0.84 * age)
+    let force: f32 = blast * (3700.0 * std.f32.cos(10.0 * age) - 1200.0 * std.f32.sin(5.0 * age))
+    let ay: f32 = verify_mix(110.0, 39.0, wind) * (y - b.y) - verify_mix(19.0, 3.4, wind) * b.vy + force
+    b.vy += dt * ay
+    b.y += dt * b.vy
+    let aim: f32 = verify_mix(0.28 + 0.14 * std.f32.sin(t * 1.3), 1.27 + 0.35 * std.f32.sin(3.1 * age), std.f32.max(b.tuck, wind))
+    let turn: f32 = aim - b.roll
+    let twist: f32 = std.f32.atan2(std.f32.sin(turn), std.f32.cos(turn))
+    b.spin += dt * (verify_mix(90.0, 18.0, wind) * twist - verify_mix(17.0, 4.0, wind) * b.spin + blast * 90.0)
+    b.roll += dt * b.spin
+    let across: f32 = ax * std.f32.cos(b.roll) + ay * std.f32.sin(b.roll)
+    b.lag_rate += dt * (115.0 * (0.059 * b.spin - b.lag) - 14.0 * b.lag_rate - 0.009 * across)
+    b.lag += dt * b.lag_rate
+    // The limbs hold their shape through one step's contacts, so the rig is posed once.
+    verify_rig(b, t, jet, verify_pose_rest(), mut m.segs)
+    for _ in 0..4u64 {
+        let (hx, hy, nx, ny, depth) = verify_contact(g, b, m.segs)
+        if depth <= 0.000001 { break }
+        let arm: f32 = (hx - b.x) * ny - (hy - b.y) * nx
+        let speed: f32 = 0.0 - (nx * b.vx + ny * b.vy + arm * b.spin)
+        b.x += depth * std.f32.abs(ny) * nx
+        b.y += depth * std.f32.abs(ny) * ny
+        if speed <= 0.0 { continue }
+        let bounce: bool = speed > 48.0
+        let impulse: f32 = (if bounce { 1.62 } else { 1.0 }) * speed / (1.0 + arm * arm / 450.0)
+        b.vx += impulse * nx
+        b.vy += impulse * ny
+        b.spin += impulse * arm / 450.0
+        b.lag_rate -= 0.014 * impulse * (nx * std.f32.cos(b.roll) + ny * std.f32.sin(b.roll))
+        if bounce { verify_hit(mut m, VerifyStrike { x: hx, y: hy, nx: nx, ny: ny, speed: speed, time: t }) }
+    }
+    m.body = b
+}
+
+// ── The whole chamber ────────────────────────────────────────────────────────
+
+/// Both doors shut and the astronaut waiting in the cabin.
+priv fn verify_sim_new(g: VerifyGeo) -> VerifySim {
+    VerifySim {
+        x: [0.0f32; 6], v: [0.0f32; 6], target: [0.0f32; 6], heading: [0.0f32; 2],
+        t: 0.0, flow: 0.0, air: verify_column(g, 0.0, 0.0), body: verify_body_rest(verify_rest_x(g, 0.0, 0.0)),
+        bursts: [], cues: [], segs: [],
+    }
+}
+
+/// The inner door never closes on the astronaut.
+priv fn verify_min_lift(m: VerifySim, g: VerifyGeo) -> f32 {
+    verify_smooth(1.0 + (m.body.x - g.inner + VERIFY_CLEARANCE) / 9.0)
+}
+
+/// One door's sliding and seating, told from its spring rather than from the step it belongs to.
+priv fn verify_door_cue(mut m: VerifySim, i: u64) {
+    let x: f32 = m.x[i]
+    let v: f32 = m.v[i]
+    let dir: f32 = verify_sign(v)
+    let seated: bool = if dir > 0.0 { x > 0.75 } else { x < 0.014 }
+    if !seated && std.f32.abs(v) > 0.28 && (dir > 0.0 || x < 0.69) && m.heading[i] != dir {
+        m.heading[i] = dir
+        m.cues.push(VerifyCue { kind: VERIFY_CUE_SLIDE, door: i.to_u8(), opening: dir > 0.0, x: 0.0, speed: 0.0 })
+    }
+    if seated && dir != 0.0 && m.heading[i] == dir {
+        m.cues.push(VerifyCue { kind: VERIFY_CUE_SEAT, door: i.to_u8(), opening: dir > 0.0, x: 0.0, speed: 0.0 })
+        m.heading[i] = 0.0
+    }
+}
+
+priv fn verify_sim_step(mut m: VerifySim, g: VerifyGeo) {
+    m.t += VERIFY_DT
+    let now: f32 = m.t
+    let live: u64 = 0u64
+    for i in 0..m.bursts.len() {
+        let p: VerifyStrike = m.bursts[i]
+        if now - p.time >= VERIFY_FLASH { continue }
+        m.bursts[live] = p
+        live += 1u64
+    }
+    m.bursts.truncate(live)
+    let clear: f32 = verify_min_lift(m, g)
+    for i in 0..6u64 {
+        let from: f32 = m.x[i]
+        let to: f32 = if i == 0u64 { std.f32.max(clear, m.target[0]) } else { m.target[i] }
+        let secs: f32 = if i >= 2u64 { 0.36 } else if to < from { 0.34 } else { 0.75 }
+        let (x, v) = mot_glide_step(from, m.v[i], to, VERIFY_TAU / secs, VERIFY_DT)
+        m.x[i] = x
+        m.v[i] = v
+        if i < 2u64 { verify_door_cue(mut m, i) }
+    }
+    let before: f32 = m.air.jet
+    m.air = verify_column(g, m.x[0], m.x[1])
+    if m.air.jet > 0.24 && before <= 0.24 {
+        m.cues.push(VerifyCue { kind: VERIFY_CUE_RUSH, door: 0u8, opening: false, x: 0.0, speed: 0.0 })
+    }
+    if m.air.jet <= 0.24 && before > 0.24 {
+        m.cues.push(VerifyCue { kind: VERIFY_CUE_CALM, door: 0u8, opening: false, x: 0.0, speed: 0.0 })
+    }
+    m.flow += VERIFY_DT * m.air.jet
+    verify_flight(mut m, g)
+    m.air.inner = std.f32.max(m.air.inner, verify_min_lift(m, g))
+}
+
+/// Everything at its target and at rest.
+priv fn verify_sim_settle(mut m: VerifySim, g: VerifyGeo) {
+    for i in 0..6u64 {
+        m.x[i] = verify_round(m.target[i])
+        m.v[i] = 0.0
+    }
+    m.heading = [0.0f32; 2]
+    m.air = verify_column(g, m.x[0], m.x[1])
+    let b: VerifyBody = verify_body_rest(m.air.x)
+    b.y = 4.0 * m.air.spread - 8.0 * m.air.jet
+    b.roll = 0.28 + 0.99 * m.air.jet
+    m.body = b
+    m.bursts.clear()
+    m.cues.clear()
+}
+
+// ── The astronaut in candy colours ───────────────────────────────────────────
+
+priv fn verify_draw_gate_kw(mut c: web.Canvas2d, cx: f32, open: f32, signal: f32, stop: f32, d: DanceFrame) {
+    let boost: f32 = if d.active { d.kick * 0.55 * d.gain } else { 0.0 }
+    let lift: f32 = VERIFY_THROAT * open
+    let rod: f32 = 0.0 - VERIFY_SHELL - 20.0 - boost * 4.0
+    c.save()
+    c.fill_style(KW_PINK_HOT)
+    c.alpha(std.f32.min(1.0, 0.38 + 0.62 * signal + boost))
+    verify_pill(mut c, cx - 1.6, rod, 3.2, 19.0 + boost * 4.0, 1.6)
+    kw_sparkle(mut c, cx, rod, 3.8 * (0.7 + signal * 0.5 + boost), KW_GOLD, 0.0)
+    c.alpha(1.0)
+    if lift >= VERIFY_THROAT {
+        c.restore()
+        return
+    }
+    let h: f32 = VERIFY_THROAT - lift
+    let sheen: [f32; 15] = [0.0, 230.0, 196.0, 240.0, 1.0, 0.45, 255.0, 243.0, 236.0, 1.0, 1.0, 242.0, 178.0, 202.0, 1.0]
+    for k in 0..2u64 {
+        let side: f32 = if k == 0u64 { -1.0 } else { 1.0 }
+        let y0: f32 = if k == 0u64 { 0.0 - VERIFY_THROAT } else { lift }
+        c.save()
+        c.begin_path()
+        c.rect(cx - VERIFY_COLLAR, y0, VERIFY_COLLAR * 2.0, h)
+        c.clip()
+        c.linear_grad_stops(cx - VERIFY_COLLAR, 0.0, cx + VERIFY_COLLAR, 0.0, sheen)
+        verify_pill(mut c, cx - VERIFY_COLLAR + 1.5, if k == 0u64 { y0 - 4.0 } else { y0 }, VERIFY_COLLAR * 2.0 - 3.0, h + 4.0, 6.0)
+        c.stroke_style(KW_COCOA)
+        c.line_width(1.8)
+        c.stroke()
+        c.fill_style(if stop > 0.2 { KW_PINK_HOT } else if signal > 0.2 { KW_GOLD } else { "rgba(197,176,206,0.45)" })
+        verify_pill(mut c, cx - VERIFY_COLLAR + 5.0, side * (lift + 3.5) - 1.6, VERIFY_COLLAR * 2.0 - 10.0, 3.2, 1.6)
+        if stop > 0.25 {
+            c.alpha(std.f32.min(1.0, stop))
+            kw_heart(mut c, cx, side * (lift + 11.0), 4.8, KW_PINK_HOT, KW_COCOA, 0.0)
+            c.alpha(1.0)
+        }
+        c.restore()
+    }
+    c.restore()
+}
+
+priv fn verify_capsule(mut c: web.Canvas2d, q: VerifySeg, dx: f32, dy: f32, r: f32, col: str) {
+    c.stroke_style(col)
+    c.line_width(r * 2.0)
+    c.begin_path()
+    c.move_to(q.ax + dx, q.ay + dy)
+    c.line_to(q.bx + dx, q.by + dy)
+    c.stroke()
+}
+
+/// One capsule's fill: pack and collar, belt and boots, or the cream suit with its highlights.
+priv fn verify_fill_seg_kw(mut c: web.Canvas2d, q: VerifySeg, blink: i32) {
+    let r: f32 = q.r
+    if q.mat == VERIFY_PACK {
+        if q.ay < -6.0 && q.by < -6.0 && q.ax > -10.0 {
+            verify_capsule(mut c, q, 0.0, 0.0, r + 0.2, KW_GOLD)
+        } else if q.ay > -3.0 && q.by < 2.0 && q.ax > -5.0 && q.z >= 8.0 {
+            c.fill_style(KW_GOLD)
+            c.stroke_style(KW_COCOA)
+            c.line_width(1.5)
+            verify_pill(mut c, q.ax - 2.5, q.ay - 3.4, 10.5, 7.2, 2.6)
+            c.stroke()
+            for i in 0..3u64 {
+                c.fill_style(if i == 0u64 { KW_PINK_HOT } else if i == 1u64 { KW_MINT } else { KW_SKY })
+                verify_disc(mut c, q.ax + i.to_f32() * 2.9, q.ay + 0.2, if i.to_i32() == blink { 1.35 } else { 0.95 })
+            }
+        } else {
+            verify_capsule(mut c, q, 0.0, 0.0, r, KW_LAV)
+            verify_capsule(mut c, q, -1.2, -1.0, r * 0.38, "rgba(255,248,255,0.45)")
+        }
+        return
+    }
+    if q.mat == VERIFY_RUBBER {
+        if q.z >= 7.0 && r < 2.5 {
+            verify_capsule(mut c, q, 0.0, 0.0, r + 0.3, KW_PINK_HOT)
+            return
+        }
+        verify_capsule(mut c, q, 0.0, 0.0, r + 0.15, KW_PINK)
+        c.fill_style("rgba(255,250,252,0.62)")
+        verify_disc(mut c, q.ax - r * 0.25, q.ay - r * 0.32, r * 0.28)
+        return
+    }
+    verify_capsule(mut c, q, 0.0, 0.0, r, KW_CREAM)
+    verify_capsule(mut c, q, r * -0.18, r * -0.18, r * 0.42, "rgba(255,255,255,0.58)")
+    verify_capsule(mut c, q, r * 0.25, r * 0.25, r * 0.34, "rgba(241,198,220,0.42)")
+}
+
+/// The bubble helmet, its plum visor and the face inside.
+priv fn verify_draw_helmet_kw(mut c: web.Canvas2d, hx: f32, hy: f32, jet: f32, d: DanceFrame) {
+    let hr: f32 = 13.4
+    let bubble: [f32; 15] = [0.0, 255.0, 255.0, 255.0, 1.0, 0.62, 255.0, 243.0, 236.0, 1.0, 1.0, 240.0, 208.0, 224.0, 1.0]
+    c.radial_grad_stops(hx - 4.5, hy - 5.0, 1.5, hx, hy, hr, bubble)
+    verify_disc(mut c, hx, hy, hr)
+    c.stroke_style(KW_COCOA)
+    c.line_width(2.3)
+    c.stroke()
+    c.fill_style(KW_PINK)
+    c.line_width(1.7)
+    for i in 0..2u64 {
+        let side: f32 = if i == 0u64 { -1.0 } else { 1.0 }
+        c.begin_path()
+        c.ellipse(hx + side * (hr - 0.6), hy + 1.0, 2.6, 4.2, 0.0, 0.0, VERIFY_TAU, false)
+        c.fill()
+        c.stroke()
+    }
+    let vx: f32 = hx + 1.5
+    let vy: f32 = hy + 0.6
+    let plum: [f32; 15] = [0.0, 42.0, 24.0, 66.0, 1.0, 0.55, 65.0, 36.0, 98.0, 1.0, 1.0, 104.0, 55.0, 124.0, 1.0]
+    c.linear_grad_stops(vx, vy - 7.4, vx, vy + 7.4, plum)
+    c.begin_path()
+    c.ellipse(vx, vy, 9.4, 7.4, 0.0, 0.0, VERIFY_TAU, false)
+    c.fill()
+    c.stroke_style(KW_PINK_SOFT)
+    c.line_width(1.25)
+    c.stroke()
+    c.stroke_style(KW_COCOA)
+    c.line_width(1.5)
+    c.begin_path()
+    c.ellipse(vx, vy, 10.3, 8.3, 0.0, 0.0, VERIFY_TAU, false)
+    c.stroke()
+    c.stroke_rgba(255u8, 250u8, 245u8, 0.78)
+    c.line_width(2.0)
+    c.begin_path()
+    c.ellipse(vx - 3.6, vy - 3.4, 2.8, 1.2, -0.45, std.f32.PI * 0.95, std.f32.PI * 1.95, false)
+    c.stroke()
+    c.fill_rgba(255u8, 250u8, 245u8, 0.85)
+    verify_disc(mut c, vx + 4.6, vy - 3.5, 1.0)
+    let mood: u32 = 1u32
+    if d.active {
+        if d.intensity > 0.65 && (d.kick > 0.28 || d.snare > 0.4) { mood = 2u32 }
+        else if d.intensity > 0.36 && d.parity < 0i32 { mood = 3u32 }
+    } else if jet > 0.45 { mood = 4u32 }
+    kw_face(mut c, vx + 0.2, vy + 0.9, 10.5, mood, KW_BUTTER, KW_PINK_HOT, 0.78, true)
+    if mood == 1u32 || mood == 3u32 {
+        c.fill_style("#ffffff")
+        verify_disc(mut c, vx - 3.9, vy - 0.2, 0.55)
+        if mood == 1u32 { verify_disc(mut c, vx + 3.6, vy - 0.2, 0.55) }
+    }
+}
+
+/// The posed rig as a plush sticker: one cocoa silhouette, then its parts from back to front.
+priv fn verify_draw_suit_kw(mut c: web.Canvas2d, mut segs: Vec<VerifySeg>, t: f32, jet: f32, x: f32, y: f32, roll: f32, p: VerifyPose, d: DanceFrame) {
+    for i in 1u64..segs.len() {
+        let q: VerifySeg = segs[i]
+        let j: u64 = i
+        while j > 0u64 && segs[j - 1u64].z > q.z {
+            let back: VerifySeg = segs[j - 1u64]
+            segs[j] = back
+            j -= 1u64
+        }
+        segs[j] = q
+    }
+    c.save()
+    c.translate(x, y)
+    if d.active {
+        let halo: [f32; 10] = [0.0, 255.0, 214.0, 232.0, 0.42, 1.0, 255.0, 147.0, 174.0, 0.0]
+        c.radial_grad_stops(0.0, -4.0, 8.0, 0.0, -4.0, 44.0, halo)
+        verify_disc(mut c, 0.0, -4.0, 44.0)
+        c.scale(1.0 + d.kick * 0.09 * d.gain, 1.0 - d.kick * 0.07 * d.gain)
+    }
+    c.rotate(roll)
+    c.line_cap(1u8)
+    c.line_join(1u8)
+    let wob: f32 = if d.active { std.f32.sin((d.beat_pos - 0.14) * std.f32.PI) * 3.5 * d.gain } else { std.f32.sin(t * 2.0) * 0.8 }
+    let td: f32 = p.blend * p.torso_dy
+    c.stroke_style(KW_COCOA)
+    c.line_width(3.4)
+    c.begin_path()
+    c.move_to(-13.0, -15.0 + td)
+    c.quad_to(-16.0 + wob, -24.0 + td, -12.0 + wob * 1.4, -29.0 + td)
+    c.stroke()
+    c.stroke_style(KW_LAV)
+    c.line_width(1.5)
+    c.stroke()
+    kw_heart(mut c, -12.0 + wob * 1.4, -30.0 + td, 3.6, KW_PINK_HOT, KW_COCOA, wob * 0.08)
+    let hx: f32 = 1.0
+    let hy: f32 = -19.0
+    for i in 0..segs.len() {
+        let q: VerifySeg = segs[i]
+        if q.mat == VERIFY_HELMET {
+            hx = q.ax
+            hy = q.ay
+        } else { verify_capsule(mut c, q, 0.0, 0.0, q.r + 2.1, KW_COCOA) }
+    }
+    let blink: i32 = if d.active { d.beat % 3i32 } else { std.f32.floor(t * 2.0).to_i32() % 3i32 }
+    for i in 0..segs.len() {
+        let q: VerifySeg = segs[i]
+        if q.mat != VERIFY_HELMET { verify_fill_seg_kw(mut c, q, blink) }
+    }
+    verify_draw_helmet_kw(mut c, hx, hy, jet, d)
+    c.restore()
+}

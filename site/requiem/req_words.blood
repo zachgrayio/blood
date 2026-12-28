@@ -1,0 +1,812 @@
+/// Requiem words: every word on the sheet is a rigid body and a line in a ledger.
+///
+/// The host cuts the page's text into words once (`Cmds.text_words`, `split`) and replies with
+/// each word's rest box. From there the stage owns two things per word, and puts both back:
+///   - its pose: afloat from the choir, dragged by the storm, stopped dead in the freeze,
+///     drawn down the drop on the return, or sprung home on a release;
+///   - its text: numbers spun to the hex of their hash, glitches, and liturgy stamps.
+namespace bl_req
+
+/// Request id of every `text_words` command; the host's `HOST_TEXT_WORDS` reply carries it.
+pub const REQ_WORDS_ID: u32 = 970u32
+
+priv const RW_MAX: u64 = 160u64
+/// Never cut into words: code, controls, anything to copy, the stamps, the stage's own layers.
+priv const RW_WHOLE: str = "code, pre, kbd, samp, a[href], button, input, textarea, select, option, label, script, style, noscript, svg, [contenteditable], [role=button], [role=tab], [role=tablist], .bs-install-inline, .bs-install-bar, .bs-command, .bs-copy, .bs-code, .bs-out, .bs-tabs, .bs-charts, .bs-sr-only, .bs-corner, .bg-verify-code, [data-copy], [data-rqfx-sacred], [data-rqfx-layer], .bs-stamp, .rqfx-w"
+
+priv const RW_REST: u32 = 0u32
+priv const RW_FLOAT: u32 = 1u32
+priv const RW_RETURN: u32 = 2u32
+priv const RW_HOME: u32 = 3u32
+
+/// Rest geometry per word, page px: centre x, centre y, width, height, ceiling, mass.
+priv const RW_GEO: u64 = 6u64
+/// The pose last written per word: x, y, roll, scale x, scale y, opacity.
+priv const RW_POSE: u64 = 6u64
+
+priv const RW_F_DIGITS: u32 = 1u32
+priv const RW_F_MONO: u32 = 2u32
+priv const RW_F_COPY: u32 = 4u32
+priv const RW_F_ASCII: u32 = 8u32
+priv const RW_F_WORD: u32 = 16u32
+
+priv const RW_ROLL_S: f32 = 0.32
+/// Share of speed kept per 60 Hz frame afloat (0.996), as a time constant (s).
+priv const RW_AIR_TAU: f32 = 4.158328
+priv const RW_CEIL_PAD: f32 = 6.0
+
+priv const RW_GLYPHS: str = "0123456789abcdef#/|<>=+*%_"
+priv const RW_LITANY: str = "GOD|HEX|AMEN|GODS|BLOOD|SKULL|NO·GC|KYRIE|BLOOD!|THRONE|PROVED|SKULLS|DROPPED|0·UNSAFE|NO·MERCY|BLOOD·GOD|HEX·HASHES|ZERO·UNSAFE|PROVED·SAFE|SKULL·THRONE|DROPPED·ONCE|NO·GC·NO·MERCY|BLOOD·FOR·BLOOD|FOR·THE·BLOOD·GOD|BLOOD·FOR·THE·BLOOD·GOD"
+priv const RW_LITANY_ENCORE: str = "UWU|NYA|HEMO|CHAN|SUGOI|KAWAII|BLOOD!|SENPAI|GANBARE|BLOOD·GOD|HEMO·CHAN|VERY·GOOD|SUPREMACY|KIRA·KIRA|DOKI·DOKI|SUGOI·SUGOI|HEMO·SUPREMACY|CHAN·SUPREMACY|BLOOD·VERY·GOOD|BLOOD·IS·KAWAII|HEMO·CHAN·DAISUKI|HEMO·CHAN·SUPREMACY"
+
+pub struct ReqWords {
+    /// Words the host is holding cut, 0 when the page is whole.
+    pub n: u64,
+    priv want: bool,
+    priv failed: bool,
+    priv split_sy: f32,
+    priv geo: Vec<f32>,
+    priv last: Vec<f32>,
+    priv wake: Vec<f32>,
+    priv gone: Vec<f32>,
+    priv txt: Vec<u8>,
+    priv off: Vec<u64>,
+    priv flags: Vec<u32>,
+    priv hashed: Vec<u8>,
+    priv busy_until: Vec<f32>,
+    priv heal_rank: Vec<u32>,
+
+    priv up: bool,
+    priv mode: u32,
+    priv clock: f32,
+    priv dil: f32,
+    priv dil_goal: f32,
+    priv gust: f32,
+    priv tug_at: f32,
+    priv tug_for: f32,
+    priv sink_x: f32,
+    priv sink_y: f32,
+    priv home_w: f32,
+
+    priv rolling: bool,
+    priv roll_at: f32,
+    priv healing: bool,
+    priv heal_at: f32,
+    priv heal_for: f32,
+    priv rng: u32,
+}
+
+pub fn ReqWords.new() -> ReqWords {
+    ReqWords {
+        n: 0u64, want: false, failed: false, split_sy: 0.0,
+        geo: Vec.filled<f32>(RW_MAX * RW_GEO, 0.0f32),
+        last: Vec.filled<f32>(RW_MAX * RW_POSE, 0.0f32),
+        wake: Vec.filled<f32>(RW_MAX, -1.0f32),
+        gone: Vec.filled<f32>(RW_MAX, 0.0f32),
+        txt: Vec.with_capacity<u8>(2048u64),
+        off: Vec.filled<u64>(RW_MAX + 1u64, 0u64),
+        flags: Vec.filled<u32>(RW_MAX, 0u32),
+        hashed: Vec.filled<u8>(RW_MAX, 0u8),
+        busy_until: Vec.filled<f32>(RW_MAX, 0.0f32),
+        heal_rank: Vec.filled<u32>(RW_MAX, 0u32),
+        up: false, mode: RW_REST, clock: 0.0, dil: 1.0, dil_goal: 1.0, gust: 0.0,
+        tug_at: 0.0, tug_for: 1.0, sink_x: 0.0, sink_y: 0.0, home_w: 10.0,
+        rolling: false, roll_at: 0.0, healing: false, heal_at: 0.0, heal_for: 0.9,
+        rng: 0x574f_5244u32,
+    }
+}
+
+// ================================================================== Small helpers
+
+priv fn rw_rand(mut w: ReqWords) -> f32 {
+    let (nr, v) = rf_rand01(w.rng)
+    w.rng = nr
+    v
+}
+
+/// A random index below `n` (0 when `n` is 0).
+priv fn rw_pick_index(mut w: ReqWords, n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    let k: u64 = (rw_rand(mut w) * n.to_f32()).to_i32().to_u64()
+    if k >= n { n - 1u64 } else { k }
+}
+
+priv fn rw_is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+priv fn rw_is_letter(c: u8) -> bool { (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+priv fn rw_is_alnum(c: u8) -> bool { rw_is_digit(c) || rw_is_letter(c) }
+
+priv fn rw_hex(nib: u32) -> u8 {
+    let v: u32 = nib & 15u32
+    if v < 10u32 { (48u32 + v).to_u8() } else { (87u32 + v).to_u8() }
+}
+
+/// Characters (not bytes) in a UTF-8 string.
+priv fn rw_chars(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xc0u8) != 0x80u8 { n += 1u64 }
+    }
+    n
+}
+
+priv fn rw_f32(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }
+
+/// `v` with exactly `dec` decimals (at most 4).
+priv fn rw_push_fixed(mut b: std.bytes.Bytes, v: f32, dec: u32) {
+    let scale: u64 = 1u64
+    for _i in 0..dec { scale *= 10u64 }
+    let neg: bool = v < 0.0
+    let mag: f32 = if neg { 0.0 - v } else { v }
+    let raw: f32 = if std.f32.is_finite(mag) { std.f32.floor(mag * scale.to_f32() + 0.5) } else { 0.0 }
+    let n: u64 = if raw > 90000000.0 { 90000000u64 } else { raw.to_i64().to_u64() }
+    if neg && n > 0u64 { b.push_byte(45u8) }
+    b.push_str("${n / scale}")
+    if dec > 0u32 {
+        b.push_byte(46u8)
+        let frac: u64 = n % scale
+        let place: u64 = scale / 10u64
+        while place > 0u64 {
+            b.push_byte((48u64 + (frac / place) % 10u64).to_u8())
+            place = place / 10u64
+        }
+    }
+}
+
+// ================================================================== The split
+
+priv fn rw_forget(mut w: ReqWords) {
+    w.n = 0u64
+    w.want = false
+    w.up = false
+    w.mode = RW_REST
+    w.clock = 0.0
+    w.dil = 1.0
+    w.dil_goal = 1.0
+    w.gust = 0.0
+    w.rolling = false
+    w.healing = false
+}
+
+/// Every word down and every text node back exactly as it was found.
+priv fn rw_restore<M>(mut w: ReqWords, mut cmds: web.Cmds<M>) {
+    if w.n > 0u64 || w.want { cmds.text_words(REQ_WORDS_ID, "restore") }
+    if w.up { cmds.remove_doc_attr("data-rqfx-lev") }
+    rw_forget(mut w)
+}
+
+priv fn rw_split<M>(mut w: ReqWords, sy: f32, mut cmds: web.Cmds<M>) {
+    rw_forget(mut w)
+    w.want = true
+    w.split_sy = sy
+    cmds.text_words(REQ_WORDS_ID, "split\n[data-rqfx-root]\n${RW_WHOLE}\n160\nrqfx-w")
+}
+
+priv fn rw_word_flags(t: str) -> u32 {
+    let n: u64 = t.len()
+    let flags: u32 = RW_F_ASCII
+    let run: u64 = 0u64
+    for i in 0..n {
+        let c: u8 = t.byte(i)
+        if c >= 128u8 || c < 32u8 { flags = flags & (31u32 ^ RW_F_ASCII) }
+        if rw_is_digit(c) { flags = flags | RW_F_DIGITS }
+        if rw_is_letter(c) {
+            run += 1u64
+            if run >= 3u64 { flags = flags | RW_F_WORD }
+        } else {
+            run = 0u64
+        }
+    }
+    // Anything that looks like something to type or paste keeps its text.
+    let copy: bool = t.contains("://") || t.contains(".sh") || t.contains(".md") || t.contains(".ps1")
+        || t == "brew" || t == "curl" || t == "npx" || t == "irm"
+    if copy { flags | RW_F_COPY } else { flags }
+}
+
+/// The host's reply, one `idx\tleft\ttop\twidth\theight\tword` line per word, client px.
+priv fn rw_load(mut w: ReqWords, payload: str, sy: f32) {
+    w.txt.clear()
+    let lines = payload.split("\n")
+    let n: u64 = 0u64
+    for k in 0..lines.len() {
+        if n >= RW_MAX { break }
+        let p = lines[k].split("\t")
+        if p.len() < 6u64 { continue }
+        let left: f32 = rw_f32(p[1u64])
+        let top: f32 = rw_f32(p[2u64])
+        let ww: f32 = rw_f32(p[3u64])
+        let hh: f32 = rw_f32(p[4u64])
+        let o: u64 = n * RW_GEO
+        w.geo[o] = left + ww * 0.5
+        w.geo[o + 1u64] = top + hh * 0.5 + sy
+        w.geo[o + 2u64] = ww
+        w.geo[o + 3u64] = hh
+        w.geo[o + 4u64] = std.f32.min(top + sy, sy + RW_CEIL_PAD)
+        w.geo[o + 5u64] = std.f32.min(3.2, std.f32.max(0.7, 0.6 + ww / 70.0))
+        let q: u64 = n * RW_POSE
+        w.last[q] = 0.0
+        w.last[q + 1u64] = 0.0
+        w.last[q + 2u64] = 0.0
+        w.last[q + 3u64] = 1.0
+        w.last[q + 4u64] = 1.0
+        w.last[q + 5u64] = 1.0
+        w.wake[n] = -1.0
+        w.gone[n] = 0.0
+        w.hashed[n] = 0u8
+        w.busy_until[n] = 0.0
+        w.off[n] = w.txt.len()
+        for i in 0..p[5u64].len() { w.txt.push(p[5u64].byte(i)) }
+        w.flags[n] = rw_word_flags(p[5u64])
+        n += 1u64
+        w.off[n] = w.txt.len()
+    }
+    w.n = n
+    rw_mark_mono(mut w)
+}
+
+priv fn rw_len(w: ReqWords, i: u64) -> u64 { w.off[i + 1u64] - w.off[i] }
+
+/// A word may be overprinted only where its face is monospaced, and that is measured: words of
+/// the same height and other lengths must all share its advance.
+priv fn rw_mark_mono(mut w: ReqWords) {
+    for i in 0..w.n {
+        let ni: u64 = rw_len(w, i)
+        if (w.flags[i] & RW_F_ASCII) == 0u32 || ni < 2u64 { continue }
+        let hi: f32 = w.geo[i * RW_GEO + 3u64]
+        let cell: f32 = w.geo[i * RW_GEO + 2u64] / ni.to_f32()
+        let seen: u32 = 0u32
+        let same: u32 = 0u32
+        for j in 0..w.n {
+            let nj: u64 = rw_len(w, j)
+            if nj == ni || nj < 2u64 || (w.flags[j] & RW_F_ASCII) == 0u32 { continue }
+            if std.f32.abs(w.geo[j * RW_GEO + 3u64] - hi) > 0.3 { continue }
+            seen += 1u32
+            if std.f32.abs(w.geo[j * RW_GEO + 2u64] / nj.to_f32() - cell) < 0.05 { same += 1u32 }
+        }
+        if same >= 2u32 && same * 5u32 >= seen * 4u32 { w.flags[i] = w.flags[i] | RW_F_MONO }
+    }
+}
+
+// ================================================================== Text: hashes, glitches, stamps
+
+@overflow(wrap)
+priv fn rw_fnv(t: Vec<u8>, from: u64, to: u64, seed: u32) -> u32 {
+    let h: u32 = seed
+    let i: u64 = from
+    while i < to {
+        h = (h ^ t[i].to_u32()) * 0x0100_0193u32
+        i += 1u64
+    }
+    h
+}
+
+/// Word `i` with every number in it turned to the hex of its own hash: `21.50` becomes `9f.3c`.
+priv fn rw_hashed_text(w: ReqWords, i: u64) -> Vec<u8> {
+    let a: u64 = w.off[i]
+    let b: u64 = w.off[i + 1u64]
+    let out: Vec<u8> = Vec.with_capacity<u8>(b - a)
+    for k in a..b { out.push(w.txt[k]) }
+    let at: u64 = a
+    while at < b {
+        let starts: bool = rw_is_digit(w.txt[at]) && (at == a || !rw_is_alnum(w.txt[at - 1u64]))
+        if !starts {
+            at += 1u64
+            continue
+        }
+        let end: u64 = at + 1u64
+        while end < b && (rw_is_digit(w.txt[end]) || w.txt[end] == 44u8) { end += 1u64 }
+        if end + 1u64 < b && w.txt[end] == 46u8 && rw_is_digit(w.txt[end + 1u64]) {
+            end += 1u64
+            while end < b && rw_is_digit(w.txt[end]) { end += 1u64 }
+        }
+        let h: u32 = rw_fnv(w.txt, at, end, 0x811c_9dc5u32)
+        let letter: bool = false
+        for k in at..end {
+            if rw_is_digit(w.txt[k]) {
+                let nib: u32 = h & 15u32
+                h = (h >> 4u32) | (nib << 28u32)
+                if nib > 9u32 { letter = true }
+                out[k - a] = rw_hex(nib)
+            }
+        }
+        // A hash with no letter in it reads as a number: its first digit owns up.
+        if !letter { out[at - a] = rw_hex(10u32 + rw_fnv(w.txt, at, end, 7u32) % 6u32) }
+        at = end
+    }
+    out
+}
+
+/// What word `i` reads when nothing is printed over it.
+priv fn rw_base_text(w: ReqWords, i: u64) -> Vec<u8> {
+    if w.hashed[i] != 0u8 { return rw_hashed_text(w, i) }
+    let out: Vec<u8> = Vec.with_capacity<u8>(rw_len(w, i))
+    for k in w.off[i]..w.off[i + 1u64] { out.push(w.txt[k]) }
+    out
+}
+
+/// One `text` line. An empty text hands the word its own characters back.
+priv fn rw_push_text(mut b: std.bytes.Bytes, i: u64, text: [u8], cls: str) {
+    b.push_str("\n${i}\t")
+    for k in 0..text.len() { b.push_byte(text[k]) }
+    b.push_byte(9u8)
+    b.push_str(cls)
+}
+
+/// Word `i` back to its resting text: its hash, or its own characters.
+priv fn rw_push_settled(mut b: std.bytes.Bytes, w: ReqWords, i: u64) {
+    if w.hashed[i] == 0u8 {
+        b.push_str("\n${i}\t\t")
+        return
+    }
+    let t: Vec<u8> = rw_hashed_text(w, i)
+    rw_push_text(mut b, i, t.view_of(), "")
+}
+
+priv fn rw_send<M>(b: std.bytes.Bytes, bare: u64, mut cmds: web.Cmds<M>) {
+    if b.len() > bare { cmds.text_words(REQ_WORDS_ID, std.text.from_utf8_lossy(b.view_of())) }
+}
+
+/// Every number on the sheet spins into the hex of its hash, landing left to right.
+priv fn rw_possess(mut w: ReqWords, now_s: f32) {
+    w.healing = false
+    let any: bool = false
+    for i in 0..w.n {
+        if (w.flags[i] & RW_F_DIGITS) == 0u32 || (w.flags[i] & RW_F_COPY) != 0u32 || w.hashed[i] != 0u8 { continue }
+        w.hashed[i] = 1u8
+        any = true
+    }
+    if any {
+        w.rolling = true
+        w.roll_at = now_s
+    }
+}
+
+/// Word `i` stands wholly in the viewport's height, where it is drawn right now.
+priv fn rw_on_screen(w: ReqWords, i: u64, sy: f32, vh: f32) -> bool {
+    let o: u64 = i * RW_GEO
+    if w.gone[i] > 0.0 { return false }
+    let mid: f32 = w.geo[o + 1u64] - sy + w.last[i * RW_POSE + 1u64]
+    let half: f32 = w.geo[o + 3u64] * 0.5
+    mid + half >= 8.0 && mid - half <= vh - 8.0
+}
+
+priv fn rw_open_to_ink(w: ReqWords, i: u64, sy: f32, vh: f32) -> bool {
+    let need: u32 = RW_F_ASCII | RW_F_MONO
+    if (w.flags[i] & need) != need || (w.flags[i] & RW_F_COPY) != 0u32 { return false }
+    w.busy_until[i] <= 0.0 && rw_on_screen(w, i, sy, vh)
+}
+
+/// `bursts` short runs of characters flicker into other glyphs of the same cell for 60 to 140 ms.
+priv fn rw_glitch<M>(mut w: ReqWords, bursts: u32, now_s: f32, sy: f32, vh: f32, mut cmds: web.Cmds<M>) {
+    if w.n == 0u64 || w.rolling || w.healing { return }
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("text")
+    let done: u32 = 0u32
+    let tries: u32 = 0u32
+    while done < bursts && tries < bursts * 8u32 {
+        tries += 1u32
+        let i: u64 = rw_pick_index(mut w, w.n)
+        let n: u64 = rw_len(w, i)
+        if n < 3u64 || !rw_open_to_ink(w, i, sy, vh) { continue }
+        let bite: u64 = 2u64 + rw_pick_index(mut w, 5u64)
+        let len: u64 = if bite > n { n } else { bite }
+        let at: u64 = rw_pick_index(mut w, n - len + 1u64)
+        let t: Vec<u8> = rw_base_text(w, i)
+        for k in at..at + len {
+            let g: u64 = rw_pick_index(mut w, RW_GLYPHS.len())
+            t[k] = RW_GLYPHS.byte(g)
+        }
+        rw_push_text(mut b, i, t.view_of(), "rqfx-g")
+        let hold: f32 = 0.06 + rw_rand(mut w) * 0.08
+        w.busy_until[i] = now_s + hold
+        done += 1u32
+    }
+    rw_send(b, 4u64, mut cmds)
+}
+
+/// A line of the liturgy exactly `n` cells long, or the longest shorter one centred in dots.
+priv fn rw_litany(mut w: ReqWords, n: u64, encore: bool) -> str {
+    let all: str = if encore { RW_LITANY_ENCORE } else { RW_LITANY }
+    let lines = all.split("|")
+    let exact: u64 = 0u64
+    let best: u64 = lines.len()
+    let best_n: u64 = 0u64
+    for k in 0..lines.len() {
+        let c: u64 = rw_chars(lines[k])
+        if c == n { exact += 1u64 }
+        if c < n && c > best_n {
+            best = k
+            best_n = c
+        }
+    }
+    if exact > 0u64 {
+        let want: u64 = rw_pick_index(mut w, exact)
+        for k in 0..lines.len() {
+            if rw_chars(lines[k]) != n { continue }
+            if want == 0u64 { return lines[k].clone() }
+            want -= 1u64
+        }
+    }
+    if best >= lines.len() || n - best_n > 4u64 { return "" }
+    let pad: u64 = n - best_n
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    for _i in 0..pad / 2u64 { b.push_str("·") }
+    b.push_str(lines[best])
+    for _i in 0..pad - pad / 2u64 { b.push_str("·") }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// `count` words are stamped over with a line of the liturgy, exactly as wide, for half a second or so.
+priv fn rw_stamp<M>(mut w: ReqWords, count: u32, encore: bool, now_s: f32, sy: f32, vh: f32, mut cmds: web.Cmds<M>) {
+    if w.n == 0u64 || w.rolling || w.healing { return }
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("text")
+    let done: u32 = 0u32
+    let tries: u32 = 0u32
+    while done < count && tries < count * 10u32 {
+        tries += 1u32
+        let i: u64 = rw_pick_index(mut w, w.n)
+        if !rw_open_to_ink(w, i, sy, vh) { continue }
+        let t: Vec<u8> = rw_base_text(w, i)
+        let n: u64 = t.len()
+        let from: u64 = 0u64
+        while from < n && !rw_is_alnum(t[from]) { from += 1u64 }
+        let to: u64 = from
+        while to < n && rw_is_alnum(t[to]) { to += 1u64 }
+        if to - from < 3u64 { continue }
+        let line: str = rw_litany(mut w, to - from, encore)
+        if line.is_empty() { continue }
+        let full: Vec<u8> = Vec.with_capacity<u8>(n + line.len())
+        for k in 0..from { full.push(t[k]) }
+        for k in 0..line.len() { full.push(line.byte(k)) }
+        for k in to..n { full.push(t[k]) }
+        rw_push_text(mut b, i, full.view_of(), "rqfx-s")
+        let hold: f32 = 0.38 + rw_rand(mut w) * 0.52
+        w.busy_until[i] = now_s + hold
+        done += 1u32
+    }
+    rw_send(b, 4u64, mut cmds)
+}
+
+/// Every glitch and stamp in flight snaps back now.
+priv fn rw_calm<M>(mut w: ReqWords, mut cmds: web.Cmds<M>) {
+    if w.n == 0u64 { return }
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("text")
+    for i in 0..w.n {
+        if w.busy_until[i] <= 0.0 { continue }
+        w.busy_until[i] = 0.0
+        rw_push_settled(mut b, w, i)
+    }
+    rw_send(b, 4u64, mut cmds)
+}
+
+/// Every word reads true again within `secs`, nearest the eye first.
+priv fn rw_heal<M>(mut w: ReqWords, secs: f32, now_s: f32, sy: f32, vh: f32, mut cmds: web.Cmds<M>) {
+    if w.n == 0u64 || w.healing { return }
+    w.rolling = false
+    for i in 0..w.n {
+        // A digit caught mid-spin settles on its hash before it heals.
+        if w.hashed[i] != 0u8 && w.busy_until[i] <= 0.0 { w.busy_until[i] = now_s }
+    }
+    rw_calm(mut w, mut cmds)
+    w.healing = true
+    w.heal_at = now_s
+    w.heal_for = std.f32.max(0.05, secs)
+    let eye: f32 = sy + vh * 0.5
+    for i in 0..w.n {
+        let di: f32 = std.f32.abs(w.geo[i * RW_GEO + 1u64] - eye)
+        let rank: u32 = 0u32
+        for j in 0..w.n {
+            let dj: f32 = std.f32.abs(w.geo[j * RW_GEO + 1u64] - eye)
+            if dj < di || (dj == di && j < i) { rank += 1u32 }
+        }
+        w.heal_rank[i] = rank
+    }
+}
+
+/// One frame of the ledger: the odometer, the snap back, the healing.
+priv fn rw_tick_text<M>(mut w: ReqWords, now_s: f32, mut cmds: web.Cmds<M>) {
+    if w.n == 0u64 { return }
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("text")
+    if w.healing {
+        let k: f32 = (now_s - w.heal_at) / w.heal_for
+        let goal: f32 = if k >= 1.0 { w.n.to_f32() } else { w.n.to_f32() * k * k }
+        let left: bool = false
+        for i in 0..w.n {
+            if w.hashed[i] == 0u8 { continue }
+            if w.heal_rank[i].to_f32() < goal {
+                w.hashed[i] = 0u8
+                rw_push_settled(mut b, w, i)
+            } else {
+                left = true
+            }
+        }
+        if !left { w.healing = false }
+    } else if w.rolling {
+        let k: f32 = (now_s - w.roll_at) / RW_ROLL_S
+        for i in 0..w.n {
+            if w.hashed[i] == 0u8 || w.busy_until[i] > 0.0 { continue }
+            let t: Vec<u8> = rw_hashed_text(w, i)
+            let n: u64 = t.len()
+            if k < 1.0 {
+                for c in 0..n {
+                    let was: u8 = w.txt[w.off[i] + c]
+                    if t[c] != was && k < 0.35 + 0.65 * (c.to_f32() / n.to_f32()) {
+                        let nib: u32 = rw_pick_index(mut w, 16u64).to_u32()
+                        t[c] = rw_hex(nib)
+                    }
+                }
+            }
+            rw_push_text(mut b, i, t.view_of(), "")
+        }
+        if k >= 1.0 { w.rolling = false }
+    }
+    for i in 0..w.n {
+        if w.busy_until[i] > 0.0 && now_s >= w.busy_until[i] {
+            w.busy_until[i] = 0.0
+            rw_push_settled(mut b, w, i)
+        }
+    }
+    rw_send(b, 4u64, mut cmds)
+}
+
+/// A real word on screen to strike out, where it is drawn now: (found, left, top, width, height), client px.
+priv fn rw_pick_word(mut w: ReqWords, sy: f32, vh: f32) -> (bool, f32, f32, f32, f32) {
+    let tries: u32 = 0u32
+    while tries < 12u32 && w.n > 0u64 {
+        tries += 1u32
+        let i: u64 = rw_pick_index(mut w, w.n)
+        let o: u64 = i * RW_GEO
+        let ww: f32 = w.geo[o + 2u64]
+        let hh: f32 = w.geo[o + 3u64]
+        if (w.flags[i] & RW_F_WORD) == 0u32 || (w.flags[i] & RW_F_COPY) != 0u32 || ww < 8.0 { continue }
+        if !rw_on_screen(w, i, sy, vh) { continue }
+        let x: f32 = w.geo[o] + w.last[i * RW_POSE] - ww * 0.5
+        let y: f32 = w.geo[o + 1u64] - sy + w.last[i * RW_POSE + 1u64] - hh * 0.5
+        return (true, x, y, ww, hh)
+    }
+    (false, 0.0, 0.0, 0.0, 0.0)
+}
+
+// ================================================================== Flight
+
+/// The release reaches one word: a buoyant push up, a little drift aside, a little spin.
+priv fn rw_loose(mut w: ReqWords, mut sim: ReqSim, i: u64) {
+    w.wake[i] = -1.0
+    let b: u64 = i * RS_BODY_FLOATS
+    let m: f32 = w.geo[i * RW_GEO + 5u64]
+    let side: f32 = if rw_rand(mut w) < 0.5 { -1.0 } else { 1.0 }
+    let rise: f32 = 9.0 + rw_rand(mut w) * 11.0
+    let drift: f32 = (rw_rand(mut w) * 2.0 - 1.0) * 4.5
+    let spin: f32 = side * (0.6 + rw_rand(mut w) * 2.6)
+    let depth: f32 = (rw_rand(mut w) * 2.0 - 1.0) * 0.22
+    sim.bodies[b + RS_B_VY] = sim.bodies[b + RS_B_VY] - rise / m
+    sim.bodies[b + RS_B_VX] = sim.bodies[b + RS_B_VX] + drift / m
+    sim.bodies[b + RS_B_VROT] = sim.bodies[b + RS_B_VROT] + spin / m
+    sim.bvz[i] = sim.bvz[i] + depth
+}
+
+/// Gravity is cut, and a wave of release runs down the page over about two bars, the top first.
+/// `settled`: as if the words had been afloat a few seconds already (a jump into a later act).
+priv fn rw_lift(mut w: ReqWords, mut sim: ReqSim, beat_s: f32, sy: f32, settled: bool) {
+    if w.up || w.n == 0u64 { return }
+    w.up = true
+    w.mode = RW_FLOAT
+    w.clock = 0.0
+    w.dil = 1.0
+    w.dil_goal = 1.0
+    w.gust = 0.0
+    sim.reset_bodies(w.n.to_i32())
+    let y0: f32 = 1.0e9
+    let y1: f32 = -1.0e9
+    for i in 0..w.n {
+        let o: u64 = i * RW_GEO
+        let oy: f32 = w.geo[o + 1u64]
+        sim.set_body(i.to_i32(), w.geo[o], oy - sy, w.geo[o + 2u64], w.geo[o + 3u64], w.geo[o + 5u64], 0.0)
+        w.gone[i] = 0.0
+        if oy < y0 { y0 = oy }
+        if oy > y1 { y1 = oy }
+    }
+    let wave: f32 = std.f32.min(5.2, std.f32.max(3.6, beat_s * 8.0))
+    let span: f32 = std.f32.max(1.0, y1 - y0)
+    for i in 0..w.n {
+        let o: u64 = i * RW_GEO
+        if !settled {
+            let jitter: f32 = rw_rand(mut w) * 0.08
+            w.wake[i] = ((w.geo[o + 1u64] - y0) / span) * wave + jitter
+            continue
+        }
+        // Its impulse carried 3.2 s through the drag.
+        rw_loose(mut w, mut sim, i)
+        let b: u64 = i * RS_BODY_FLOATS
+        let keep: f32 = std.f32.exp(-3.2 / RW_AIR_TAU)
+        let reach: f32 = RW_AIR_TAU * (1.0 - keep)
+        let top: f32 = w.geo[o + 1u64] - w.geo[o + 3u64] * 0.5
+        sim.bodies[b + RS_B_X] = sim.bodies[b + RS_B_VX] * reach
+        sim.bodies[b + RS_B_Y] = std.f32.max(sim.bodies[b + RS_B_VY] * reach, w.geo[o + 4u64] - top)
+        sim.bodies[b + RS_B_ROT] = sim.bodies[b + RS_B_VROT] * reach
+        sim.bodies[b + RS_B_Z] = std.f32.max(-1.0, std.f32.min(1.0, sim.bvz[i] * reach))
+        sim.bodies[b + RS_B_VX] = sim.bodies[b + RS_B_VX] * keep
+        sim.bodies[b + RS_B_VY] = sim.bodies[b + RS_B_VY] * keep
+        sim.bodies[b + RS_B_VROT] = sim.bodies[b + RS_B_VROT] * keep
+        sim.bvz[i] = sim.bvz[i] * keep
+    }
+}
+
+/// The storm takes hold of what floats: only ever up a level (1 rain, 2 overdrive, 3 apocalypse).
+priv fn rw_storm(mut w: ReqWords, level: f32) {
+    if w.up && level > w.gust { w.gust = level }
+}
+
+/// The freeze: the clock stops, and every word hangs exactly where it is.
+priv fn rw_hold(mut w: ReqWords) {
+    if w.up { w.dil_goal = 0.0 }
+}
+
+/// The return: the clock runs again and a sink opens at (x, y), page px, for `secs`.
+priv fn rw_tug(mut w: ReqWords, x: f32, y: f32, secs: f32) {
+    if !w.up || w.mode != RW_FLOAT { return }
+    w.mode = RW_RETURN
+    w.dil_goal = 1.0
+    w.sink_x = x
+    w.sink_y = y
+    w.tug_at = w.clock
+    w.tug_for = std.f32.max(0.3, secs)
+}
+
+/// Back down: a critically damped spring brings every word to its line inside `secs`.
+priv fn rw_home(mut w: ReqWords, secs: f32) {
+    if !w.up || w.mode == RW_HOME { return }
+    w.mode = RW_HOME
+    w.dil = 1.0
+    w.dil_goal = 1.0
+    w.home_w = 9.0 / std.f32.max(0.2, secs)
+}
+
+/// A shockwave out of a client point through every floating word.
+priv fn rw_shock(w: ReqWords, mut sim: ReqSim, cx: f32, cy: f32, strength: f32) {
+    if w.up && w.mode == RW_FLOAT { sim.impulse_radial(cx, cy, strength, 1.0) }
+}
+
+/// Lightning at client x `bx`: a blast out from the bolt's whole stem, sideways and a little down.
+priv fn rw_bolt(mut w: ReqWords, mut sim: ReqSim, bx: f32, strength: f32) {
+    if !w.up || w.mode != RW_FLOAT { return }
+    for i in 0..w.n {
+        let b: u64 = i * RS_BODY_FLOATS
+        let m: f32 = w.geo[i * RW_GEO + 5u64]
+        let dx: f32 = w.geo[i * RW_GEO] + sim.bodies[b + RS_B_X] - bx
+        let imp: f32 = std.f32.min(RS_SHOCK_MAX, (strength * RS_SHOCK_K * 0.9) / (std.f32.abs(dx) + 80.0)) / m
+        if imp < 0.4 { continue }
+        let side: f32 = if dx < 0.0 { -1.0 } else { 1.0 }
+        let spin: f32 = rs_body_torque(imp, w.geo[i * RW_GEO + 2u64], rw_rand(mut w), side)
+        sim.bodies[b + RS_B_VX] = sim.bodies[b + RS_B_VX] + side * imp
+        sim.bodies[b + RS_B_VY] = sim.bodies[b + RS_B_VY] + imp * 0.25
+        sim.bodies[b + RS_B_VROT] = rs_clampf(sim.bodies[b + RS_B_VROT] + spin, -RS_SPIN_MAX, RS_SPIN_MAX)
+    }
+}
+
+/// The lockup's type, a wall to every word that did not stand in it: left, top, width, height, client px.
+@derive(Copy)
+priv struct ReqWall {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// One frame of the room's time; `air` is the storm's draft on the words (px/s).
+priv fn rw_step<M>(
+    mut w: ReqWords,
+    mut sim: ReqSim,
+    dt: f32,
+    air: f32,
+    vw: f32,
+    vh: f32,
+    sy: f32,
+    wall: ReqWall,
+    mut cmds: web.Cmds<M>,
+) {
+    if !w.up || w.n == 0u64 || dt <= 0.0 { return }
+    w.dil += (w.dil_goal - w.dil) * (1.0 - std.f32.exp(-dt / 0.045))
+    if w.dil_goal == 0.0 && w.dil < 0.004 { w.dil = 0.0 }
+    let h: f32 = dt * w.dil
+    if h <= 0.0 { return }
+    let whole: f32 = std.f32.ceil(h * 60.0 - 0.000001)
+    let steps: u32 = if whole <= 1.0 { 1u32 } else if whole >= 4.0 { 4u32 } else { whole.to_i32().to_u32() }
+    for _k in 0..steps { rw_integrate(mut w, mut sim, h / steps.to_f32(), air, vw, vh, sy, wall) }
+    rw_write(mut w, sim, mut cmds)
+}
+
+priv fn rw_integrate(mut w: ReqWords, mut sim: ReqSim, dt: f32, air: f32, vw: f32, vh: f32, sy: f32, wall: ReqWall) {
+    w.clock += dt
+    if w.mode == RW_HOME {
+        let k1: f32 = w.home_w * w.home_w
+        let k2: f32 = 2.0 * w.home_w
+        for i in 0..w.n {
+            let b: u64 = i * RS_BODY_FLOATS
+            let vx: f32 = sim.bodies[b + RS_B_VX] + (-k1 * sim.bodies[b + RS_B_X] - k2 * sim.bodies[b + RS_B_VX]) * dt
+            let vy: f32 = sim.bodies[b + RS_B_VY] + (-k1 * sim.bodies[b + RS_B_Y] - k2 * sim.bodies[b + RS_B_VY]) * dt
+            let vr: f32 = sim.bodies[b + RS_B_VROT] + (-k1 * sim.bodies[b + RS_B_ROT] - k2 * sim.bodies[b + RS_B_VROT]) * dt
+            let vz: f32 = sim.bvz[i] + (-k1 * sim.bodies[b + RS_B_Z] - k2 * sim.bvz[i]) * dt
+            sim.bodies[b + RS_B_VX] = vx
+            sim.bodies[b + RS_B_VY] = vy
+            sim.bodies[b + RS_B_VROT] = vr
+            sim.bvz[i] = vz
+            sim.bodies[b + RS_B_X] = sim.bodies[b + RS_B_X] + vx * dt
+            sim.bodies[b + RS_B_Y] = sim.bodies[b + RS_B_Y] + vy * dt
+            sim.bodies[b + RS_B_ROT] = sim.bodies[b + RS_B_ROT] + vr * dt
+            sim.bodies[b + RS_B_Z] = rs_clampf(sim.bodies[b + RS_B_Z] + vz * dt, -1.0, 1.0)
+            w.gone[i] = std.f32.max(0.0, w.gone[i] - dt / 0.25)
+        }
+        return
+    }
+    // The bodies live in client px, so walls, lockup and sink share one frame while the page scrolls.
+    for i in 0..w.n {
+        if w.mode == RW_FLOAT && w.wake[i] >= 0.0 && w.clock >= w.wake[i] { rw_loose(mut w, mut sim, i) }
+        sim.bodies[i * RS_BODY_FLOATS + RS_B_OY] = w.geo[i * RW_GEO + 1u64] - sy
+    }
+    let ret: f32 = if w.mode == RW_RETURN { rf_clamp01((w.clock - w.tug_at) / w.tug_for) } else { 0.0 }
+    let mode: i32 = if w.mode == RW_RETURN { RS_MODE_RETURN } else if w.gust > 0.0 { RS_MODE_STORM } else { RS_MODE_FLOAT }
+    let gust: f32 = if w.gust > 0.0 { std.f32.max(0.4, std.f32.abs(air) / 480.0) } else { 0.0 }
+    sim.step_bodies(dt, mode, gust, vw, vh, wall.x, wall.y, wall.w, wall.h, w.sink_x, w.sink_y - sy, ret)
+    for i in 0..w.n {
+        let b: u64 = i * RS_BODY_FLOATS
+        let o: u64 = i * RW_GEO
+        if w.mode == RW_FLOAT {
+            let top: f32 = w.geo[o + 1u64] - w.geo[o + 3u64] * 0.5 + sim.bodies[b + RS_B_Y]
+            if top < w.geo[o + 4u64] {
+                sim.bodies[b + RS_B_Y] = sim.bodies[b + RS_B_Y] + (w.geo[o + 4u64] - top)
+                if sim.bodies[b + RS_B_VY] < 0.0 { sim.bodies[b + RS_B_VY] = -sim.bodies[b + RS_B_VY] * RS_RESTITUTION }
+            }
+        } else if ret >= RS_RECOIL_END {
+            let dx: f32 = w.sink_x - (w.geo[o] + sim.bodies[b + RS_B_X])
+            let dy: f32 = w.sink_y - (w.geo[o + 1u64] + sim.bodies[b + RS_B_Y])
+            if std.f32.sqrt(dx * dx + dy * dy) < RS_SWALLOW_R + w.geo[o + 2u64] * 0.12 {
+                w.gone[i] = std.f32.min(1.0, w.gone[i] + dt / 0.12)
+            }
+        }
+    }
+}
+
+/// Every pose that moved, in one command: translate, roll, and depth as scale.
+priv fn rw_write<M>(mut w: ReqWords, sim: ReqSim, mut cmds: web.Cmds<M>) {
+    let out = std.bytes.Bytes.with_capacity(6144u64)
+    out.push_str("pose")
+    for i in 0..w.n {
+        let b: u64 = i * RS_BODY_FLOATS
+        let q: u64 = i * RW_POSE
+        let x: f32 = sim.bodies[b + RS_B_X]
+        let y: f32 = sim.bodies[b + RS_B_Y]
+        let rot: f32 = sim.bodies[b + RS_B_ROT]
+        let z: f32 = sim.bodies[b + RS_B_Z]
+        let sx: f32 = (1.0 + 0.06 * z) * (1.0 - 0.7 * w.gone[i])
+        let sh: f32 = sx * (1.0 - 0.05 * std.f32.abs(z))
+        let alpha: f32 = 1.0 - w.gone[i]
+        let still: bool = std.f32.abs(x - w.last[q]) < 0.04 && std.f32.abs(y - w.last[q + 1u64]) < 0.04
+            && std.f32.abs(rot - w.last[q + 2u64]) < 0.04 && std.f32.abs(sx - w.last[q + 3u64]) < 0.0015
+            && std.f32.abs(sh - w.last[q + 4u64]) < 0.0015 && alpha == w.last[q + 5u64]
+        if still { continue }
+        w.last[q] = x
+        w.last[q + 1u64] = y
+        w.last[q + 2u64] = rot
+        w.last[q + 3u64] = sx
+        w.last[q + 4u64] = sh
+        w.last[q + 5u64] = alpha
+        out.push_str("\n${i},")
+        rw_push_fixed(mut out, x, 2u32)
+        out.push_byte(44u8)
+        rw_push_fixed(mut out, y, 2u32)
+        out.push_byte(44u8)
+        rw_push_fixed(mut out, rot, 2u32)
+        out.push_byte(44u8)
+        rw_push_fixed(mut out, sx, 4u32)
+        out.push_byte(44u8)
+        rw_push_fixed(mut out, sh, 4u32)
+        if alpha < 1.0 {
+            out.push_byte(44u8)
+            rw_push_fixed(mut out, alpha, 3u32)
+        }
+    }
+    rw_send(out, 4u64, mut cmds)
+}

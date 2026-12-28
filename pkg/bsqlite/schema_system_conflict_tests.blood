@@ -387,7 +387,7 @@ test "sqlite_stat admission rejects non-plain shapes and DROP respects foreign k
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = std.r#test.TempDir.path(tmp)
 
-        let bad_shapes: [(str, InjectRoot, str); 16] = [
+        let bad_shapes: [(str, InjectRoot, str); 15] = [
             ("sqlite_stat1", .IndexLeaf,
                 "CREATE TABLE sqlite_stat1(tbl,idx,stat,PRIMARY KEY(tbl)) WITHOUT ROWID"),
             ("sqlite_stat1", .TableLeaf,
@@ -396,7 +396,6 @@ test "sqlite_stat admission rejects non-plain shapes and DROP respects foreign k
                 "CREATE TABLE sqlite_stat1(tbl REFERENCES p(id),idx,stat)"),
             ("sqlite_stat2", .TableLeaf,
                 "CREATE TABLE sqlite_stat2(tbl,idx,s,FOREIGN KEY(idx) REFERENCES p(id))"),
-            ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl UNIQUE,idx,stat)"),
             ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(idx,stat)"),
             ("sqlite_stat3", .TableLeaf, "CREATE TABLE sqlite_stat3(tbl,stat)"),
             ("sqlite_stat1", .TableLeaf, "CREATE TABLE sqlite_stat1(tbl,idx AS (tbl),stat)"),
@@ -423,6 +422,37 @@ test "sqlite_stat admission rejects non-plain shapes and DROP respects foreign k
             }
             assert schema_compat_open_writer_err(p) is .Some(.Unsupported)
         }
+        // Inject the companion implicit autoindex row for UNIQUE so a missing
+        // autoindex reservation cannot mask the sqlite_stat1 rejection, and
+        // check admit_stat_table directly to isolate def.autos from the
+        // sqlite_ index guard.
+        let uniq_sql = "CREATE TABLE sqlite_stat1(tbl UNIQUE,idx,stat)"
+        let uniq_def = write_table_with_key_mode(uniq_sql, default_hash_key(), .DeferUnsupported)?
+        assert uniq_def.autos.len() == 1
+        assert (try admit_stat_table(uniq_def)) is .Err(.Unsupported)
+        let ok_def = write_table_with_key_mode(
+            "CREATE TABLE sqlite_stat1(tbl TEXT,idx TEXT,stat TEXT)",
+            default_hash_key(),
+            .DeferUnsupported,
+        )?
+        assert (try admit_stat_table(ok_def)) is .Ok(())
+        let uniq_p = "$dir/bad-unique.sqlite"
+        {
+            let db = Database.open_writer(uniq_p, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY)")?
+            schema_compat_inject(mut db, [
+                SchemaInject {
+                    kind: "table", name: "sqlite_stat1", table: "sqlite_stat1",
+                    root: .TableLeaf, sql: uniq_sql.clone(),
+                },
+                SchemaInject {
+                    kind: "index", name: "sqlite_autoindex_sqlite_stat1_1", table: "sqlite_stat1",
+                    root: .IndexLeaf, sql: "",
+                },
+            ])?
+        }
+        assert schema_compat_open_writer_err(uniq_p) is .Some(.Unsupported)
         // Plain TEXT affinity stays admitted.
         let text_ok = "$dir/ok-text.sqlite"
         {

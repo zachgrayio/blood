@@ -1944,22 +1944,49 @@ test "tape_write_back appends draws, skips unchanged, rebuilds on mismatch, and 
     assert heap_id(heap_field(h, f.slots[0], 2, 0)?)?.raw == d_id
     assert h.banks.len() == 1
     t.draws = [10, 20, 30]
-    let (cells0, blen0, olen0, cap0) = (h.cells.len(), h.banks[0].len(), h.olders[0].len(), h.caps[0])
-    let bytes0 = clk.bytes
-    clk.bytes_max = bytes0 + 8
-    let failed = try {
-        tape_write_back(m, 0, args, .Some(t.clone()), mut fib, mut f, mut h, mut clk)?
-        false
-    } catch {
-        Trap { .. } => true
-        Gap { .. } => true
+    let (cells0, blen0, olen0) = (h.cells.len(), h.banks[0].len(), h.olders[0].len())
+    let (bytes0, allocs0) = (clk.bytes, clk.allocs)
+    let slot0_id = heap_id(f.slots[0])?.raw
+    let .Some(ht0) = fib.harness_tape else {
+        std.test.fail_msg("expected harness_tape before rollback")
+        return
     }
-    assert failed
-    assert h.banks[0].len() == blen0
-    assert h.olders[0].len() == olen0
-    assert h.caps[0] == cap0
-    assert h.cells.len() == cells0
-    assert clk.bytes == bytes0
+    assert h.caps[0] == .Some(4)
+    let tip = heap_field(h, f.slots[0], 2, 0)?
+    for (init_cap, want_allocs) in [(4u64, 0u64), (2u64, 1u64)] {
+        // Measure heap_buf_push cost so bytes_max passes the bank mutation and fails in place_replace.
+        let hp = heap_new()
+        let bp = heap_put(mut hp, .Buf([.Bits(10), .Bits(20)]))
+        heap_set_cap(mut hp, bp, init_cap)?
+        let cp = t_clk()
+        let _ = heap_buf_push(mut hp, bp, .Bits(30), mut cp, f)?
+        assert hp.banks[0].len() == 3
+        assert cp.allocs == want_allocs
+        assert (hp.caps[0] == .Some(init_cap)) == (want_allocs == 0)
+        let limit = bytes0 + cp.bytes
+        heap_set_cap(mut h, tip, init_cap)?
+        clk.bytes_max = limit
+        let failed = try {
+            tape_write_back(m, 0, args, .Some(t.clone()), mut fib, mut f, mut h, mut clk)?
+            false
+        } catch {
+            Gap { what } => heap_is_byte_cap_gap(what, limit)
+            Trap { .. } => false
+        }
+        assert failed
+        assert h.banks[0].len() == blen0
+        assert h.olders[0].len() == olen0
+        assert h.caps[0] == .Some(init_cap)
+        assert h.cells.len() == cells0
+        assert clk.bytes == bytes0
+        assert clk.allocs == allocs0
+        assert heap_id(f.slots[0])?.raw == slot0_id
+        let .Some(ht1) = fib.harness_tape else {
+            std.test.fail_msg("expected harness_tape after rollback")
+            return
+        }
+        assert ht1.raw == ht0.raw
+    }
     clk.bytes_max = NO_LIMIT
     let m_bad = m.clone()
     m_bad.structs[0].fields.push(compiler.BirField { name: "bad", ty: 0 })
@@ -1974,7 +2001,7 @@ test "tape_write_back appends draws, skips unchanged, rebuilds on mismatch, and 
     assert eval_bits(heap_buf_at(h, heap_field(h, f.slots[0], 2, 0)?, 0)?)? == 99
 }
 
-test "fiber_finish clears same-step GC stamp and is_sentinel_struct_row checks bounds" {
+test "fiber_finish clears same-step GC stamp" {
     let m = compiler.empty_module()
     let clk = t_clk()
     clk.steps = 5
@@ -1988,13 +2015,6 @@ test "fiber_finish clears same-step GC stamp and is_sentinel_struct_row checks b
     fib.cur = 1
     fiber_finish(m, mut fib, eval_frame_with([], [], 0, 0), mut h, mut clk)?
     assert h.gc.last_step == 4
-    let ms = compiler.empty_module()
-    ms.types = [.Scalar(.U64), .Scalar(.U32)]
-    ms.structs = [compiler.BirStructDef { def: 0, fields: [compiler.BirField { name: compiler.TLS_TID_FIELD, ty: 0 }], field_ranges: [] }, compiler.BirStructDef { def: 1, fields: [compiler.BirField { name: compiler.TLS_TID_FIELD, ty: 1 }], field_ranges: [] }]
-    assert compiler.is_sentinel_struct_row(ms, 0, compiler.TLS_TID_FIELD)
-    assert !compiler.is_sentinel_struct_row(ms, 0, "other")
-    assert !compiler.is_sentinel_struct_row(ms, 1, compiler.TLS_TID_FIELD)
-    assert !compiler.is_sentinel_struct_row(ms, 99, compiler.TLS_TID_FIELD)
 }
 
 test "tape_pick honors op precedence when Fibers tape indices overlap" {

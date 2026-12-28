@@ -700,16 +700,18 @@ test "dt_strftime and printf helpers enforce MAX_BUFFERED_RECORD before growing"
     let out = std.bytes.Bytes.with_capacity(MAX_BUFFERED_RECORD)
     push_repeat_byte(mut out, 'a', MAX_BUFFERED_RECORD - 9)
     let cap0 = out.cap()
-    assert (try dt_strftime(0, false, b"%F", mut out)) is .Err(.ResourceLimit)
+    assert (try dt_strftime(0, false, .None, b"%F", mut out)) is .Err(.ResourceLimit)
     assert out.len() == MAX_BUFFERED_RECORD - 9; assert out.cap() == cap0
-    assert dt_strftime(0, false, b"%T", mut out)?; assert out.len() == MAX_BUFFERED_RECORD - 1
-    assert (try dt_strftime(-500, true, b"%s", mut out)) is .Err(.ResourceLimit)
-    assert dt_strftime(0, false, b"%s", mut out)?; assert out.len() == MAX_BUFFERED_RECORD
+    assert dt_strftime(0, false, .None, b"%T", mut out)?
+    assert out.len() == MAX_BUFFERED_RECORD - 1
+    assert (try dt_strftime(-500, true, .None, b"%s", mut out)) is .Err(.ResourceLimit)
+    assert dt_strftime(0, false, .None, b"%s", mut out)?; assert out.len() == MAX_BUFFERED_RECORD
     for spec in [b"x"[..], b"%Y"[..], b"%f"[..], b"%J"[..]] {
-        assert (try dt_strftime(0, false, spec, mut out)) is .Err(.ResourceLimit)
+        assert (try dt_strftime(0, false, .None, spec, mut out)) is .Err(.ResourceLimit)
         assert out.len() == MAX_BUFFERED_RECORD
     }
-    assert !dt_strftime(0, false, b"%q", mut out)?
+    assert (try dt_strftime(0, false, .Some(1.2345), b"%f", mut out)) is .Err(.ResourceLimit)
+    assert !dt_strftime(0, false, .None, b"%q", mut out)?
     assert out.len() == MAX_BUFFERED_RECORD && out.cap() == cap0
     let gb = std.bytes.Bytes.new()
     assert (try push_grouped_digits(mut gb, b"1234", 4, true, MAX_BUFFERED_RECORD - 4)) is .Err(.ResourceLimit); assert gb.len() == 0
@@ -827,5 +829,46 @@ test "subsecond modifier and subsec/subsecond time-values match SQLite" {
         dt_assert_nondet_sql(mut db, "INSERT INTO rt(a) VALUES('subsec')")?
         dt_assert_nondet_sql(mut db, "INSERT INTO rt(a) VALUES('subsecond')")?
         assert integer_cell(db.query("SELECT count(*) FROM rt")?.rows[0].vals[0])? == 0
+    }
+}
+
+test "printf and concat reuse hoisted scratch buffers without leaking prior bytes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fmt-reuse", "")?
+        defer Database.close(move db)
+
+        // Mix every specifier family that shares body, scratch, and prefix (including
+        // group_float_int replacing body, zero #x, Inf, NULL, and numeric %s/%c/%q/%Q/%w).
+        let mixed = db.query(
+            "SELECT printf('%+d|% d|%d|%u|%#x|%#X|%#p|%#o|%#x|%#.4x|%+,0.1f|% .1f|%f|%s|%s|%c|%q|%Q|%Q|%w|%d', -12345, 7, 0, 9, 255, 255, 26, 63, 0, 7, 12345.5, 3.0, 9e999, 98765, NULL, 42, 123, 456, NULL, 789, -1)"
+        )?.rows[0].vals[0]
+        assert mixed is .Text(got_m) && dropin_text_is(
+            got_m,
+            "-12345| 7|0|9|0xff|0XFF|0x1A|077|0|0x0007|+12,345.5| 3.0|Inf|98765||4|123|'456'|NULL|789|-1"
+        )
+
+        let cc = db.query("SELECT concat_ws('-', 1000, NULL, 2, 'hi', 300000, 4)")?.rows[0].vals[0]
+        assert cc is .Text(got_c) && dropin_text_is(got_c, "1000-2-hi-300000-4")
+
+        // Allocation count for printf and concat must not grow linearly per specifier/numeric arg.
+        let sqls = [
+            "SELECT printf('%+d %+d', -1, -2)",
+            "SELECT printf('%+d %+d %+d %+d %+d %+d %+d %+d %+d %+d %+d %+d %+d %+d %+d %+d', -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15, -16)",
+            "SELECT concat(1, 2)",
+            "SELECT concat(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)",
+        ]
+        let counts: [u64; 4] = [0u64; 4]
+        for idx in 0u64..4u64 {
+            let st = db.prepare(sqls[idx])?
+            let a0 = std.perf.heap_allocs()
+            let sr = try st.step(mut db)
+            counts[idx] = std.perf.heap_allocs() - a0
+            checked_finish(move st, mut db)?
+            assert sr is .Ok(.Row)
+        }
+        // Without hoisting, 14 extra '%+d' specifiers add >= 42 scratch Bytes allocations,
+        // and 14 extra numeric concat args add >= 14 Bytes allocations.
+        assert counts[0u64] > 0u64 && counts[1u64] <= counts[0u64] + 8u64
+        assert counts[2u64] > 0u64 && counts[3u64] <= counts[2u64] + 4u64
     }
 }

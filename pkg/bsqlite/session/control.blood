@@ -396,6 +396,8 @@ priv fn ensure_rollback_write_in(mut s: Session, maps: [ShmMap]) needs { std.sys
     }
     refresh_session_state(mut s, s.pager.lease.access, changed)?
     if s.pager.lease.access is .SharedWriter {
+        release_read_lock(mut s.pager)
+        if s.pager.phase is .Poisoned { fail Error.Io }
         acquire_wal_write_lock(mut s.pager)?
         let wal_changed = refresh_writer_locked_in(mut s.pager, maps)?
         refresh_session_state(mut s, .SharedWriter, wal_changed)?
@@ -913,12 +915,14 @@ priv fn parse_control(sql: [u8]) -> Control fails { Error } {
         return .RollbackTo(name)
     }
     if p.consume("REINDEX") {
-        let name: Option<str> = .None
-        if p.peek().kind != TK_END {
-            name = .Some(main_name(mut p)?)
+        let target: ReindexTarget = if p.peek().kind == TK_END {
+            .All
+        } else {
+            let (name, qualified) = main_name_qualified(mut p)?
+            if qualified { .Qualified(name) } else { .Named(name) }
         }
         end_statement(p)?
-        return .Reindex(name)
+        return .Reindex(target)
     }
     if p.word("PRAGMA") { return .Pragma(parse_pragma(sql)?) }
     if p.consume("VACUUM") {

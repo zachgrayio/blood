@@ -26,7 +26,8 @@ priv fn fn_may_read_never_static(f: BirFunction) -> bool {
         for ii in 0..f.blocks[bi].insts.len() {
             match f.blocks[bi].insts[ii].op {
                 BirOp.BufSet { .. } | BirOp.BufPop { .. } | BirOp.BufTruncate { .. }
-                | BirOp.BufCopyBytes { .. } | BirOp.StoreLe { .. } | BirOp.BufSlice { .. } => return true
+                | BirOp.BufCopyBytes { .. } | BirOp.StoreLe { .. } | BirOp.BufSlice { .. }
+                | BirOp.BufGet { source: BirBufRead.Place { .. }, take: true, .. } => return true
                 BirOp.StorePlace { place, .. } | BirOp.LendPlace { place, .. } | BirOp.StrPush { place, .. }
                 | BirOp.BufPush { place, .. } | BirOp.BufPushWithinCap { place, .. } | BirOp.BufGrowU8 { place, .. }
                 | BirOp.BufStrView { place, .. } | BirOp.RtSliceFromParts { place, .. } | BirOp.RtBindBorrow { place, .. } | BirOp.CryptoSha256Blocks { state: place, .. } | BirOp.CryptoAesCtrXor { dst: place, .. } | BirOp.CryptoGhashBlocks { tag: place, .. } | BirOp.CryptoSha512Blocks { state: place, .. } | BirOp.CryptoSha1Blocks { state: place, .. } | BirOp.AtomicAddr { place, .. } | BirOp.VolatileZero { place, .. } => if place_has_index(place) { return true }
@@ -228,6 +229,16 @@ priv fn large_switch_arm_blocks(f: BirFunction) -> Set<u32> {
     large_switch_arm_blocks_core(f, Vec.filled(nb, false))
 }
 
+/// Records `bi` once as a predecessor of `target`. Callers iterate `bi` in strictly ascending order
+/// (`0..nb`), so checking the tail deduplicates parallel edges in O(1).
+priv fn push_pred_idx(mut pred_idxs: Vec<Vec<u64>>, blk_idx: Map<u32, u64>, target: u32, bi: u64) {
+    let Option.Some(ti) = blk_idx.lookup(target) else { return }
+    let n = pred_idxs[ti].len()
+    if n == 0u64 || pred_idxs[ti][n - 1u64] != bi {
+        pred_idxs[ti].push(bi)
+    }
+}
+
 /// Returns the set of BIR block IDs belonging exclusively to arms of a non-cold, non-fallible
 /// large `Switch` (`cases.len() >= SWITCH_COLD_ARMS_MIN`) inside `f`, requiring each seeded
 /// `Switch` to be forward-reachable from block `0` along non-cold edges (excluding `1:10000`
@@ -241,34 +252,18 @@ priv fn large_switch_arm_blocks_core(f: BirFunction, fallible_sw: Vec<bool>) -> 
     let blk_idx = Map.with_capacity<u32, u64>(nb)
     for bi in 0..nb { blk_idx.insert(f.blocks[bi].id, bi) }
 
-    // Record distinct predecessor block IDs (and predecessor indices) per block.
-    let preds: Vec<Vec<u32>> = [Vec.new<u32>() for _ in 0..nb]
+    // Record distinct predecessor block indices per block (strictly ascending `bi`).
     let pred_idxs: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..nb]
     for bi in 0..nb {
-        let src = f.blocks[bi].id
         match f.blocks[bi].term {
-            BirTerminator.Jump { target } => {
-                if blk_idx.lookup(target) is Option.Some(ti) && !preds[ti].contains(src) {
-                    preds[ti].push(src); pred_idxs[ti].push(bi)
-                }
-            }
+            BirTerminator.Jump { target } => push_pred_idx(mut pred_idxs, blk_idx, target, bi)
             BirTerminator.Branch { then_bb, else_bb, .. } => {
-                if blk_idx.lookup(then_bb) is Option.Some(ti) && !preds[ti].contains(src) {
-                    preds[ti].push(src); pred_idxs[ti].push(bi)
-                }
-                if blk_idx.lookup(else_bb) is Option.Some(ei) && !preds[ei].contains(src) {
-                    preds[ei].push(src); pred_idxs[ei].push(bi)
-                }
+                push_pred_idx(mut pred_idxs, blk_idx, then_bb, bi)
+                push_pred_idx(mut pred_idxs, blk_idx, else_bb, bi)
             }
             BirTerminator.Switch { cases, default_bb, .. } => {
-                for c in cases {
-                    if blk_idx.lookup(c.block) is Option.Some(ci) && !preds[ci].contains(src) {
-                        preds[ci].push(src); pred_idxs[ci].push(bi)
-                    }
-                }
-                if blk_idx.lookup(default_bb) is Option.Some(di) && !preds[di].contains(src) {
-                    preds[di].push(src); pred_idxs[di].push(bi)
-                }
+                for c in cases { push_pred_idx(mut pred_idxs, blk_idx, c.block, bi) }
+                push_pred_idx(mut pred_idxs, blk_idx, default_bb, bi)
             }
             _ => ()
         }
@@ -357,7 +352,6 @@ priv fn large_switch_arm_blocks_core(f: BirFunction, fallible_sw: Vec<bool>) -> 
         if !hot_from_entry[bi] || fallible_sw[bi] { continue }
         let BirTerminator.Switch { cases, default_bb, .. } = f.blocks[bi].term else { continue }
         if cases.len() < SWITCH_COLD_ARMS_MIN { continue }
-        let sw_id = f.blocks[bi].id
         let hits = Map.new<u32, u64>()
         for c in cases {
             let prev = hits.lookup(c.block) ?? 0u64
@@ -369,7 +363,7 @@ priv fn large_switch_arm_blocks_core(f: BirFunction, fallible_sw: Vec<bool>) -> 
             if (hits.lookup(tid) ?? 0u64) >= max_shared { continue }
             let Option.Some(ti) = blk_idx.lookup(tid) else { continue }
             if !reaches_ok[ti] { continue }
-            if preds[ti].len() == 1u64 && preds[ti][0] == sw_id {
+            if pred_idxs[ti].len() == 1u64 && pred_idxs[ti][0] == bi {
                 let _ = arms.insert(tid)
                 work.push(ti)
             }
@@ -401,9 +395,9 @@ priv fn large_switch_arm_blocks_core(f: BirFunction, fallible_sw: Vec<bool>) -> 
             if arms.contains(tid) { continue }
             let Option.Some(ti) = blk_idx.lookup(tid) else { continue }
             if !reaches_ok[ti] { continue }
-            if preds[ti].len() == 0u64 || preds[ti].len() > 2u64 { continue }
-            let all_in_arms = for pid in preds[ti] {
-                if !arms.contains(pid) { break false }
+            if pred_idxs[ti].len() == 0u64 || pred_idxs[ti].len() > 2u64 { continue }
+            let all_in_arms = for pi in pred_idxs[ti] {
+                if !arms.contains(f.blocks[pi].id) { break false }
             } else { true }
             if all_in_arms {
                 let _ = arms.insert(tid)
@@ -489,7 +483,9 @@ priv fn emit_unit_leaves(
         lf.counted = Option<FnOwnership>.None
         let inline_attr: InlineAttr = if lf.always_inline { InlineAttr.Always } else if lf.inline_hint { InlineAttr.Hint } else if weight <= ARRAY_PLACE_INLINE_LINE && takes_array_place(lf, m, labi) { InlineAttr.Always } else if weight <= INLINE_LEAF_MAX { InlineAttr.Hint } else { InlineAttr.Auto }
         e.out = ""
-        let lns: Vec<u32> = if fn_may_read_never_static(lf) { buf_never_static_roots(lf, m.types.view_of(), no_buf, 0, clean) } else { Vec.new() }
+        let lns: Vec<u32> = if fn_may_read_never_static(lf) {
+            buf_never_static_roots(lf, m.types.view_of(), no_buf, input.leaves[li].never_static_params, clean)
+        } else { Vec.new() }
         // Scope Apple Mach-O's `"."` `DW_AT_comp_dir` placeholder strictly to the compile unit:
         // child `UnitLeaf` `!DIFile`s use `""` so inlined sealed `std` leaves never emit `./std/...`.
         let leaf_source: Option<UnitSource> = match input.leaves[li].source {

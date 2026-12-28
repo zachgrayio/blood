@@ -7,129 +7,88 @@ priv fn p_bytes(s: str) -> std.bytes.Bytes {
     b
 }
 
-priv fn parse_ok(src: str, posix: bool, enc: Encoding) -> ProgramAst {
-    try {
-        parse_program_safe(p_bytes(src), posix, enc, false)?
-    } catch {
-        ParseError { .. } => {
-            assert false
-            ProgramAst.new(posix, enc)
-        },
-    }
+priv fn parse_ok(src: str, posix: bool, enc: Encoding) -> ProgramAst needs { std.test.Asserts } {
+    try { parse_program_safe(p_bytes(src), posix, enc, false)? }
+        catch { ParseError { .. } => { assert false; ProgramAst.new(posix, enc) } }
 }
 
 priv fn parse_err(src: str, posix: bool) -> bool {
-    try {
-        let _ = parse_program_safe(p_bytes(src), posix, .Utf8, false)?
-        false
-    } catch {
-        ParseError { .. } => true,
-    }
+    try { let _ = parse_program_safe(p_bytes(src), posix, .Utf8, false)?; false }
+        catch { ParseError { .. } => true }
 }
 
 priv fn parse_err_msg(src: str) -> Option<str> {
-    try {
-        let _ = parse_program_safe(p_bytes(src), false, .Utf8, false)?
-        .None
-    } catch {
-        ParseError { msg, .. } => .Some(msg),
-    }
+    try { let _ = parse_program_safe(p_bytes(src), false, .Utf8, false)?; .None }
+        catch { ParseError { msg, .. } => .Some(msg) }
 }
 
 priv fn parse_safe_err(src: str) -> bool {
-    try {
-        let _ = parse_program_safe(p_bytes(src), false, Encoding.Utf8, true)?
-        false
-    } catch {
-        ParseError { safe, .. } => safe,
-    }
+    try { let _ = parse_program_safe(p_bytes(src), false, .Utf8, true)?; false }
+        catch { ParseError { safe, .. } => safe }
 }
 
 priv fn parse_safe_ok(src: str) -> bool {
-    try {
-        let _ = parse_program_safe(p_bytes(src), false, Encoding.Utf8, true)?
-        true
-    } catch {
-        ParseError { .. } => false,
-    }
+    try { let _ = parse_program_safe(p_bytes(src), false, .Utf8, true)?; true }
+        catch { ParseError { .. } => false }
 }
 
 /// Returns the sole expression in `BEGIN { <expr>; }`.
-priv fn first_begin_expr(ast: ProgramAst) -> ExprId {
-    assert ast.begins.len() == 1u64
-    match ast.stmts[ast.begins[0].raw.to_u64()] {
-        .Block { stmts } => {
-            assert stmts.len() == 1u64
-            match ast.stmts[stmts[0].raw.to_u64()] {
-                .Expr { expr } => expr,
-                _ => { assert false; ExprId { raw: 0u32 } },
-            }
-        },
-        _ => { assert false; ExprId { raw: 0u32 } },
-    }
+priv fn first_begin_expr(ast: ProgramAst) -> ExprId needs { std.test.Asserts } {
+    let s = first_begin_stmt(ast)
+    let .Expr { expr } = ast.stmts[s.raw.to_u64()] else { assert false; return ExprId { raw: 0 } }
+    expr
 }
 
-priv fn first_begin_stmt(ast: ProgramAst) -> StmtId {
-    assert ast.begins.len() == 1u64
-    match ast.stmts[ast.begins[0].raw.to_u64()] {
-        .Block { stmts } => {
-            assert stmts.len() == 1u64
-            stmts[0]
-        },
-        _ => { assert false; StmtId { raw: 0u32 } },
-    }
+priv fn first_begin_stmt(ast: ProgramAst) -> StmtId needs { std.test.Asserts } {
+    assert ast.begins.len() == 1
+    let b = ast.begins[0].raw.to_u64()
+    let .Block { stmts } = ast.stmts[b] else { assert false; return StmtId { raw: 0 } }
+    assert stmts.len() == 1
+    stmts[0]
+}
+
+priv fn expect_binary(
+    ast: ProgramAst, id: ExprId, want: BinOp,
+) -> (ExprId, ExprId) needs { std.test.Asserts } {
+    let z = ExprId { raw: 0 }
+    let .Binary { op, lhs, rhs } = ast.exprs[id.raw.to_u64()] else { assert false; return (z, z) }
+    assert op == want
+    (lhs, rhs)
+}
+
+priv fn expect_rel(
+    ast: ProgramAst, id: ExprId, want: RelOp,
+) -> (ExprId, ExprId) needs { std.test.Asserts } {
+    let z = ExprId { raw: 0 }
+    let .Rel { op, lhs, rhs } = ast.exprs[id.raw.to_u64()] else { assert false; return (z, z) }
+    assert op == want
+    (lhs, rhs)
 }
 
 /// Checks whether `id` is a `Binary { op: Match, lhs: Field(NumLit(0.0)), rhs: RegexLit(pat) }`.
 priv fn is_rec0_match(ast: ProgramAst, id: ExprId, pat: str) -> bool {
-    match ast.exprs[id.raw.to_u64()] {
-        .Binary { op: BinOp.Match, lhs, rhs } => {
-            let lhs_ok: bool = match ast.exprs[lhs.raw.to_u64()] {
-                .Field { expr } => match ast.exprs[expr.raw.to_u64()] {
-                    .NumLit { val } => val == 0.0,
-                    _ => false,
-                },
-                _ => false,
-            }
-            lhs_ok && is_raw_re(ast, rhs, pat)
-        },
-        _ => false,
-    }
+    let .Binary { op: .Match, lhs, rhs } = ast.exprs[id.raw.to_u64()] else { return false }
+    is_field_num(ast, lhs, 0.0) && is_raw_re(ast, rhs, pat)
 }
 
 priv fn is_raw_re(ast: ProgramAst, id: ExprId, pat: str) -> bool {
-    match ast.exprs[id.raw.to_u64()] {
-        .RegexLit { pat: b } => std.bytes.eq(b.view_of(), pat),
-        _ => false,
-    }
+    ast.exprs[id.raw.to_u64()] is .RegexLit { pat: b } && std.bytes.eq(b.view_of(), pat)
 }
 
 priv fn is_num(ast: ProgramAst, id: ExprId, want: f64) -> bool {
-    match ast.exprs[id.raw.to_u64()] {
-        .NumLit { val } => val == want,
-        _ => false,
-    }
+    ast.exprs[id.raw.to_u64()] is .NumLit { val } && val == want
 }
 
 priv fn is_str(ast: ProgramAst, id: ExprId, want: str) -> bool {
-    match ast.exprs[id.raw.to_u64()] {
-        .StrLit { bytes } => std.bytes.eq(bytes.view_of(), want),
-        _ => false,
-    }
+    ast.exprs[id.raw.to_u64()] is .StrLit { bytes } && std.bytes.eq(bytes.view_of(), want)
 }
 
 priv fn is_var(ast: ProgramAst, id: ExprId, want: str) -> bool {
-    match ast.exprs[id.raw.to_u64()] {
-        .Var { name } => name == want,
-        _ => false,
-    }
+    ast.exprs[id.raw.to_u64()] is .Var { name } && name == want
 }
 
 priv fn is_field_num(ast: ProgramAst, id: ExprId, want: f64) -> bool {
-    match ast.exprs[id.raw.to_u64()] {
-        .Field { expr } => is_num(ast, expr, want),
-        _ => false,
-    }
+    ast.exprs[id.raw.to_u64()] is .Field { expr } && is_num(ast, expr, want)
 }
 
 priv fn push_repeat(mut out: std.bytes.Bytes, s: str, count: u64) {
@@ -174,35 +133,19 @@ test "parser: smoke, empty program, comments, rules, and encoding propagation" {
 test "parser: POSIX.1-2024 CAT > relop > match/notmatch and regex RHS promotion" {
     // `0 == "x" ~ /y/` -> `(0 == "x") ~ /y/` (raw RegexLit RHS).
     let a1: ProgramAst = parse_ok("BEGIN { 0 == \"x\" ~ /y/ }", false, Encoding.Utf8)
-    let e1: ExprId = first_begin_expr(a1)
-    match a1.exprs[e1.raw.to_u64()] {
-        .Binary { op: BinOp.Match, lhs, rhs } => {
-            assert is_raw_re(a1, rhs, "y")
-            match a1.exprs[lhs.raw.to_u64()] {
-                .Rel { op: RelOp.Eq, lhs: l2, rhs: r2 } => {
-                    assert is_num(a1, l2, 0.0) && is_str(a1, r2, "x")
-                },
-                _ => assert false,
-            }
-        },
-        _ => assert false,
-    }
+    let (l1, r1) = expect_binary(a1, first_begin_expr(a1), .Match)
+    assert is_raw_re(a1, r1, "y")
+    let (l1a, r1a) = expect_rel(a1, l1, .Eq)
+    assert is_num(a1, l1a, 0.0)
+    assert is_str(a1, r1a, "x")
 
     // `"a" ~ /a/ == 1` -> `"a" ~ (($0 ~ /a/) == 1)`.
     let a2: ProgramAst = parse_ok("BEGIN { \"a\" ~ /a/ == 1 }", true, Encoding.Utf8)
-    let e2: ExprId = first_begin_expr(a2)
-    match a2.exprs[e2.raw.to_u64()] {
-        .Binary { op: BinOp.Match, lhs, rhs } => {
-            assert is_str(a2, lhs, "a")
-            match a2.exprs[rhs.raw.to_u64()] {
-                .Rel { op: RelOp.Eq, lhs: rl, rhs: rr } => {
-                    assert is_rec0_match(a2, rl, "a") && is_num(a2, rr, 1.0)
-                },
-                _ => assert false,
-            }
-        },
-        _ => assert false,
-    }
+    let (l2, r2) = expect_binary(a2, first_begin_expr(a2), .Match)
+    assert is_str(a2, l2, "a")
+    let (l2a, r2a) = expect_rel(a2, r2, .Eq)
+    assert is_rec0_match(a2, l2a, "a")
+    assert is_num(a2, r2a, 1.0)
 
     // `"a" ~ /a/` keeps raw `RegexLit`; `"a" ~ (/a/)` promotes inner to `$0 ~ /a/`.
     let a3: ProgramAst = parse_ok("BEGIN { \"a\" ~ /a/ }", false, Encoding.Utf8)
@@ -211,37 +154,21 @@ test "parser: POSIX.1-2024 CAT > relop > match/notmatch and regex RHS promotion"
         _ => assert false,
     }
     let a4: ProgramAst = parse_ok("BEGIN { \"a\" ~ (/a/) }", false, Encoding.Utf8)
-    match a4.exprs[first_begin_expr(a4).raw.to_u64()] {
-        .Binary { op: BinOp.Match, lhs, rhs } => {
-            assert is_str(a4, lhs, "a")
-            match a4.exprs[rhs.raw.to_u64()] {
-                .Group { expr } => assert is_rec0_match(a4, expr, "a"),
-                _ => assert false,
-            }
-        },
-        _ => assert false,
-    }
+    let (l4, r4) = expect_binary(a4, first_begin_expr(a4), .Match)
+    assert is_str(a4, l4, "a")
+    let .Group { expr: g4 } = a4.exprs[r4.raw.to_u64()] else { assert false; return }
+    assert is_rec0_match(a4, g4, "a")
 
     // Locked rule 4 (`T.expr:122`): `$1~/abc/ !$2` -> `$1 ~ (($0 ~ /abc/) (!$2))` in both modes.
     for pi in 0..2 {
         let posix: bool = pi == 1
         let a5: ProgramAst = parse_ok("BEGIN { $1~/abc/ !$2 }", posix, Encoding.Utf8)
-        match a5.exprs[first_begin_expr(a5).raw.to_u64()] {
-            .Binary { op: BinOp.Match, lhs, rhs } => {
-                assert is_field_num(a5, lhs, 1.0)
-                match a5.exprs[rhs.raw.to_u64()] {
-                    .Binary { op: BinOp.Concat, lhs: cl, rhs: cr } => {
-                        assert is_rec0_match(a5, cl, "abc")
-                        match a5.exprs[cr.raw.to_u64()] {
-                            .Unary { op: UnOp.Not, expr } => assert is_field_num(a5, expr, 2.0),
-                            _ => assert false,
-                        }
-                    },
-                    _ => assert false,
-                }
-            },
-            _ => assert false,
-        }
+        let (l5, r5) = expect_binary(a5, first_begin_expr(a5), .Match)
+        assert is_field_num(a5, l5, 1.0)
+        let (cl, cr) = expect_binary(a5, r5, .Concat)
+        assert is_rec0_match(a5, cl, "abc")
+        let .Unary { op: .Not, expr: u5 } = a5.exprs[cr.raw.to_u64()] else { assert false; return }
+        assert is_field_num(a5, u5, 2.0)
     }
 
     // CAT tighter than relop: `"a" "b" == "ab"` -> `("a" "b") == "ab"`.
@@ -265,36 +192,23 @@ test "parser: grammar rules 1-3, 5-6 (relop chaining, match chaining, RHS assign
     for pi in 0..2 {
         let posix: bool = pi == 1
         let am: ProgramAst = parse_ok("BEGIN { \"a\" ~ /a/ ~ /1/ }", posix, Encoding.Utf8)
-        match am.exprs[first_begin_expr(am).raw.to_u64()] {
-            .Binary { op: BinOp.Match, lhs, rhs } => {
-                assert is_raw_re(am, rhs, "1")
-                match am.exprs[lhs.raw.to_u64()] {
-                    .Binary { op: BinOp.Match, lhs: l2, rhs: r2 } => {
-                        assert is_str(am, l2, "a") && is_raw_re(am, r2, "a")
-                    },
-                    _ => assert false,
-                }
-            },
-            _ => assert false,
-        }
+        let (lhs, rhs) = expect_binary(am, first_begin_expr(am), .Match)
+        assert is_raw_re(am, rhs, "1")
+        let (l2, r2) = expect_binary(am, lhs, .Match)
+        assert is_str(am, l2, "a")
+        assert is_raw_re(am, r2, "a")
     }
 
     // Rule 3: RHS assignment allowed in both modes; arithmetic LHS assignment rejected.
     for pi in 0..2 {
         let posix: bool = pi == 1
         let ar: ProgramAst = parse_ok("BEGIN { a == b = 1 }", posix, Encoding.Utf8)
-        match ar.exprs[first_begin_expr(ar).raw.to_u64()] {
-            .Rel { op: RelOp.Eq, lhs, rhs } => {
-                assert is_var(ar, lhs, "a")
-                match ar.exprs[rhs.raw.to_u64()] {
-                    .Assign { op: AssignOp.Set, target, rhs: rv } => {
-                        assert is_var(ar, target, "b") && is_num(ar, rv, 1.0)
-                    },
-                    _ => assert false,
-                }
-            },
-            _ => assert false,
-        }
+        let (lhs, rhs) = expect_rel(ar, first_begin_expr(ar), .Eq)
+        assert is_var(ar, lhs, "a")
+        let .Assign { op: .Set, target, rhs: rv } =
+            ar.exprs[rhs.raw.to_u64()] else { assert false; return }
+        assert is_var(ar, target, "b")
+        assert is_num(ar, rv, 1.0)
         assert !parse_err("BEGIN { a < b += 2 }", posix)
         assert !parse_err("BEGIN { a ~ b = \"x\" }", posix)
         assert !parse_err("BEGIN { a || b = 1 }", posix)
@@ -317,15 +231,11 @@ test "parser: grammar rules 1-3, 5-6 (relop chaining, match chaining, RHS assign
     for pi in 0..2 {
         let posix: bool = pi == 1
         let rb: ProgramAst = parse_ok("BEGIN { x ~ /[/]/ }", posix, Encoding.Utf8)
-        match rb.exprs[first_begin_expr(rb).raw.to_u64()] {
-            .Binary { op: BinOp.Match, rhs, .. } => assert is_raw_re(rb, rhs, "[/]"),
-            _ => assert false,
-        }
+        let (_, rb_rhs) = expect_binary(rb, first_begin_expr(rb), .Match)
+        assert is_raw_re(rb, rb_rhs, "[/]")
         let req: ProgramAst = parse_ok("BEGIN { x ~ /=foo/ }", posix, Encoding.Utf8)
-        match req.exprs[first_begin_expr(req).raw.to_u64()] {
-            .Binary { op: BinOp.Match, rhs, .. } => assert is_raw_re(req, rhs, "=foo"),
-            _ => assert false,
-        }
+        let (_, req_rhs) = expect_binary(req, first_begin_expr(req), .Match)
+        assert is_raw_re(req, req_rhs, "=foo")
         assert parse_err("BEGIN { /unterminated }", posix)
     }
 }
@@ -333,28 +243,19 @@ test "parser: grammar rules 1-3, 5-6 (relop chaining, match chaining, RHS assign
 test "parser: precedence (pow, unary, field, incr, index, in, getline)" {
     // `-2^2` -> `-(2^2)`
     let an: ProgramAst = parse_ok("BEGIN { -2^2 }", false, Encoding.Utf8)
-    match an.exprs[first_begin_expr(an).raw.to_u64()] {
-        .Unary { op: UnOp.Neg, expr } => {
-            match an.exprs[expr.raw.to_u64()] {
-                .Binary { op: BinOp.Pow, lhs, rhs } => assert is_num(an, lhs, 2.0) && is_num(an, rhs, 2.0),
-                _ => assert false,
-            }
-        },
-        _ => assert false,
-    }
+    let .Unary { op: .Neg, expr: neg } =
+        an.exprs[first_begin_expr(an).raw.to_u64()] else { assert false; return }
+    let (nl, nr) = expect_binary(an, neg, .Pow)
+    assert is_num(an, nl, 2.0)
+    assert is_num(an, nr, 2.0)
 
     // `2^3^2` -> `2^(3^2)`
     let ap: ProgramAst = parse_ok("BEGIN { 2^3^2 }", false, Encoding.Utf8)
-    match ap.exprs[first_begin_expr(ap).raw.to_u64()] {
-        .Binary { op: BinOp.Pow, lhs, rhs } => {
-            assert is_num(ap, lhs, 2.0)
-            match ap.exprs[rhs.raw.to_u64()] {
-                .Binary { op: BinOp.Pow, lhs: l2, rhs: r2 } => assert is_num(ap, l2, 3.0) && is_num(ap, r2, 2.0),
-                _ => assert false,
-            }
-        },
-        _ => assert false,
-    }
+    let (pl, pr) = expect_binary(ap, first_begin_expr(ap), .Pow)
+    assert is_num(ap, pl, 2.0)
+    let (pl2, pr2) = expect_binary(ap, pr, .Pow)
+    assert is_num(ap, pl2, 3.0)
+    assert is_num(ap, pr2, 2.0)
 
     // `$1++` -> `($1)++`
     let af: ProgramAst = parse_ok("BEGIN { $1++ }", false, Encoding.Utf8)
@@ -377,16 +278,11 @@ test "parser: precedence (pow, unary, field, incr, index, in, getline)" {
         ("BEGIN { --b --c }", .PreDec),
     ] {
         let ai = parse_ok(src, true, .Utf8)
-        match ai.exprs[first_begin_expr(ai).raw.to_u64()] {
-            .Binary { op: .Concat, lhs, rhs } => {
-                for (side, name) in [(lhs, "b"), (rhs, "c")] {
-                    match ai.exprs[side.raw.to_u64()] {
-                        .Incr { kind, target } => assert kind == want && is_var(ai, target, name),
-                        _ => assert false,
-                    }
-                }
-            },
-            _ => assert false,
+        let (il, ir) = expect_binary(ai, first_begin_expr(ai), .Concat)
+        for (side, name) in [(il, "b"), (ir, "c")] {
+            let .Incr { kind, target } = ai.exprs[side.raw.to_u64()] else { assert false; return }
+            assert kind == want
+            assert is_var(ai, target, name)
         }
     }
     assert !parse_err("BEGIN { ++a[1] ++c; ++$1 --c; ++$$i ++c; $++i++; ++b^2; -++b --c }", true)
@@ -406,13 +302,9 @@ test "parser: precedence (pow, unary, field, incr, index, in, getline)" {
 
     // `getline` forms and `getline / 2` division
     let agd: ProgramAst = parse_ok("BEGIN { getline / 2 }", false, Encoding.Utf8)
-    match agd.exprs[first_begin_expr(agd).raw.to_u64()] {
-        .Binary { op: BinOp.Div, lhs, rhs } => {
-            assert agd.exprs[lhs.raw.to_u64()] is .Getline { target: .None, source: .None, is_pipe: false }
-            assert is_num(agd, rhs, 2.0)
-        },
-        _ => assert false,
-    }
+    let (dl, dr) = expect_binary(agd, first_begin_expr(agd), .Div)
+    assert agd.exprs[dl.raw.to_u64()] is .Getline { target: .None, source: .None, is_pipe: false }
+    assert is_num(agd, dr, 2.0)
     let agf: ProgramAst = parse_ok("BEGIN { getline x < \"a\" \"b\" }", false, Encoding.Utf8)
     match agf.exprs[first_begin_expr(agf).raw.to_u64()] {
         .Getline { target: .Some(t), source: .Some(s), is_pipe: false } => {
@@ -438,13 +330,9 @@ test "parser: precedence (pow, unary, field, incr, index, in, getline)" {
         "BEGIN { \"c\" | getline $1 > 0 }",
     ] {
         let agr = parse_ok(src, true, .Utf8)
-        match agr.exprs[first_begin_expr(agr).raw.to_u64()] {
-            .Rel { op: .Gt, lhs, rhs } => {
-                assert agr.exprs[lhs.raw.to_u64()] is .Getline { is_pipe: true, .. }
-                assert is_num(agr, rhs, 0.0)
-            },
-            _ => assert false,
-        }
+        let (gl, gr) = expect_rel(agr, first_begin_expr(agr), .Gt)
+        assert agr.exprs[gl.raw.to_u64()] is .Getline { is_pipe: true, .. }
+        assert is_num(agr, gr, 0.0)
     }
     assert !parse_err("BEGIN { while (\"c\" | getline > 0) n++; for (; \"c\" | getline x > 0;) n++ }", true)
     assert !parse_err("BEGIN { getline; getline $1; getline a[1, 2]; \"c\" | getline }", false)
@@ -466,16 +354,11 @@ test "parser: PrintArg (default vs --posix), print (a, b), redirections, and pri
 
     // `print (1 > 2)` -> single arg `Group(Rel(Gt, 1, 2))`, no redirect
     let p2: ProgramAst = parse_ok("BEGIN { print (1 > 2) }", true, Encoding.Utf8)
-    match p2.stmts[first_begin_stmt(p2).raw.to_u64()] {
-        .Print { is_printf: false, args, redir: RedirKind.None, target: .None } => {
-            assert args.len() == 1u64
-            match p2.exprs[args[0].raw.to_u64()] {
-                .Group { expr } => assert p2.exprs[expr.raw.to_u64()] is .Rel { op: RelOp.Gt, .. },
-                _ => assert false,
-            }
-        },
-        _ => assert false,
-    }
+    let .Print { is_printf: false, args: p2_args, redir: .None, target: .None } =
+        p2.stmts[first_begin_stmt(p2).raw.to_u64()] else { assert false; return }
+    assert p2_args.len() == 1
+    let .Group { expr: p2_g } = p2.exprs[p2_args[0].raw.to_u64()] else { assert false; return }
+    assert p2.exprs[p2_g.raw.to_u64()] is .Rel { op: .Gt, .. }
 
     // Locked rule 7: `print "x" | getline` -> output pipe redirect whose target is `getline`
     for pi in 0..2 {
@@ -698,25 +581,15 @@ test "parser: 10,000-deep iterative nesting (int, parens, braces, dollars, if, a
     s_over.push_byte('1')
     push_repeat(mut s_over, ")", over)
     s_over.push_str(" }")
-    let expr_failed: bool = try {
-        let _ = parse_program_safe(move s_over, false, .Utf8, false)?
-        false
-    } catch {
-        ParseError { .. } => true,
-    }
-    assert expr_failed
+    assert try { let _ = parse_program_safe(move s_over, false, .Utf8, false)?; false }
+        catch { ParseError { .. } => true }
 
     let b_over: std.bytes.Bytes = p_bytes("BEGIN ")
     push_repeat(mut b_over, "{", over)
     b_over.push_str("print 1")
     push_repeat(mut b_over, "}", over)
-    let stmt_failed: bool = try {
-        let _ = parse_program_safe(move b_over, false, .Utf8, false)?
-        false
-    } catch {
-        ParseError { .. } => true,
-    }
-    assert stmt_failed
+    assert try { let _ = parse_program_safe(move b_over, false, .Utf8, false)?; false }
+        catch { ParseError { .. } => true }
 }
 
 test "parser: extra edge cases (logical newlines, assign newline, sub regex promo, for-header print, block else)" {
@@ -730,14 +603,10 @@ test "parser: extra edge cases (logical newlines, assign newline, sub regex prom
 
     // `sub(/a/ "c", "b")` promotes `/a/` to `$0 ~ /a/` because CAT consumes it as LHS.
     let sp: ProgramAst = parse_ok("BEGIN { sub(/a/ \"c\", \"b\") }", true, Encoding.Utf8)
-    match sp.exprs[first_begin_expr(sp).raw.to_u64()] {
-        .Builtin { func: BuiltinFn.Sub, args } => {
-            assert args.len() == 2u64
-            match sp.exprs[args[0].raw.to_u64()] {
-                .Binary { op: BinOp.Concat, lhs, rhs } => assert is_rec0_match(sp, lhs, "a") && is_str(sp, rhs, "c"),
-                _ => assert false,
-            }
-        },
-        _ => assert false,
-    }
+    let .Builtin { func: .Sub, args } =
+        sp.exprs[first_begin_expr(sp).raw.to_u64()] else { assert false; return }
+    assert args.len() == 2
+    let (sl, sr) = expect_binary(sp, args[0], .Concat)
+    assert is_rec0_match(sp, sl, "a")
+    assert is_str(sp, sr, "c")
 }

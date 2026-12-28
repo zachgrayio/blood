@@ -38,7 +38,7 @@ pub enum Pat.TypeArg {
 
 /// One target a pattern names: its K2 id, which a followed open dot candidate's lineage handle
 /// carries, and its definition stem, which only a pinned candidate carries.
-@derive(Eq, Copy)
+@derive(Eq, std.Hash, Copy)
 pub struct RefTarget { id: blood_core.DefId, stem: blood.Hash }
 
 /// A call argument: a written `mut` or `move` must match the call's, a bare one matches any.
@@ -57,10 +57,10 @@ pub enum Pat {
     Ref { targets: Vec<RefTarget> }
     /// A call whose resolved callee is one of `targets`, or an open `.member` dot call with one
     /// of them among its candidates. A method spelling's receiver is the first argument
-    /// (`recv_dot` when the pattern wrote it as `$t.member(..)`). Empty `type_args` matches any
-    /// instantiation in `ScanMode.Query` and requires the subject call's resolved `type_args` to be
-    /// empty in `ScanMode.Rewrite` (including resolver-synthesized `[self_ty]` on `T.op(..)` and
-    /// `Self.op(..)`) so rewrites never silently drop type arguments.
+    /// (`recv_dot` when the pattern wrote it as `$t.member(..)`). Empty `type_args` requires the
+    /// subject call's resolved `type_args` to be empty in `plan` (including resolver-synthesized
+    /// `[self_ty]` on `T.op(..)` and `Self.op(..)`) so rewrites never silently drop type
+    /// arguments; internal query scans match any instantiation.
     Call { targets: Vec<RefTarget>, member: str, args: Vec<PatArg>, recv_dot: bool, type_args: Vec<PatTyId> = [] }
     Field { base: PatId, name: str }
     Assign { place: PatId, value: PatId }
@@ -76,17 +76,31 @@ pub enum Pat {
 
 pub struct Pattern { nodes: Vec<Pat>, root: PatId, pub types: Vec<Pat.TypeArg> = [] }
 
-/// One declaration the pattern may name: display name, K2 id, and definition stem.
-pub struct NameEntry { display: str, id: blood_core.DefId, stem: blood.Hash, member_op: bool = false }
+/// Declaration role of a [[NameEntry]] for pattern binding.
+@derive(Copy, Eq)
+pub enum NameEntry.Kind {
+    /// Any definition other than a `const` or a `trait`/`service`/`impl` member operation.
+    Item
+    /// A `const` definition (valid root for field chains and builtin `.copy()`/`.clone()` in
+    /// `.Exact` mode).
+    Const
+    /// A `trait`, `service`, or `impl` member operation (`Owner.op`).
+    MemberOp
+}
+
+/// One declaration the pattern may name: display name, K2 id, definition stem, and binding kind.
+pub struct NameEntry { display: str, id: blood_core.DefId, stem: blood.Hash, pub kind: NameEntry.Kind = .Item }
 
 /// How `Pattern.parse_with` resolves explicit paths against a `NameSpace`.
 @derive(Copy, Eq)
 pub enum NameSpace.BindMode {
     /// Match exact display names first, then `.<name>` suffixes.
     Suffix
-    /// Match exact display names only; never fall back to suffixes or treat an unbound dotted
-    /// call `a.b(...)` as a receiver call. Non-path receiver calls (`$x.m(...)`) still match `m`
-    /// by leaf name.
+    /// Match exact display names only; never fall back to suffixes, treat an unbound dotted
+    /// path `a.b` as a field chain on a non-`const` item, treat an unbound dotted call `a.b(...)`
+    /// as a receiver call (except 0-arg builtin `.copy()`/`.clone()` on a bound `const` path or
+    /// field chain on one), or bind non-path receiver calls (`$x.m(...)`) by leaf name (except
+    /// 0-arg builtin `.copy()`/`.clone()`; other receiver calls fail `PatWhy.UnqualifiedMember`).
     Exact
 }
 
@@ -137,6 +151,7 @@ pub enum PatWhy {
     Unbound { name: str }
     Shape { at: u32 }
     Unfilled { name: str }
+    UnqualifiedMember { member: str }
 }
 
 pub struct PatFault { why: PatWhy }
@@ -147,6 +162,7 @@ pub fn PatWhy.text(w: PatWhy) -> str {
         PatWhy.Unbound { name } => "no definition is named `$name`"
         PatWhy.Shape { at } => "patterns do not take the form at byte $at yet"
         PatWhy.Unfilled { name } => "the pattern has no hole `$$$name` for the template to take"
+        PatWhy.UnqualifiedMember { member } => "unqualified receiver call `.$member(...)` is not allowed in exact patterns; write a qualified call such as `pkg.Type.$member($$x, ...)`"
     }
 }
 
@@ -179,7 +195,8 @@ pub fn Pattern.parse_with(text: str, ns: NameSpace) -> Pattern fails { PatFault 
     p
 }
 
-/// Check `pattern` and replacement template `to` for `Syntax`, `Shape`, and `Unfilled` faults
+/// Check `pattern` and replacement template `to` for `Syntax`, `Shape`, `UnqualifiedMember`, and
+/// `Unfilled` faults
 /// without a bound catalog (`Unbound` is intentionally skipped; an empty, whitespace-only, or
 /// comment-only `pattern` fails `PatWhy.Shape`, or `PatWhy.Syntax` when `parse_stmts` rejects an
 /// empty body).
@@ -249,16 +266,12 @@ fn push_bound_target(mut out: Vec<RefTarget>, t: RefTarget) {
     if !out.contains(t) { out.push(t) }
 }
 
-/// Hashable mirror of `RefTarget` for deduplicating large candidate sets without changing `RefTarget`.
-@derive(Eq, std.Hash, Copy)
-priv struct TargetKey { priv id: blood_core.DefId, priv stem: blood.Hash }
-
 /// Promote small linear dedup lists to a hash set once this many distinct entries accumulate.
 priv const DEDUP_SET_THRESHOLD: u64 = 16u64
 
-priv fn push_bound_target_dedup(mut out: Vec<RefTarget>, mut seen: Set<TargetKey>, t: RefTarget) {
+priv fn push_bound_target_dedup(mut out: Vec<RefTarget>, mut seen: Set<RefTarget>, t: RefTarget) {
     if seen.len() > 0u64 {
-        if seen.insert(TargetKey { id: t.id, stem: t.stem }) { out.push(t) }
+        if seen.insert(t) { out.push(t) }
         return
     }
     if out.len() < DEDUP_SET_THRESHOLD {
@@ -268,9 +281,9 @@ priv fn push_bound_target_dedup(mut out: Vec<RefTarget>, mut seen: Set<TargetKey
     if out.contains(t) { return }
     seen.reserve(out.len() + 1u64)
     for prev in out {
-        let _ = seen.insert(TargetKey { id: prev.id, stem: prev.stem })
+        let _ = seen.insert(prev)
     }
-    let _ = seen.insert(TargetKey { id: t.id, stem: t.stem })
+    let _ = seen.insert(t)
     out.push(t)
 }
 
@@ -295,12 +308,12 @@ priv fn bound_targets_in(ns: NameSpace, name: str, allow_ops: bool, allow_suffix
         return [RefTarget { id: blood_core.DefId { hi: 0u64, lo: 0u64 }, stem: blood.zero_hash() }]
     }
     let out: Vec<RefTarget> = []
-    let seen = Set.new<TargetKey>()
+    let seen = Set.new<RefTarget>()
     if ns.exact.index_of_str_opt(name) is Option.Some(ei) {
         for i in ns.exact.values[ei] {
             if i >= ns.entries.len() { continue }
             let e = ns.entries[i]
-            if !allow_ops && e.member_op { continue }
+            if !allow_ops && e.kind is .MemberOp { continue }
             push_bound_target_dedup(mut out, mut seen, RefTarget { id: e.id, stem: e.stem })
         }
         if out.len() > 0 { return out }
@@ -312,7 +325,7 @@ priv fn bound_targets_in(ns: NameSpace, name: str, allow_ops: bool, allow_suffix
         for i in ns.by_leaf.values[bi] {
             if i >= ns.entries.len() { continue }
             let e = ns.entries[i]
-            if !allow_ops && e.member_op { continue }
+            if !allow_ops && e.kind is .MemberOp { continue }
             if e.display.ends_with(tail) {
                 push_bound_target_dedup(mut out, mut seen, RefTarget { id: e.id, stem: e.stem })
             }
@@ -323,6 +336,46 @@ priv fn bound_targets_in(ns: NameSpace, name: str, allow_ops: bool, allow_suffix
 
 fn bound_targets_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarget> {
     bound_targets_in(ns, name, allow_ops, ns.bind is .Suffix)
+}
+
+/// Find the longest non-`MemberOp` bound dot-prefix of `full` (joined from `segs`), returning
+/// `(matched_segs, prefix_end, targets)`.
+priv fn longest_bound_prefix(ns: NameSpace, full: str, segs: [str]) -> Option<(u64, u64, Vec<RefTarget>)> {
+    let k: u64 = segs.len()
+    let end: u64 = full.len
+    while k >= 1u64 {
+        let got = bound_targets_mode(ns, full[0u64..end], false)
+        if got.len() > 0 { return .Some((k, end, got)) }
+        if k == 1u64 { break }
+        end = end - segs[k - 1u64].len - 1u64
+        k = k - 1u64
+    }
+    .None
+}
+
+/// Whether `prefix`'s exact-bound non-`MemberOp` entries resolve exclusively to `const`
+/// definitions (never a service, type, or fn).
+priv fn is_exact_const_prefix(ns: NameSpace, prefix: str) -> bool {
+    let .Some(ei) = ns.exact.index_of_str_opt(prefix) else { return false }
+    let saw_const = false
+    for i in ns.exact.values[ei] {
+        if i >= ns.entries.len() { continue }
+        match ns.entries[i].kind {
+            .MemberOp => continue
+            .Const => saw_const = true
+            .Item => return false
+        }
+    }
+    saw_const
+}
+
+/// Whether `path`'s longest exact-bound non-`MemberOp` prefix resolves exclusively to `const`
+/// entries, so `path` names a bound `const` or a field chain on one (never a service, type, or fn).
+priv fn is_exact_const_path(ns: NameSpace, path: str) -> bool {
+    if ns.allow_unbound { return false }
+    let segs = path.split(".")
+    let .Some((_, end, _)) = longest_bound_prefix(ns, path, segs.view_of()) else { return false }
+    is_exact_const_prefix(ns, path[0u64..end])
 }
 
 priv fn bound_some_in(ns: NameSpace, name: str, allow_ops: bool, allow_suffix: bool) -> Vec<RefTarget> fails { PatFault } {
@@ -397,7 +450,7 @@ fn type_names(s: blood.Surface, t: blood.SurfaceTyId, ns: NameSpace) -> Vec<str>
     if targets.len() == 1u64 {
         let want_id = targets[0].id
         for e in ns.entries {
-            if !e.member_op && e.id == want_id { push_unique_name(mut out, mut seen, e.display) }
+            if !(e.kind is .MemberOp) && e.id == want_id { push_unique_name(mut out, mut seen, e.display) }
         }
         return out
     }
@@ -408,7 +461,7 @@ fn type_names(s: blood.Surface, t: blood.SurfaceTyId, ns: NameSpace) -> Vec<str>
     }
     for i in 0u64..ns.entries.len() {
         let e = ns.entries[i]
-        if e.member_op { continue }
+        if e.kind is .MemberOp { continue }
         if by_id.index_of_opt(e.id) is Option.Some(slot) {
             by_id.push_at<blood_core.DefId, u64>(slot, i)
         }
@@ -470,29 +523,14 @@ priv fn lower_field(mut p: Pattern, s: blood.Surface, e: blood.SurfaceExprId, ns
             segs.reverse()
             let n = segs.len()
             let full = std.text.join(segs, ".")
-            let k: u64 = n
-            let end: u64 = full.len
-            let start: u64 = 1u64
-            let targets: Vec<RefTarget> = []
-            while k >= 2u64 {
-                let got = bound_targets_mode(ns, full[0u64..end], false)
-                if got.len() > 0 {
-                    start = k
-                    targets = got
-                    break
-                }
-                end = end - segs[k - 1u64].len - 1u64
-                k = k - 1u64
-            }
-            if targets.len() == 0 {
-                targets = bound_targets_mode(ns, segs[0], false)
-                if targets.len() == 0 {
-                    let missing = if ns.bind is .Exact { full } else { segs[0].clone() }
-                    fail PatFault { why: .Unbound { name: missing } }
-                }
+            let .Some((start, end, targets)) = longest_bound_prefix(ns, full, segs.view_of()) else {
+                let missing = if ns.bind is .Exact { full } else { segs[0].clone() }
+                fail PatFault { why: .Unbound { name: missing } }
             }
             if start == n {
                 Pat.Ref { targets }
+            } else if ns.bind is .Exact && !ns.allow_unbound && !is_exact_const_prefix(ns, full[0u64..end]) {
+                fail PatFault { why: .Unbound { name: full } }
             } else {
                 let acc = push(mut p, Pat.Ref { targets })
                 for i in start..(n - 1u64) {
@@ -545,11 +583,15 @@ priv fn lower_inner(mut p: Pattern, s: blood.Surface, e: blood.SurfaceExprId, ns
             if stat.len() > 0 {
                 let targs = lower_type_args(mut p, s, type_args, ns, depth + 1)?
                 .Call { targets: stat, member: member.clone(), args: lower_args(mut p, s, args, ns, depth + 1u64)?, recv_dot: false, type_args: targs }
-            } else if ns.bind is .Exact && recv_path is .Some(value) {
+            } else if ns.bind is .Exact && recv_path is .Some(value)
+                && !(blood.builtin_copy_member(member) && args.len() == 0 && is_exact_const_path(ns, value))
+            {
                 fail PatFault { why: .Unbound { name: "$value.$member" } }
             } else if blood.builtin_copy_member(member) && args.len() == 0 {
                 if type_args.len() > 0 { fail shape(at) }
                 Pat.Copy { operand: lower(mut p, s, recv, ns, depth + 1u64)? }
+            } else if ns.bind is .Exact {
+                fail PatFault { why: .UnqualifiedMember { member: member.clone() } }
             } else {
                 let targets = bound_some_in(ns, member, true, true)?
                 let targs = lower_type_args(mut p, s, type_args, ns, depth + 1)?

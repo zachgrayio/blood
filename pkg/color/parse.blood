@@ -7,6 +7,13 @@ namespace color
 
 priv const DEG_TO_RAD: f64 = 0.017453292519943295
 
+/// Reduce a finite hue angle in degrees modulo 360 into `[0, TAU)` radians.
+@inline
+priv fn hue_deg_to_rad(deg: f64) -> f64 {
+    let r = std.f64.rem_euclid(deg, 360.0)
+    if r == 0.0 || r == 360.0 { 0.0 } else { r * DEG_TO_RAD }
+}
+
 @inline
 priv fn is_ws(b: u8) -> bool {
     b <= ' ' && (b == ' ' || b == '\t' || b == '\n' || b == '\r')
@@ -74,30 +81,42 @@ priv fn strip_rgb_func(bytes: [u8]) -> Option<(bool, u64, u64)> {
     .Some((is_rgba, open + 1, close))
 }
 
-priv fn scan_float_prefix(bytes: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
+/// Scan a CSS Syntax Level 3 sign and significand, consuming `.` only when a digit follows.
+priv fn scan_decimal_end(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
     let i = start
     if i < end && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
-    let d_start = i
-    while i < end && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
-    let has_digits = i > d_start
-    if i < end && bytes[i] == '.' {
-        i += 1
-        let f_start = i
-        while i < end && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
-        if i > f_start { has_digits = true }
+    let int_start = i
+    while i < end && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+    let has_digits = i > int_start
+    if end - i >= 2 && bytes[i] == '.' && std.text.is_ascii_digit(bytes[i + 1]) {
+        i += 2
+        while i < end && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+        has_digits = true
     }
-    if !has_digits { return .None }
+    if has_digits { .Some(i) } else { .None }
+}
+
+priv fn scan_float_prefix(bytes: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
+    let i = scan_decimal_end(bytes, start, end)?
     if i < end && (bytes[i] == 'e' || bytes[i] == 'E') {
         let save = i
         i += 1
         if i < end && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
         let e_start = i
-        while i < end && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        while i < end && std.text.is_ascii_digit(bytes[i]) { i += 1 }
         if i == e_start { i = save }
     }
     let v = std.num.parse_f64_bytes(bytes[start..i]) ?? return .None
     if !std.f64.is_finite(v) { return .None }
     .Some((v, i))
+}
+
+/// Parse an entire slice as a finite CSS Syntax Level 3 number.
+priv fn parse_css_number(bytes: [u8]) -> Option<f64> {
+    let .Some((v, end)) = scan_float_prefix(bytes, 0, bytes.len()) else { return .None }
+    if end != bytes.len() { return .None }
+    .Some(v)
 }
 
 priv fn parse_rgb_channel(bytes: [u8], pos: u64, end: u64) -> Option<(u8, u64)> {
@@ -129,12 +148,8 @@ priv fn parse_plain_decimal(bytes: [u8], start: u64, end: u64) -> Option<f64> {
     let a = skip_ws(bytes, start, end)
     let b = end
     while b > a && is_ws(bytes[b - 1]) { b -= 1 }
-    if a >= b { return .None }
-    for i in a..b {
-        let c = bytes[i]
-        let ok = (c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-'
-        if !ok { return .None }
-    }
+    let scanned = scan_decimal_end(bytes, a, b)?
+    if scanned != b { return .None }
     let v = std.num.parse_f64_bytes(bytes[a..b]) ?? return .None
     .Some(v)
 }
@@ -142,19 +157,17 @@ priv fn parse_plain_decimal(bytes: [u8], start: u64, end: u64) -> Option<f64> {
 priv fn parse_css_pct(bytes: [u8], pct: f64) -> Option<f64> {
     let n = bytes.len()
     if n > 0 && bytes[n - 1] == '%' {
-        let x = std.num.parse_f64_bytes(bytes[0..(n - 1)]) ?? return .None
+        let x = parse_css_number(bytes[0..(n - 1)])?
         let v = x * pct / 100.0
-        return if std.f64.is_finite(x) && std.f64.is_finite(v) { .Some(v) } else { .None }
+        return if std.f64.is_finite(v) { .Some(v) } else { .None }
     }
-    let x = std.num.parse_f64_bytes(bytes) ?? return .None
-    if std.f64.is_finite(x) { .Some(x) } else { .None }
+    parse_css_number(bytes)
 }
 
 priv fn parse_css_deg(bytes: [u8]) -> Option<f64> {
     let n = bytes.len()
     let end = if n >= 3 && std.bytes.eq_ignore_ascii_case(bytes, n - 3, n, "deg") { n - 3 } else { n }
-    let x = std.num.parse_f64_bytes(bytes[0..end]) ?? return .None
-    if std.f64.is_finite(x) { .Some(x) } else { .None }
+    parse_css_number(bytes[0..end])
 }
 
 /// Parse a CSS/SVG hex color (`#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa`) into packed
@@ -195,23 +208,34 @@ pub fn parse_hex(bytes: [u8]) -> Option<u32> {
 }
 
 /// Parse a CSS `rgb(...)` or `rgba(...)` function (ASCII case-insensitive) into packed
-/// gamma-encoded sRGB `0xRRGGBBAA`. Accepts comma- or ASCII-whitespace-separated (` `, `\t`,
-/// `\n`, `\r`) finite numeric or percentage RGB channels (clamped to `0..=255`) and an optional
-/// fourth alpha channel after `,` or `/` as a finite number or percentage (clamped to `0..=1`),
-/// rounding each non-negative channel in `f64` (`+ 0.5`). Rejects surrounding whitespace.
+/// gamma-encoded sRGB `0xRRGGBBAA`. Accepts either legacy comma-separated channels (with an
+/// optional fourth alpha channel after `,`) or modern ASCII-whitespace-separated (` `, `\t`,
+/// `\n`, `\r`) channels (with an optional fourth alpha channel after `/`), rejecting mixed
+/// separators. RGB channels are finite numbers or percentages (clamped to `0..=255`); alpha is
+/// a finite number or percentage (clamped to `0..=1`), rounding each non-negative channel in
+/// `f64` (`+ 0.5`). Rejects surrounding whitespace.
 pub fn parse_rgb(bytes: [u8]) -> Option<u32> {
     let .Some((_, start, close)) = strip_rgb_func(bytes) else { return .None }
     let .Some((r, i1)) = parse_rgb_channel(bytes, start, close) else { return .None }
-    let s1 = skip_ws_comma(bytes, i1, close)
-    if s1 == i1 { return .None }
+    let w1 = skip_ws(bytes, i1, close)
+    let legacy = w1 < close && bytes[w1] == ','
+    let s1 = if legacy { w1 + 1 } else if w1 > i1 { w1 } else { return .None }
     let .Some((g, i2)) = parse_rgb_channel(bytes, s1, close) else { return .None }
-    let s2 = skip_ws_comma(bytes, i2, close)
-    if s2 == i2 { return .None }
+    let w2 = skip_ws(bytes, i2, close)
+    let s2 = if legacy {
+        if w2 >= close || bytes[w2] != ',' { return .None }
+        w2 + 1
+    } else if w2 > i2 {
+        w2
+    } else {
+        return .None
+    }
     let .Some((b, i3)) = parse_rgb_channel(bytes, s2, close) else { return .None }
     let i = skip_ws(bytes, i3, close)
     let a: u8 = 255
     if i < close {
-        if bytes[i] != ',' && bytes[i] != '/' { return .None }
+        let alpha_sep: u8 = if legacy { ',' } else { '/' }
+        if bytes[i] != alpha_sep { return .None }
         let .Some((av, j0)) = scan_float_prefix(bytes, skip_ws(bytes, i + 1, close), close) else { return .None }
         let j = j0
         let scaled = if j < close && bytes[j] == '%' {
@@ -272,15 +296,6 @@ pub fn to_srgb_u8_f64(linear: f64) -> u8 {
     std.f64.round(e * 255.0).to_u8()
 }
 
-/// Convert Oklch coordinates (`l`, chroma `c` with negative values clamped to `0.0`, and
-/// `hue_deg` in degrees) into linear Rec.709 / sRGB [[Rgb]] via the Oklab inverse matrix.
-@inline
-priv fn oklch_to_rgb(l: f64, c: f64, hue_deg: f64) -> Rgb {
-    let chroma = if c < 0.0 { 0.0 } else { c }
-    let h = hue_deg * DEG_TO_RAD
-    linear709(l, chroma * std.f64.cos(h), chroma * std.f64.sin(h))
-}
-
 /// Parse CSS `oklch(L C H [/ A])` (ASCII case-insensitive) into packed gamma-encoded sRGB
 /// `0xRRGGBBAA`. Accepts `L` in `0..1` or `%` (clamped to `0..1`),
 /// `C` as a number or `%` of `0.4` (negative chroma
@@ -317,7 +332,7 @@ pub fn parse_oklch(bytes: [u8]) -> Option<u32> {
     let l = clamp_range(parse_css_pct(bytes[l0..l1], 1.0)?, 0.0, 1.0)
     let c_raw = parse_css_pct(bytes[c0..c1], 0.4)?
     let c = if c_raw < 0.0 { 0.0 } else { c_raw }
-    let h = parse_css_deg(bytes[h0..h1])? * DEG_TO_RAD
+    let h = hue_deg_to_rad(parse_css_deg(bytes[h0..h1])?)
     let (rf, gf, bf) = oklab_to_linear_srgb_f64(l, c * std.f64.cos(h), c * std.f64.sin(h))
     let r = to_srgb_u8_f64(rf).to_u32()
     let g = to_srgb_u8_f64(gf).to_u32()

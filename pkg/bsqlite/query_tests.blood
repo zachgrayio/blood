@@ -149,11 +149,8 @@ test "grouping, distinct, limit and collation use one admission path" {
         assert r9_sql("/p", "SELECT 'a'='A' COLLATE NOCASE, 'a  ' COLLATE RTRIM='a', 'é'='É' COLLATE NOCASE")? == "1\t1\t0\n"
         assert r9_sql("/p", "SELECT b FROM d ORDER BY a DESC, id DESC LIMIT -1 OFFSET 2")? == "y\nx\n"
         assert r9_sql("/p", "SELECT id FROM d WHERE id BETWEEN 1 AND 3 ORDER BY id DESC LIMIT 2")? == "3\n2\n"
-        let overflow: bool = try {
-            let _ = r9_sql("/p", "SELECT sum(9223372036854775807) FROM d")?
-            false
-        } catch { e => e is .IntegerOverflow }
-        assert overflow
+        assert (try r9_sql("/p",
+            "SELECT sum(9223372036854775807) FROM d")) is .Err(.IntegerOverflow)
     }
 }
 
@@ -255,11 +252,7 @@ test "right-side joins skip virtual columns unless projected and resolve unique 
         assert r9_sql("/p", "WITH c(k) AS (VALUES(10)) SELECT rowid, _rowid_, oid, d.b FROM d JOIN c ON d.a = c.k ORDER BY d.id")? == "1\t1\t1\tx\n2\t2\t2\ty\n4\t4\t4\tw\n"
         let db: Database = Database.open("/p")?
         defer Database.close(move db)
-        let ambig: bool = try {
-            let _ = db.query("SELECT rowid FROM d x JOIN d y ON x.id = y.id")?
-            false
-        } catch { e => e is .Ambiguous }
-        assert ambig
+        assert (try db.query("SELECT rowid FROM d x JOIN d y ON x.id = y.id")) is .Err(.Ambiguous)
     }
 }
 
@@ -330,11 +323,9 @@ test "correlated scalar projections, self-key IN and schema views execute cleanl
         std.sys.Fs.write("/p", fixture(FIXTURE_R9))?
         assert r9_sql("/p", "SELECT x.id, (SELECT y.b FROM d y WHERE y.a = x.a ORDER BY y.id DESC LIMIT 1) FROM d x ORDER BY x.id")? == "1\tw\n2\tw\n3\tz\n4\tw\n"
         assert r9_sql("/p", "SELECT x.id, x.id IN (SELECT y.id FROM d y WHERE y.id = x.id AND y.a = 10), x.id NOT IN (SELECT y.id FROM d y WHERE y.id = x.id AND y.a = 10) FROM d x ORDER BY x.id")? == "1\t1\t0\n2\t1\t0\n3\t0\t1\n4\t1\t0\n"
-        let unsupported: bool = try {
-            let _ = r9_sql("/p", "SELECT x.id FROM d x WHERE EXISTS (SELECT 1 FROM d y WHERE y.id < x.id)")?
-            false
-        } catch { e => e is .Unsupported }
-        assert unsupported
+        assert (try r9_sql("/p",
+            "SELECT x.id FROM d x WHERE EXISTS (SELECT 1 FROM d y WHERE y.id < x.id)",
+        )) is .Err(.Unsupported)
         let p: Pager = Pager.open("/p")?
         defer Pager.close(move p)
         let s: Schema = load_schema(mut p)?
@@ -390,11 +381,9 @@ test "correlated self-key membership refuses DISTINCT and EXISTS drops it" {
         // A DISTINCT projection deduplicates under the inner collation after the
         // lift compared under the outer one, so the set can lose a matching row.
         let _ = write_test_script("DROP TABLE a; DROP TABLE b; CREATE TABLE a(x TEXT COLLATE BINARY); CREATE TABLE b(y TEXT COLLATE NOCASE); INSERT INTO a VALUES('a'); INSERT INTO b VALUES('A'),('a')")?
-        let distinct_membership: bool = try {
-            let _ = write_test_script("SELECT a.x IN (SELECT DISTINCT b.y FROM b WHERE b.y = a.x) FROM a")?
-            false
-        } catch { e => e is .Unsupported }
-        assert distinct_membership
+        assert (try write_test_script(
+            "SELECT a.x IN (SELECT DISTINCT b.y FROM b WHERE b.y = a.x) FROM a",
+        )) is .Err(.Unsupported)
         // DISTINCT cannot change whether a correlated EXISTS finds a row.
         assert write_test_script("SELECT EXISTS (SELECT DISTINCT 1 FROM b WHERE a.x = b.y) FROM a")? == "1\n"
     }
@@ -522,8 +511,7 @@ test "streaming json_extract skips virtual generated paths and keeps error order
         let db = Database.open_memory([], .Exclusive)?
         defer Database.close(move db)
         let _ = db.exec("PRAGMA page_size=65536; CREATE TABLE gv(id INT, doc TEXT, p TEXT, gp TEXT GENERATED ALWAYS AS ('$.' || p) VIRTUAL);")?
-        let st = db.prepare("INSERT INTO gv(id, doc, p) VALUES(?1, ?2, ?3)")?
-        let ins = try {
+        with_prepared(mut db, "INSERT INTO gv(id, doc, p) VALUES(?1, ?2, ?3)") { mut st, mut db =>
             st.bind(1, .Int(1))?
             st.bind(2, .Text(b"{\"\\u0061\":1}".to_vec()))?
             st.bind(3, .Text(Vec.filled(20_000_000, 'a')))?
@@ -538,9 +526,7 @@ test "streaming json_extract skips virtual generated paths and keeps error order
             st.bind(2, .Text(b"{\"\\u0061\":7}".to_vec()))?
             st.bind(3, .Text(b"a".to_vec()))?
             assert st.step(mut db)? == .Done
-        }
-        checked_finish(move st, mut db)?
-        if ins is .Err(e) { fail e }
+        }?
         let single = db.query("SELECT json_extract(doc, gp) FROM gv WHERE id=1")?
         assert single.rows.len() == 1 && single.rows[0].vals[0] is .Null
         let multi = db.query("SELECT json_extract(doc, '$.x', gp) FROM gv WHERE id=1")?
@@ -560,15 +546,12 @@ test "streaming json extraction delegates whitespace-padded containers near scra
         doc.push_bytes(b"{\"a\":[")
         doc.resize(1_000_006, ' ')
         doc.push_bytes(b"]}")
-        let st = db.prepare("INSERT INTO tb VALUES(?1, ?2, ?3)")?
-        let ins = try {
+        with_prepared(mut db, "INSERT INTO tb VALUES(?1, ?2, ?3)") { mut st, mut db =>
             st.bind(1, .Int(1))?
             st.bind(2, .Text(doc.into_vec()))?
             st.bind(3, .Text(Vec.filled(65_000_000, 'p')))?
             assert st.step(mut db)? == .Done
-        }
-        checked_finish(move st, mut db)?
-        if ins is .Err(e) { fail e }
+        }?
         let multi = db.query("SELECT length(p || 'x'), json_extract(d, '$.a', '$.a', '$.a') FROM tb WHERE id=1")?
         assert multi.rows.len() == 1
         assert multi.rows[0].vals[0] is .Int(n) && n == 65_000_001
@@ -1012,9 +995,8 @@ test "cached join plan: DDL invalidation, DML empty/non-empty, rollback, VACUUM,
 
         // SELECT * after ALTER TABLE ADD COLUMN, DROP/CREATE, ROLLBACK, SAVEPOINT rollback
         let _ = db.exec("INSERT INTO x VALUES(1,10); INSERT INTO y VALUES(1,1,99);")?
-        let st_star = db.prepare("SELECT * FROM x JOIN y ON x.id = y.xid")?
-        assert st_star.column_count() == 5
-        let rs = try {
+        with_prepared(mut db, "SELECT * FROM x JOIN y ON x.id = y.xid") { mut st_star, mut db =>
+            assert st_star.column_count() == 5
             let r1 = jc_run_all(mut db, mut st_star, [])?
             assert r1.len() == 1 && r1[0].len() == 5
             let _ = db.exec("ALTER TABLE x ADD COLUMN z INT DEFAULT 77;")?
@@ -1035,9 +1017,7 @@ test "cached join plan: DDL invalidation, DML empty/non-empty, rollback, VACUUM,
             assert jc_run_all(mut db, mut st_star, [])?[0].len() == 6
             let _ = db.exec("ROLLBACK TO sp1; RELEASE sp1;")?
             assert jc_run_all(mut db, mut st_star, [])?[0].len() == 5
-        }
-        checked_finish(move st_star, mut db)?
-        if rs is .Err(e) { fail e }
+        }?
 
         // Mid-query error recovery (abs(i64::MIN)) and early reset
         let _ = db.exec("CREATE TABLE e1(id INTEGER PRIMARY KEY, v INT); CREATE TABLE e2(id INTEGER PRIMARY KEY, e1id INT);")?
@@ -1128,9 +1108,9 @@ test "cached join plan: DDL invalidation, DML empty/non-empty, rollback, VACUUM,
         }
         let rdb = Database.open("/wdb")?
         defer Database.close(move rdb)
-        let rst = rdb.prepare("SELECT * FROM a JOIN b ON a.id = b.aid WHERE a.id = ?1")?
-        assert rst.plan.body is .Join
-        let rw_res = try {
+        with_prepared(mut rdb,
+            "SELECT * FROM a JOIN b ON a.id = b.aid WHERE a.id = ?1") { mut rst, mut rdb =>
+            assert rst.plan.body is .Join
             let r1 = jc_run_all(mut rdb, mut rst, [.Int(10)])?
             assert r1.len() == 1 && r1[0].len() == 5 && jc_has_cached_steps(rst)
             rst.reset(mut rdb)?
@@ -1141,9 +1121,7 @@ test "cached join plan: DDL invalidation, DML empty/non-empty, rollback, VACUUM,
             }
             let r2 = jc_run_all(mut rdb, mut rst, [.Int(10)])?
             assert rst.column_count() == 6 && r2.len() == 1 && r2[0].len() == 6 && jc_val_eq(r2[0][2], .Int(42))
-        }
-        checked_finish(move rst, mut rdb)?
-        if rw_res is .Err(e) { fail e }
+        }?
 
         // Unsupported features (TEMP TABLE, ATTACH, ANALYZE) still report Unsupported cleanly
         assert prepare_error(mut db, "CREATE TEMP TABLE tmp_t(a INT)") is .Some(.Unsupported)
@@ -1285,34 +1263,27 @@ test "cached join plan: selectivity, inner params, virtual abs overflow, resourc
             let db = Database.open_writer("/sel1", "")?
             defer Database.close(move db)
             let sql_virt = "SELECT b.g FROM t a JOIN t b ON a.id=b.id WHERE a.id BETWEEN 1 AND ?1 AND b.id BETWEEN 1 AND ?2"
-            let st1 = db.prepare(sql_virt)?
-            let r1 = try {
+            with_prepared(mut db, sql_virt) { mut st1, mut db =>
                 let a = jc_run_all(mut db, mut st1, [.Int(1), .Int(64)])?
                 assert a.len() == 1 && jc_val_eq(a[0][0], .Int(1))
                 assert !jc_has_cached_steps(st1)
                 let b = jc_run_all(mut db, mut st1, [.Int(2), .Int(1)])?
                 assert b.len() == 1 && jc_val_eq(b[0][0], .Int(1))
                 st1.reset(mut db)?
-            }
-            checked_finish(move st1, mut db)?
-            if r1 is .Err(e) { fail e }
+            }?
 
-            let st2 = db.prepare(sql_virt)?
-            let r2 = try {
+            with_prepared(mut db, sql_virt) { mut st2, mut db =>
                 let a = jc_run_all(mut db, mut st2, [.Int(2), .Int(1)])?
                 assert a.len() == 1 && jc_val_eq(a[0][0], .Int(1))
                 let b = jc_run_all(mut db, mut st2, [.Int(1), .Int(64)])?
                 assert b.len() == 1 && jc_val_eq(b[0][0], .Int(1))
                 let cases: Vec<Vec<OwnedVal>> = [[.Int(1), .Int(64)], [.Int(2), .Int(1)]]
                 jc_check_vs_slow(mut db, sql_virt, mut st2, cases.view_of())?
-            }
-            checked_finish(move st2, mut db)?
-            if r2 is .Err(e) { fail e }
+            }?
 
             // Inner NULL / empty switch must not touch virtual abs(i64::MIN) on a.id = 2.
             let sql_null = "SELECT a.g FROM t a JOIN t b ON a.id=b.id WHERE a.id BETWEEN 1 AND ?1 AND b.id = ?2"
-            let stn = db.prepare(sql_null)?
-            let rn = try {
+            with_prepared(mut db, sql_null) { mut stn, mut db =>
                 let a = jc_run_all(mut db, mut stn, [.Int(1), .Int(1)])?
                 assert a.len() == 1 && jc_val_eq(a[0][0], .Int(1))
                 assert !jc_has_cached_steps(stn)
@@ -1320,9 +1291,7 @@ test "cached join plan: selectivity, inner params, virtual abs overflow, resourc
                 assert b.len() == 0
                 let cases: Vec<Vec<OwnedVal>> = [[.Int(1), .Int(1)], [.Int(2), .Null], [.Null, .Int(2)]]
                 jc_check_vs_slow(mut db, sql_null, mut stn, cases.view_of())?
-            }
-            checked_finish(move stn, mut db)?
-            if rn is .Err(e) { fail e }
+            }?
         }
 
         // 2. Resource-limit counterexample (5001 rows, all k = 1, INDEX tk(k)) + outer range widening with literal inner.
@@ -1348,55 +1317,43 @@ test "cached join plan: selectivity, inner params, virtual abs overflow, resourc
             let db = Database.open_writer("/sel2", "")?
             defer Database.close(move db)
             let sql_rl = "SELECT count(*) FROM t a JOIN t b ON a.k=b.k WHERE a.id BETWEEN 1 AND ?1 AND b.id BETWEEN 1 AND ?2"
-            let st_rl = db.prepare(sql_rl)?
-            let rrl = try {
+            with_prepared(mut db, sql_rl) { mut st_rl, mut db =>
                 let a = jc_run_all(mut db, mut st_rl, [.Int(1), .Int(5001)])?
                 assert a.len() == 1 && jc_val_eq(a[0][0], .Int(5001))
                 assert !jc_has_cached_steps(st_rl)
                 let b = jc_run_all(mut db, mut st_rl, [.Int(5001), .Int(1)])?
                 assert b.len() == 1 && jc_val_eq(b[0][0], .Int(5001))
                 st_rl.reset(mut db)?
-            }
-            checked_finish(move st_rl, mut db)?
-            if rrl is .Err(e) { fail e }
+            }?
 
-            let st_rl2 = db.prepare(sql_rl)?
-            let rrl2 = try {
+            with_prepared(mut db, sql_rl) { mut st_rl2, mut db =>
                 let a = jc_run_all(mut db, mut st_rl2, [.Int(5001), .Int(1)])?
                 assert a.len() == 1 && jc_val_eq(a[0][0], .Int(5001))
                 let b = jc_run_all(mut db, mut st_rl2, [.Int(1), .Int(5001)])?
                 assert b.len() == 1 && jc_val_eq(b[0][0], .Int(5001))
                 let cases: Vec<Vec<OwnedVal>> = [[.Int(1), .Int(5001)], [.Int(5001), .Int(1)]]
                 jc_check_vs_slow(mut db, sql_rl, mut st_rl2, cases.view_of())?
-            }
-            checked_finish(move st_rl2, mut db)?
-            if rrl2 is .Err(e) { fail e }
+            }?
 
             // Outer range widening with literal inner filter: (1) -> (5001) and (5001) -> (1).
             let sql_w1 = "SELECT count(*) FROM t a JOIN t b ON a.k=b.k WHERE a.id BETWEEN 1 AND ?1 AND b.id = 1"
-            let st_w1 = db.prepare(sql_w1)?
-            let rw1 = try {
+            with_prepared(mut db, sql_w1) { mut st_w1, mut db =>
                 let a = jc_run_all(mut db, mut st_w1, [.Int(1)])?
                 assert a.len() == 1 && jc_val_eq(a[0][0], .Int(1))
                 let b = jc_run_all(mut db, mut st_w1, [.Int(5001)])?
                 assert b.len() == 1 && jc_val_eq(b[0][0], .Int(5001))
                 let cases: Vec<Vec<OwnedVal>> = [[.Int(1)], [.Int(5001)], [.Int(1)]]
                 jc_check_vs_slow(mut db, sql_w1, mut st_w1, cases.view_of())?
-            }
-            checked_finish(move st_w1, mut db)?
-            if rw1 is .Err(e) { fail e }
+            }?
 
-            let st_w2 = db.prepare(sql_w1)?
-            let rw2 = try {
+            with_prepared(mut db, sql_w1) { mut st_w2, mut db =>
                 let a = jc_run_all(mut db, mut st_w2, [.Int(5001)])?
                 assert a.len() == 1 && jc_val_eq(a[0][0], .Int(5001))
                 let b = jc_run_all(mut db, mut st_w2, [.Int(1)])?
                 assert b.len() == 1 && jc_val_eq(b[0][0], .Int(1))
                 let cases: Vec<Vec<OwnedVal>> = [[.Int(5001)], [.Int(1)]]
                 jc_check_vs_slow(mut db, sql_w1, mut st_w2, cases.view_of())?
-            }
-            checked_finish(move st_w2, mut db)?
-            if rw2 is .Err(e) { fail e }
+            }?
         }
     }
 }
@@ -1426,8 +1383,7 @@ test "cached join plan: type switches, multi-index, LEFT ON param, LIMIT/OFFSET,
 
             // Type switches on IPK and unique secondary index (INT -> TEXT -> REAL -> BLOB -> NULL -> INT).
             let sql_ipk = "SELECT m.id, r.tag FROM m JOIN r ON m.id = r.id WHERE m.id = ?1 ORDER BY m.id"
-            let st_ipk = db.prepare(sql_ipk)?
-            let ri = try {
+            with_prepared(mut db, sql_ipk) { mut st_ipk, mut db =>
                 let first = jc_run_all(mut db, mut st_ipk, [.Int(10)])?
                 assert first.len() == 1 && jc_has_cached_steps(st_ipk)
                 let cases: Vec<Vec<OwnedVal>> = [
@@ -1441,13 +1397,10 @@ test "cached join plan: type switches, multi-index, LEFT ON param, LIMIT/OFFSET,
                     [.Int(11)],
                 ]
                 jc_check_vs_slow(mut db, sql_ipk, mut st_ipk, cases.view_of())?
-            }
-            checked_finish(move st_ipk, mut db)?
-            if ri is .Err(e) { fail e }
+            }?
 
             let sql_uniq = "SELECT m.id, r.tag FROM m JOIN r ON m.id = r.id WHERE m.u = ?1 ORDER BY m.id"
-            let st_uniq = db.prepare(sql_uniq)?
-            let ru = try {
+            with_prepared(mut db, sql_uniq) { mut st_uniq, mut db =>
                 let first = jc_run_all(mut db, mut st_uniq, [.Int(20)])?
                 assert first.len() == 1 && jc_has_cached_steps(st_uniq)
                 let cases: Vec<Vec<OwnedVal>> = [
@@ -1461,17 +1414,14 @@ test "cached join plan: type switches, multi-index, LEFT ON param, LIMIT/OFFSET,
                     [.Int(22)],
                 ]
                 jc_check_vs_slow(mut db, sql_uniq, mut st_uniq, cases.view_of())?
-            }
-            checked_finish(move st_uniq, mut db)?
-            if ru is .Err(e) { fail e }
+            }?
 
             // Multi-index table: flip access_score between idx_mx and idx_my so outer_index_root changes
             // (closed range 44 vs open range 19 when a BETWEEN bound turns NULL, plus closed vs open/none).
             let sql_mi = "SELECT m.id, r.tag FROM m JOIN r ON m.id = r.id WHERE m.x BETWEEN 1 AND ?1 AND m.y BETWEEN 1 AND ?2 ORDER BY m.id"
             let root_mx: u32 = 0
             let root_my: u32 = 0
-            let st_mi = db.prepare(sql_mi)?
-            let rmi = try {
+            with_prepared(mut db, sql_mi) { mut st_mi, mut db =>
                 let _ = jc_run_all(mut db, mut st_mi, [.Int(5), .Int(100)])?
                 root_mx = jc_cached_outer_root(st_mi)
                 assert root_mx != 0
@@ -1486,11 +1436,8 @@ test "cached join plan: type switches, multi-index, LEFT ON param, LIMIT/OFFSET,
                     [.Int(5), .Int(100)],
                 ]
                 jc_check_vs_slow(mut db, sql_mi, mut st_mi, cases.view_of())?
-            }
-            checked_finish(move st_mi, mut db)?
-            if rmi is .Err(e) { fail e }
-            let st_miy = db.prepare(sql_mi)?
-            let rmiy = try {
+            }?
+            with_prepared(mut db, sql_mi) { mut st_miy, mut db =>
                 let _ = jc_run_all(mut db, mut st_miy, [.Null, .Int(10)])?
                 root_my = jc_cached_outer_root(st_miy)
                 assert root_my != 0 && root_my != root_mx
@@ -1501,26 +1448,20 @@ test "cached join plan: type switches, multi-index, LEFT ON param, LIMIT/OFFSET,
                     [.Null, .Int(10)],
                 ]
                 jc_check_vs_slow(mut db, sql_mi, mut st_miy, cases.view_of())?
-            }
-            checked_finish(move st_miy, mut db)?
-            if rmiy is .Err(e) { fail e }
+            }?
 
             // FullTable outer with operand declines step caching.
             let sql_ft = "SELECT m.id, r.tag FROM m JOIN r ON m.id = r.id WHERE m.v = ?1 ORDER BY m.id"
-            let st_ft = db.prepare(sql_ft)?
-            let rft = try {
+            with_prepared(mut db, sql_ft) { mut st_ft, mut db =>
                 let _ = jc_run_all(mut db, mut st_ft, [.Int(15)])?
                 assert !jc_has_cached_steps(st_ft)
                 let cases: Vec<Vec<OwnedVal>> = [[.Int(15)], [.Null], [.Int(30)]]
                 jc_check_vs_slow(mut db, sql_ft, mut st_ft, cases.view_of())?
-            }
-            checked_finish(move st_ft, mut db)?
-            if rft is .Err(e) { fail e }
+            }?
 
             // LEFT JOIN with parameterized inner ON declines step caching and matches fresh.
             let sql_lo = "SELECT m.id, r.tag FROM m LEFT JOIN r ON m.id = r.mid AND r.tag BETWEEN 1 AND ?2 WHERE m.id BETWEEN 1 AND ?1 ORDER BY m.id, r.tag"
-            let st_lo = db.prepare(sql_lo)?
-            let rlo = try {
+            with_prepared(mut db, sql_lo) { mut st_lo, mut db =>
                 let _ = jc_run_all(mut db, mut st_lo, [.Int(5), .Int(300)])?
                 assert !jc_has_cached_steps(st_lo)
                 let cases: Vec<Vec<OwnedVal>> = [
@@ -1531,14 +1472,11 @@ test "cached join plan: type switches, multi-index, LEFT ON param, LIMIT/OFFSET,
                     [.Int(3), .Int(9)],
                 ]
                 jc_check_vs_slow(mut db, sql_lo, mut st_lo, cases.view_of())?
-            }
-            checked_finish(move st_lo, mut db)?
-            if rlo is .Err(e) { fail e }
+            }?
 
             // Parameterized LIMIT ?1 OFFSET ?2 switching (1,0), (5000,0), (0,0), (3,2), (-1,0).
             let sql_lim = "SELECT m.id, r.tag FROM m JOIN r ON m.id = r.id WHERE m.id BETWEEN 1 AND 120 LIMIT ?1 OFFSET ?2"
-            let st_lim = db.prepare(sql_lim)?
-            let rlim = try {
+            with_prepared(mut db, sql_lim) { mut st_lim, mut db =>
                 let _ = jc_run_all(mut db, mut st_lim, [.Int(1), .Int(0)])?
                 assert jc_has_cached_steps(st_lim)
                 let cases: Vec<Vec<OwnedVal>> = [
@@ -1550,14 +1488,11 @@ test "cached join plan: type switches, multi-index, LEFT ON param, LIMIT/OFFSET,
                     [.Int(1), .Int(0)],
                 ]
                 jc_check_vs_slow(mut db, sql_lim, mut st_lim, cases.view_of())?
-            }
-            checked_finish(move st_lim, mut db)?
-            if rlim is .Err(e) { fail e }
+            }?
 
             // DML invalidation without DDL: shrink 120 -> 0, grow -> 1, uncommitted txn rollback, external WAL DML, grow -> 5000.
             let sql_dml = "SELECT count(*) FROM m JOIN r ON m.id = r.id WHERE m.id BETWEEN 1 AND ?1"
-            let st_dml = db.prepare(sql_dml)?
-            let rdml = try {
+            with_prepared(mut db, sql_dml) { mut st_dml, mut db =>
                 let c0 = jc_run_all(mut db, mut st_dml, [.Int(120)])?
                 assert c0.len() == 1 && jc_val_eq(c0[0][0], .Int(120)) && jc_has_cached_steps(st_dml)
                 let _ = db.exec("DELETE FROM m; DELETE FROM r;")?
@@ -1596,9 +1531,7 @@ test "cached join plan: type switches, multi-index, LEFT ON param, LIMIT/OFFSET,
                 assert c5.len() == 1 && jc_val_eq(c5[0][0], .Int(5000))
                 let cases: Vec<Vec<OwnedVal>> = [[.Int(10)], [.Int(5000)], [.Int(0)]]
                 jc_check_vs_slow(mut db, sql_dml, mut st_dml, cases.view_of())?
-            }
-            checked_finish(move st_dml, mut db)?
-            if rdml is .Err(e) { fail e }
+            }?
 
             // External WAL writer DML-only commit (no DDL) invalidates cached steps on separate reader.
             let rdb = Database.open("/sel3")?
@@ -1759,21 +1692,17 @@ test "cached join plan: BETWEEN NULL preserves baseline virtual overflow and cac
                 if rrid is .Err(e) { fail e }
 
                 // Static and parameterized equality with NULL match baseline CmpCol fold (.Empty).
-                let st_eqs = db.prepare("SELECT b.g FROM t a LEFT JOIN t b ON b.x = NULL")?
-                let reqs = try {
+                with_prepared(mut db,
+                    "SELECT b.g FROM t a LEFT JOIN t b ON b.x = NULL") { mut st_eqs, mut db =>
                     let rows = jc_run_all(mut db, mut st_eqs, [])?
                     assert rows.len() == 1 && rows[0][0] is .Null
-                }
-                checked_finish(move st_eqs, mut db)?
-                if reqs is .Err(e) { fail e }
+                }?
 
-                let st_eqp = db.prepare("SELECT b.g FROM t a LEFT JOIN t b ON b.x = ?1")?
-                let reqp = try {
+                with_prepared(mut db,
+                    "SELECT b.g FROM t a LEFT JOIN t b ON b.x = ?1") { mut st_eqp, mut db =>
                     let rows = jc_run_all(mut db, mut st_eqp, [.Null])?
                     assert rows.len() == 1 && rows[0][0] is .Null
-                }
-                checked_finish(move st_eqp, mut db)?
-                if reqp is .Err(e) { fail e }
+                }?
 
                 // Prepared b.x BETWEEN ?1 AND 0 re-bound (1) -> (NULL) -> (1).
                 let st_bp = db.prepare("SELECT b.g FROM t a LEFT JOIN t b ON b.x BETWEEN ?1 AND 0")?
@@ -1848,26 +1777,20 @@ test "cached join plan: BETWEEN NULL preserves baseline virtual overflow and cac
                 "SELECT u.id, v.tag FROM u JOIN v ON u.id = v.id WHERE u.id BETWEEN ?1 AND ?2 ORDER BY u.id",
                 "SELECT u.id, v.tag FROM u JOIN v ON u.id = v.id WHERE u.x BETWEEN ?1 AND ?2 ORDER BY u.id",
             ] {
-                let st = db.prepare(sql)?
-                let r = try {
+                with_prepared(mut db, sql) { mut st, mut db =>
                     let warm = jc_run_all(mut db, mut st, [.Int(1), .Int(5)])?
                     assert warm.len() == 5 && jc_has_cached_steps(st)
                     jc_check_vs_slow(mut db, sql, mut st, cases.view_of())?
-                }
-                checked_finish(move st, mut db)?
-                if r is .Err(e) { fail e }
+                }?
             }
         }
     }
 }
 
 priv fn jp_check(mut db: Database, sql: str, cases: [Vec<OwnedVal>]) needs { std.sys.Fs } fails { Error } {
-    let st = db.prepare(sql)?
-    let r = try {
+    with_prepared(mut db, sql) { mut st, mut db =>
         jc_check_vs_slow(mut db, sql, mut st, cases)?
-    }
-    checked_finish(move st, mut db)?
-    if r is .Err(e) { fail e }
+    }?
 }
 
 priv fn jp_cached_outer_fast_kind(st: Statement) -> u8 {
@@ -1952,8 +1875,7 @@ test "join probe fast: leaf seek, load_local_fast, emit_join_row, overflow, defa
             let db = Database.open_writer("/jpf1", "")?
             defer Database.close(move db)
             let sql_direct = "SELECT a.id, b.v, b.r, a.s, a.b FROM a JOIN b ON a.k = b.id WHERE a.id BETWEEN ?1 AND ?2"
-            let st_d = db.prepare(sql_direct)?
-            let rd = try {
+            with_prepared(mut db, sql_direct) { mut st_d, mut db =>
                 assert jp_has_direct_cols(st_d)
                 let c_d: Vec<Vec<OwnedVal>> = [
                     [.Int(1), .Int(8)],
@@ -1967,9 +1889,7 @@ test "join probe fast: leaf seek, load_local_fast, emit_join_row, overflow, defa
                     [.Int(1), .Int(8)],
                 ]
                 jc_check_vs_slow(mut db, sql_direct, mut st_d, c_d.view_of())?
-            }
-            checked_finish(move st_d, mut db)?
-            if rd is .Err(e) { fail e }
+            }?
 
             let pts: Vec<Vec<OwnedVal>> = [
                 [.Int(1)], [.Int(2)], [.Int(5)], [.Int(11)], [.Int(13)], [.Int(17)],
@@ -2152,8 +2072,7 @@ test "join probe fast: eval_pred_fast, filter_done, LEFT ON vs WHERE, LIMIT/OFFS
             let _ = db.exec(pb)?
             let _ = db.exec("ALTER TABLE b ADD COLUMN g INT AS (abs(z)) VIRTUAL; CREATE INDEX idx_ax ON a(x);")?
             let sql_err = "SELECT a.id, b.y, b.g FROM a JOIN b ON a.id = b.id WHERE a.id = ?1 AND b.y > 100"
-            let st_e = db.prepare(sql_err)?
-            let re = try {
+            with_prepared(mut db, sql_err) { mut st_e, mut db =>
                 let ok1 = jc_run_all(mut db, mut st_e, [.Int(2)])?
                 assert ok1.len() == 1 && jc_val_eq(ok1[0][0], .Int(2)) && jc_has_cached_steps(st_e)
                 assert jp_cached_outer_fast_kind(st_e) == 1u8
@@ -2169,9 +2088,7 @@ test "join probe fast: eval_pred_fast, filter_done, LEFT ON vs WHERE, LIMIT/OFFS
                 assert miss.len() == 0
                 let c_e: Vec<Vec<OwnedVal>> = [[.Int(1)], [.Int(2)], [.Int(3)], [.Int(4)], [.Int(999)]]
                 jc_check_vs_slow(mut db, sql_err, mut st_e, c_e.view_of())?
-            }
-            checked_finish(move st_e, mut db)?
-            if re is .Err(e) { fail e }
+            }?
             jp_check_err(mut db, "SELECT a.id, b.y FROM a JOIN b ON a.id = b.id WHERE a.id = ?1 AND abs(b.z) > 0", [.Int(5)])?
             // Verify outer_fast_kind = 2 (rowid BETWEEN), 3 (index EQ), 4 (index BETWEEN).
             let st_fk2 = db.prepare("SELECT a.id, b.y FROM a JOIN b ON a.id = b.id WHERE a.id BETWEEN ?1 AND ?2")?
@@ -2348,17 +2265,16 @@ priv fn jp_put_leaf(mut img: Vec<u8>, pgno: u32, rows: [(u8, bool)]) {
     for i in 0..4096u64 { img[base + i] = 0u8 }
     let pos: u64 = 4096
     for i in 0..rows.len {
-        let (rid, is_real) = rows[i]
+        let (rid, short_rec) = rows[i]
         assert rid < 0x80u8
-        if is_real {
-            pos -= 13
-            img[base + pos] = 11u8
+        if short_rec {
+            // Valid 1-slot short record (hlen == 2 <= need) so `load_local_fast`
+            // bails out and forces the mid-leaf fallback path.
+            pos -= 4
+            img[base + pos] = 2u8
             img[base + pos + 1] = rid
-            img[base + pos + 2] = 3u8
+            img[base + pos + 2] = 2u8
             img[base + pos + 3] = 0u8
-            img[base + pos + 4] = 7u8
-            img[base + pos + 5] = 0x3fu8
-            img[base + pos + 6] = 0xf8u8
         } else {
             pos -= 5
             img[base + pos] = 3u8
@@ -2641,7 +2557,7 @@ test "join probe fast: malformed RO DB parity (leaf bounds, cross-leaf order, st
             assert ok_d
         }
 
-        // (e) Mid-leaf status == 2u8 (st == 7 REAL) fallback on a non-final leaf (9-page
+        // (e) Mid-leaf status == 2u8 (short record) fallback on a non-final leaf (9-page
         // RO DB): resuming must keep full range.lo so TableCursor tracks cumulative budget.
         let sql5 = "SELECT t.id, t.r, drv.id FROM t CROSS JOIN drv WHERE t.id = drv.id AND t.id BETWEEN ?1 AND ?2"
         let img5: Vec<u8> = jp_seed_drv("/jpf_m5", "CREATE TABLE t(id INTEGER PRIMARY KEY, r REAL)")?
@@ -2908,8 +2824,8 @@ test "correlated scalar subqueries defer runtime errors per correlation key (b63
         assert q_int(mut db, "SELECT (SELECT c.v FROM c WHERE c.pid = p.id AND c.name LIKE 'a%') FROM p")? == 9
         assert q_int(mut db, "SELECT (SELECT c.v FROM c WHERE c.pid = p.id ORDER BY lower(c.name)) FROM p")? == 9
 
-        let st = db.prepare("SELECT (SELECT c.v FROM c WHERE c.pid = p.id AND c.v > ?1) FROM p")?
-        let run = try {
+        with_prepared(mut db,
+            "SELECT (SELECT c.v FROM c WHERE c.pid = p.id AND c.v > ?1) FROM p") { mut st, mut db =>
             st.bind(1, .Int(5))?
             assert st.step(mut db)? == .Row && test_integer(st, 0)? == 9
             assert st.step(mut db)? == .Done
@@ -2917,9 +2833,7 @@ test "correlated scalar subqueries defer runtime errors per correlation key (b63
             st.bind(1, .Int(10))?
             assert st.step(mut db)? == .Row && null_cell(st.column(0)?)
             assert st.step(mut db)? == .Done
-        }
-        checked_finish(move st, mut db)?
-        if run is .Err(e) { fail e }
+        }?
 
         let sr = db.prepare("SELECT (5, 0) = (SELECT ?1, 0 FROM c WHERE c.pid = p.id LIMIT 1) FROM p")?
         let rrun = try {

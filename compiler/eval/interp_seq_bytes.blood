@@ -24,10 +24,43 @@ priv fn seq_store_le(f: EvalFrame, mut h: Heap, move v: Val, at: u64, bits: u64,
     heap_buf_set_bytes(mut h, v, at, bs, mode, mut clk, f)?
 }
 
-priv fn seq_utf8(f: EvalFrame, h: Heap, v: Val, start: u64, end: u64, b: compiler.Bounds, cap: u64) -> Val fails { Trap, Gap } {
+priv fn seq_utf8_bytes(
+    f: EvalFrame,
+    h: Heap,
+    v: Val,
+    start: u64,
+    end: u64,
+    b: compiler.Bounds,
+) -> Vec<u8> fails { Trap, Gap } {
     seq_bounds(f, b, start <= end && end <= heap_live_len(h, v)?)?
     let bs = heap_read_bytes(h, v, start, end)?
-    .Str { s: try { std.bytes.to_str(bs.view_of())? } catch { Malformed { .. } => fail eval_trap(f, .Utf8Boundary) }, cap }
+    try { std.bytes.validate_utf8(bs.view_of())? } catch { Malformed { .. } => fail eval_trap(f, .Utf8Boundary) }
+    bs
+}
+
+/// Validates and reads `start..end` as a transient host `Val.Str` for a lent `BufStrView`
+/// (tracked in `f.lent_bytes` and dropped on register overwrite without persisting in `Heap.bytes`).
+priv fn seq_utf8_lent(
+    f: EvalFrame,
+    h: Heap,
+    v: Val,
+    start: u64,
+    end: u64,
+    b: compiler.Bounds,
+) -> Val fails { Trap, Gap } {
+    seq_bounds(f, b, start <= end && end <= heap_live_len(h, v)?)?
+    if v is .StrRef { id, start: base, len, .. } {
+        let bk = heap_str_ref_bank(h, id, base, len)?
+        let span = end - start
+        let slice = h.bytes[bk].view_of()[(base + start)..(base + end)]
+        try { std.bytes.validate_utf8(slice)? } catch { Malformed { .. } => fail eval_trap(f, .Utf8Boundary) }
+        if span <= compiler.SSO_MAX_LEN {
+            return .Str { s: heap_str_decode(slice)? }
+        }
+        return .StrRef { id, start: base + start, len: span }
+    }
+    let bs = heap_read_bytes(h, v, start, end)?
+    .Str { s: try { std.bytes.to_str(bs.view_of())? } catch { Malformed { .. } => fail eval_trap(f, .Utf8Boundary) } }
 }
 
 priv fn seq_place_buf_elem(m: compiler.BirModule, f: EvalFrame, p: compiler.BirPlace) -> Option<u32> {
@@ -141,7 +174,8 @@ priv fn seq_grow_bytes_plan(h: Heap, buf: Val, used: u64, target: u64) -> Option
 
 /// Exact `(spend, extra_str, copies)` `heap_reserve_items` charges, billing `extra_str` only
 /// against `clk.bytes` (not `clk.heap_bytes`), returning `.None` when it keeps its in-capacity prefix.
-priv fn seq_reserve_items_plan(h: Heap, buf: Val, target: u64) -> Option<(Spend, u64, u64)> fails { Gap } {
+priv fn seq_reserve_items_plan(h: Heap, buf: Val, target: u64, f: EvalFrame) -> Option<(Spend, u64, u64)> fails { Trap, Gap } {
+    if target >= std.rt.BUF_CAP_LIMIT { fail eval_trap(f, .ArenaOutOfMemory) }
     let id = heap_check_id(h, heap_id(buf)?)?
     let k = id.raw.to_u64()
     heap_check_tip_bank(h, id)?
@@ -204,7 +238,7 @@ priv fn seq_copy_bytes(m: compiler.BirModule, mut bc: ByteCode, p: compiler.BirP
     if !byte_elem && elem_opt is .Some(elem) {
         if seq_ty_may_own_heap(m, mut bc, elem, clk.ptr_width) { fail Gap { what: "buf_copy_bytes over an element that owns memory (str, buf, Vec): the move would duplicate the owner, so the element-wise path must run" } }
     }
-    if !byte_elem && source is .Str { fail Gap { what: "buf_copy_bytes over a str source needs a u8 element: the source length is bytes, the offsets are items" } }
+    if !byte_elem && val_is_str(source) { fail Gap { what: "buf_copy_bytes over a str source needs a u8 element: the source length is bytes, the offsets are items" } }
     seq_bounds(f, b, at <= n)?
     let extent = match heap_cap(h, dst)? { .Some(cap) if cap > 0 => cap, _ => n }
     seq_check_span(f, at, count, extent, b)?
@@ -274,6 +308,7 @@ priv fn seq_copy_bytes(m: compiler.BirModule, mut bc: ByteCode, p: compiler.BirP
             if chunk_str > 0 { fail Gap { what: "expected scalar" } }
         } else if chunk_str > 0 {
             heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(need_bytes, chunk_str), native_allocs: total_na })?
+            if !heap_byte_tables_aligned(h) { fail Gap { what: "missing byte bank" } }
         }
         let chunk = heap_buf_slice_vals(h, source, from, count)?
         if dst_is_bytes {
@@ -327,7 +362,7 @@ priv fn seq_grow(m: compiler.BirModule, p: compiler.BirPlace, used: u64, cap: u6
             .None => return,
         }
     } else {
-        match seq_reserve_items_plan(h, buf, target)? {
+        match seq_reserve_items_plan(h, buf, target, f)? {
             .Some((spend, extra_str, copies)) => seq_projected_store_preflight(h, p, f, buf_id, Spend { host_bytes: seq_cap_add(spend.host_bytes, extra_str), native_allocs: spend.native_allocs }, copies, clk)?,
             .None => return,
         }

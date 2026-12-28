@@ -383,9 +383,9 @@ priv fn native_test_argv(dispatch: u32, words: Vec<u64>) -> Vec<str> {
     argv
 }
 
-/// Active test worker count from `BLOOD_JOBS` (default 8).
+/// Active test worker count from `BLOOD_JOBS` (defaults to RAM/cgroup-memory-aware `query_jobs`).
 priv fn test_jobs_from_env() -> u64 needs { std.os.Libc } {
-    parse_test_jobs(blood.drive_core.env_jobs_raw(), 8u64)
+    parse_test_jobs(blood.drive_core.env_jobs_raw(), blood.drive_core.query_jobs())
 }
 
 /// Target OS family for `test_child_env_for`.
@@ -1461,67 +1461,48 @@ priv fn decode_native_escaped(
     let i: u64 = start
     let total_raw: u64 = 0
     let full = false
+    let raw_bytes: [u8] = raw
     while i < end {
-        let b = raw.byte(i)
-        if b == '\\' {
-            if end - i < 2 { return .None }
-            let next = raw.byte(i + 1)
-            if next == '\\' {
-                if !full && native_keep_fits(out.len(), 1, keep_limit) {
-                    out.push_byte('\\')
-                } else {
-                    full = true
-                }
-                total_raw += 1
-                i += 2
-            } else if next == 'x' {
-                if end - i < 4 { return .None }
-                let hv = native_hex_nibble(raw.byte(i + 2)) ?? return .None
-                let lv = native_hex_nibble(raw.byte(i + 3)) ?? return .None
-                let v: u8 = (hv << 4u8) | lv
-                if is_native_c0_or_del(v) {
-                    if !full && native_keep_fits(out.len(), 1, keep_limit) {
-                        out.push_byte(v)
-                    } else {
-                        full = true
-                    }
-                    total_raw += 1
-                } else if is_native_c1(v) {
-                    if !full && native_keep_fits(out.len(), 2, keep_limit) {
-                        out.push_byte(0xc2u8)
-                        out.push_byte(v)
-                    } else {
-                        full = true
-                    }
-                    total_raw += 2
-                } else {
-                    return .None
-                }
-                i += 4
-            } else {
-                return .None
-            }
-        } else if is_native_c0_or_del(b) {
-            return .None
-        } else if b == 0xc2u8 && i + 1 < end && is_native_c1(raw.byte(i + 1)) {
-            return .None
+        let (unit, len, next_i) = next_native_escaped_unit(raw_bytes, i, end) ?? return .None
+        if !full && native_keep_fits(out.len(), len, keep_limit) {
+            for k: u64 in 0..len { out.push_byte(unit[k]) }
         } else {
-            let step = std.num.min<u64>(std.text.scalar_len(b), end - i)
-            if !full && native_keep_fits(out.len(), step, keep_limit) {
-                for k: u64 in 0..step {
-                    out.push_byte(raw.byte(i + k))
-                }
-            } else {
-                full = true
-            }
-            total_raw += step
-            i += step
+            full = true
         }
+        total_raw += len
+        i = next_i
     }
     let text = try { std.bytes.Bytes.into_str(move out)? } catch {
         std.Malformed { .. } => return .None,
     }
     .Some((text, total_raw))
+}
+
+/// Decode one `@__blood_rt_write_err_escaped` unit at `raw[at]` within `raw[..end]`, returning
+/// `(bytes, len, next_at)` with `len` in `1..=4`. Fails closed (`.None`) on raw terminal controls,
+/// truncated or unknown escapes, and non-lowercase hex; callers validate UTF-8 of verbatim
+/// multi-byte runs (via `Bytes.into_str` or by matching against a valid `str`).
+priv fn next_native_escaped_unit(raw: [u8], at: u64, end: u64) -> Option<([u8; 4], u64, u64)> {
+    if at >= end || end > raw.len { return .None }
+    let b = raw[at]
+    if b == '\\' {
+        if end - at < 2 { return .None }
+        let next = raw[at + 1]
+        if next == '\\' { return .Some((['\\', 0, 0, 0], 1, at + 2)) }
+        if next != 'x' || end - at < 4 { return .None }
+        let hv = native_hex_nibble(raw[at + 2]) ?? return .None
+        let lv = native_hex_nibble(raw[at + 3]) ?? return .None
+        let v: u8 = (hv << 4u8) | lv
+        if is_native_c0_or_del(v) { return .Some(([v, 0, 0, 0], 1, at + 4)) }
+        if is_native_c1(v) { return .Some(([0xc2u8, v, 0, 0], 2, at + 4)) }
+        return .None
+    }
+    if is_native_c0_or_del(b) { return .None }
+    if b == 0xc2u8 && at + 1 < end && is_native_c1(raw[at + 1]) { return .None }
+    let step = std.num.min<u64>(std.text.scalar_len(b), end - at)
+    let buf: [u8; 4] = [0; 4]
+    for k: u64 in 0..step { buf[k] = raw[at + k] }
+    .Some((buf, step, at + step))
 }
 
 /// Reverse `@__blood_rt_write_err_escaped` for a bounded operand: `\\` -> `\`, `\xHH` -> the
@@ -1708,7 +1689,14 @@ pub fn c3_exit_outcome(o: std.sys.Output, bytes: [u8], elapsed_ms: u64, limit_ms
     }
     let message = native_output_text(bytes)
     let site = native_trap_site(message) ?? blood.drive_core.NO_TEST_SITE
-    blood.drive_core.TestOutcome.Fail { exit_code, site, elapsed_ms, message: bound_native_assert_message(move message, bytes) }
+    let (bounded, expect_frame) = if message.contains(EXPECT_MARKER)
+        && frame_native_expect_message(bytes) is .Some((framed, frame))
+    {
+        (framed, Option<blood.drive_core.ExpectFrame>.Some(frame))
+    } else {
+        (bound_native_assert_message(move message, bytes), Option<blood.drive_core.ExpectFrame>.None)
+    }
+    blood.drive_core.TestOutcome.Fail { exit_code, site, elapsed_ms, message: bounded, expect_frame }
 }
 
 /// Upper VM step ceiling for huge cold cones (`>= VM_TEST_HUGE_CONE` units with no cached `tbin`)
@@ -1789,7 +1777,7 @@ pub fn vm_test_module(prog: blood.query.ClosedBundle) -> VmTestModule fails { bl
     if dispatch >= prog.units.len() { fail blood.eval.Gap { what: "test dispatch unit index out of bounds" } }
     let entry = prog.units[dispatch].unit.id
     let linked = try {
-        blood.link.link_bir_named(units, prog.sigs, consts, [], rt, prog.target, compiler.EntryAbi.Report, Option<blood.Hash>.Some { value: entry }, blood.link.LinearPolicy.AllowWithProof, blood.link.UnitFaults.Gap)?
+        blood.link.link_bir_named(units, prog.sigs, consts, [], rt, prog.target, compiler.EntryAbi.Report, Option<blood.Hash>.Some { value: entry }, blood.link.LinearPolicy.AllowWithProof, blood.link.UnitFaults.Gap, .Require, prog.nominal_keys)?
     } catch {
         blood.Unsupported { .. } => fail blood.eval.Gap { what: "test module link refused" }
         std.Malformed { at } => fail blood.eval.Gap { what: "malformed test unit at $at" }
@@ -1797,7 +1785,21 @@ pub fn vm_test_module(prog: blood.query.ClosedBundle) -> VmTestModule fails { bl
         compiler.BodyGap { reason } => fail blood.eval.Gap { what: reason }
         blood.link.RtMissing { names, .. } => fail blood.eval.Gap { what: "missing test runtime: ${std.text.join(names, ", ")}" }
     }
-    VmTestModule { module: linked.wire.module, gaps: [(g.func, g.what.clone()) for g in linked.gaps], row_hashes: linked.row_hashes }
+    let module = move linked.wire.module
+    if compiler.target_from_triple(prog.target) is .Some(on) {
+        let tag = compiler.target_os_tag(on)
+        for i in 0..module.functions.len() {
+            if ((module.functions[i].function.target_mask.to_u64() >> tag.to_u64()) & 1) != 0 { continue }
+            // Match native target pruning: an excluded `@target` function traps on entry instead
+            // of executing into a 1-hop stubbed (or incidentally promoted) callee.
+            try {
+                compiler.prune_target_blocks(mut module.functions[i].function, module.types, on, prog.target)?
+            } catch {
+                compiler.BodyGap { reason } => fail blood.eval.Gap { what: reason }
+            }
+        }
+    }
+    VmTestModule { module, gaps: [(g.func, g.what.clone()) for g in linked.gaps], row_hashes: linked.row_hashes }
 }
 
 /// The index in `prog.units` of the unit a test program enters at.

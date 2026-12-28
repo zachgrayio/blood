@@ -116,7 +116,8 @@ priv fn elf64_deplibs_from_disk(
 ) -> Result<(), str> {
     let scratch = std.bytes.Bytes.with_capacity(0u64)
     let sec_buf = std.bytes.Bytes.with_capacity(0u64)
-    elf64_deplibs_from_disk_with_buf(mut disk, path, mut scratch, mut sec_buf, mut out, mut seen)
+    let strtab_buf = std.bytes.Bytes.with_capacity(0)
+    elf64_deplibs_from_disk_with_buf(mut disk, path, mut scratch, mut sec_buf, mut strtab_buf, mut out, mut seen)
 }
 
 priv fn link_inputs_with_elf_deplibs(
@@ -934,6 +935,11 @@ test "elf64_deplibs reads asm-free .blood.deplibs and fails closed on bad shstrt
         assert str_vec_eq(resolved.libs, ["wayland-client", "xkbcommon", "xcb"])
         let miss_in = LinkInputs { libs: ["optional=xkbcommon", "optional=xcb"] }
         assert deplib_reject_err(plan, miss_in, mut rdisk, false).contains("wayland-client")
+        // Reusing one hoisted strtab buffer across streaming, cached, ET_DYN, and extended-index objects.
+        let multi = LinkPlan { objects: ["$dir/huge.o", "$dir/mixed.o", "$dir/dyn.o", "$dir/xidx.o"], out_path: "$dir/app", target: LINUX_X64 }
+        let multi_in = LinkInputs { libs: ["optional=freetype", "optional=wayland-client", "optional=xkbcommon", "optional=xcb", "optional=harfbuzz", "optional=dbus-1"] }
+        let multi_res = link_inputs_with_elf_deplibs(multi, multi_in, mut rdisk, false)?
+        assert str_vec_eq(multi_res.libs, ["freetype", "wayland-client", "xkbcommon", "xcb", "harfbuzz"])
 
         for (tag, raw, needle) in [
             ("comp_sec", bad_comp_sec, "compressed ELF .deplibs"),
@@ -963,4 +969,207 @@ test "elf64_deplibs reads asm-free .blood.deplibs and fails closed on bad shstrt
             assert got_disk.len() == 0
         }
     }
+}
+
+@derive(Copy)
+priv struct ReadAtStats {
+    priv calls: u64 = 0u64
+    priv max_len: u64 = 0u64
+}
+
+priv layer CountingReadFs(
+    stats: std.sync.Shared<std.sync.Mutex<ReadAtStats>>,
+    fail_len: Option<u64>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(
+        fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes,
+    ) -> u64 fails { std.sys.IoError } {
+        stats.with_mutex({ mut s: ReadAtStats =>
+            s.calls += 1u64
+            if len > s.max_len { s.max_len = len }
+        })
+        if fail_len is .Some(bad) && len == bad {
+            fail std.sys.io_of(std.os.EIO, "")
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv fn put_cstr_at(mut buf: Vec<u8>, at: u64, text: str) {
+    for i in 0u64..text.len() { buf[at + i] = text.byte(i) }
+    buf[at + text.len()] = 0u8
+}
+
+priv fn make_elf64_strtab_obj(
+    move secs: Vec<(u64, u32, Vec<u8>)>, move strtab: Vec<u8>,
+) -> Vec<u8> {
+    let offs: Vec<u32> = []
+    let synth: Vec<Elf64SynthSec> = []
+    for (name_off, sh_type, payload) in move secs {
+        offs.push(name_off.to_u32())
+        synth.push(Elf64SynthSec { sh_type, sh_flags: 0x2u64, payload })
+    }
+    let st_idx = 1u64 + synth.len()
+    synth.push(Elf64SynthSec { sh_type: compiler.SHT_STRTAB, sh_flags: 0u64, payload: strtab })
+    let out = make_elf64_obj(true, 64u64, false, synth)
+    let shoff = std.bytes.load_u64_le(out.view_of(), 40u64)
+    write_u16_at(mut out, 62u64, st_idx, true)
+    for i in 0u64..offs.len() {
+        write_u32_le_at(mut out, shoff + (1u64 + i) * 64u64, offs[i])
+    }
+    out
+}
+
+priv fn scan_fd_counted(
+    path: str, len: u64, fail_len: Option<u64>,
+) -> (ElfFdScan, Vec<str>, ReadAtStats) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let stats = std.sync.Shared.new_mutex<ReadAtStats>(ReadAtStats {})
+    let scratch = std.bytes.Bytes.with_capacity(0u64)
+    let sec_buf = std.bytes.Bytes.with_capacity(0u64)
+    let strtab_buf = std.bytes.Bytes.with_capacity(0u64)
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let scan = provide { CountingReadFs(stats, fail_len) } {
+        elf64_push_deplibs_fd_obj(
+            fd, 0u64, len, mut scratch, mut sec_buf, mut strtab_buf, mut out, mut seen,
+        )
+    }
+    let snap = stats.with_mutex({ mut s: ReadAtStats => s })
+    std.sync.Shared.release_mutex(move stats)
+    (scan, out, snap)
+}
+
+test "large ELF shstrtab streams once when cheaper and fails closed on errors" {
+    let chunk = ELF_DEPLIBS_SHDR_CHUNK
+    let step = chunk - (BLOOD_DEPLIBS_SECTION_CSTR.len() - 1u64)
+    let budget2 = 2u64 * ELF_DEPLIBS_PROBES_PER_CHUNK
+    let prog = compiler.SHT_PROGBITS
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("blood-deplibs-stream")?
+        defer { std.os.remove_all(dir) ?? () }
+        provide { std.sys.SystemFs } {
+            let st_len = chunk + 4096u64
+            let st: Vec<u8> = []
+            for _ in 0u64..st_len { st.push(0u8) }
+            put_cstr_at(mut st, 1u64, ".text.pad")
+            put_cstr_at(mut st, 32u64, ".pfx.blood.deplibs")
+            put_cstr_at(mut st, 64u64, ".blood.deplibs.extra")
+            let secs: Vec<(u64, u32, Vec<u8>)> = []
+            for _ in 0u64..200u64 { secs.push((1u64, prog, [])) }
+            secs.push((0u64, prog, cstrs_bytes(["zero"])))
+            secs.push((st_len - 5u64, prog, cstrs_bytes(["tail"])))
+            secs.push((32u64, prog, cstrs_bytes(["pfx"])))
+            secs.push((36u64, prog, cstrs_bytes(["merged"])))
+            secs.push((64u64, prog, cstrs_bytes(["extra"])))
+            let many = make_elf64_strtab_obj(move secs, move st)
+            let .Ok(want_many) = elf64_deplibs(many.view_of()) else { assert false; return }
+            let many_path = "$dir/many.o"
+            std.os.replace_file(many_path, many.view_of(), std.os.Durability.RenameOnly)?
+            let (scan, got, stats) = scan_fd_counted(many_path, many.len(), .None)?
+            assert scan is .Ok
+            assert str_vec_eq(got, want_many)
+            assert str_vec_eq(got, ["merged"])
+            assert stats.calls <= 48u64
+            assert stats.max_len <= chunk
+
+            let (fail_scan, _, _) = scan_fd_counted(many_path, many.len(), .Some(chunk))?
+            assert fail_scan is .Io
+
+            let many_shoff = std.bytes.load_u64_le(many.view_of(), 40u64)
+            write_u32_le_at(mut many, many_shoff + 205u64 * 64u64, st_len.to_u32())
+            let .Err(mem_oob) = elf64_deplibs(many.view_of()) else { assert false; return }
+            assert mem_oob.contains("out-of-bounds ELF section name")
+            let oob_path = "$dir/oob.o"
+            std.os.replace_file(oob_path, many.view_of(), std.os.Durability.RenameOnly)?
+            let (oob_scan, _, _) = scan_fd_counted(oob_path, many.len(), .None)?
+            let .Msg { text: oob_text } = oob_scan else { assert false; return }
+            assert oob_text.contains("out-of-bounds ELF section name")
+
+            let edges = [
+                (step - 1u64, chunk + 64u64),
+                (step, chunk + 64u64),
+                (chunk - 1u64, chunk + 64u64),
+                (step, chunk + 1u64),
+            ]
+            for (off, b_len) in edges {
+                let bst: Vec<u8> = []
+                for _ in 0u64..b_len { bst.push(0u8) }
+                put_cstr_at(mut bst, 1u64, ".text.pad")
+                put_cstr_at(mut bst, off, ".blood.deplibs")
+                let bsecs: Vec<(u64, u32, Vec<u8>)> = []
+                for _ in 0u64..budget2 { bsecs.push((1u64, prog, [])) }
+                bsecs.push((off, prog, cstrs_bytes(["edge"])))
+                for _ in 0u64..(budget2 + 4u64) { bsecs.push((1u64, prog, [])) }
+                let bobj = make_elf64_strtab_obj(move bsecs, move bst)
+                let .Ok(bwant) = elf64_deplibs(bobj.view_of()) else { assert false; return }
+                let bpath = "$dir/edge.o"
+                std.os.replace_file(bpath, bobj.view_of(), std.os.Durability.RenameOnly)?
+                let (bscan, bgot, bstats) = scan_fd_counted(bpath, bobj.len(), .None)?
+                assert bscan is .Ok
+                assert str_vec_eq(bgot, bwant)
+                assert str_vec_eq(bgot, ["edge"])
+                assert bstats.max_len == chunk
+            }
+
+            let count = ELF_DEPLIBS_MAX_STRTAB_HITS + 1u64
+            let ost: Vec<u8> = []
+            for _ in 0u64..(chunk + 1024u64) { ost.push(0u8) }
+            put_cstr_at(mut ost, 1u64, ".text.pad")
+            let osecs: Vec<(u64, u32, Vec<u8>)> = []
+            for _ in 0u64..budget2 { osecs.push((1u64, prog, [])) }
+            for i in 0u64..count {
+                let off = if i == count - 1u64 { chunk + 32u64 } else { 32u64 + i * 16u64 }
+                put_cstr_at(mut ost, off, ".blood.deplibs")
+                osecs.push((off, prog, cstrs_bytes(["lib$i"])))
+            }
+            for _ in 0u64..20u64 { osecs.push((1u64, prog, [])) }
+            let oobj = make_elf64_strtab_obj(move osecs, move ost)
+            let .Ok(owant) = elf64_deplibs(oobj.view_of()) else { assert false; return }
+            let opath = "$dir/overflow.o"
+            std.os.replace_file(opath, oobj.view_of(), std.os.Durability.RenameOnly)?
+            let (oscan, ogot, ostats) = scan_fd_counted(opath, oobj.len(), .None)?
+            assert oscan is .Ok
+            assert ogot.len() == count
+            assert str_vec_eq(ogot, owant)
+            assert ostats.max_len == chunk
+
+            let sst: Vec<u8> = []
+            for _ in 0u64..(3u64 * chunk + 1024u64) { sst.push(0u8) }
+            put_cstr_at(mut sst, 1u64, ".text.pad")
+            put_cstr_at(mut sst, 16u64, ".blood.deplibs")
+            let ssecs: Vec<(u64, u32, Vec<u8>)> = []
+            for _ in 0u64..2u64 { ssecs.push((1u64, prog, [])) }
+            ssecs.push((16u64, prog, cstrs_bytes(["sparse"])))
+            for _ in 0u64..100u64 { ssecs.push((1u64, binfmt.SHT_NOTE, [])) }
+            let sobj = make_elf64_strtab_obj(move ssecs, move sst)
+            let spath = "$dir/sparse.o"
+            std.os.replace_file(spath, sobj.view_of(), std.os.Durability.RenameOnly)?
+            let (sscan, sgot, sstats) = scan_fd_counted(spath, sobj.len(), .None)?
+            assert sscan is .Ok
+            assert str_vec_eq(sgot, ["sparse"])
+            assert sstats.max_len < chunk
+        }
+    }
+}
+
+test "elf_deplibs: link_ld_flag_libs and link_declared_libs skip reserved, non-plain, and operand tokens" {
+    let flags: Vec<str> = [
+        "-lz", "-l", "c++",
+        "-L", "-lfrom_L",
+        "-u", "-lfrom_u",
+        "-lazy_library", "-lfrom_lazy",
+        "-Xlinker", "-lfrom_xlinker",
+        "-lto_library", "-ld_classic", "-load_hidden", "-library-path=/x", "-l:libfoo.a",
+        "-l", "to_library", "-l", "optional=m", "-l", "a/b", "-l",
+    ]
+    let got = link_ld_flag_libs(flags)
+    assert got.len() == 2u64 && got.contains("z") && got.contains("c++")
+    let decl = link_declared_libs(LinkInputs {
+        libs: ["m", "optional=dl", "optional=to_library", "to_library", ":bad.so"],
+        ld_flags: ["-L", "-lhidden", "-lz"],
+    })
+    assert decl.len() == 3u64 && decl.contains("m") && decl.contains("dl") && decl.contains("z")
 }

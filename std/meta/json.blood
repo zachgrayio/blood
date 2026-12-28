@@ -803,7 +803,8 @@ priv fn json_fast_record(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx
     if need_any { let ff = quote { false }; std.meta.let_expr(mut b, "j_any", cx.bool_ty, ff, cont) } else { cont }
 }
 priv fn json_fast_enum(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, variants: std.Vec<std.meta.Variant>, wire_names: std.Vec<str>, fields_case: JsonCase) -> std.meta.Expr fails { std.meta.Refused } {
-    let (bytes, at, fp, target) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.local(mut b, "j_fp"), s.target)
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let (fp, target) = (std.meta.local(mut b, "j_start"), s.target)
     let bare: std.meta.Expr = quote { () }; let wrap: std.meta.Expr = quote { () }; let has_f: bool = false
     for r: u64 in 0..variants.len() {
         let k: u64 = variants.len() - 1 - r
@@ -857,19 +858,32 @@ priv fn json_try_fast(mut b: std.meta.Builder, cx: JsonCx, body: std.meta.Expr, 
     }
 }
 
-/// Binds `j_fp` (first non-whitespace byte at `at`) and checks `depth < MAX_DEPTH` in O(1) when an
-/// object starts at `j_fp`, preserving syntax errors for non-object tokens and any `at >= 0`.
-priv fn json_guard_depth(mut b: std.meta.Builder, cx: JsonCx, mut steps: std.Vec<std.meta.Step>) {
-    let (bytes, at, depth, skip_ws) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), cx.skip)
-    let fp_v = quote { if $at < $bytes.len && $bytes[$at] > ' ' { $at } else { $(skip_ws)($bytes, $at) } }
-    steps.push(std.meta.Step.Let { name: "j_fp", ty: cx.u64_ty, value: fp_v })
-    let fp = std.meta.local(mut b, "j_fp")
+/// Checks `depth < MAX_DEPTH` in O(1) when an object starts at `j_start`, preserving syntax errors
+/// for non-object tokens and leaving `at` unchanged on refusal.
+priv fn json_guard_depth(mut b: std.meta.Builder, mut steps: std.Vec<std.meta.Step>) {
+    let (bytes, depth) = (std.meta.param(mut b, 0), std.meta.param(mut b, 2))
+    let fp = std.meta.local(mut b, "j_start")
     let guard = json_check_object_depth(mut b, fp, depth)
-    steps.push(std.meta.Step.Do { expr: quote { if $fp < $bytes.len && $bytes[$fp] == '{' { $guard } } })
+    let check = quote { if $fp < std.slice.len($bytes) && $bytes[$fp] == '{' { $guard } }
+    steps.push(std.meta.Step.Do { expr: check })
 }
 
 priv fn json_decode_body(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, is_rec: bool, tag: str, deny_unknown: bool, fields_case: JsonCase) -> std.meta.Expr fails { std.meta.Refused } {
-    let steps: std.Vec<std.meta.Step> = [std.meta.Step.Let { name: "j_start", ty: cx.u64_ty, value: std.meta.param(mut b, 1) }]
+    let (bytes, at, skip_ws) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), cx.skip)
+    let start_v = quote {
+        if !(std.os.target() is std.os.Os.Wasm) {
+            if $at < std.slice.len($bytes) && $bytes[$at] > ' ' {
+                $at
+            } else {
+                $(skip_ws)($bytes, $at)
+            }
+        } else {
+            skip_ws_out_of_line($bytes, $at)
+        }
+    }
+    let steps: std.Vec<std.meta.Step> = [
+        std.meta.Step.Let { name: "j_start", ty: cx.u64_ty, value: start_v },
+    ]
     let tail: std.meta.Expr = match std.meta.def_info(s, s.target).shape {
         std.meta.DefShape.Struct { linear: _, fields } => {
             let plan: JsonPlan = json_plan_record(mut b, s, fields, s.target.id, std.Option.Some(s.target))?
@@ -888,7 +902,7 @@ priv fn json_decode_body(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx
             let wire_names: std.Vec<str> = [json_variant_wire_name(v, enum_case)? for v in variants]
             json_check_unique_variants(variants, wire_names)?
             if !is_rec && tag.len() == 0 {
-                json_guard_depth(mut b, cx, mut steps)
+                json_guard_depth(mut b, mut steps)
                 if variants.len() <= 16 {
                     let fast = json_fast_enum(mut b, s, cx, variants, wire_names, fields_case)?
                     steps.push(std.meta.Step.Do { expr: fast })

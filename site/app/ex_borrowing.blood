@@ -1,0 +1,1470 @@
+/// Borrowing exhibit: exact blood-lang.org #borrowing band (halftone orbs, comet, stamps).
+namespace bl_app
+
+priv const BORROW_TABS_SEL: str = "#borrowing .bs-chart-tabs"
+priv const BORROW_PAPER: str = "#edece7"
+priv const BORROW_BLACK: str = "#0c0c0c"
+priv const BORROW_TAU: f32 = 6.2831853
+
+priv const BORROW_REQ_RESIZE: u32 = 1u32
+priv const BORROW_REQ_VISIBLE: u32 = 2u32
+priv const BORROW_REQ_MEDIA: u32 = 3u32
+priv const BORROW_REQ_VIS: u32 = 4u32
+priv const BORROW_REQ_WIN_RESIZE: u32 = 5u32
+priv const BORROW_REQ_FONTS: u32 = 6u32
+priv const BORROW_REQ_SPOT: u32 = 7u32
+priv const BORROW_REQ_RAF: u32 = 10u32
+
+priv const BORROW_SLOT_SKY: u32 = 0u32
+priv const BORROW_SLOT_WIN: u32 = 9u32
+priv const BORROW_SLOT_FAIL: u32 = 10u32
+
+pub struct BorrowState {
+    pub tab: u32
+    pub flip: bool
+    pub held: bool
+    pub p: MotTravel
+    pub q: MotTravel
+    pub spot: TabSpot
+    pub w: f32
+    pub h: f32
+    pub plates_dirty: bool
+    pub stars_dirty: bool
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+    pub muted: bool
+    pub raf_live: bool
+    pub kawaii: bool
+    pub dancing: bool
+    pub dance: DanceClock
+    pub df: DanceFrame
+    pub chant: u8
+    pub chant_bar: i32
+    pub noise: Vec<f32>
+    pub dots: Vec<f32>
+    pub dot_off: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum BorrowMsg {
+    Pick(u32)
+    TabScroll
+    Swap
+    Hold
+    KeyDown
+    Release
+}
+
+priv struct BorrowOrbPal {
+    hr: f32
+    hg: f32
+    hb: f32
+    mr: f32
+    mg: f32
+    mb: f32
+    lr: f32
+    lg: f32
+    lb: f32
+    mid: str
+}
+
+priv struct BorrowCurve {
+    len: f32
+    ds: f32
+    count: u64
+    xs: Vec<f32>
+    ys: Vec<f32>
+    txs: Vec<f32>
+    tys: Vec<f32>
+}
+
+/// Seven-bucket quantized ink batch for Borrowing's comet (cool = 0, alpha = 1):
+/// redness indices 0..5 plus the hot white/butter head bucket (6).
+priv struct BorrowInk {
+    b0: Vec<f32>
+    b1: Vec<f32>
+    b2: Vec<f32>
+    b3: Vec<f32>
+    b4: Vec<f32>
+    b5: Vec<f32>
+    b6: Vec<f32>
+}
+
+priv fn borrow_clamp(v: f32, lo: f32, hi: f32) -> f32 { std.f32.max(lo, std.f32.min(hi, v)) }
+priv fn borrow_unit(v: f32) -> f32 { borrow_clamp(v, 0.0, 1.0) }
+priv fn borrow_smooth(v: f32) -> f32 { let c = borrow_unit(v); c * c * (3.0 - 2.0 * c) }
+priv fn borrow_round(v: f32) -> f32 { std.f32.floor(v + 0.5) }
+priv fn borrow_row(p: f32) -> f32 { 0.275 + 0.45 * p }
+priv fn borrow_behind(p: f32) -> f32 { 0.73 * borrow_smooth((std.f32.abs(1.0 - 2.0 * p) - 0.13) * 1.95) }
+priv fn borrow_before(q: f32) -> f32 { borrow_smooth(1.5 - 5.0 * q) }
+priv fn borrow_after(q: f32) -> f32 { borrow_smooth(4.0 * q - 1.2) }
+priv fn borrow_arg_ink(p: f32) -> f32 { borrow_smooth(std.f32.abs(1.0 - 2.0 * p) * 3.0) }
+priv fn borrow_breakup(i: u32, q: f32) -> f32 { borrow_smooth(q * 1.35 - 0.286 * (4.0 - i.to_f32())) }
+priv fn borrow_fmt(v: f32, d: u64) -> str { std.text.fmt_f32_fixed(v, d) }
+
+priv fn borrow_rng(mut st: u32) -> f32 {
+    st = std.u32.wrapping_mul(st, 16807u32)
+    st.to_f32() / 4294967296.0
+}
+
+priv fn borrow_ensure_noise(mut s: BorrowState) {
+    if s.noise.len() > 0u64 { return }
+    s.noise = ht_noise_grid()
+}
+
+priv fn borrow_disc(mut c: web.Canvas2d, x: f32, y: f32, r: f32) {
+    c.begin_path()
+    c.arc(x, y, r, 0.0, BORROW_TAU, false)
+    c.fill()
+}
+
+priv fn borrow_push_stop(mut stops: Vec<f32>, t: f32, r: f32, g: f32, b: f32, a: f32) {
+    stops.push(t)
+    stops.push(r)
+    stops.push(g)
+    stops.push(b)
+    stops.push(a)
+}
+
+priv fn borrow_plate_begin(mut c: web.Canvas2d, slot: u32, w: u32, h: u32) {
+    let pw = if w == 0u32 { 3u32 } else { w * 3u32 }
+    let ph = if h == 0u32 { 3u32 } else { h * 3u32 }
+    c.offscreen_begin(slot, pw, ph)
+    c.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    c.clear_rect(0.0, 0.0, pw.to_f32(), ph.to_f32())
+    c.alpha(1.0)
+    c.shadow(0.0, 0.0, 0.0, "rgba(0,0,0,0)")
+    c.set_transform(3.0, 0.0, 0.0, 3.0, 0.0, 0.0)
+    c.fill_style(BORROW_PAPER)
+}
+
+priv fn borrow_kawaii_pal(index: u32) -> BorrowOrbPal {
+    let k = index % 8u32
+    if k == 0u32 { return BorrowOrbPal { hr: 255.0, hg: 228.0, hb: 238.0, mr: 255.0, mg: 147.0, mb: 174.0, lr: 216.0, lg: 85.0, lb: 130.0, mid: "#ff93ae" } }
+    if k == 1u32 { return BorrowOrbPal { hr: 255.0, hg: 240.0, hb: 226.0, mr: 255.0, mg: 201.0, mb: 168.0, lr: 226.0, lg: 140.0, lb: 100.0, mid: "#ffc9a8" } }
+    if k == 2u32 { return BorrowOrbPal { hr: 255.0, hg: 248.0, hb: 220.0, mr: 255.0, mg: 230.0, mb: 163.0, lr: 223.0, lg: 169.0, lb: 70.0, mid: "#ffe6a3" } }
+    if k == 3u32 { return BorrowOrbPal { hr: 226.0, hg: 252.0, hb: 241.0, mr: 159.0, mg: 240.0, mb: 208.0, lr: 75.0, lg: 184.0, lb: 146.0, mid: "#9ff0d0" } }
+    if k == 4u32 { return BorrowOrbPal { hr: 228.0, hg: 245.0, hb: 255.0, mr: 168.0, mg: 224.0, mb: 255.0, lr: 92.0, lg: 158.0, lb: 214.0, mid: "#a8e0ff" } }
+    if k == 5u32 { return BorrowOrbPal { hr: 243.0, hg: 236.0, hb: 255.0, mr: 205.0, mg: 184.0, mb: 255.0, lr: 136.0, lg: 108.0, lb: 201.0, mid: "#cdb8ff" } }
+    if k == 6u32 { return BorrowOrbPal { hr: 255.0, hg: 234.0, hb: 242.0, mr: 255.0, mg: 184.0, mb: 206.0, lr: 212.0, lg: 108.0, lb: 146.0, mid: "#ffb8ce" } }
+    BorrowOrbPal { hr: 255.0, hg: 244.0, hb: 224.0, mr: 255.0, mg: 217.0, mb: 168.0, lr: 214.0, lg: 148.0, lb: 84.0, mid: "#ffd9a8" }
+}
+
+priv fn borrow_ksky_col(i: u64) -> str {
+    let k = i % 5u64
+    if k == 0u64 { return KW_GOLD }
+    if k == 1u64 { return KW_PINK_SOFT }
+    if k == 2u64 { return KW_CREAM }
+    if k == 3u64 { return KW_LAV }
+    KW_SKY
+}
+
+priv fn borrow_build_kawaii_byte(index: u32, r: f32, mut c: web.Canvas2d) {
+    let size = std.f32.ceil(r + 4.0)
+    let dim = size.to_u32() * 2u32
+    let pal = borrow_kawaii_pal(index)
+    borrow_plate_begin(mut c, 1u32 + index, dim, dim)
+    c.translate(size, size)
+    let stops: Vec<f32> = Vec.with_capacity<f32>(15u64)
+    borrow_push_stop(mut stops, 0.0, pal.hr, pal.hg, pal.hb, 1.0)
+    borrow_push_stop(mut stops, 0.58, pal.mr, pal.mg, pal.mb, 1.0)
+    borrow_push_stop(mut stops, 1.0, pal.lr, pal.lg, pal.lb, 1.0)
+    c.radial_grad_stops(-r * 0.3, -r * 0.34, r * 0.08, 0.0, 0.0, r, stops.view_of())
+    borrow_disc(mut c, 0.0, 0.0, r)
+    // Glossy curved cream catchlight.
+    c.stroke_style("rgba(255,255,255,0.78)")
+    c.line_width(std.f32.max(2.0, r * 0.14))
+    c.line_cap(1u8)
+    c.begin_path()
+    c.arc(0.0, 0.0, r * 0.78, std.f32.PI * 1.12, std.f32.PI * 1.48, false)
+    c.stroke()
+    // Soft rosy cheeks flanking the letter, keeping the center bright and clean.
+    c.fill_style("rgba(255,94,144,0.34)")
+    c.begin_path()
+    c.ellipse(-r * 0.48, r * 0.3, r * 0.18, r * 0.1, 0.0, 0.0, BORROW_TAU, false)
+    c.fill()
+    c.begin_path()
+    c.ellipse(r * 0.48, r * 0.3, r * 0.18, r * 0.1, 0.0, 0.0, BORROW_TAU, false)
+    c.fill()
+    c.stroke_style(KW_COCOA)
+    c.line_width(std.f32.max(1.8, r * 0.1))
+    c.begin_path()
+    c.arc(0.0, 0.0, r, 0.0, BORROW_TAU, false)
+    c.stroke()
+    c.offscreen_end()
+}
+
+/// Lights a byte sphere from the upper left on the staggered 3x halftone screen,
+/// keeping each grain's displacement so a reversal returns the same grain.
+priv fn borrow_build_byte(index: u32, r: f32, grid: [f32], keep_dots: bool, mut dots: Vec<f32>, mut c: web.Canvas2d) {
+    let size = std.f32.ceil(r + 2.0)
+    let dim = size.to_u32() * 2u32
+    let st: u32 = 2731u32 + index * 751u32
+    let step: f32 = if r < 22.0 { 1.3 } else { 1.65 }
+    let n = std.f32.floor((r + 1.0) / step).to_i32()
+    let idxf = index.to_f32()
+    let rects: Vec<f32> = Vec.with_capacity<f32>(4096u64)
+    let j: i32 = -n
+    while j <= n {
+        let y = j.to_f32() * step
+        let oddf: f32 = if j % 2i32 != 0i32 { 0.5 } else { 0.0 }
+        let i: i32 = -n
+        while i <= n {
+            let x = (i.to_f32() + oddf) * step
+            let u = x / r
+            let v = y / r
+            let d = u * u + v * v
+            if d <= 1.0 {
+                let z = std.f32.sqrt(1.0 - d)
+                let sun = borrow_unit(-0.55 * u - 0.8 * v + 0.18 * z)
+                let r0 = borrow_rng(mut st)
+                let grain = 0.52 * ht_noise_at(grid, idxf * 41.0 + x / 6.0, y / 6.0) + 0.48 * r0
+                let ridge = ht_noise_at(grid, idxf * 73.0 + u * 3.0, v * 4.0 + 1.5 * z)
+                let face = 0.12 + (0.65 + ridge * 0.5) * sun + 0.55 * std.f32.exp(-z * 5.0)
+                let shine = face * (0.46 + 1.18 * grain) * (0.38 + 0.62 * borrow_smooth(d * 2.7))
+                let side = step * std.f32.min(1.05, shine)
+                if side > 0.065 {
+                    let r1 = borrow_rng(mut st)
+                    let r2 = borrow_rng(mut st)
+                    if keep_dots {
+                        dots.push(x)
+                        dots.push(y)
+                        dots.push(side)
+                        dots.push(r1 * r1)
+                        dots.push((r2 - 0.5) * 2.0)
+                    }
+                    rects.push(x - side * 0.5)
+                    rects.push(y - side * 0.5)
+                    rects.push(side)
+                    rects.push(side)
+                }
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+    borrow_plate_begin(mut c, 1u32 + index, dim, dim)
+    c.translate(size, size)
+    c.fill_style(BORROW_PAPER)
+    if rects.len() > 0u64 { c.fill_rects_batch(rects.view_of()) }
+    c.offscreen_end()
+}
+
+priv fn borrow_build_sky(w: f32, h: f32, kawaii: bool, mut c: web.Canvas2d) {
+    let wu = std.f32.max(1.0, borrow_round(w)).to_u32()
+    let hu = std.f32.max(1.0, borrow_round(h)).to_u32()
+    borrow_plate_begin(mut c, BORROW_SLOT_SKY, wu, hu)
+    let st: u32 = 7523u32
+    let density: f32 = if kawaii { 0.1 } else { 0.22 }
+    let count = std.f32.ceil(w * density).to_u64()
+    for i in 0..count {
+        let x = borrow_rng(mut st) * w * 0.75
+        let y = borrow_rng(mut st) * h
+        let r3 = borrow_rng(mut st)
+        let r3sq = r3 * r3
+        let d = 0.6 + r3sq * r3sq * 1.45
+        let r4 = borrow_rng(mut st)
+        let edge = std.f32.min(std.f32.min(x, y), std.f32.min(w - x, h - y)) / 30.0
+        c.alpha((0.26 + 0.58 * r4) * borrow_unit(edge))
+        if kawaii && i % 5u64 == 0u64 {
+            kw_sparkle(mut c, x, y, d * 2.4, borrow_ksky_col(i), 0.0)
+        } else if kawaii {
+            c.fill_style(borrow_ksky_col(i))
+            borrow_disc(mut c, x, y, d * 0.9)
+        } else {
+            c.fill_style(BORROW_PAPER)
+            c.fill_rect(x, y, d, d)
+        }
+    }
+    c.alpha(1.0)
+    c.offscreen_end()
+}
+
+priv fn borrow_build_plates(mut s: BorrowState, mut c: web.Canvas2d) {
+    borrow_ensure_noise(mut s)
+    let w = s.w
+    let h = s.h
+    let kawaii = s.kawaii
+    let r = w * 0.091 * 0.435
+    borrow_build_sky(w, h, kawaii, mut c)
+    let new_dots: Vec<f32> = []
+    let new_off: Vec<u64> = Vec.with_capacity<u64>(6u64)
+    for k in 0..8u64 {
+        let ku = k.to_u32()
+        if k < 5u64 { new_off.push(new_dots.len()) }
+        if kawaii {
+            borrow_build_kawaii_byte(ku, r, mut c)
+        } else {
+            borrow_build_byte(ku, r, s.noise.view_of(), k < 5u64, mut new_dots, mut c)
+        }
+    }
+    new_off.push(new_dots.len())
+    s.dots = move new_dots
+    s.dot_off = move new_off
+}
+
+priv fn borrow_build_win_star(kawaii: bool, mut c: web.Canvas2d) {
+    borrow_plate_begin(mut c, BORROW_SLOT_WIN, 64u32, 64u32)
+    c.translate(32.0, 32.0)
+    if kawaii {
+        let stops: Vec<f32> = Vec.with_capacity<f32>(15u64)
+        borrow_push_stop(mut stops, 0.0, 255.0, 230.0, 163.0, 0.92)
+        borrow_push_stop(mut stops, 0.5, 255.0, 147.0, 174.0, 0.34)
+        borrow_push_stop(mut stops, 1.0, 255.0, 147.0, 174.0, 0.0)
+        c.radial_grad_stops(0.0, 0.0, 2.0, 0.0, 0.0, 25.0, stops.view_of())
+        borrow_disc(mut c, 0.0, 0.0, 25.0)
+        kw_sparkle(mut c, 0.0, 0.0, 21.0, KW_GOLD, 0.0)
+        kw_sparkle(mut c, 0.0, 0.0, 12.5, KW_BUTTER, 0.0)
+        kw_sparkle(mut c, -13.0, -12.0, 4.4, KW_PINK_SOFT, 0.0)
+        kw_sparkle(mut c, 14.0, 11.0, 3.8, KW_SKY, 0.0)
+        kw_heart(mut c, 0.0, 0.5, 4.2, KW_PINK_HOT, KW_BUTTER, 0.0)
+        c.offscreen_end()
+        return
+    }
+    // Photographic halftone point spread with a fine diffraction cross.
+    c.fill_style(BORROW_BLACK)
+    borrow_disc(mut c, 0.0, 0.0, 7.0)
+    c.fill_style(BORROW_PAPER)
+    let st: u32 = 617u32
+    let step: f32 = 1.28
+    let n = std.f32.floor(30.0 / step).to_i32()
+    let rects: Vec<f32> = Vec.with_capacity<f32>(4096u64)
+    let j: i32 = -n
+    while j <= n {
+        let y = j.to_f32() * step
+        let oddf: f32 = if j % 2i32 != 0i32 { 0.5 } else { 0.0 }
+        let i: i32 = -n
+        while i <= n {
+            let x = (i.to_f32() + oddf) * step
+            let r = std.f32.sqrt(x * x + y * y)
+            let ray = std.f32.min(std.f32.abs(x), std.f32.abs(y))
+            let core = 1.9 * std.f32.exp(-r / 5.4)
+            let halo = (0.42 + 0.52 * borrow_rng(mut st)) * std.f32.exp(-r / 13.0)
+            let light = (core + halo + 1.6 * std.f32.exp(-ray * 1.7 - r / 19.0)) * borrow_unit((30.0 - r) / 16.0)
+            let d = step * std.f32.min(1.05, light)
+            if d > 0.065 {
+                rects.push(x - d * 0.5)
+                rects.push(y - d * 0.5)
+                rects.push(d)
+                rects.push(d)
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+    if rects.len() > 0u64 { c.fill_rects_batch(rects.view_of()) }
+    c.fill_style("#fff")
+    for i in 0..4u64 {
+        c.rotate(std.f32.PI * 0.5)
+        let tip: f32 = if i % 2u64 != 0u64 { 23.0 } else { 28.0 }
+        c.begin_path()
+        c.move_to(-1.35, 0.0)
+        c.line_to(0.0, tip)
+        c.line_to(1.35, 0.0)
+        c.fill()
+    }
+    borrow_disc(mut c, 0.0, 0.0, 4.1)
+    c.offscreen_end()
+}
+
+priv fn borrow_stroke_cross(mut c: web.Canvas2d, col: str, lw: f32) {
+    c.stroke_style(col)
+    c.line_width(lw)
+    c.begin_path()
+    c.move_to(-7.2, 0.0)
+    c.line_to(7.2, 0.0)
+    c.move_to(0.0, -7.2)
+    c.line_to(0.0, 7.2)
+    c.stroke()
+}
+
+priv fn borrow_build_fail_star(kawaii: bool, mut c: web.Canvas2d) {
+    borrow_plate_begin(mut c, BORROW_SLOT_FAIL, 40u32, 40u32)
+    c.translate(20.0, 20.0)
+    if kawaii {
+        c.radial_grad_fill(0.0, 0.0, 1.5, 0.0, 0.0, 16.0, "rgba(255,94,144,0.58)", "rgba(255,94,144,0)")
+        borrow_disc(mut c, 0.0, 0.0, 16.0)
+        c.save()
+        c.rotate(std.f32.PI * 0.25)
+        c.line_cap(1u8)
+        borrow_stroke_cross(mut c, KW_OUTLINE, 6.2)
+        borrow_stroke_cross(mut c, KW_PINK_HOT, 3.6)
+        borrow_stroke_cross(mut c, KW_PINK_SOFT, 1.4)
+        c.restore()
+        kw_sparkle(mut c, 10.0, -10.0, 2.8, KW_GOLD, 0.0)
+        c.offscreen_end()
+        return
+    }
+    // Crisp 45-degree Blood-red halftone cross-spark.
+    c.fill_style(BORROW_BLACK)
+    borrow_disc(mut c, 0.0, 0.0, 4.2)
+    c.fill_style("#f2304a")
+    let st: u32 = 919u32
+    let step: f32 = 1.25
+    let n = std.f32.floor(16.0 / step).to_i32()
+    let rects: Vec<f32> = Vec.with_capacity<f32>(2048u64)
+    let j: i32 = -n
+    while j <= n {
+        let y = j.to_f32() * step
+        let oddf: f32 = if j % 2i32 != 0i32 { 0.5 } else { 0.0 }
+        let i: i32 = -n
+        while i <= n {
+            let x = (i.to_f32() + oddf) * step
+            let u = (x + y) * 0.7071
+            let v = (y - x) * 0.7071
+            let r = std.f32.hypot(x, y)
+            let ray = std.f32.min(std.f32.abs(u), std.f32.abs(v))
+            let core = 1.45 * std.f32.exp(-r / 3.4)
+            let halo = (0.28 + 0.36 * borrow_rng(mut st)) * std.f32.exp(-r / 7.5)
+            let light = (core + halo + 1.55 * std.f32.exp(-ray * 2.1 - r / 9.5)) * borrow_unit((16.0 - r) / 8.0)
+            let d = step * std.f32.min(1.05, light)
+            if d > 0.065 {
+                rects.push(x - d * 0.5)
+                rects.push(y - d * 0.5)
+                rects.push(d)
+                rects.push(d)
+            }
+            i += 1i32
+        }
+        j += 1i32
+    }
+    if rects.len() > 0u64 { c.fill_rects_batch(rects.view_of()) }
+    c.rotate(std.f32.PI * 0.25)
+    c.fill_style("#ff4b64")
+    for _i in 0..4u64 {
+        c.rotate(std.f32.PI * 0.5)
+        c.begin_path()
+        c.move_to(-1.25, 0.0)
+        c.line_to(0.0, 12.2)
+        c.line_to(1.25, 0.0)
+        c.fill()
+    }
+    c.fill_style("#ffd0d6")
+    borrow_disc(mut c, 0.0, 0.0, 2.2)
+    c.offscreen_end()
+}
+
+priv fn borrow_build_stars(kawaii: bool, mut c: web.Canvas2d) {
+    borrow_build_win_star(kawaii, mut c)
+    borrow_build_fail_star(kawaii, mut c)
+}
+
+priv fn borrow_hop_at(d: DanceFrame, h: f32, i: u32, phase_off: f32, damp: f32) -> (f32, f32, f32) {
+    if !d.active || damp <= 0.001 { return (0.0, 0.0, 1.0) }
+    let g = d.gain * damp
+    let sv = std.f32.sin(d.beat_pos * std.f32.PI - i.to_f32() * 0.72 + phase_off)
+    let hop = std.f32.max(0.0, sv)
+    let dy = -(hop * hop) * (3.5 + std.f32.min(18.0, h * 0.11) * g) - d.kick * (1.5 + 5.0 * g) * hop
+    let rot = sv * (0.04 + 0.16 * g)
+    let sc = 1.0 + d.kick * (0.04 + 0.13 * g) * (0.35 + 0.65 * hop)
+    (dy, rot, sc)
+}
+
+priv fn borrow_hop_css(dy: f32, rot: f32, sc: f32) -> str {
+    "translate3d(0,${borrow_fmt(dy, 2u64)}px,0) rotate(${borrow_fmt(rot * 57.3, 2u64)}deg) scale(${borrow_fmt(sc, 4u64)})"
+}
+
+priv fn borrow_apply_letter_dance(s: BorrowState, df: DanceFrame, mut cmds: web.Cmds<BorrowMsg>) {
+    let q = s.q.x
+    for i in 0..3u64 {
+        let (dy, rot, sc) = borrow_hop_at(df, s.h, i.to_u32(), 1.6, 0.65)
+        cmds.set_style_sel("#borrow-ch-${i}", "transform", borrow_hop_css(dy, rot, sc))
+    }
+    for i in 0..5u64 {
+        let gone = borrow_breakup(i.to_u32(), q)
+        let (dy, rot, sc) = borrow_hop_at(df, s.h, i.to_u32(), 0.0, 1.0 - gone)
+        let slot = 3u64 + i
+        cmds.set_style_sel("#borrow-ch-${slot}", "transform", borrow_hop_css(dy, rot, sc))
+    }
+}
+
+priv fn borrow_clear_letter_dance(mut cmds: web.Cmds<BorrowMsg>) {
+    for i in 0..8u64 {
+        cmds.set_style_sel("#borrow-ch-${i}", "transform", "")
+    }
+}
+
+priv fn borrow_draw_byte_plate(slot: u32, size: f32, x: f32, y: f32, rot: f32, sc: f32, mut c: web.Canvas2d) {
+    if rot != 0.0 || sc != 1.0 {
+        c.save()
+        c.translate(x, y)
+        if rot != 0.0 { c.rotate(rot) }
+        if sc != 1.0 { c.scale(sc, sc) }
+        c.draw_offscreen(slot, -size, -size, size * 2.0, size * 2.0)
+        c.restore()
+    } else {
+        c.draw_offscreen(slot, x - size, y - size, size * 2.0, size * 2.0)
+    }
+}
+
+priv fn borrow_draw_kawaii_motes(index: u32, x: f32, y: f32, r: f32, gone: f32, mut c: web.Canvas2d) {
+    let a = 1.0 - gone * 0.85
+    if a <= 0.04 { return }
+    let pal = borrow_kawaii_pal(index)
+    let st: u32 = 2731u32 + index * 751u32
+    for i in 0..22u64 {
+        let ax = (borrow_rng(mut st) - 0.5) * r * 1.4
+        let ay = (borrow_rng(mut st) - 0.5) * r * 1.4
+        let sz = 2.0 + borrow_rng(mut st) * 3.2
+        let drift = 0.4 + borrow_rng(mut st) * 1.3
+        let tilt = (borrow_rng(mut st) - 0.5) * 2.0
+        let dx = ax - r * (0.95 * gone + gone * drift * 1.1)
+        let dy = ay + r * gone * drift * (tilt - 0.3)
+        c.save()
+        c.alpha(a)
+        if i % 4u64 == 0u64 {
+            kw_heart(mut c, x + dx, y + dy, sz * (1.0 - 0.4 * gone), pal.mid, "", 0.0)
+        } else {
+            c.fill_style(pal.mid)
+            borrow_disc(mut c, x + dx, y + dy, sz * 0.7 * (1.0 - 0.4 * gone))
+        }
+        c.restore()
+    }
+}
+
+priv fn borrow_draw_byte_dust(s: BorrowState, index: u64, x: f32, y: f32, r: f32, gone: f32, mut c: web.Canvas2d) {
+    if index + 1u64 >= s.dot_off.len() { return }
+    let lo = s.dot_off[index]
+    let hi = s.dot_off[index + 1u64]
+    if hi <= lo { return }
+    let rects: Vec<f32> = Vec.with_capacity<f32>(((hi - lo) / 5u64) * 4u64)
+    let k = lo
+    while k + 4u64 < hi {
+        let drift = gone * s.dots[k + 3u64]
+        let side = s.dots[k + 2u64] * (1.0 - 0.6 * gone)
+        let dx = s.dots[k] - r * (1.08 * gone + drift * 1.65)
+        let dy = s.dots[k + 1u64] + r * drift * (s.dots[k + 4u64] - 0.37)
+        rects.push(x + dx - side * 0.5)
+        rects.push(y + dy - side * 0.5)
+        rects.push(side)
+        rects.push(side)
+        k += 5u64
+    }
+    if rects.len() > 0u64 {
+        c.fill_style(BORROW_PAPER)
+        c.fill_rects_batch(rects.view_of())
+    }
+}
+
+priv fn borrow_cubic_curve(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, ex: f32, ey: f32) -> BorrowCurve {
+    let steps: u64 = 36u64
+    let n = steps + 1u64
+    let px: Vec<f32> = Vec.with_capacity<f32>(n)
+    let py: Vec<f32> = Vec.with_capacity<f32>(n)
+    let cum: Vec<f32> = Vec.with_capacity<f32>(n)
+    px.push(ax)
+    py.push(ay)
+    cum.push(0.0)
+    let total: f32 = 0.0
+    for i in 1u64..n {
+        let t = i.to_f32() / steps.to_f32()
+        let m = 1.0 - t
+        let m2 = m * m
+        let t2 = t * t
+        let x = m2 * m * ax + 3.0 * m2 * t * bx + 3.0 * m * t2 * cx + t2 * t * ex
+        let y = m2 * m * ay + 3.0 * m2 * t * by + 3.0 * m * t2 * cy + t2 * t * ey
+        total += std.f32.hypot(x - px[i - 1u64], y - py[i - 1u64])
+        px.push(x)
+        py.push(y)
+        cum.push(total)
+    }
+    let spacing: f32 = 1.6
+    let raw_count = std.f32.ceil(total / spacing).to_u64() + 1u64
+    let count: u64 = if raw_count < 2u64 { 2u64 } else { raw_count }
+    let ds: f32 = if total > 0.0 { total / (count - 1u64).to_f32() } else { 1.0 }
+    let xs: Vec<f32> = Vec.with_capacity<f32>(count)
+    let ys: Vec<f32> = Vec.with_capacity<f32>(count)
+    let seg: u64 = 0u64
+    for i in 0..count {
+        let target = i.to_f32() * ds
+        while seg + 2u64 < n && cum[seg + 1u64] < target { seg += 1u64 }
+        let span = cum[seg + 1u64] - cum[seg]
+        let u: f32 = if span > 0.000001 { (target - cum[seg]) / span } else { 0.0 }
+        xs.push(px[seg] + (px[seg + 1u64] - px[seg]) * u)
+        ys.push(py[seg] + (py[seg + 1u64] - py[seg]) * u)
+    }
+    let txs: Vec<f32> = Vec.with_capacity<f32>(count)
+    let tys: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let a: u64 = if i == 0u64 { 0u64 } else { i - 1u64 }
+        let b: u64 = if i + 1u64 >= count { count - 1u64 } else { i + 1u64 }
+        let dx = xs[b] - xs[a]
+        let dy = ys[b] - ys[a]
+        let hl = std.f32.hypot(dx, dy)
+        let inv: f32 = if hl > 0.0 { 1.0 / hl } else { 1.0 }
+        txs.push(dx * inv)
+        tys.push(dy * inv)
+    }
+    BorrowCurve { len: total, ds, count, xs: move xs, ys: move ys, txs: move txs, tys: move tys }
+}
+
+priv fn borrow_sample_curve(curve: BorrowCurve, s: f32) -> (f32, f32, f32, f32) {
+    let last = curve.count - 1u64
+    if s <= 0.0 {
+        let tx = curve.txs[0u64]
+        let ty = curve.tys[0u64]
+        return (curve.xs[0u64] + tx * s, curve.ys[0u64] + ty * s, tx, ty)
+    }
+    if s >= curve.len {
+        let over = s - curve.len
+        let tx = curve.txs[last]
+        let ty = curve.tys[last]
+        return (curve.xs[last] + tx * over, curve.ys[last] + ty * over, tx, ty)
+    }
+    let u = s / curve.ds
+    let raw = std.f32.floor(u).to_u64()
+    let i: u64 = if raw + 1u64 >= curve.count { last - 1u64 } else { raw }
+    let f = u - i.to_f32()
+    let x = curve.xs[i] + (curve.xs[i + 1u64] - curve.xs[i]) * f
+    let y = curve.ys[i] + (curve.ys[i + 1u64] - curve.ys[i]) * f
+    let tx = curve.txs[i] + (curve.txs[i + 1u64] - curve.txs[i]) * f
+    let ty = curve.tys[i] + (curve.tys[i + 1u64] - curve.tys[i]) * f
+    (x, y, tx, ty)
+}
+
+priv fn borrow_ink_new() -> BorrowInk {
+    BorrowInk { b0: [], b1: [], b2: [], b3: [], b4: [], b5: [], b6: [] }
+}
+
+priv fn borrow_ink_push_vec(mut v: Vec<f32>, x: f32, y: f32, d: f32) {
+    v.push(x - d * 0.5)
+    v.push(y - d * 0.5)
+    v.push(d)
+    v.push(d)
+}
+
+priv fn borrow_ink_push(mut ink: BorrowInk, x: f32, y: f32, d: f32, red: f32) {
+    if d <= 0.24 { return }
+    if red < 0.04 && d > 1.75 {
+        borrow_ink_push_vec(mut ink.b6, x, y, d)
+        return
+    }
+    let ri = borrow_clamp(borrow_round(red * 5.0), 0.0, 5.0).to_u32()
+    if ri == 0u32 { borrow_ink_push_vec(mut ink.b0, x, y, d) }
+    else if ri == 1u32 { borrow_ink_push_vec(mut ink.b1, x, y, d) }
+    else if ri == 2u32 { borrow_ink_push_vec(mut ink.b2, x, y, d) }
+    else if ri == 3u32 { borrow_ink_push_vec(mut ink.b3, x, y, d) }
+    else if ri == 4u32 { borrow_ink_push_vec(mut ink.b4, x, y, d) }
+    else { borrow_ink_push_vec(mut ink.b5, x, y, d) }
+}
+
+priv fn borrow_ink_color(idx: u32, kawaii: bool) -> (u8, u8, u8) {
+    if idx >= 6u32 {
+        return if kawaii { (255u8, 248u8, 226u8) } else { (255u8, 255u8, 255u8) }
+    }
+    let red = idx.to_f32() / 5.0
+    if kawaii {
+        let g = borrow_round(244.0 + (96.0 - 244.0) * red).to_u8()
+        let b = borrow_round(232.0 + (154.0 - 232.0) * red).to_u8()
+        return (255u8, g, b)
+    }
+    let r = borrow_round(239.0 + (248.0 - 239.0) * red).to_u8()
+    let g = borrow_round(238.0 + (54.0 - 238.0) * red).to_u8()
+    let b = borrow_round(233.0 + (78.0 - 233.0) * red).to_u8()
+    (r, g, b)
+}
+
+priv fn borrow_ink_flush_one(arr: [f32], idx: u32, kawaii: bool, mut c: web.Canvas2d) {
+    let n = arr.len()
+    if n == 0u64 { return }
+    let (r, g, b) = borrow_ink_color(idx, kawaii)
+    c.fill_rgba(r, g, b, 1.0)
+    if kawaii {
+        c.begin_path()
+        let i: u64 = 0u64
+        while i + 3u64 < n {
+            let d0 = arr[i + 2u64]
+            let rad = d0 * 1.34 * 0.5
+            let cx = arr[i] + d0 * 0.5
+            let cy = arr[i + 1u64] + d0 * 0.5
+            c.move_to(cx + rad, cy)
+            c.arc(cx, cy, rad, 0.0, BORROW_TAU, false)
+            i += 4u64
+        }
+        c.fill()
+    } else {
+        c.fill_rects_batch(arr)
+    }
+}
+
+priv fn borrow_draw_comet(curve: BorrowCurve, grid: [f32], scale: f32, tail_len: f32, white_head: f32, kawaii: bool, mut c: web.Canvas2d) {
+    let s1 = curve.len
+    if s1 <= 0.25 { return }
+    let step: f32 = 1.9
+    let half: f32 = step * 0.5
+    let born = borrow_unit(s1 / (12.0 * scale + 2.0))
+    let s_start = -4.0 * scale
+    let s_end = s1 + 11.0 * scale
+    let i0 = std.f32.floor(s_start / half).to_i32()
+    let i1 = std.f32.ceil(s_end / half).to_i32()
+    let inv_start = 1.0 / std.f32.max(10.0, 38.0 * scale)
+    let head_rad_sq = 54.0 * scale * scale
+    let head_strength: f32 = 1.65
+    let ink = borrow_ink_new()
+    let i = i0
+    while i <= i1 {
+        let s = i.to_f32() * half
+        let dx = s1 - s
+        let soft = borrow_smooth((s + 4.0 * scale) * inv_start)
+        if soft > 0.004 || dx <= 12.0 * scale {
+            let odd: i32 = if i % 2i32 != 0i32 { 1i32 } else { 0i32 }
+            let wh: f32 = if white_head > 0.0 { borrow_smooth(dx / white_head) } else { 1.0 }
+            let front_fall: f32 = if dx < 0.0 { std.f32.exp(dx / (2.9 * scale)) } else { 1.0 }
+            let wide = (2.85 + 5.4 * std.f32.exp(-std.f32.abs(dx) / (30.0 * scale)) + std.f32.max(0.0, dx) * 0.009) * scale
+            let along_fall = 0.36 + 0.76 * std.f32.exp(-std.f32.max(0.0, dx) / tail_len)
+            let head_base = head_strength * std.f32.exp(-(dx * dx) / head_rad_sq)
+            let (px0, py0, tx, ty) = borrow_sample_curve(curve, s)
+            let nx = -ty
+            let ny = tx
+            let raw_lim = std.f32.ceil((wide * 2.2) / step).to_i32()
+            let j_lim: i32 = if raw_lim > 9i32 { 9i32 } else { raw_lim }
+            let lim_odd: i32 = if j_lim % 2i32 != 0i32 { 1i32 } else { 0i32 }
+            let j: i32 = -j_lim + (if lim_odd != odd { 1i32 } else { 0i32 })
+            let inv_wide = 1.0 / std.f32.max(0.8, wide)
+            let nx_coord = s * 0.052 + 22.0 * 31.7
+            while j <= j_lim {
+                let dy = j.to_f32() * step
+                let n_val = ht_noise_at(grid, nx_coord, (j.to_f32() + 11.0) * 0.62)
+                let dw = dy * inv_wide
+                let tail = std.f32.exp(-(dw * dw)) * along_fall * (0.42 + 0.94 * n_val) * front_fall
+                let head = head_base * std.f32.exp(-(dy * dy) / head_rad_sq)
+                let lum = (tail * soft + head) * born
+                let d = step * std.f32.min(1.0, lum)
+                if d > 0.26 {
+                    borrow_ink_push(mut ink, px0 + nx * dy, py0 + ny * dy, d, wh)
+                }
+                j += 2i32
+            }
+        }
+        i += 1i32
+    }
+    // Flush from tail redness toward the hot white head (matching first-touch order).
+    borrow_ink_flush_one(ink.b5.view_of(), 5u32, kawaii, mut c)
+    borrow_ink_flush_one(ink.b4.view_of(), 4u32, kawaii, mut c)
+    borrow_ink_flush_one(ink.b3.view_of(), 3u32, kawaii, mut c)
+    borrow_ink_flush_one(ink.b2.view_of(), 2u32, kawaii, mut c)
+    borrow_ink_flush_one(ink.b1.view_of(), 1u32, kawaii, mut c)
+    borrow_ink_flush_one(ink.b0.view_of(), 0u32, kawaii, mut c)
+    borrow_ink_flush_one(ink.b6.view_of(), 6u32, kawaii, mut c)
+}
+
+priv fn borrow_draw_scene(s: BorrowState, d: DanceFrame, mut c: web.Canvas2d) {
+    let w = s.w
+    let h = s.h
+    let p = s.p.x
+    let q = s.q.x
+    let mid = h * 0.5
+    let y = h * borrow_row(p)
+    let pitch = w * 0.091
+    let radius = pitch * 0.435
+    let size = if s.kawaii { std.f32.ceil(radius + 4.0) } else { std.f32.ceil(radius + 2.0) }
+    let x0 = w * 0.138
+
+    // Always use a 2x backing store and transform.
+    c.size(w, h, 2.0)
+    c.clear_rect(0.0, 0.0, w, h)
+    c.alpha(1.0)
+    c.draw_offscreen(BORROW_SLOT_SKY, 0.0, 0.0, w, h)
+
+    c.alpha(borrow_behind(p))
+    for i in 0..3u64 {
+        let iu = i.to_u32()
+        let (dy, rot, sc) = borrow_hop_at(d, h, iu, 1.6, 0.65)
+        borrow_draw_byte_plate(6u32 + iu, size, x0 + i.to_f32() * pitch, h - y + dy, rot, sc, mut c)
+    }
+
+    c.alpha(1.0)
+    let last_dy: f32 = 0.0
+    for i in 0..5u64 {
+        let iu = i.to_u32()
+        let gone = borrow_breakup(iu, q)
+        let (dy, rot, sc) = borrow_hop_at(d, h, iu, 0.0, 1.0 - gone)
+        if i == 4u64 { last_dy = dy }
+        let cx = x0 + i.to_f32() * pitch
+        let cy = y + dy
+        if gone <= 0.0 {
+            borrow_draw_byte_plate(1u32 + iu, size, cx, cy, rot, sc, mut c)
+        } else if s.kawaii {
+            borrow_draw_kawaii_motes(iu, cx, cy, radius, gone, mut c)
+        } else {
+            borrow_draw_byte_dust(s, i, cx, cy, radius, gone, mut c)
+        }
+    }
+
+    let tip = w * 0.552
+    let end = w * 0.728
+    let tip_y = y + last_dy
+    let dg: f32 = if d.active { d.gain } else { 0.0 }
+    let whip1: f32 = if d.active {
+        std.f32.sin(d.bar_phase * BORROW_TAU) * (7.0 + std.f32.min(28.0, h * 0.17) * dg)
+            + d.snare * d.parity.to_f32() * (5.0 + 14.0 * dg)
+    } else { 0.0 }
+    let whip2: f32 = if d.active {
+        std.f32.sin(d.bar_phase * BORROW_TAU - 1.15) * (9.0 + std.f32.min(32.0, h * 0.2) * dg)
+    } else { 0.0 }
+    let curve = borrow_cubic_curve(end, mid, end - w * 0.09, mid + whip1, tip + w * 0.09, tip_y + whip2, tip, tip_y)
+    let scale = (0.58 + 0.65 * borrow_unit(w / 850.0)) * (1.0 + d.kick * 0.2 * dg)
+    let white_head = (10.0 + 12.0 * d.kick * dg) * (1.0 - q)
+    borrow_draw_comet(curve, s.noise.view_of(), scale, w * 0.22, white_head, s.kawaii, mut c)
+
+    if s.kawaii {
+        for k in 0..3u64 {
+            let kf = k.to_f32()
+            let raw_u = if d.active { 0.2 + kf * 0.28 + d.bar_phase * 0.5 } else { 0.25 + kf * 0.25 }
+            let u = raw_u - std.f32.floor(raw_u)
+            let (sx, sy, _tx, _ty) = borrow_sample_curve(curve, curve.len * u)
+            let sz = (3.2 + d.kick * 2.8 * dg) * (if k == 1u64 { 1.15 } else { 0.85 })
+            if k == 1u64 {
+                kw_heart(mut c, sx, sy - 5.0, sz, KW_PINK_SOFT, KW_COCOA, 0.15)
+            } else {
+                kw_sparkle(mut c, sx, sy + 4.0, sz * 1.3, KW_GOLD, 0.0)
+            }
+        }
+    }
+
+    let sr = scale * (20.0 + 4.0 * q) * (1.0 + d.kick * (0.15 + 0.38 * dg))
+    let spin: f32 = if d.active { d.sway * (0.15 + 0.55 * dg) } else { 0.0 }
+    c.save()
+    c.translate(tip, tip_y)
+    if spin != 0.0 { c.rotate(spin) }
+    c.alpha(1.0 - q)
+    c.draw_offscreen(BORROW_SLOT_WIN, -sr, -sr, sr * 2.0, sr * 2.0)
+    c.alpha(q)
+    c.draw_offscreen(BORROW_SLOT_FAIL, -sr, -sr, sr * 2.0, sr * 2.0)
+    c.restore()
+    c.alpha(1.0)
+}
+
+priv fn borrow_paint(mut s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
+    if !s.visible || s.w <= 0.0 || s.h <= 0.0 { return }
+    let c = web.Canvas2d.new()
+    if s.plates_dirty {
+        borrow_build_plates(mut s, mut c)
+        s.plates_dirty = false
+    } else {
+        borrow_ensure_noise(mut s)
+    }
+    if s.stars_dirty {
+        borrow_build_stars(s.kawaii, mut c)
+        s.stars_dirty = false
+    }
+    let df = if s.reduced { kw_rest_frame() } else { s.df }
+    borrow_draw_scene(s, df, mut c)
+    let bytes = c.to_vec()
+    cmds.canvas2d_bytes("#cv-borrow", bytes.view_of())
+}
+
+priv fn borrow_kick(mut s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
+    let spot_moving = s.spot.left.moving || s.spot.right.moving
+    let moving = s.p.moving || s.q.moving || spot_moving || s.dance.active || s.dancing
+    if moving && s.visible && !s.hidden && !s.reduced && !s.raf_live {
+        cmds.raf(BORROW_REQ_RAF)
+        s.raf_live = true
+    }
+}
+
+priv fn borrow_p_goal(s: BorrowState) -> f32 {
+    let press: f32 = if s.held && !s.reduced { 0.055 } else { 0.0 }
+    if s.flip { 1.0 - press } else { press }
+}
+
+priv fn borrow_set_held(mut s: BorrowState, on: bool, mut cmds: web.Cmds<BorrowMsg>) -> bool {
+    let next = on && !s.reduced
+    if next == s.held { return false }
+    s.held = next
+    let goal = borrow_p_goal(s)
+    if s.reduced || !s.visible {
+        s.p.snap(goal)
+    } else {
+        let _ = s.p.set(goal)
+    }
+    if s.visible && !s.hidden { borrow_paint(mut s, mut cmds) }
+    borrow_kick(mut s, mut cmds)
+    true
+}
+
+priv fn borrow_select_tab(mut s: BorrowState, i: u32, mut cmds: web.Cmds<BorrowMsg>) -> bool {
+    let next: u32 = if i == 1u32 { 1u32 } else { 0u32 }
+    if next == s.tab { return false }
+    s.tab = next
+    let qt: f32 = if next == 1u32 { 1.0 } else { 0.0 }
+    let direct = s.reduced || !s.visible
+    if direct { s.q.snap(qt) } else { let _ = s.q.set(qt) }
+    let _ = s.spot.select(next, direct)
+    sfx_tab(1.0, s.kawaii, s.muted || s.reduced, mut cmds)
+    if s.visible && !s.hidden { borrow_paint(mut s, mut cmds) }
+    borrow_kick(mut s, mut cmds)
+    true
+}
+
+pub fn borrow_new(init: str) -> BorrowState {
+    let parsed = std.num.parse_u64(init.trim()) ?? 0u64
+    let tab: u32 = if init == "move" || parsed == 1u64 { 1u32 } else { 0u32 }
+    let flip: bool = init == "swap" || parsed == 2u64
+    let pt: f32 = if flip { 1.0 } else { 0.0 }
+    let qt: f32 = if tab == 1u32 { 1.0 } else { 0.0 }
+    BorrowState {
+        tab, flip, held: false,
+        p: MotTravel.new(pt, 0.31, false),
+        q: MotTravel.new(qt, 0.31, false),
+        spot: TabSpot.new(tab),
+        w: 873.0, h: 244.0,
+        plates_dirty: true, stars_dirty: true,
+        visible: true, hidden: false, reduced: false, muted: false,
+        raf_live: false,
+        kawaii: false, dancing: false, dance: DanceClock.new(), df: kw_rest_frame(),
+        chant: 0u8, chant_bar: 0i32,
+        noise: [], dots: [], dot_off: [],
+    }
+}
+
+pub fn borrow_init(mut s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
+    cmds.observe_resize(BORROW_REQ_RESIZE, "#cv-borrow")
+    cmds.observe_visible(BORROW_REQ_VISIBLE, "")
+    cmds.match_media(BORROW_REQ_MEDIA, "(prefers-reduced-motion: reduce)")
+    cmds.subscribe(BORROW_REQ_VIS, "visibility")
+    cmds.subscribe(BORROW_REQ_WIN_RESIZE, "resize")
+    cmds.fonts_ready(BORROW_REQ_FONTS)
+    s.spot.request_measure(BORROW_REQ_SPOT, BORROW_TABS_SEL, mut cmds)
+    borrow_paint(mut s, mut cmds)
+    borrow_kick(mut s, mut cmds)
+}
+
+pub fn borrow_on(mut s: BorrowState, move msg: BorrowMsg, ev: web.Event, mut cmds: web.Cmds<BorrowMsg>) -> bool {
+    match msg {
+        .Pick(i) => {
+            cmds.broadcast_sticky("section_active", "borrowing")
+            borrow_select_tab(mut s, i, mut cmds)
+        }
+        .TabScroll => s.spot.on_scroll(web.ScrollEvent.parse(ev.value)),
+        .Swap => {
+            s.held = false
+            s.flip = !s.flip
+            let goal = borrow_p_goal(s)
+            if s.reduced || !s.visible { s.p.snap(goal) } else { let _ = s.p.set(goal) }
+            sfx_ui(SFX_TICK, s.kawaii, s.muted || s.reduced, mut cmds)
+            if s.visible && !s.hidden { borrow_paint(mut s, mut cmds) }
+            borrow_kick(mut s, mut cmds)
+            true
+        }
+        .Hold => {
+            let pe = web.PointerEvent.parse(ev.value)
+            let primary = pe.buttons <= 1u32
+            borrow_set_held(mut s, primary, mut cmds)
+        }
+        .KeyDown => {
+            let ke = web.KeyEvent.parse(ev.value)
+            if ke.key == " " { return borrow_set_held(mut s, true, mut cmds) }
+            false
+        }
+        .Release => borrow_set_held(mut s, false, mut cmds),
+    }
+}
+
+pub fn borrow_notify(mut s: BorrowState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<BorrowMsg>) -> bool {
+    if kind == web.HOST_RESIZE.to_u32() {
+        let re = web.ResizeEvent.parse(payload)
+        s.spot.request_measure(BORROW_REQ_SPOT, BORROW_TABS_SEL, mut cmds)
+        if re.width <= 0.0 || re.height <= 0.0 { return false }
+        let nw = borrow_clamp(borrow_round(re.width.to_f32()), 1.0, 4000.0)
+        let nh = borrow_clamp(borrow_round(re.height.to_f32()), 1.0, 2000.0)
+        if nw != s.w || nh != s.h {
+            s.w = nw
+            s.h = nh
+            s.plates_dirty = true
+        }
+        if s.visible && !s.hidden {
+            borrow_paint(mut s, mut cmds)
+            borrow_kick(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_WINDOW_RESIZE.to_u32() || kind == web.HOST_FONTS_READY.to_u32() {
+        s.spot.request_measure(BORROW_REQ_SPOT, BORROW_TABS_SEL, mut cmds)
+        return false
+    }
+    if kind == web.HOST_MEASURE_ALL.to_u32() && req_id == BORROW_REQ_SPOT {
+        let redraw = s.spot.apply_measure(payload, s.tab)
+        if s.spot.left.moving || s.spot.right.moving { borrow_kick(mut s, mut cmds) }
+        return redraw
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let ve = web.VisibleEvent.parse(payload)
+        s.visible = ve.visible
+        if s.visible {
+            if !s.hidden {
+                borrow_paint(mut s, mut cmds)
+                borrow_kick(mut s, mut cmds)
+            }
+            return false
+        }
+        let pt: f32 = if s.flip { 1.0 } else { 0.0 }
+        let qt: f32 = if s.tab == 1u32 { 1.0 } else { 0.0 }
+        let dirty = s.held || s.p.x != pt || s.p.moving || s.q.x != qt || s.q.moving
+            || s.spot.left.moving || s.spot.right.moving
+        s.held = false
+        s.p.snap(pt)
+        s.q.snap(qt)
+        let _ = s.spot.select(s.tab, true)
+        if s.dancing {
+            s.df = kw_rest_frame()
+            borrow_clear_letter_dance(mut cmds)
+            s.dancing = false
+        }
+        return dirty
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        if !s.hidden && s.visible {
+            borrow_paint(mut s, mut cmds)
+            borrow_kick(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        let on = payload.trim() == "1"
+        if on == s.reduced { return false }
+        s.reduced = on
+        if s.reduced {
+            let pt: f32 = if s.flip { 1.0 } else { 0.0 }
+            let qt: f32 = if s.tab == 1u32 { 1.0 } else { 0.0 }
+            s.held = false
+            s.p.snap(pt)
+            s.q.snap(qt)
+            let _ = s.spot.select(s.tab, true)
+            s.df = s.dance.step(0.0, true)
+            if s.dancing {
+                borrow_clear_letter_dance(mut cmds)
+                s.dancing = false
+            }
+            if s.visible && !s.hidden { borrow_paint(mut s, mut cmds) }
+            return true
+        }
+        if s.visible && !s.hidden {
+            borrow_paint(mut s, mut cmds)
+            borrow_kick(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" { s.muted = bm.data == "1"; return false }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            if on == s.kawaii { return false }
+            s.kawaii = on
+            s.dance.on_kawaii(on)
+            s.plates_dirty = true
+            s.stars_dirty = true
+            s.spot.request_measure(BORROW_REQ_SPOT, BORROW_TABS_SEL, mut cmds)
+            cmds.fonts_ready(BORROW_REQ_FONTS)
+            if s.visible && !s.hidden {
+                borrow_paint(mut s, mut cmds)
+                borrow_kick(mut s, mut cmds)
+            }
+            return true
+        }
+        if bm.topic == "tab_step" {
+            if bm.data == "borrowing,1" || bm.data == "borrowing,-1" {
+                let next: u32 = if s.tab == 0u32 { 1u32 } else { 0u32 }
+                return borrow_select_tab(mut s, next, mut cmds)
+            }
+            return false
+        }
+        if bm.topic == "chant" {
+            let parts = bm.data.split(",")
+            let nc_u: u64 = if parts.len() > 0u64 { std.num.parse_u64(parts[0u64].trim()) ?? 0u64 } else { 0u64 }
+            let nc: u8 = if nc_u > 255u64 { 0u8 } else { nc_u.to_u32().to_u8() }
+            let nb: i32 = if parts.len() > 1u64 { std.num.parse_i32(parts[1u64].trim()) ?? 0i32 } else { 0i32 }
+            let was_odd = s.chant_bar % 2i32 != 0i32
+            let next_odd = nb % 2i32 != 0i32
+            let changed = nc != s.chant || (nc != 0u8 && next_odd != was_odd)
+            s.chant = nc
+            s.chant_bar = nb
+            if changed {
+                s.spot.request_measure(BORROW_REQ_SPOT, BORROW_TABS_SEL, mut cmds)
+            }
+            return changed
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active || s.dancing { borrow_kick(mut s, mut cmds) }
+            return false
+        }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_live = false
+        if !s.visible || s.hidden { return false }
+        let fe = web.FrameEvent.parse(payload)
+        let dt = mot_dt(fe.dt_ms)
+        let p_was = s.p.moving
+        let q_was = s.q.moving
+        let spot_was = s.spot.left.moving || s.spot.right.moving
+        let _pm = s.p.step(dt, s.reduced)
+        let _qm = s.q.step(dt, s.reduced)
+        let _sm = s.spot.step(dt, s.reduced)
+        let pq_dirty = p_was || q_was
+        let spot_dirty = spot_was || s.spot.left.moving || s.spot.right.moving
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        s.df = df
+        let dance_dirty = false
+        if !s.reduced && df.active {
+            borrow_apply_letter_dance(s, df, mut cmds)
+            s.dancing = true
+            dance_dirty = true
+        } else if s.dancing {
+            borrow_clear_letter_dance(mut cmds)
+            s.dancing = false
+            dance_dirty = true
+        }
+        if pq_dirty || dance_dirty || s.plates_dirty || s.stars_dirty {
+            borrow_paint(mut s, mut cmds)
+        }
+        borrow_kick(mut s, mut cmds)
+        return pq_dirty || spot_dirty
+    }
+    false
+}
+
+priv fn borrow_tab_btn(s: BorrowState, idx: u32, label: str, mut v: web.View<BorrowMsg>) {
+    let active = s.tab == idx
+    let text = bench_chant_word(s.chant, s.chant_bar, idx, 2u32, label)
+    v.button { v =>
+        v.type_attr("button")
+        v.role("tab")
+        v.tabindex(if active { "0" } else { "-1" })
+        v.aria("selected", if active { "true" } else { "false" })
+        if active { v.attr("data-current", "") }
+        v.style_attr(s.spot.tab_style(idx, s.tab))
+        v.on_click(.Pick(idx))
+        v.text(text)
+    }
+}
+
+priv fn borrow_rail(mut v: web.View<BorrowMsg>) {
+    v.div { v =>
+        v.class("bs-rail")
+        v.h2 { v => v.text("no lifetime annotations") }
+        v.p { v => v.text("the compiler checks that a borrowed view can’t outlive the value it borrows.") }
+    }
+}
+
+priv fn borrow_letter_style(op: f32, df: DanceFrame, h: f32, i: u32, phase_off: f32, damp: f32) -> str {
+    let base = "opacity:${borrow_fmt(op, 3u64)};display:inline-block"
+    if !df.active { return base }
+    let (dy, rot, sc) = borrow_hop_at(df, h, i, phase_off, damp)
+    "${base};transform:${borrow_hop_css(dy, rot, sc)}"
+}
+
+priv fn borrow_art(s: BorrowState, mut v: web.View<BorrowMsg>) {
+    let p = s.p.x
+    let q = s.q.x
+    let sun_top = 100.0 * borrow_row(1.0 - p)
+    let orb_top = 100.0 * borrow_row(p)
+    let sun_op = borrow_behind(p)
+    let df = if s.reduced { kw_rest_frame() } else { s.df }
+    v.span { v =>
+        v.class("loan-art")
+        v.aria_hidden()
+        v.canvas { v =>
+            v.id("cv-borrow")
+            v.width_attr("0")
+            v.height_attr("0")
+        }
+        v.span { v =>
+            v.class("loan-slot")
+            v.style_attr("top:27.5%")
+            v.text("x")
+        }
+        v.span { v =>
+            v.class("loan-slot")
+            v.style_attr("top:72.5%")
+            v.text("y")
+        }
+        v.span { v =>
+            v.class("loan-string")
+            v.style_attr("top:${borrow_fmt(sun_top, 2u64)}%;opacity:${borrow_fmt(sun_op, 3u64)}")
+            for j in 0..3u64 {
+                let st = borrow_letter_style(1.0, df, s.h, j.to_u32(), 1.6, 0.65)
+                v.span { v =>
+                    v.id("borrow-ch-${j}")
+                    v.style_attr(st)
+                    if j == 0u64 { v.text("s") } else if j == 1u64 { v.text("u") } else { v.text("n") }
+                }
+            }
+        }
+        v.span { v =>
+            v.class("loan-string")
+            v.style_attr("top:${borrow_fmt(orb_top, 2u64)}%;opacity:1")
+            let word = "orbit"
+            for j in 0..5u64 {
+                let gone = borrow_breakup(j.to_u32(), q)
+                let op = 1.0 - gone
+                let st = borrow_letter_style(op, df, s.h, j.to_u32(), 0.0, op)
+                let slot = 3u64 + j
+                v.span { v =>
+                    v.id("borrow-ch-${slot}")
+                    v.style_attr(st)
+                    v.text(word[j..(j + 1u64)].clone())
+                }
+            }
+        }
+        v.span { v =>
+            v.class("loan-info")
+            v.style_attr("opacity:${borrow_fmt(borrow_before(q), 3u64)}")
+            v.span { v =>
+                v.text("view of ")
+                v.el("b") { v =>
+                    v.style_attr("opacity:${borrow_fmt(borrow_arg_ink(p), 3u64)}")
+                    if p < 0.5 { v.text("x") } else { v.text("y") }
+                }
+            }
+            v.small { v =>
+                v.text("5 bytes")
+                v.br()
+                v.text("no copy")
+            }
+        }
+        v.span { v =>
+            v.class("loan-info")
+            v.style_attr("opacity:${borrow_fmt(borrow_after(q), 3u64)}")
+            v.span { v => v.text("best") }
+            v.small { v => v.text("would dangle") }
+        }
+    }
+}
+
+priv fn borrow_row_code(html: str, mut v: web.View<BorrowMsg>) {
+    v.span { v =>
+        v.class("source-row")
+        v.code { v =>
+            v.class("source-text")
+            v.raw_html(web.SafeHtml.raw_trusted(html.clone()))
+        }
+    }
+}
+
+priv fn borrow_sig_html() -> str {
+    "<span class=\"tk-k\">fn</span> <span class=\"tk-f\">longer</span><span class=\"tk-p\">(</span>x<span class=\"tk-p\">:</span> <span class=\"tk-t\">str</span><span class=\"tk-p\">,</span> y<span class=\"tk-p\">:</span> <span class=\"tk-t\">str</span><span class=\"tk-p\">) -&gt;</span> <span class=\"tk-k\">view</span> <span class=\"tk-t\">str</span> <span class=\"tk-p\">{</span>"
+}
+
+priv fn borrow_prelet_html() -> str {
+    "    <span class=\"tk-k\">if</span> x<span class=\"tk-p\">.</span><span class=\"tk-f\">len</span><span class=\"tk-p\">() &gt;=</span> y<span class=\"tk-p\">.</span><span class=\"tk-f\">len</span><span class=\"tk-p\">()</span> "
+}
+
+priv fn borrow_close_html() -> str {
+    "<span class=\"tk-p\">}</span>"
+}
+
+priv fn borrow_rust_line1() -> str {
+    "<span><span class=\"tk-k\">fn</span> longer<span class=\"tk-p\">&lt;</span><span class=\"rust-life\">'a</span><span class=\"tk-p\">&gt;(</span>x<span class=\"tk-p\">: &amp;</span><span class=\"rust-life\">'a</span> <span class=\"tk-t\">str</span><span class=\"tk-p\">,</span> y<span class=\"tk-p\">: &amp;</span><span class=\"rust-life\">'a</span> <span class=\"tk-t\">str</span><span class=\"tk-p\">) </span></span><span class=\"loan-tail\"><span><span class=\"tk-p\">-&gt; &amp;</span><span class=\"rust-life\">'a</span> <span class=\"tk-t\">str</span> <span class=\"tk-p\">{</span></span></span>"
+}
+
+priv fn borrow_rust_line2() -> str {
+    "    <span class=\"tk-k\">if</span> x<span class=\"tk-p\">.</span><span class=\"tk-f\">len</span><span class=\"tk-p\">() &gt;=</span> y<span class=\"tk-p\">.</span><span class=\"tk-f\">len</span><span class=\"tk-p\">() {</span> x <span class=\"tk-p\">}</span> <span class=\"tk-k\">else</span> <span class=\"tk-p\">{</span> y <span class=\"tk-p\">}</span>"
+}
+
+priv fn borrow_rust_line3() -> str {
+    "<span class=\"tk-p\">}</span>"
+}
+
+priv fn borrow_loan_code(s: BorrowState, mut v: web.View<BorrowMsg>) {
+    let p = borrow_smooth(s.p.x)
+    let crossing = borrow_smooth(8.0 * p * (1.0 - p))
+    let tx = p * 11.0
+    let ty = crossing * 0.56
+    let sy = 1.0 - 0.88 * crossing
+    v.div { v =>
+        v.class("home-source")
+        borrow_row_code(borrow_sig_html(), mut v)
+        v.span { v =>
+            v.class("source-row")
+            v.code { v =>
+                v.class("source-text")
+                v.raw_html(web.SafeHtml.raw_trusted(borrow_prelet_html().clone()))
+                v.span { v =>
+                    v.class("loan-returns")
+                    v.span { v =>
+                        v.class("source-ink")
+                        v.style_attr("transform:translate3d(${borrow_fmt(tx, 2u64)}ch,${borrow_fmt(ty, 2u64)}em,0) scaleY(${borrow_fmt(sy, 3u64)})")
+                    }
+                    v.span { v =>
+                        if p < 0.08 { v.attr("data-lit", "true") }
+                        v.text("{ x }")
+                    }
+                    v.span { v =>
+                        v.text(" ")
+                        v.span { v =>
+                            v.class("tk-k")
+                            v.text("else")
+                        }
+                        v.text(" ")
+                    }
+                    v.span { v =>
+                        if p > 0.92 { v.attr("data-lit", "true") }
+                        v.text("{ y }")
+                    }
+                }
+            }
+        }
+        borrow_row_code(borrow_close_html(), mut v)
+    }
+}
+
+priv fn borrow_compare(s: BorrowState, mut v: web.View<BorrowMsg>) {
+    let late = s.tab == 1u32
+    let p = s.p.x
+    let q = s.q.x
+    let before = borrow_before(q)
+    let after = borrow_after(q)
+    let cmp_x = -14.0 * q
+    let cal_x = 14.0 * (1.0 - q)
+    let cmp_vis = if before > 0.0 { "visible" } else { "hidden" }
+    let cal_vis = if after > 0.0 { "visible" } else { "hidden" }
+    v.div { v =>
+        v.class("loan-examples")
+        v.h3 { v =>
+            v.span { v =>
+                v.class("bs-stamp")
+                v.text("Blood")
+            }
+        }
+        v.div { v =>
+            v.class("ink-scene loan-compare")
+            v.attr("aria-hidden", if late { "true" } else { "false" })
+            v.bool_attr("inert", late)
+            v.style_attr("opacity:${borrow_fmt(before, 3u64)};transform:translateX(${borrow_fmt(cmp_x, 2u64)}px);visibility:${cmp_vis}")
+            borrow_loan_code(s, mut v)
+            v.h3 { v =>
+                v.span { v => v.text("RUST") }
+            }
+            v.pre { v =>
+                v.class("rust-example")
+                v.span { v =>
+                    v.raw_html(web.SafeHtml.raw_trusted(borrow_rust_line1().clone()))
+                    v.text("\n")
+                }
+                v.span { v =>
+                    v.raw_html(web.SafeHtml.raw_trusted(borrow_rust_line2().clone()))
+                    v.text("\n")
+                }
+                v.span { v =>
+                    v.raw_html(web.SafeHtml.raw_trusted(borrow_rust_line3().clone()))
+                    v.text("\n")
+                }
+            }
+        }
+        v.div { v =>
+            v.class("ink-scene loan-caller")
+            v.attr("aria-hidden", if late { "false" } else { "true" })
+            v.bool_attr("inert", !late)
+            v.style_attr("opacity:${borrow_fmt(after, 3u64)};transform:translateX(${borrow_fmt(cal_x, 2u64)}px);visibility:${cal_vis}")
+            v.div { v =>
+                v.div { v =>
+                    v.class("home-source")
+                    borrow_row_code("<span class=\"tk-k\">let</span> name <span class=\"tk-p\">=</span> <span class=\"tk-s\">\"orbit\"</span>", mut v)
+                    v.span { v =>
+                        v.class("source-row")
+                        v.code { v =>
+                            v.class("source-text")
+                            v.raw_html(web.SafeHtml.raw_trusted("<span class=\"tk-k\">let</span> best <span class=\"tk-p\">=</span> <span class=\"tk-f\">longer</span><span class=\"tk-p\">(</span>"))
+                            v.span { v =>
+                                v.style_attr("opacity:${borrow_fmt(borrow_arg_ink(p), 3u64)}")
+                                if p < 0.5 {
+                                    v.raw_html(web.SafeHtml.raw_trusted("<span>name<span class=\"tk-p\">,</span> <span class=\"tk-s\">\"sun\"</span></span>"))
+                                } else {
+                                    v.raw_html(web.SafeHtml.raw_trusted("<span><span class=\"tk-s\">\"sun\"</span><span class=\"tk-p\">,</span> name</span>"))
+                                }
+                            }
+                            v.raw_html(web.SafeHtml.raw_trusted("<span class=\"tk-p\">)</span>"))
+                        }
+                    }
+                    v.span { v =>
+                        v.class("source-row")
+                        v.code { v =>
+                            v.class("source-text")
+                            v.span { _v => () }
+                            v.mark { v => v.text("let _ = move name") }
+                            v.span { _v => () }
+                        }
+                    }
+                    borrow_row_code("<span class=\"tk-k\">assert</span> best<span class=\"tk-p\">.</span><span class=\"tk-f\">len</span><span class=\"tk-p\">() ==</span> <span class=\"tk-n\">5</span>", mut v)
+                }
+                v.p { v =>
+                    v.class("loan-error")
+                    v.role("status")
+                    v.strong { v => v.text("error:") }
+                    v.text(" cannot mutate or move `name` while view `best` borrows it")
+                }
+            }
+        }
+    }
+}
+
+pub fn borrow_draw(s: BorrowState, mut v: web.View<BorrowMsg>) {
+    let flip = s.flip
+    let late = s.tab == 1u32
+    let label = if late {
+        "Moving the longer string would invalidate the view."
+    } else if flip {
+        "the view borrows y without copying its five bytes."
+    } else {
+        "the view borrows x without copying its five bytes."
+    }
+    v.section { v =>
+        v.id("borrowing")
+        v.class("bs-band")
+        borrow_rail(mut v)
+        v.div { v =>
+            v.class("bs-body bs-explain")
+            v.div { v =>
+                v.class("bs-charts-head bs-charts-head-only demo-head")
+                v.div { v =>
+                    v.class("bs-chart-tabs")
+                    v.role("tablist")
+                    v.aria_label("Borrow checking")
+                    s.spot.list_attrs(mut v)
+                    v.on_scroll(.TabScroll)
+                    borrow_tab_btn(s, 0u32, "borrow", mut v)
+                    borrow_tab_btn(s, 1u32, "move too soon", mut v)
+                    s.spot.draw_anchor(mut v)
+                }
+                v.span { v =>
+                    v.class("sim-replay loan-swap")
+                    v.aria_hidden()
+                    v.on_click(.Swap)
+                    v.text("swap ↕")
+                }
+            }
+            v.p { v =>
+                v.class("try")
+                v.text("longer returns a view of the longer string. ")
+                v.span { v =>
+                    v.class("try-act")
+                    v.text("swap the inputs.")
+                }
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("loan-map")
+                if flip {
+                    v.aria_label("Swap inputs. x is sun, y is orbit. ${label}")
+                } else {
+                    v.aria_label("Swap inputs. x is orbit, y is sun. ${label}")
+                }
+                v.on_pointer_down(.Hold)
+                v.on_pointer_up(.Release)
+                v.on_pointer_cancel(.Release)
+                v.on_pointer_leave(.Release)
+                v.on_keydown(.KeyDown)
+                v.on_keyup(.Release)
+                v.on_blur(.Release)
+                v.on_click(.Swap)
+                borrow_art(s, mut v)
+            }
+            borrow_compare(s, mut v)
+        }
+    }
+}

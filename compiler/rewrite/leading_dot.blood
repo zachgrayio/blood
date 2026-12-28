@@ -23,7 +23,8 @@ pub struct LeadingDotCandidate {
 /// Skips non-variant members (including trait-op calls on an enum), type positions, `catch`
 /// patterns, `for`/comprehension binders (`PatRole.Binder`), `quote` spans and `.ObserveOnly`
 /// reference sites, `Self` and self-references, lowercase or raw-identifier members, explicit
-/// `<...>` type arguments, references immediately after `.` (such as `..E.V`), `defer`/`errdefer`
+/// `<...>` type arguments, paren-free trailing-closure variant calls (`E.V { x => ... }`),
+/// references immediately after `.` (such as `..E.V`), `defer`/`errdefer`
 /// action starts, `>`/`>>` RHS starts, `assert` operands where `blood.assert_takes_operand` rejects
 /// a leading `.`, `fail` operands nested inside `try`/`try`-result/closure/`fork`/`race_ok`/
 /// `defer`/`errdefer`/`with_timeout` (where `fail .V` consults the enclosing function's `fails`
@@ -163,13 +164,14 @@ priv fn collect_item_leading_dots(
         let .Some(th) = site.target else { continue }
         let .Some(variants) = enum_variants.get_view(th) else { continue }
         if span_in_ranges(site.span, guards.quotes.view_of()) { continue }
+        let is_call = false
         let expected_member: Option<str> = match site.expr_id {
             .Some(eid) => {
                 let eidx = eid.to_u64()
                 if eidx >= exprs.len() || span_in_ranges(site.span, guards.guarded_fails.view_of()) { continue }
                 let name = match exprs[eidx] {
                     .EnumInit { type_args, variant, .. } if type_args.len() == 0 => variant
-                    .Call { type_args, has_member: true, member, .. } if type_args.len() == 0 => member
+                    .Call { type_args, has_member: true, member, .. } if type_args.len() == 0 => { is_call = true; member }
                     _ => continue
                 }
                 if !variants.contains(name) { continue }
@@ -194,6 +196,12 @@ priv fn collect_item_leading_dots(
         let member = text[mem_lo..mem_hi]
         if expected_member is .Some(want) && member != want { continue }
         if expected_member is .None && !variants.contains(member) { continue }
+        if is_call {
+            // Paren-free trailing-closure calls (`E.V { x => ... }`) cannot shorten to `.V { ... }`,
+            // which the parser routes to struct-variant construction instead of a call.
+            let after = skip_horiz_ws(text, mem_hi)
+            if after >= text.len() || text.byte(after) != '(' { continue }
+        }
         let .Ok(toks) = (try lex_slice(text, mem_lo, mem_hi)) else { continue }
         if non_end_len(toks.view_of()) != 1 || !blood.is_dot_literal_member(toks[0]) { continue }
         out.push(LeadingDotCandidate { edit: SpanEdit { lo: ps.lo, hi: dot, after: "" }, member_hi: mem_hi })

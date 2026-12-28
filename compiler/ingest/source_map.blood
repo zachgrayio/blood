@@ -39,6 +39,30 @@ pub fn sourcemap_key(text_key: blood.Hash) -> blood.Hash {
     sourcemap_key_with(mut h, text_key)
 }
 
+/// Key a staged `Kind.SourceMap` whose `expr_spans` depend on resolved target lineages (multi-item
+/// `bundle`s) by `(text_key, def)` (64 bytes, length-disjoint from 32-byte [[sourcemap_key_with]]).
+/// Staged record keys live only in `Candidate.records`; persisted stores embed maps without keys.
+pub fn sourcemap_key_for_def(text_key: blood.Hash, def: blood.Hash) -> blood.Hash {
+    let raw: Vec<u8> = Vec.with_capacity(64)
+    blood.codec.put_hash(mut raw, text_key)
+    blood.codec.put_hash(mut raw, def)
+    blood.digest(SOURCEMAP_DOMAIN, raw.view_of())
+}
+
+/// Look up a staged `Kind.SourceMap` slot in `at` for `(text_key, def)`, checking the common
+/// `text_key`-only slot first and then the per-definition slot used by multi-target bundles.
+pub fn sourcemap_slot_with(
+    mut h: std.hash.Blake3,
+    at: Map<blood.Hash, u32>,
+    text_key: blood.Hash,
+    def: blood.Hash,
+) -> Option<u32> {
+    if at.get_cloned(sourcemap_key_with(mut h, text_key)) is .Some(slot) {
+        return .Some(slot)
+    }
+    at.get_cloned(sourcemap_key_for_def(text_key, def))
+}
+
 /// Like [[sourcemap_record]], resetting and reusing `h` (from [[sourcemap_hasher_new]]).
 pub fn sourcemap_record_with(mut h: std.hash.Blake3, sm: SourceMap) -> Record {
     let key = sourcemap_key_with(mut h, sm.text_key)
@@ -49,6 +73,22 @@ pub fn sourcemap_record_with(mut h: std.hash.Blake3, sm: SourceMap) -> Record {
     for s in sm.type_params { cap = cap + s.len() + 2u64 }
     let payload: Vec<u8> = Vec.with_capacity<u8>(cap)
     bind.Pack.pack(sm, mut payload.items)
+    Record { kind: Kind.SourceMap, key, payload }
+}
+
+/// Like [[sourcemap_record_with]], packing into `scratch` (letting `scratch` absorb `bind.Pack`
+/// growth and `buf<T>` reserve hints) and returning a `payload` sized to `scratch.len()` (up to the
+/// allocator's size class) so retained M2 records do not keep transient reservation slack.
+/// Reuses [[SLOT_FORM_SCRATCH_MAX]] as the retained scratch ceiling, matching
+/// [[slot_form_encode_exact]].
+priv fn sourcemap_record_exact(mut h: std.hash.Blake3, sm: SourceMap, mut scratch: Vec<u8>) -> Record {
+    let key = sourcemap_key_with(mut h, sm.text_key)
+    scratch.clear()
+    bind.Pack.pack(sm, mut scratch.items)
+    let payload: Vec<u8> = Vec.with_capacity<u8>(scratch.len())
+    payload.push_bytes(scratch.view_of())
+    scratch.clear()
+    if scratch.cap() > SLOT_FORM_SCRATCH_MAX { scratch = [] }
     Record { kind: Kind.SourceMap, key, payload }
 }
 

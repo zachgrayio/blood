@@ -67,6 +67,14 @@ pub enum EnumAbiKind {
     /// variant, non-null heap cell pointer for the `is_cell` variant (lives in `%areg_<r>` because
     /// it owns storage, crosses function boundaries as `AbiValue.Pointer`).
     CellPtr
+    /// A non-owning null-pointer niche over a thin `view T` / `mut T` (or a plain one-field
+    /// record / single-variant enum wrapping one, `unit_count` 0 or 1): `null` for the optional
+    /// lone unit variant, non-null pointer for the dataful variant. Unlike `CellPtr`, lives in one
+    /// bare `ptr` SSA register (no `%areg_<r>`) to preserve provenance and crosses function
+    /// boundaries as `AbiValue.Pointer`.
+    NullablePtr
+    /// A tagged enum of `<= 16` bytes whose inline (non-cell) variant fields all pass
+    /// [[triple_field_defined]], so widened `i64` loads cannot absorb poison payload padding.
     WordPair { size: u64, align: u64 }
     LargeAggregate { size: u64, align: u64 }
 }
@@ -206,7 +214,8 @@ pub enum ParamAbi {
     /// Passed directly as SSA: a scalar (`i1`, `i8`..`i64`, `float`, `double`), a `{ ptr, i64 }` or
     /// `{ ptr, i64, i64 }` pair or triple, or a plain aggregate's `{ i64, .. }` words ([[compiler.register_words]]).
     Scalar { value: AbiValue }
-    /// Payload enum (`<= 16 B`) passed in two GPRs (`{ i64, i64 }`) with zeroed padding.
+    /// Payload enum (`<= 16 B` with defined inline variant fields, excluding `1..=8`-byte
+    /// [[tagged_word_single]] enums) passed in two GPRs (`{ i64, i64 }`) with zeroed padding.
     Coerced
     /// Aggregate `move` passed as the address of the caller's own place,
     /// `ptr [noalias ]nonnull nocapture align <A> dereferenceable(<N>)`, which the callee's parameter
@@ -214,7 +223,10 @@ pub enum ParamAbi {
     /// value writes the caller's bytes — that is what makes `wipe(move s)` a real wipe. It never
     /// states `readonly`: the callee owns the value and may write it in place, so claiming otherwise
     /// would let LLVM drop the very stores a wipe exists for. `alias` is `PtrAlias.NoAlias` unless
-    /// the pointee holds inline interior mutability ([[compiler.param_abi]]).
+    /// the pointee holds inline interior mutability ([[compiler.param_abi]]). Register-passed
+    /// aggregates up to [[REG_AGGREGATE_BYTES]] ([[compiler.register_words]] records,
+    /// `NicheWords`, and eligible [[tagged_word_single]]/[[tagged_word_triple]] enums) move by
+    /// value instead, so a callee wipe clears only its copy.
     AggregateByMovePtr { size: u64, align: u64, alias: PtrAlias = PtrAlias.Shared }
     /// Read `Slice<T>` or `view str`/`view [T]` passed unpacked as
     /// `(ptr [noalias readonly] align <elem_align>, i64 len)`. Two `Read` slices may share the same
@@ -226,7 +238,7 @@ pub enum ParamAbi {
     /// Read or `mut` reference passed as one pointer to the caller's place, with `readonly` and
     /// `noalias` derived from `access` ([[compiler.RefAccess]]). The alignment is the parameter
     /// type's own layout, because the pointer addresses a place of exactly that type: a `u8` field
-    /// of an 8-aligned record is `align 1`, and a field projection never raises it (b5910). `size`
+    /// of an 8-aligned record is `align 1`, and a field projection never raises it. `size`
     /// is the pointee's layout size, which a signature may promise as `dereferenceable`; `0` promises
     /// nothing.
     RefPtr { align: u64, access: RefAccess, via: RefVia = RefVia.Place, size: u64 = 0 }
@@ -250,7 +262,8 @@ pub enum RetAbi {
     /// Returned directly as SSA: a scalar, a fieldless or niche enum, a `str` or `buf` triple, or a
     /// plain aggregate's or payload-wide niche enum's `{ i64, .. }` words ([[compiler.register_words]]).
     Scalar { value: AbiValue }
-    /// Payload enum (`<= 16 B`) returned in two GPRs (`{ i64, i64 }`) with zeroed padding.
+    /// Payload enum (`<= 16 B` with defined inline variant fields, excluding `1..=8`-byte
+    /// [[tagged_word_single]] enums) returned in two GPRs (`{ i64, i64 }`) with zeroed padding.
     Coerced
     /// Large aggregate returned via `%__sret`.
     Sret { ty: u32, size: u64, align: u64 }
@@ -268,12 +281,6 @@ pub struct FnAbi {
     caller_site: bool
 }
 
-/// Bytes in the LLVM storage type, including zero for `[0 x T]`, and its positive alignment.
-@derive(Copy)
-pub struct SizeAlign {
-    size: u64
-    align: u64
-}
 
 /// Most bytes a plain aggregate crosses an internal `fastcc` boundary in registers: three GPRs, the
 /// return limit x86-64 (`rax, rdx, rcx`) and AArch64 (`x0..x2`) share.
@@ -305,7 +312,11 @@ pub fn enum_abi_kind(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumAb
     let kind: EnumAbiKind = match layout.encoding {
         EnumEncoding.Niche { niche } => if is_cell_niche(m, memo, def, layout) {
             EnumAbiKind.CellPtr
-        } else if niche_uses_payload_cell(m, mut memo, def, layout) { EnumAbiKind.NicheWords { size, align } } else {
+        } else if is_ptr_niche(layout) {
+            EnumAbiKind.NullablePtr
+        } else if niche_uses_payload_cell(m, mut memo, def, layout) {
+            EnumAbiKind.NicheWords { size, align }
+        } else {
             EnumAbiKind.Scalar { scalar: niche.scalar, payload: niche_scalar_payload(m, memo, def, niche.dataful_variant) }
         }
         EnumEncoding.Fieldless => EnumAbiKind.Fieldless { tag_scalar: layout.tag }
@@ -318,7 +329,14 @@ pub fn enum_abi_kind(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumAb
                 && enum_is_default_unaligned_plain(m, mut memo, def)
             {
                 EnumAbiKind.Fieldless { tag_scalar: layout.tag }
-            } else if size <= 16 { EnumAbiKind.WordPair { size, align } } else { EnumAbiKind.LargeAggregate { size, align } }
+            } else if size <= 16
+                && memo_enum_row(memo, def) is Option.Some(at)
+                && triple_enum_variants_defined(m, mut memo, at.to_u64())
+            {
+                EnumAbiKind.WordPair { size, align }
+            } else {
+                EnumAbiKind.LargeAggregate { size, align }
+            }
         }
         // No value of it exists: a zero-byte memory aggregate (`{}`), which no op reads a tag of.
         EnumEncoding.Uninhabited => EnumAbiKind.LargeAggregate { size, align }
@@ -332,7 +350,11 @@ pub fn enum_abi_kind(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumAb
 /// targets (`Option<Box<T>>`, which needs an `%areg_<r>` cell and drop/retain glue rather than
 /// scalar SSA lowering).
 pub fn niche_uses_payload_cell(m: BirModule, mut memo: AbiMemo, def: u32, layout: EnumLayout) -> bool {
-    if !(layout.encoding is EnumEncoding.Niche) || is_cell_niche(m, memo, def, layout) { return false }
+    if !(layout.encoding is EnumEncoding.Niche) || is_cell_niche(m, memo, def, layout)
+        || is_ptr_niche(layout)
+    {
+        return false
+    }
     if niche_in_payload(layout) { return true }
     if memo.ptr != PtrWidth.B64 || layout.total.size != 8u64 || layout.total.align != 8u64 || layout.tag_size != 8u64 { return false }
     let Option.Some(pay) = niche_payload_ty(m, memo, def, layout) else { return false }
@@ -366,7 +388,10 @@ pub fn is_aggregate_ty(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
     match m.types[ty.to_u64()] {
         BirTypeNode.Struct { .. } | BirTypeNode.Tuple { .. } | BirTypeNode.Array { .. } | BirTypeNode.Simd { .. } => true
         BirTypeNode.Enum { def } => match enum_abi_kind(m, mut memo, def) {
-            Option.Some { value: EnumAbiKind.Fieldless { .. } | EnumAbiKind.Scalar { .. } } => false
+            Option.Some {
+                value: EnumAbiKind.Fieldless { .. } | EnumAbiKind.Scalar { .. }
+                    | EnumAbiKind.NullablePtr,
+            } => false
             _ => true
         }
         _ => false
@@ -393,6 +418,136 @@ pub fn checks_contract(f: BirFunction) -> bool {
     } else { false }
 }
 
+/// How a [[tagged_word_triple]] variant zeroes unused bytes before writing its tag and fields so
+/// every 8-byte word carrying live bytes is free of unwritten padding (paired with
+/// [[triple_field_defined]], which excludes payloads that could copy poison internal padding over
+/// those zeroes).
+@derive(Copy, Eq)
+priv enum TaggedTripleInit {
+    /// Zero word 0 (`0..8`) only; the variant has no payload or fits within word 0.
+    Word0,
+    /// Zero word 0 (`0..8`) only; one dense 8- or 16-byte field fills `8..16` or `8..24`, so
+    /// destination-passing (`DestField`) may build it in place before `MakeEnum` writes word 0.
+    Word0KeepPayload,
+    /// Zero all 24 bytes before writing the tag and fields.
+    FullZero,
+}
+
+/// Whether every byte of a `<= REG_AGGREGATE_BYTES` value of `ty` is initialized (no uninitialized
+/// or poison internal padding) when copied into a `WordPair`, [[tagged_word_single]], or
+/// [[tagged_word_triple]]
+/// cell or mutated in place. Accepts zero-sized types (including uninhabited variant payloads) and
+/// otherwise delegates to memoized [[defined_byte_mask]] so composite traversal and
+/// `Memo.Visiting`-safe caching live in one place.
+priv fn triple_field_defined(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    // `type_layout` breaks by-value cycles with `Option.None` (bumping `visiting_hits`).
+    let tl = type_layout(m, mut memo, ty) ?? return false
+    if tl.size == 0u64 { return true }
+    if tl.size > REG_AGGREGATE_BYTES { return false }
+    defined_byte_mask(m, mut memo, ty) == Option.Some(low_byte_mask(tl.size))
+}
+
+/// Whether every inline byte of an inhabited enum `def` (with layout `tl`) is always initialized:
+/// zero-sized enums, `Fieldless`, `Scalar`, `CellPtr`, `NullablePtr`, and `Default`-repr unaligned
+/// `WordPair`/`NicheWords` whose inline variant fields recursively satisfy [[triple_field_defined]]
+/// (every constructor zeroes their unused bytes). Foreign-repr payload enums and `LargeAggregate`
+/// enums fail closed so poison padding cannot taint a widened `i64` lane or `!noundef` tag load.
+priv fn enum_bytes_defined(m: BirModule, mut memo: AbiMemo, def: u32, tl: TypeLayout) -> bool {
+    if tl.size == 0u64 { return true }
+    let at = memo_enum_row(memo, def) ?? return false
+    let ie = m.enums[at.to_u64()]
+    let kind = enum_abi_kind(m, mut memo, def) ?? return false
+    match kind {
+        EnumAbiKind.Fieldless { tag_scalar } => tl.size == scalar_layout(tag_scalar).size
+        EnumAbiKind.Scalar { scalar, .. } => tl.size == scalar_layout(scalar).size
+        EnumAbiKind.CellPtr | EnumAbiKind.NullablePtr => tl.size == ptr_bytes(memo.ptr)
+        EnumAbiKind.WordPair { .. } => ie.repr is BirRepr.Default && ie.align == 0
+        EnumAbiKind.NicheWords { .. } =>
+            ie.repr is BirRepr.Default && ie.align == 0
+                && triple_enum_variants_defined(m, mut memo, at.to_u64())
+        EnumAbiKind.LargeAggregate { .. } => false
+    }
+}
+
+/// Memoized per-enum-row check that every inline (non-cell) variant field passes
+/// [[triple_field_defined]], so repeated ABI and `MakeEnum` queries stay O(1) after the first scan.
+priv fn triple_enum_variants_defined(m: BirModule, mut memo: AbiMemo, row: u64) -> bool {
+    if memo_get(memo.triple_enums, row) is Option.Some(yes) { return yes }
+    let hits0 = memo.visiting_hits
+    let e = m.enums[row]
+    let yes = for vi in 0..e.variants.len() {
+        // Recursive cell variants store only a single `ptr` inline; their fields live on the heap.
+        if is_cell(e, m, vi.to_u32()) { continue }
+        let ok = for f in e.variants[vi].fields {
+            if !triple_field_defined(m, mut memo, f.ty) { break false }
+        } else { true }
+        if !ok { break false }
+    } else { true }
+    if yes || memo.visiting_hits == hits0 {
+        LazyBuf.set_lazy(mut memo.triple_enums, m.enums.len(), row, .Unseen, memo_cell(yes))
+    }
+    yes
+}
+
+/// Shared eligibility check for [[tagged_word_single]] (`1..=8` B -> `{ i64 }`) and
+/// [[tagged_word_triple]] (24 B -> `{ i64, i64, i64 }`): 64-bit target, `Default`-repr
+/// `EnumEncoding.Tagged` enum without explicit `@align`, and every inline variant field passing
+/// [[triple_field_defined]] so internal padding cannot poison a widened `i64` lane.
+priv fn tagged_reg_enum_ok(m: BirModule, mut memo: AbiMemo, def: u32) -> bool {
+    if memo.ptr != PtrWidth.B64 { return false }
+    let Option.Some(at) = memo_enum_row(memo, def) else { return false }
+    let e = m.enums[at.to_u64()]
+    if !(e.repr is BirRepr.Default) || e.align != 0 { return false }
+    if !(enum_layout(m, mut memo, def) is Option.Some(el) && el.encoding is EnumEncoding.Tagged) {
+        return false
+    }
+    triple_enum_variants_defined(m, mut memo, at.to_u64())
+}
+
+/// Whether a `1..=8`-byte (`align <= 8`) `Default`-repr `EnumEncoding.Tagged` enum without `@align`
+/// crosses 64-bit `fastcc` returns and moved parameters as one `{ i64 }` lane instead of the
+/// two-word `{ i64, i64 }` `Coerced` carrier, and stages in its own compact `%E_` cell instead of
+/// 16 bytes. On 64-bit targets a `<= 8`-byte tagged enum cannot hold an inline pointer (tag >= 1 B,
+/// pointer = 8 B), so integer-lane transport preserves provenance; `AbiValue.Words` omits
+/// `noundef`. Sub-8-byte enums load and store strictly `size` bytes via [[abi_words_defined_mask]]
+/// and `push_abi_store`. Non-`Default` reprs, explicit `@align`, and 32-bit targets keep
+/// `Coerced`; padded payloads classify as `LargeAggregate` (`sret` / `AggregateByMovePtr`).
+priv fn tagged_word_single(
+    m: BirModule, mut memo: AbiMemo, def: u32, size: u64, align: u64,
+) -> bool {
+    size >= 1u64 && size <= 8u64 && align > 0u64 && align <= 8u64
+        && tagged_reg_enum_ok(m, mut memo, def)
+}
+
+/// Whether a 24-byte, 8-aligned `Default`-repr `EnumEncoding.Tagged` enum without `@align` crosses
+/// 64-bit `fastcc` returns and moved parameters as `{ i64, i64, i64 }` instead of `sret` or
+/// `AggregateByMovePtr`. `AbiValue.Words` omits `noundef` (trailing words on
+/// `Word0`/`Word0KeepPayload` variants stay unwritten); non-`Default` reprs, explicit `@align`,
+/// padded payloads, and 32-bit targets keep the memory ABI.
+priv fn tagged_word_triple(
+    m: BirModule, mut memo: AbiMemo, def: u32, size: u64, align: u64,
+) -> bool {
+    size == 24u64 && align == 8u64 && tagged_reg_enum_ok(m, mut memo, def)
+}
+
+/// Shared zeroing rule for [[tagged_word_triple]] variants, read by both `MakeEnum` and H6
+/// `DestField` eligibility so `DestField` never places a field in bytes `MakeEnum` zeroes.
+priv fn tagged_triple_init(
+    m: BirModule, mut memo: AbiMemo, e: BirEnumDef, vi: u32, voff: u64,
+) -> TaggedTripleInit {
+    let fs = e.variants[vi.to_u64()].fields
+    if fs.len() == 0u64 { return .Word0 }
+    if fs.len() != 1u64 || fs[0].align != 0 { return .FullZero }
+    let fty = fs[0].ty
+    let fsz = type_size_align(m, mut memo, fty).size
+    if fsz == 0u64 { return .Word0 }
+    if voff == 8u64 && (fsz == 8u64 || fsz == 16u64) && dense_layout(m, mut memo, fty) {
+        return .Word0KeepPayload
+    }
+    if checked_add(voff, fsz) is Option.Some(end) && end <= 8u64 { return .Word0 }
+    .FullZero
+}
+
 pub fn return_abi(m: BirModule, mut memo: AbiMemo, return_type: u32) -> RetAbi {
     let BirTypeNode.Enum { def } = m.types[return_type.to_u64()] else {
         return match direct_value(m, memo.ptr, return_type) {
@@ -406,9 +561,20 @@ pub fn return_abi(m: BirModule, mut memo: AbiMemo, return_type: u32) -> RetAbi {
         Option.Some(EnumAbiKind.NicheWords { size, align }) => if align == 8 && fits_registers(size, align) {
             RetAbi.Scalar { value: AbiValue.Words { lanes: Vec.filled(size / 8, WordClass.Int) } }
         } else { RetAbi.Sret { ty: return_type, size, align } }
-        Option.Some(EnumAbiKind.CellPtr) => RetAbi.Scalar { value: AbiValue.Pointer }
-        Option.Some { value: EnumAbiKind.WordPair { .. } } => RetAbi.Coerced
-        Option.Some(EnumAbiKind.LargeAggregate { size, align }) => RetAbi.Sret { ty: return_type, size, align }
+        Option.Some(EnumAbiKind.CellPtr | EnumAbiKind.NullablePtr) =>
+            RetAbi.Scalar { value: AbiValue.Pointer }
+        Option.Some(EnumAbiKind.WordPair { size, align }) =>
+            if tagged_word_single(m, mut memo, def, size, align) {
+                RetAbi.Scalar { value: AbiValue.Words { lanes: [WordClass.Int] } }
+            } else {
+                RetAbi.Coerced
+            }
+        Option.Some(EnumAbiKind.LargeAggregate { size, align }) =>
+            if tagged_word_triple(m, mut memo, def, size, align) {
+                RetAbi.Scalar { value: AbiValue.Words { lanes: Vec.filled(3, WordClass.Int) } }
+            } else {
+                RetAbi.Sret { ty: return_type, size, align }
+            }
         Option.None => aggregate_return(m, mut memo, return_type)
     }
 }
@@ -425,36 +591,190 @@ pub fn ret_abi_matches(m: BirModule, a: RetAbi, b: RetAbi) -> bool {
     }
 }
 
-/// The `{ i64, .. }` words — or bare scalar for a single-field scalar newtype — a plain or
-/// single-field `@repr(transparent)` aggregate passes and returns in under `fastcc`, in place of
-/// `%__sret` and a moved pointer: a struct with no `@align` (and `Default` repr, or single-field
-/// `@repr(transparent)`), or a tuple or array, whose bytes hold no padding
-/// ([[compiler.dense_layout]]), so every bit it loads is defined. Single-field scalar newtypes
-/// (1, 2, 4 or 8 bytes, including nested wrappers) cross directly as their inner scalar; other
-/// dense 8, 16 or 24-byte records with alignment up to 8 bytes cross in word lanes. `@repr(C)` records keep the
-/// memory ABI so the C ABI stays exact; `@repr(transparent)` records cross C boundaries through
-/// the `@export` and callback trampolines' own marshaling.
-pub fn register_words(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<AbiValue> {
-    let plain = match m.types[ty.to_u64()] {
-        BirTypeNode.Struct { def } => if memo_struct_row(memo, def) is Option.Some(at) {
-            let s = m.structs[at.to_u64()]
-            s.align == 0 && (s.repr is BirRepr.Default || (s.repr is BirRepr.Transparent && s.fields.len() == 1))
-        } else { false }
-        BirTypeNode.Tuple { .. } | BirTypeNode.Array { .. } => true
-        _ => false
-    }
-    if !plain || !dense_layout(m, mut memo, ty) { return Option<AbiValue>.None }
-    let sa: SizeAlign = type_size_align(m, mut memo, ty)
-    if !fits_registers(sa.size, sa.align) { return Option<AbiValue>.None }
-    if scalar_newtype(m, memo, ty, 0) is Option.Some(scalar) {
-        let sl: TypeLayout = scalar_layout(scalar)
-        if sa.size == sl.size && sa.align == sl.align {
-            return Option<AbiValue>.Some(AbiValue.Scalar { scalar })
+/// Bitmask with the lowest `bytes` bits set (saturating at 32 bits).
+priv fn low_byte_mask(bytes: u64) -> u32 {
+    if bytes >= 32u64 { 0xFFFF_FFFFu32 } else { (1u32 << bytes.to_u32()) - 1u32 }
+}
+
+priv const DEFINED_MASK_SOME: u32 = 0x4000_0000u32
+priv const DEFINED_MASK_NONE: u32 = 0x8000_0000u32
+priv const DEFINED_MASK_BITS: u32 = 0x00FF_FFFFu32
+
+/// Bitmask of bytes in `0..size` (`size <= REG_AGGREGATE_BYTES`) guaranteed defined (non-poison)
+/// in every valid value of `ty`, or `Option.None` when `ty` cannot be unpacked safely (unresolved
+/// layout, `size > 24`, union, `simd`, uninhabited enum, or an enum outside
+/// [[enum_bytes_defined]]). Memoized per type in [[AbiMemo]] (skipping `None` on `Memo.Visiting`
+/// hits, matching [[dense_layout]]) so shared zero-sized DAGs stay linear.
+priv fn defined_byte_mask(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<u32> {
+    let slot = ty.to_u64()
+    if slot >= m.types.len() { return Option<u32>.None }
+    let cached = LazyBuf.get_or(memo.defined_mask, slot, 0u32)
+    if cached != 0u32 {
+        return if (cached & DEFINED_MASK_SOME) != 0u32 {
+            Option.Some(cached & DEFINED_MASK_BITS)
+        } else {
+            Option<u32>.None
         }
     }
-    if sa.size < 8 || sa.size % 8 != 0 { return Option<AbiValue>.None }
-    let words: Vec<WordClass> = Vec.filled(sa.size / 8, WordClass.Int)
+    let hits0 = memo.visiting_hits
+    // `type_layout` breaks by-value cycles with `Option.None` (bumping `visiting_hits`).
+    let tl = type_layout(m, mut memo, ty) ?? return Option<u32>.None
+    if tl.size > REG_AGGREGATE_BYTES { return Option<u32>.None }
+    if dense_layout(m, mut memo, ty) { return Option.Some(low_byte_mask(tl.size)) }
+    let res = defined_byte_mask_now(m, mut memo, ty, tl)
+    match res {
+        .Some(mask) => LazyBuf.set_lazy(
+            mut memo.defined_mask, m.types.len(), slot, 0u32, DEFINED_MASK_SOME | mask,
+        )
+        .None => if memo.visiting_hits == hits0 {
+            LazyBuf.set_lazy(
+                mut memo.defined_mask, m.types.len(), slot, 0u32, DEFINED_MASK_NONE,
+            )
+        }
+    }
+    res
+}
+
+priv fn defined_byte_mask_now(
+    m: BirModule, mut memo: AbiMemo, ty: u32, tl: TypeLayout,
+) -> Option<u32> {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit => Option.Some(0u32)
+        BirTypeNode.Enum { def } => {
+            let el = enum_layout(m, mut memo, def) ?? return Option<u32>.None
+            if el.encoding is EnumEncoding.Uninhabited { return Option<u32>.None }
+            if !enum_bytes_defined(m, mut memo, def, tl) { return Option<u32>.None }
+            Option.Some(low_byte_mask(tl.size))
+        }
+        BirTypeNode.Array { elem, len } => {
+            if len == 0u32 { return Option.Some(0u32) }
+            let em = defined_byte_mask(m, mut memo, elem) ?? return Option<u32>.None
+            let stride = type_size_align(m, mut memo, elem).size
+            if stride == 0u64 || em == 0u32 { return Option.Some(0u32) }
+            let mask: u32 = 0u32
+            for i in 0..len.to_u64() {
+                let off = i * stride
+                if off >= REG_AGGREGATE_BYTES { return Option<u32>.None }
+                mask |= em << off.to_u32()
+            }
+            Option.Some(mask)
+        }
+        BirTypeNode.Tuple { items } => {
+            let plan = tuple_plan(m, mut memo, ty) ?? return Option<u32>.None
+            if plan.offsets.len() < items.len() { return Option<u32>.None }
+            let mask: u32 = 0u32
+            for i in 0..items.len() {
+                let fm = defined_byte_mask(m, mut memo, items[i]) ?? return Option<u32>.None
+                if fm != 0u32 {
+                    let off = plan.offsets[i]
+                    if off >= REG_AGGREGATE_BYTES { return Option<u32>.None }
+                    mask |= fm << off.to_u32()
+                }
+            }
+            Option.Some(mask)
+        }
+        BirTypeNode.Struct { def } => {
+            let at = memo_struct_row(memo, def) ?? return Option<u32>.None
+            let s = m.structs[at.to_u64()]
+            if s.repr is BirRepr.Union { return Option<u32>.None }
+            if is_std_box_struct(s.fields, s.field_ranges, m.types) {
+                return Option.Some(low_byte_mask(tl.size))
+            }
+            let plan = struct_plan(m, mut memo, def) ?? return Option<u32>.None
+            if plan.offsets.len() < s.fields.len() { return Option<u32>.None }
+            let mask: u32 = 0u32
+            for i in 0..s.fields.len() {
+                let fm = defined_byte_mask(m, mut memo, s.fields[i].ty) ?? return Option<u32>.None
+                if fm != 0u32 {
+                    let off = plan.offsets[i]
+                    if off >= REG_AGGREGATE_BYTES { return Option<u32>.None }
+                    mask |= fm << off.to_u32()
+                }
+            }
+            Option.Some(mask)
+        }
+        _ => Option<u32>.None
+    }
+}
+
+/// Defined-byte mask for loading an `AbiValue.Words` value of `ty` across `lane_count` 8-byte
+/// lanes. Whole-word enums (`NicheWords`, 8-byte [[tagged_word_single]], [[tagged_word_triple]])
+/// and dense whole-word aggregates return the full carrier mask so they keep a single direct load;
+/// sub-8-byte [[tagged_word_single]] enums return `low_byte_mask(size)` (every byte in `0..size`
+/// is zero-initialized or defined); padded or non-multiple-of-8 aggregates from [[register_words]]
+/// return their exact [[defined_byte_mask]] so callers never read padding or bytes past `size`.
+priv fn abi_words_defined_mask(
+    m: BirModule, mut memo: AbiMemo, ty: u32, lane_count: u64,
+) -> u32 {
+    let full = low_byte_mask(lane_count * 8u64)
+    if ty.to_u64() >= m.types.len() { return full }
+    let sa = type_size_align(m, mut memo, ty)
+    if m.types[ty.to_u64()] is BirTypeNode.Enum { .. } { return low_byte_mask(sa.size) & full }
+    if sa.size == lane_count * 8u64 && dense_layout(m, mut memo, ty) { return full }
+    match defined_byte_mask(m, mut memo, ty) {
+        .Some(mask) => mask & full
+        .None => low_byte_mask(sa.size) & full
+    }
+}
+
+/// The `{ i64, .. }` words (or bare scalar for a single-field scalar newtype) a plain or
+/// single-field `@repr(transparent)` aggregate passes and returns in under `fastcc`, in place of
+/// `%__sret` and a moved pointer. Single-field scalar newtypes (1, 2, 4 or 8 bytes, including
+/// nested wrappers) cross directly as their inner scalar; dense 8, 16 or 24-byte records with
+/// alignment up to 8 bytes cross in word lanes on every target. On 64-bit targets, `Default`-repr
+/// structs without struct-level `@align`, tuples and arrays of `1..=24` bytes (total `align <= 8`)
+/// that are padded or
+/// not a multiple of 8 bytes also cross in `ceil(size / 8)` word lanes when they carry no
+/// pointers, own no buffers, hold no inline interior mutability, and have a [[defined_byte_mask]];
+/// LLVM boundary loads read only defined bytes and stores write only `size` bytes. `@repr(C)`
+/// records (and padded or non-multiple-of-8 `@repr(transparent)` records) keep the memory ABI so
+/// C FFI and `@export` boundaries stay exact.
+pub fn register_words(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<AbiValue> {
+    let (plain, default_only) = match m.types[ty.to_u64()] {
+        BirTypeNode.Struct { def } => if memo_struct_row(memo, def) is Option.Some(at) {
+            let s = m.structs[at.to_u64()]
+            let is_def = s.align == 0 && s.repr is BirRepr.Default
+            let is_tr = s.align == 0 && s.repr is BirRepr.Transparent && s.fields.len() == 1
+            (is_def || is_tr, is_def)
+        } else { (false, false) }
+        BirTypeNode.Tuple { .. } | BirTypeNode.Array { .. } => (true, true)
+        _ => (false, false)
+    }
+    if !plain { return Option<AbiValue>.None }
+    let sa: TypeLayout = type_size_align(m, mut memo, ty)
+    if dense_layout(m, mut memo, ty) && fits_registers(sa.size, sa.align) {
+        if scalar_newtype(m, memo, ty, 0) is Option.Some(scalar) {
+            let sl: TypeLayout = scalar_layout(scalar)
+            if sa.size == sl.size && sa.align == sl.align {
+                return Option<AbiValue>.Some(AbiValue.Scalar { scalar })
+            }
+        }
+        if sa.size >= 8 && sa.size % 8 == 0 {
+            let words: Vec<WordClass> = Vec.filled(sa.size / 8, WordClass.Int)
+            mark_words(m, mut memo, ty, 0, mut words)
+            return Option.Some(AbiValue.Words { lanes: words })
+        }
+    }
+    if !default_only || memo.ptr != PtrWidth.B64 { return Option<AbiValue>.None }
+    if sa.size == 0u64 || sa.size > REG_AGGREGATE_BYTES || sa.align == 0u64 || sa.align > 8u64 {
+        return Option<AbiValue>.None
+    }
+    if ty_carries_ptr(m, mut memo, ty)
+        || owns_buf_or_unknown(m, ty, mut memo)
+        || inline_interior_mut_in(m, mut memo, ty)
+    {
+        return Option<AbiValue>.None
+    }
+    let mask = defined_byte_mask(m, mut memo, ty) ?? return Option<AbiValue>.None
+    let n = (sa.size + 7u64) / 8u64
+    let words: Vec<WordClass> = Vec.filled(n, WordClass.Int)
     mark_words(m, mut memo, ty, 0, mut words)
+    for w in 0..n {
+        let wmask = (mask >> (w * 8u64).to_u32()) & 0xFFu32
+        if wmask != 0xFFu32 && !(words[w] is WordClass.FloatPair && wmask == 0x0Fu32) {
+            words[w] = WordClass.Int
+        }
+    }
     Option.Some(AbiValue.Words { lanes: words })
 }
 
@@ -513,7 +833,9 @@ priv fn mark_words_in(m: BirModule, mut memo: AbiMemo, ty: u32, at: u64, mut wor
                 mark_words_in(m, mut memo, elem, next, mut words, mut seen_int)
             }
         }
-        BirTypeNode.Tuple { items } => if tuple_plan(m, mut memo, ty) is Option.Some(plan) {
+        BirTypeNode.Tuple { items } => if type_size_align(m, mut memo, ty).size > 0u64
+            && tuple_plan(m, mut memo, ty) is Option.Some(plan)
+        {
             let n = if items.len() < plan.offsets.len() { items.len() } else { plan.offsets.len() }
             for i in 0..n {
                 if checked_add(at, plan.offsets[i]) is Option.Some(next) {
@@ -521,7 +843,10 @@ priv fn mark_words_in(m: BirModule, mut memo: AbiMemo, ty: u32, at: u64, mut wor
                 }
             }
         }
-        BirTypeNode.Struct { def } => if struct_plan(m, mut memo, def) is Option.Some(plan) && memo_struct_row(memo, def) is Option.Some(row) {
+        BirTypeNode.Struct { def } => if type_size_align(m, mut memo, ty).size > 0u64
+            && struct_plan(m, mut memo, def) is Option.Some(plan)
+            && memo_struct_row(memo, def) is Option.Some(row)
+        {
             let s = m.structs[row.to_u64()]
             if is_std_box_struct(s.fields, s.field_ranges, m.types) {
                 let w = at / 8
@@ -559,7 +884,7 @@ priv fn fits_registers(size: u64, align: u64) -> bool {
 
 pub fn aggregate_return(m: BirModule, mut memo: AbiMemo, ty: u32) -> RetAbi {
     if register_words(m, mut memo, ty) is Option.Some(words) { return RetAbi.Scalar { value: words } }
-    let sa: SizeAlign = type_size_align(m, mut memo, ty);
+    let sa: TypeLayout = type_size_align(m, mut memo, ty);
     RetAbi.Sret { ty, size: sa.size, align: sa.align }
 }
 
@@ -574,7 +899,7 @@ pub fn aggregate_return(m: BirModule, mut memo: AbiMemo, ty: u32) -> RetAbi {
 priv enum InteriorMutWalk { Clean, Defer, Yes }
 
 /// Fail-closed existential predicate over `BirTypeNode` shared by `interior_mut`,
-/// `inline_interior_mut_*`, and `ty_carries_ptr` / `type_carries_pointer`.
+/// `inline_interior_mut_*`, and `ty_carries_ptr`.
 @derive(Copy, Eq)
 priv enum TypePred { InteriorMut, InlineMut(InlineRuntimeCell), CarriesPtr }
 
@@ -583,8 +908,6 @@ priv enum TypePred { InteriorMut, InlineMut(InlineRuntimeCell), CarriesPtr }
 priv enum PredCacheMode {
     /// Read cached answers from `memo` without writing.
     Read,
-    /// Read only cached `No` from `memo` (non-empty caller `seen` may block a cached `Yes`).
-    ReadNoOnly,
     /// Read and write the swapped-out `PredState.cache` (`memo.has_mut` or `memo.carries_ptr`).
     Write,
 }
@@ -757,7 +1080,7 @@ priv fn type_pred_walk(
         else { type_pred_memo_get(memo, slot, pred) }
     match cached {
         .Some(false) => return .Clean
-        .Some(true) => if !(st.mode is .ReadNoOnly) { return .Yes }
+        .Some(true) => return .Yes
         .None => ()
     }
     if pred_seen_has(mut st, ty, slot) { return .Defer }
@@ -1022,31 +1345,31 @@ pub fn param_abi(m: BirModule, mut memo: AbiMemo, ty: u32, convention: ParamConv
             }
             match m.types[ty.to_u64()] {
                 BirTypeNode.Slice { elem } => {
-                    let sa: SizeAlign = type_size_align(m, mut memo, elem)
+                    let sa: TypeLayout = type_size_align(m, mut memo, elem)
                     ParamAbi.UnpackedSlice { elem_align: sa.align, access: if inline_interior_mut_in(m, mut memo, elem) { SliceAccess.ReadInteriorMut } else { SliceAccess.Read }, elem_size: sa.size }
                 }
                 BirTypeNode.View { elem } => if view_is_pair(m, elem) {
                     // A `view str` names bytes, so its element is one; a `view [T]` names `T`.
                     let (ea, es, im): (u64, u64, bool) = match m.types[elem.to_u64()] {
                         BirTypeNode.Slice { elem: inner } => {
-                            let sa: SizeAlign = type_size_align(m, mut memo, inner)
+                            let sa: TypeLayout = type_size_align(m, mut memo, inner)
                             (sa.align, sa.size, inline_interior_mut_in(m, mut memo, inner))
                         }
                         _ => (1, 1, false)
                     }
                     ParamAbi.UnpackedSlice { elem_align: ea, access: if im { SliceAccess.ReadInteriorMut } else { SliceAccess.Read }, elem_size: es }
                 } else {
-                    let sa: SizeAlign = type_size_align(m, mut memo, elem)
+                    let sa: TypeLayout = type_size_align(m, mut memo, elem)
                     ParamAbi.RefPtr { align: sa.align, access: if inline_interior_mut_in(m, mut memo, elem) { RefAccess.SharedInteriorMut } else { RefAccess.Read }, via: RefVia.ThinView, size: sa.size }
                 }
                 _ => {
-                    let sa: SizeAlign = type_size_align(m, mut memo, ty)
+                    let sa: TypeLayout = type_size_align(m, mut memo, ty)
                     ParamAbi.RefPtr { align: sa.align, access: if inline_interior_mut_in(m, mut memo, ty) { RefAccess.SharedInteriorMut } else { RefAccess.Read }, size: sa.size }
                 }
             }
         }
         ParamConvention.Inout => {
-            let sa: SizeAlign = type_size_align(m, mut memo, ty)
+            let sa: TypeLayout = type_size_align(m, mut memo, ty)
             ParamAbi.RefPtr { align: sa.align, access: if inline_interior_mut_in(m, mut memo, ty) { RefAccess.SharedInteriorMut } else { RefAccess.ExclusiveMut }, size: sa.size }
         }
     }
@@ -1099,7 +1422,7 @@ pub fn escape_answers(proven: PtrEscape, params: Vec<ParamAbi>) -> Vec<PtrEscape
 /// Whether the body of `f` lets no pointer it was handed outlive the call: the fact
 /// `param_escapes` starts from, and the one a unit hands its callers (`body_nocapture`). A type
 /// whose struct or enum row this module lacks answers "carries a pointer"
-/// ([[compiler.type_carries_pointer]]), so a module without nominals costs precision, never
+/// (`ty_carries_ptr`), so a module without nominals costs precision, never
 /// soundness.
 pub fn body_nocapture(m: BirModule, mut memo: AbiMemo, f: BirFunction) -> bool {
     let ids: Vec<u32> = Vec.new()
@@ -1363,7 +1686,8 @@ priv fn op_capture_outcome(m: BirModule, mut memo: AbiMemo, f: BirFunction, op: 
         BirOp.StrPush { src, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, src))
         BirOp.BufSet { elem, .. } | BirOp.BufPush { elem, .. } | BirOp.BufPushWithinCap { elem, .. } | BirOp.BufFilled { elem, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, elem))
         BirOp.ArenaAllocSlice { init, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, init))
-        BirOp.BufCopyBytes { .. } | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. } => CaptureOutcome.Captures
+        BirOp.BufCopyBytes { .. } | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. }
+        | BirOp.Fork { .. } => CaptureOutcome.Captures
         BirOp.RtStoreU8 { val, .. } | BirOp.RtStoreU64 { val, .. } | BirOp.RtAtomicStoreU64 { val, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, val))
         BirOp.RtStateSet { val, .. } | BirOp.CellStore { val, .. } | .VolatileStore { val, .. } | BirOp.AtomicStore { val, .. }
         | BirOp.AtomicRmw { val, .. } | BirOp.AtomicCmpXchg { desired: val, .. } | BirOp.StoreLe { value: val, .. } => bool_capture(reg_carries_pointer(m, mut memo, f, val))
@@ -1408,7 +1732,7 @@ priv fn op_capture_outcome(m: BirModule, mut memo: AbiMemo, f: BirFunction, op: 
 /// value into memory that outlives the frame; swapping pointer-carrying places can move a lent
 /// pointer out of a local slot; inline asm (`BlackBox`) on a pointer or arena/buffer fills carrying
 /// pointers stay conservative; and an op that launders a place or header as an address hands one on
-/// by itself. `LendPlace` yields a typed `view` register tracked by `type_carries_pointer`. A
+/// by itself. `LendPlace` yields a typed `view` register tracked by `ty_carries_ptr`. A
 /// direct call is asked in turn, so a leaf that only stores scalars stays innocent.
 /// Strictly scalar-only direct calls (`scalar_call_nocapture`) return false before descending into
 /// the callee or consulting `memo.body_captures`, whether or not the callee is present in
@@ -1417,7 +1741,7 @@ priv fn op_capture_outcome(m: BirModule, mut memo: AbiMemo, f: BirFunction, op: 
 /// Every variant is named, with no catch-all: a `nocapture` promise is only as good as this match,
 /// and the ops that launder an address into a word (`AtomicAddr`'s `ptrtoint`, a pointer `Cast`,
 /// the word splitting of `RtSlicePtr`/`RtStrParts`/`RtJobParts`) are exactly the ones LLVM's own
-/// `CaptureTracking` counts as a capture while `type_carries_pointer` sees a plain integer. A new
+/// `CaptureTracking` counts as a capture while `ty_carries_ptr` sees a plain integer. A new
 /// `BirOp` now fails to compile here rather than defaulting to "lets nothing out". A non-empty
 /// caller-supplied `stack` or `clean` bypasses `memo.body_captures` reads and writes and runs the
 /// unmemoized walk.
@@ -1432,9 +1756,11 @@ pub fn reg_carries_pointer(m: BirModule, mut memo: AbiMemo, f: BirFunction, reg:
     ty_carries_ptr(m, mut memo, f.reg_types[reg.to_u64()])
 }
 
-/// Memoized pointer-carrying check for `ty` in `memo.carries_ptr`; out-of-range type ids fail
-/// closed (`true`) without allocating `memo.carries_ptr`, and deferred cyclic walks flush `ids` to
-/// `MemoCell.No` only once the root settles without a witness.
+/// Whether a value of `ty` can hold a pointer into other memory (a view, slice, `str`, `buf`,
+/// `fn`/closure, runtime cell, or any aggregate reaching one), memoized in `memo.carries_ptr`.
+/// Out-of-range type ids and missing nominal rows fail closed (`true`; OOB without allocating
+/// `memo.carries_ptr`), and deferred cyclic walks flush `ids` to `MemoCell.No` only once the root
+/// settles without a witness.
 priv fn ty_carries_ptr(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
     if type_pred_known(m, memo, ty, .CarriesPtr) is .Some(v) { return v }
     let nt = m.types.len()
@@ -1452,19 +1778,6 @@ priv fn ty_carries_ptr(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
     res is .Yes
 }
 
-/// Whether a value of `ty` can hold a pointer into other memory: a view, slice, `str`, `buf`,
-/// `fn`/closure or runtime cell, or any aggregate that reaches one. `seen` breaks the cycle a
-/// recursive type makes through its own pointer. Out-of-range type ids and missing nominal rows
-/// fail closed (`true`). When `seen` is empty, answers are memoized in `memo.carries_ptr` without
-/// mutating `seen`; a non-empty caller-supplied `seen` leaves `memo.carries_ptr` unchanged.
-pub fn type_carries_pointer(m: BirModule, mut memo: AbiMemo, ty: u32, mut seen: Vec<u32>) -> bool {
-    if seen.len() == 0 { return ty_carries_ptr(m, mut memo, ty) }
-    let st = PredState { mode: .ReadNoOnly }
-    std.mem.swap(mut st.ids, mut seen)
-    let yes = type_pred_walk(m, memo, ty, .CarriesPtr, mut st) is .Yes
-    std.mem.swap(mut st.ids, mut seen)
-    yes
-}
 
 /// `for_function` of the callee `key` names (`f`), worked out once per memo for all its call sites.
 pub fn callee_abi(m: BirModule, mut memo: AbiMemo, key: u32, f: BirFunction) -> FnAbi {
@@ -1832,6 +2145,34 @@ pub fn pointee_depth(m: BirModule, pa: ParamAbi, want: Option<u32>) -> u64 {
     }
 }
 
+/// Whether `ty` is an in-bounds `view str` in `m`.
 pub fn is_view_str(m: BirModule, ty: u32) -> bool {
-    m.types[ty.to_u64()] is BirTypeNode.View { elem } && m.types[elem.to_u64()] is BirTypeNode.Str
+    ty.to_u64() < m.types.len()
+        && m.types[ty.to_u64()] is .View(elem)
+        && elem.to_u64() < m.types.len()
+        && m.types[elem.to_u64()] is .Str
+}
+
+/// Whether `ty` is a `view str` behind zero or more thin `view` wrappers (up to
+/// [[MAX_THIN_VIEW_DEPTH]]).
+pub fn peels_to_view_str(m: BirModule, ty: u32) -> bool {
+    thin_base(m, ty) is .Some((base, _)) && is_view_str(m, base)
+}
+
+/// The BIR type stored in the cell addressed for `place`, given its logical type `pty`.
+/// Dereferencing a string view yields logical type `str`, while the addressed cell remains the
+/// 16-byte view pair. Returns `pty` unchanged when `place.root` or `pty` is out of range.
+pub fn place_cell_ty(m: BirModule, f: BirFunction, place: BirPlace, pty: u32) -> u32 {
+    let n = place.projections.len()
+    let root = place.root.to_u64()
+    if n > 0
+        && root < f.slots.len()
+        && pty.to_u64() < m.types.len()
+        && m.types[pty.to_u64()] is .Str
+        && place.projections[n - 1] is .Deref
+    {
+        if n == 1 { f.slots[root].ty } else { proj_ty(place.projections[n - 2]) }
+    } else {
+        pty
+    }
 }

@@ -60,6 +60,17 @@ pub struct Migration.Unit {
     pub scope: Migration.FileScope
 }
 
+/// Reusable resolver session and optional miss-only fallback overlay carried across
+/// [[Migration.Plan.scan_file]] and [[Migration.Plan.verify_file]] calls without cloning the
+/// overlay per file.
+pub struct Migration.Session {
+    /// Cached resolver session reused across files (starts empty).
+    pub resolve: Option<blood.resolve.Session> = .None
+    /// Optional miss-only fallback overlay shuttled into each file's `DotSnapshot` and restored on
+    /// return (including resolution errors) via [[blood.resolve.Session.take_fallback]].
+    pub fallback: Option<Box<blood.resolve.FallbackNames>> = .None
+}
+
 /// Pre-bound, origin-filtered `.Rename` and `.Note` rules for one workspace snapshot.
 pub struct Migration.Plan {
     /// Workspace-local `.Move` rules (excluding rules already rejected in `blocked`).
@@ -170,7 +181,6 @@ priv fn Findings.skip(mut f: Findings, entry: RenameEntry, at: u64, message: str
 
 priv struct ScanState {
     priv orig_expr_count: u64
-    priv orig_pat_count: u64
     priv dot_spans: Option<std.BTreeSet<DotSpanKey>> = .None
     priv shorthand_spans: Option<std.BTreeSet<SpanKey>> = .None
     priv candidates: Vec<CandidateEdit> = []
@@ -376,7 +386,7 @@ pub fn Migration.Plan.scan_file(
     plan: Migration.Plan,
     text: str,
     unit: Migration.Unit,
-    mut session: Option<blood.resolve.Session>,
+    mut session: Migration.Session,
     project: blood.Surface -> (blood.Names, Vec<Option<blood.Hash>>),
 ) -> Migration.FilePlan fails { Error } {
     if plan.is_empty() { return Migration.FilePlan {} }
@@ -387,8 +397,8 @@ pub fn Migration.Plan.scan_file(
     if orig_self.len() != item_count {
         fail Error { kind: .Resolve, message: "initial name projection returned misaligned item targets" }
     }
-    let st = ScanState { orig_expr_count: tree.exprs.len(), orig_pat_count: tree.pats.len() }
-    let active_session = open_recording_session(mut session, move pre_names, unit)
+    let st = ScanState { orig_expr_count: tree.exprs.len() }
+    let active_session = open_recording_session(mut session.resolve, move pre_names, unit, std.mem.take(mut session.fallback))
     let slot: Vec<blood.Surface> = [move tree]
     let orig_items: Vec<OrigItem> = Vec.with_capacity(item_count)
     let capture_items: Vec<u64> = []
@@ -406,7 +416,7 @@ pub fn Migration.Plan.scan_file(
         let before = st.candidates.len()
         collect_decl_candidate(plan, text, it, k, lex, self_target, mut st)
         collect_ref_candidates(plan, text, slot[0], k, lex, unit.scope, self_target, pres, mut st)
-        collect_open_dot_notes(plan, slot[0], pres, mut st)
+        collect_open_dot_notes(plan, slot[0], pres, active_session.fallback(), mut st)
         let has_to_leaf = item_mentions_to_leaf(plan, text, it.span, lex, binding)
         if has_to_leaf { capture_items.push(k) }
         let tracked = st.candidates.len() > before || has_to_leaf
@@ -416,7 +426,8 @@ pub fn Migration.Plan.scan_file(
         orig_items.push(OrigItem { span: it.span, binding, tracked, refs, dots, def_bytes })
         recycle_presented(mut active_session, move pres)
     }
-    session = .Some(move active_session)
+    session.fallback = active_session.take_fallback()
+    session.resolve = .Some(move active_session)
     if resolve_err is .Some(err) { fail err }
 
     let sink = move st.sink
@@ -440,7 +451,7 @@ pub fn Migration.Plan.verify_file(
     unit: Migration.Unit,
     mut file: Migration.FilePlan,
     remap: Map<blood.Hash, blood.Hash>,
-    mut session: Option<blood.resolve.Session>,
+    mut session: Migration.Session,
     project: blood.Surface -> (blood.Names, Vec<Option<blood.Hash>>),
 ) fails { Error } {
     if file.candidates.len() == 0 && file.capture_items.len() == 0 { return }
@@ -501,7 +512,7 @@ pub fn Migration.Plan.verify_file(
         item_order.sort()
 
         vs.cand_expr_count = cand_tree.exprs.len()
-        let active_session = open_recording_session(mut session, move post_names, unit)
+        let active_session = open_recording_session(mut session.resolve, move post_names, unit, std.mem.take(mut session.fallback))
         let slot: Vec<blood.Surface> = [move cand_tree]
         for item in item_order {
             let .Some(ais_view) = touched.get_view(item) else { continue }
@@ -513,7 +524,8 @@ pub fn Migration.Plan.verify_file(
                 recycle_presented(mut active_session, move pres)
             }
         }
-        session = .Some(move active_session)
+        session.fallback = active_session.take_fallback()
+        session.resolve = .Some(move active_session)
         if !vs.need_rerun || pass + 1 == MAX_VERIFY_PASSES {
             vs.kept_notes.append_move(std.mem.replace(mut vs.round.notes, []))
             vs.kept_blocked.append_move(std.mem.replace(mut vs.round.blocked, []))
@@ -806,9 +818,14 @@ priv fn parse_unit(text: str, unit: Migration.Unit) -> blood.Surface fails { Err
     }
 }
 
-priv fn open_recording_session(mut slot: Option<blood.resolve.Session>, move names: blood.Names, unit: Migration.Unit) -> blood.resolve.Session {
+priv fn open_recording_session(
+    mut slot: Option<blood.resolve.Session>,
+    move names: blood.Names,
+    unit: Migration.Unit,
+    move fallback: Option<Box<blood.resolve.FallbackNames>> = .None,
+) -> blood.resolve.Session {
     let docs: Map<u32, Vec<u64>> = Map.new()
-    let snap = blood.resolve.DotSnapshot { names: move names, path: unit.path.clone(), trust: unit.trust }
+    let snap = blood.resolve.DotSnapshot { names: move names, path: unit.path.clone(), trust: unit.trust, fallback: move fallback }
     let s = match std.mem.replace(mut slot, .None) {
         .Some(prev) => { blood.resolve.resolve_session_reuse(mut prev, move docs, move snap); move prev }
         .None => blood.resolve.resolve_session_new(move docs, move snap)
@@ -862,7 +879,7 @@ priv fn collect_decl_candidate(
     })
 }
 
-priv fn build_shorthand_spans(surf: blood.Surface, expr_count: u64, pat_count: u64) -> std.BTreeSet<SpanKey> {
+priv fn build_shorthand_spans(surf: blood.Surface, expr_count: u64) -> std.BTreeSet<SpanKey> {
     let out: std.BTreeSet<SpanKey> = std.BTreeSet.new()
     let elim = if expr_count < surf.exprs.len() { expr_count } else { surf.exprs.len() }
     for i in 0..elim {
@@ -873,20 +890,6 @@ priv fn build_shorthand_spans(surf: blood.Surface, expr_count: u64, pat_count: u
                     if sp.lo < sp.hi { let _ = out.insert(SpanKey { lo: sp.lo.to_u64(), hi: sp.hi.to_u64() }) }
                 }
             }
-        }
-    }
-    let plim = if pat_count < surf.pats.len() { pat_count } else { surf.pats.len() }
-    for i in 0..plim {
-        match surf.pats[i].kind {
-            .Variant { fields, .. } | .QuoteVariant { fields, .. } => {
-                for f in fields {
-                    if f.shorthand && f.pat.index() < plim {
-                        let sp = surf.pats[f.pat.index()].span
-                        if sp.lo < sp.hi { let _ = out.insert(SpanKey { lo: sp.lo.to_u64(), hi: sp.hi.to_u64() }) }
-                    }
-                }
-            }
-            _ => ()
         }
     }
     out
@@ -926,7 +929,7 @@ priv fn collect_ref_candidates(
         let (preferred, is_short) = choose_replacement(entry, ps.segs.len(), lex, plan.prelude)
         let is_shorthand = if ps.segs.len() == 1 {
             if st.shorthand_spans is .None {
-                st.shorthand_spans = .Some(build_shorthand_spans(surf, st.orig_expr_count, st.orig_pat_count))
+                st.shorthand_spans = .Some(build_shorthand_spans(surf, st.orig_expr_count))
             }
             match st.shorthand_spans { .Some(sp) => sp.contains(SpanKey { lo: ps.lo, hi: ps.hi }), .None => false }
         } else { false }
@@ -997,20 +1000,38 @@ priv fn stranded_dot_owner_rule(plan: Migration.Plan, dc: blood.DotCandidate) ->
     .Some(ori)
 }
 
-priv fn collect_open_dot_notes(plan: Migration.Plan, surf: blood.Surface, pres: blood.resolve.Presented, mut st: ScanState) {
-    if pres.draft.dots.len() == 0 || pres.draft.open.len() == 0 { return }
-    let matched: Vec<u64> = []
-    for di in 0..pres.draft.dots.len() {
-        let dc = pres.draft.dots[di]
-        let has_rename = match plan.renames.get_cloned(dc.target) { .Some(ri) => !(plan.rename_list[ri].mode is .Blocked), .None => false }
-        if has_rename || stranded_dot_owner_rule(plan, dc) is .Some || plan.notes.contains(dc.target) { matched.push(di) }
+priv fn dot_matches_plan(plan: Migration.Plan, dc: blood.DotCandidate) -> bool {
+    let has_rename = match plan.renames.get_cloned(dc.target) { .Some(ri) => !(plan.rename_list[ri].mode is .Blocked), .None => false }
+    has_rename || stranded_dot_owner_rule(plan, dc) is .Some || plan.notes.contains(dc.target)
+}
+
+priv fn collect_open_dot_notes(
+    plan: Migration.Plan, surf: blood.Surface, pres: blood.resolve.Presented,
+    fallback: Option<Box<blood.resolve.FallbackNames>>, mut st: ScanState,
+) {
+    if pres.draft.open.len() == 0 || (pres.draft.dots.len() == 0 && fallback is .None) { return }
+    let matched: Vec<blood.DotCandidate> = []
+    for dc in pres.draft.dots {
+        if dot_matches_plan(plan, dc) { matched.push(dc.clone()) }
+    }
+    // Probe the pre-built observe-only fallback companion index only for members present in
+    // `pres.draft.open`, keeping unrelated items on the `matched.len() == 0` fast return.
+    if fallback is .Some(fb) {
+        let seen_members: Set<str> = Set.new()
+        for op in pres.draft.open {
+            let .DotCall { member, .. } = op else { continue }
+            let .Some(rows) = fb.view().companions(member) else { continue }
+            if !seen_members.insert(member.clone()) { continue }
+            for dc in rows {
+                if dot_matches_plan(plan, dc) { matched.push(dc.clone()) }
+            }
+        }
     }
     if matched.len() == 0 { return }
     for (at, member) in source_dot_calls(surf, st.orig_expr_count, pres, mut st.dot_spans) {
         let seen_targets: Set<blood.Hash> = Set.new()
         let seen_owners: Set<u64> = Set.new()
-        for di in matched {
-            let dc = pres.draft.dots[di]
+        for dc in matched {
             if dc.member != member { continue }
             if seen_targets.insert(dc.target) {
                 if plan.renames.get_cloned(dc.target) is .Some(ri) {

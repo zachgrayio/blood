@@ -9,7 +9,7 @@ priv fn read_span(
     defer pack_map_close(mut map)
     let raw = std.bytes.Bytes.new()
     let scratch = std.compress.zstd.DecompressScratch.new()
-    read_base(dir, image, span, mut map, mut raw, mut scratch)?
+    read_base(dir, image, .None, span, mut map, mut raw, mut scratch)?
 }
 
 priv fn log_pin() -> CacheStamp fails { blood_core.SourceFault } {
@@ -35,7 +35,7 @@ priv fn flush_ordinals(mut ix: OrdinalInterner, dir: str) needs { std.sys.Fs } f
     intern_flush_unindexed_obs(mut ix)
     if ix.from_ord.len() != 0 {
         ix.close()
-        ix = ix.staged(dir, .None, .None)?
+        ix = ix.staged(dir, .None, .None, .None)?
     }
 }
 
@@ -863,6 +863,19 @@ needs { std.sys.Fs } fails { CacheFault, blood_core.SourceFault, std.sys.IoError
     }
 }
 
+/// Forwarding `std.sys.Fs` wrapper that replaces `target` with a symlink to `victim` right before
+/// a `WriteOnlyNoFollow` open, exercising `install_log`'s append open past earlier `lstat` checks.
+priv layer Fs.SymlinkPackOnOpen(target: str, victim: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == target && how is .WriteOnlyNoFollow {
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.symlink(victim, path)?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
 priv fn assert_append_symlink_refused(root: str)
 needs { std.sys.Fs } fails { CacheFault, blood_core.SourceFault, std.sys.IoError } {
     let outside = "$root/outside"
@@ -899,9 +912,26 @@ needs { std.sys.Fs } fails { CacheFault, blood_core.SourceFault, std.sys.IoError
     std.sys.Fs.symlink(memo_victim, tail_file)?
     pg_mark(mut cache, task_ordinal(task))
     let moved: Vec<Relocation> = []
-    assert (try install_log(mut cache, request, pin.fence, mut wave, mut moved)) is .Err
+    assert (try install_log(mut cache, request, pin.fence, mut wave, mut moved)) is .Err(.Damaged)
     assert std.sys.Fs.lstat(tail_file)?.kind is .Symlink
     assert std.sys.Fs.read(memo_victim)? == tail_bytes
+    assert read_seal(dir)? == parent
+
+    // 1b. Swapping `tail_file` only at the append open passes earlier `lstat` checks and must fail
+    //     at `Fs.open(..., .WriteOnlyNoFollow)` with `.Storage` (not `.Damaged` or `.Stale`).
+    std.sys.Fs.remove(tail_file)?
+    std.sys.Fs.write(tail_file, tail_bytes)?
+    assert std.sys.Fs.lstat(tail_file)?.kind is .File
+    cache.close()
+    pg_mark(mut cache, task_ordinal(task))
+    let moved_race: Vec<Relocation> = []
+    let race_res = provide { Fs.SymlinkPackOnOpen(tail_file.clone(), memo_victim.clone()) } {
+        try install_log(mut cache, request, pin.fence, mut wave, mut moved_race)
+    }
+    assert std.sys.Fs.lstat(tail_file)?.kind is .Symlink
+    assert race_res is .Err(.Storage)
+    assert std.sys.Fs.read(memo_victim)? == tail_bytes
+    assert read_seal(dir)? == parent
 
     // 2. In-place `OrdinalInterner.staged` append must refuse a symlink with `CacheFault.Storage`.
     let idir = "$root/intern"
@@ -918,7 +948,7 @@ needs { std.sys.Fs } fails { CacheFault, blood_core.SourceFault, std.sys.IoError
     ix.close()
     std.sys.Fs.remove(ipath)?
     std.sys.Fs.symlink(ivictim, ipath)?
-    assert (try ix.staged(idir, .None, .None)) is .Err(.Storage)
+    assert (try ix.staged(idir, .None, .None, .None)) is .Err(.Storage)
     assert std.sys.Fs.lstat(ipath)?.kind is .Symlink
     assert std.sys.Fs.read(ivictim)? == ibytes
 }
@@ -1298,11 +1328,14 @@ priv fn reseal_build_overfull(
     // Seed the project cache with a small initial project run (`runs[1]`), then append one
     // incompressible edit (`runs[2]`) larger than `install_tail_limit(run1_end)` so
     // `install_kind` selects `.Base` (which would otherwise rewrite and drop `StdPrefix`).
-    let pq = QueryRequest { cache_dir: dir.clone(), index, ..q }
+    let pq = QueryRequest {
+        cache_dir: dir.clone(), std_proof_dir: .Some(cert_dir.clone()), index, ..q
+    }
     std.sys.Fs.make_dir_all(dir)?
     let local = engine_fresh(pin, pq.clone())
     local.seed = .Some(prefix)
     local.pack_dir = cert_dir.clone()
+    local.std_proof_dir = .Some(cert_dir.clone())
     local.image = .Some(cert_seal.image)
     local.ordinals = qi_open_interner(local.pack_dir, 3, prefix.intern_digest)?
     local.library = 3
@@ -1338,8 +1371,9 @@ test "unchanged-image reseal skips overfull rebase, preserves StdPrefix, and sur
                 let before_seal = read_index("/proj", kind)?
                 let raw_tail_memo = std.sys.Fs.read("/proj/memo.a")?
                 let raw_tail_ix = std.sys.Fs.read("/proj/intern.a")?
-                let raw_std_memo = std.sys.Fs.read("/proj/std/memo.pack")?
-                let raw_std_ix = std.sys.Fs.read("/proj/std/intern.pack")?
+                assert !std.sys.Fs.exists("/proj/std")?
+                let raw_std_memo = std.sys.Fs.read("/cert/memo.pack")?
+                let raw_std_ix = std.sys.Fs.read("/cert/intern.pack")?
 
                 let cache = open_cache(pin, req.clone())?
                 let req2 = QueryRequest { checkout: .Some(blood_core.input_digest(b"co-comment")), ..req.clone() }
@@ -1361,8 +1395,9 @@ test "unchanged-image reseal skips overfull rebase, preserves StdPrefix, and sur
                 assert !std.sys.Fs.exists("/proj/spare")?
                 assert std.sys.Fs.read("/proj/memo.a")? == raw_tail_memo
                 assert std.sys.Fs.read("/proj/intern.a")? == raw_tail_ix
-                assert std.sys.Fs.read("/proj/std/memo.pack")? == raw_std_memo
-                assert std.sys.Fs.read("/proj/std/intern.pack")? == raw_std_ix
+                assert !std.sys.Fs.exists("/proj/std")?
+                assert std.sys.Fs.read("/cert/memo.pack")? == raw_std_memo
+                assert std.sys.Fs.read("/cert/intern.pack")? == raw_std_ix
                 if kind is .BranchGreen {
                     assert repeat_check(pin, req2.clone()) && !repeat_check(pin, req.clone())
                 }
@@ -2624,11 +2659,14 @@ test "u16: StdPrefix base rebase copies all-live compressed std and tail blocks 
 
             // Seed the project cache with the pinned prefix and an overfull tail: a compressed
             // all-live output, a shared keep/drop block, and an incompressible pad block.
-            let req = QueryRequest { cache_dir: dir.clone(), ..q.clone() }
+            let req = QueryRequest {
+                cache_dir: dir.clone(), std_proof_dir: .Some(cert_dir.clone()), ..q.clone()
+            }
             std.sys.Fs.make_dir_all(dir)?
             let local = engine_fresh(pin, req.clone())
             local.seed = .Some(prefix)
             local.pack_dir = cert_dir.clone()
+            local.std_proof_dir = .Some(cert_dir.clone())
             local.image = .Some(cert_seal.image)
             local.ordinals = qi_open_interner(local.pack_dir, 3, prefix.intern_digest)?
             local.library = 3
@@ -2678,8 +2716,8 @@ test "u16: StdPrefix base rebase copies all-live compressed std and tail blocks 
             assert span_in_image(before_seal.image, old_live_span) && span_in_image(before_seal.image, old_pad_span)
             assert old_live_span.at >= before_seal.image.base && old_pad_span.at >= before_seal.image.base
 
-            // Corrupt one byte of the pinned std memo: `.Base` must fail Damaged and preserve refs.
-            let std_path = "${dir}/std/memo.pack"
+            // Corrupt one byte of the shared std memo: `.Base` must fail Damaged and keep refs.
+            let std_path = "${cert_dir}/memo.pack"
             let disk = std.sys.Fs.read(std_path)?
             disk[old_std_span.at] = disk[old_std_span.at] ^ 0x01u8
             std.sys.Fs.write(std_path, disk.clone())?
@@ -2709,8 +2747,9 @@ test "u16: StdPrefix base rebase copies all-live compressed std and tail blocks 
             assert rebaser.blocks.len() == 0u64
             let rebased = read_seal(dir)?
             assert rebased.image.prefix is .None
-            assert !std.sys.Fs.exists("${dir}/std/memo.pack")?
-            assert !std.sys.Fs.exists("${dir}/std/intern.pack")?
+            assert !std.sys.Fs.exists("${dir}/std")?
+            assert std.sys.Fs.exists("${cert_dir}/memo.pack")?
+            assert std.sys.Fs.exists("${cert_dir}/intern.pack")?
 
             let fresh = open_cache(pin, req.clone())?
             load_directory(mut fresh)?
@@ -3908,11 +3947,15 @@ test "StdPrefix install_kind budgets edits against run 1 and rebases once a larg
                 }
 
                 // Initial project run is much larger than 50% of `std`, yet edit 1 must append.
-                let req = QueryRequest { cache_dir: dir.clone(), index: kind, ..q }
+                let req = QueryRequest {
+                    cache_dir: dir.clone(), std_proof_dir: .Some(cert_dir.clone()),
+                    index: kind, ..q
+                }
                 std.sys.Fs.make_dir_all(dir)?
                 let local = engine_fresh(pin, req)
                 local.seed = .Some(prefix)
                 local.pack_dir = cert_dir.clone()
+                local.std_proof_dir = .Some(cert_dir.clone())
                 local.image = .Some(cert_seal.image)
                 local.ordinals = qi_open_interner(cert_dir, 3, prefix.intern_digest)?
                 local.library = 3

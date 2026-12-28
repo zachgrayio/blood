@@ -166,31 +166,6 @@ pub struct ReleaseCheckReceipt {
     gate: bool
 }
 
-/// A release target the gate knows how to check.
-@derive(std.Eq, std.Show, std.Json, Copy)
-pub enum ReleaseTarget {
-    MacosArm64
-    MacosX64
-    LinuxX86_64
-    LinuxX86_64Baseline
-    LinuxArm64
-    WindowsX86_64
-    WindowsArm64
-}
-
-/// The target's stable spelling, which is also what a file name carries.
-pub fn ReleaseTarget.label(target: ReleaseTarget) -> str {
-    match target {
-        ReleaseTarget.MacosArm64 => "macos-arm64",
-        ReleaseTarget.MacosX64 => "macos-x64",
-        ReleaseTarget.LinuxX86_64 => "linux-x86_64",
-        ReleaseTarget.LinuxX86_64Baseline => "linux-x86_64-baseline",
-        ReleaseTarget.LinuxArm64 => "linux-arm64",
-        ReleaseTarget.WindowsX86_64 => "windows-x86_64",
-        ReleaseTarget.WindowsArm64 => "windows-arm64",
-    }
-}
-
 /// One member of a release archive, with the metadata the manifest and owner checks read. A tar
 /// member carries its stored mode, owner and group; a zip member carries a Unix mode only when a
 /// Unix host wrote it, which is why `unix_mode` is separate from `mode`.
@@ -490,7 +465,7 @@ priv fn is_notice(path: str) -> bool {
 
 /// Whether `path` is a text doc the leak and unreleased-tooling sweeps read: README/CHANGELOG,
 /// `*.md` and `*.txt` at any depth, plus shipped `share/` text assets (`.sig`, `.json`,
-/// `.blood` and the two skill `.version` pins).
+/// `.tsv`, `.blood` and the two skill `.version` pins).
 priv fn is_text_doc(path: str) -> bool {
     let leaf: str = archive_leaf_name(path)
     if leaf.ends_with(".md")
@@ -501,7 +476,7 @@ priv fn is_text_doc(path: str) -> bool {
         return true
     }
     if !path.starts_with("share/") { return false }
-    if path.ends_with(".sig") || path.ends_with(".json") || path.ends_with(".blood") { return true }
+    if path.ends_with(".sig") || path.ends_with(".json") || path.ends_with(".tsv") || path.ends_with(".blood") { return true }
     path == "share/skill/.version" || path == "share/blood/skill/.version"
 }
 
@@ -542,20 +517,6 @@ priv fn stem_of(file_name: str) -> str {
         }
     }
     file_name.clone()
-}
-
-/// The target a normalized name names, with every alias the build scripts use.
-pub fn release_target_of(name: str) -> Option<ReleaseTarget> {
-    match name {
-        "macos-arm64" | "darwin-arm64" | "arm64-macos" | "macos-aarch64" | "aarch64-macos" => .Some(ReleaseTarget.MacosArm64),
-        "macos-x64" | "macos-x86_64" | "darwin-x64" | "darwin-x86_64" | "x86_64-macos" | "x64-macos" => .Some(ReleaseTarget.MacosX64),
-        "linux-x86_64" | "linux-x64" | "linux-amd64" | "linux-x86-64" | "x86_64-linux" | "x64-linux" => .Some(ReleaseTarget.LinuxX86_64),
-        "linux-x86_64-baseline" | "linux-x64-baseline" | "linux-amd64-baseline" | "linux-x86-64-baseline" | "x86_64-baseline" => .Some(ReleaseTarget.LinuxX86_64Baseline),
-        "linux-arm64" | "linux-aarch64" | "aarch64-linux" | "arm64-linux" => .Some(ReleaseTarget.LinuxArm64),
-        "windows-x86_64" | "windows-x64" | "windows-amd64" | "windows-x86-64" | "win-x86_64" | "win-x64" | "win64" => .Some(ReleaseTarget.WindowsX86_64),
-        "windows-arm64" | "windows-aarch64" | "win-arm64" => .Some(ReleaseTarget.WindowsArm64),
-        _ => .None,
-    }
 }
 
 /// The target a binary's own magic names, which is the hermetic replacement for `file -b`.
@@ -1055,17 +1016,13 @@ priv fn check_owner(mut report: AssetReport, entries: [ArchiveEntry], container:
 @derive(Copy)
 priv enum TargetPick { Known(ReleaseTarget), Unknown, Invalid }
 
-priv fn is_windows_target(target: ReleaseTarget) -> bool {
-    target is ReleaseTarget.WindowsX86_64 || target is ReleaseTarget.WindowsArm64
-}
-
 /// Checks that an archive's container format matches its target OS: `.zip` is Windows-only and
 /// tarballs are non-Windows-only. Returns `true` when the container matches and binary format
 /// inspection should proceed.
 priv fn check_container_target(mut report: AssetReport, container: ContainerKind, target: ReleaseTarget) -> bool {
     if container is ContainerKind.Binary { return true }
     let zip: bool = container is ContainerKind.Zip
-    let win: bool = is_windows_target(target)
+    let win: bool = release_target_is_windows(target)
     if zip && !win {
         record(mut report, CheckTag.Container, CheckState.Fail, "a zip archive must carry a Windows target, not ${target.label()}")
         return false
@@ -1351,14 +1308,10 @@ priv fn check_pe_baseline_isa(mut report: AssetReport, member: str, bytes: [u8],
 /// Whether every `DT_NEEDED` name is a shared object a portable Linux asset may need. An empty
 /// list (a static or C-runtime-free image) is allowed; one foreign name among allowed ones is not.
 pub fn files_needed_allowed(names: [str]) -> bool {
-    let allowed: [str; 10] = [
-        "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1",
-        "libgcc_s.so.1", "libresolv.so.2", "libutil.so.1",
-        "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
-    ]
     for name in names {
+        if name == "libgcc_s.so.1" { continue }
         let ok: bool = false
-        for entry in allowed {
+        for entry in GLIBC_NEEDED_DSOS {
             if name == entry { ok = true }
         }
         if !ok { return false }
@@ -1573,34 +1526,40 @@ priv fn check_binary_leak(mut report: AssetReport, member: str, binary: [u8]) {
     }
 }
 
-/// The exact `X.Y.Z` version in a compiler archive stem (`blood-X.Y.Z-...`), if the stem has one.
-priv fn release_stem_version(stem: str) -> Option<str> {
-    if !stem.starts_with("blood-") { return .None }
-    let rest: view str = stem[6u64..stem.len]
-    let raw: [u8] = rest
-    let end: u64 = match std.bytes.find_byte_opt(raw, '-') {
-        .Some(i) => i,
-        .None => raw.len,
-    }
-    let version: view str = rest[0u64..end]
-    if release_version_valid(version) { .Some(version.to_owned()) } else { .None }
-}
-
-/// The `X.Y.Z` of a trimmed `ver=X.Y.Z` line, when the line is exactly that pin.
+/// The release version of a trimmed `ver=<X.Y.Z>` or `ver=<X.Y.Z>-<suffix>` line (including an
+/// empty suffix such as `ver=0.0.2-` so the caller's equality check against `expected` rejects it).
 priv fn release_ver_pin(line: str) -> Option<str> {
     let trimmed: str = std.text.trim(line)
     if !trimmed.starts_with("ver=") { return .None }
     let version: str = trimmed[4..trimmed.len].clone()
-    if release_version_valid(version) { .Some(version) } else { .None }
+    let raw: [u8] = version
+    match std.bytes.find_byte_opt(raw, '-') {
+        .None => if release_version_valid(version) { .Some(version) } else { .None },
+        .Some(dash) => {
+            let core: str = version[0u64..dash].clone()
+            if !release_version_valid(core) { return .None }
+            let i: u64 = dash + 1u64
+            while i < raw.len {
+                if raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' { return .None }
+                i += 1u64
+            }
+            .Some(version)
+        },
+    }
 }
 
-/// Compiler archives (`blood-X.Y.Z-...`) must pin the same version in every `ver=X.Y.Z` line
-/// of README.md/SKILL.md and in the shipped `.version` files; archives with no pins emit nothing.
+/// Compiler archives (`blood-X.Y.Z-...` or `blood-X.Y.Z-dev.YYYYMMDD.N-...`) must pin the same
+/// version in every `ver=<version>` line of README.md/SKILL.md and in the shipped `.version`
+/// files; archives with no pins emit nothing.
 priv fn check_version_stamp(mut report: AssetReport, name: str, stem: str, entries: [ArchiveEntry]) {
     if name != "blood" { return }
-    let expected: str = match release_stem_version(stem) {
-        .Some(v) => v,
-        .None => return,
+    let expected: str = match parse_release_stem(stem, name).version {
+        .Valid(v) => v,
+        .Invalid => {
+            record(mut report, CheckTag.Manifest, CheckState.Fail, "invalid version in archive name '${stem}'")
+            return
+        },
+        .Absent => return,
     }
     let checked: u64 = 0u64
     let bad: u64 = 0u64
@@ -1796,9 +1755,27 @@ pub fn check_release_asset(path: str, bytes: [u8], want_name: Option<str>, want_
     report
 }
 
-/// Gates every bundled `std-store/**/*.so` regular file in a Linux compiler tarball against the
-/// same leak, architecture, `DT_RELR`, numeric `--max-glibc`, `DT_NEEDED`, and (for `-baseline`)
-/// ISA rules as the shipped executables, without requiring the executable-only `x86-64-v3` note.
+/// Whether `key`'s basename names a shared object (`*.so` or versioned `*.so.[0-9]*`), matching
+/// `tools/check-release-tarball.sh`'s `find` filter in lockstep.
+priv fn is_shared_lib_key(key: str) -> bool {
+    let .Some(base) = std.path.file_name_view_in(.Posix, key) else { return false }
+    if base.ends_with(".so") { return true }
+    let bb: [u8] = base
+    let pos: u64 = 0u64
+    while pos + 4u64 < bb.len {
+        if bb[pos] == '.' && bb[pos + 1u64] == 's' && bb[pos + 2u64] == 'o' && bb[pos + 3u64] == '.'
+            && std.text.is_ascii_digit(bb[pos + 4u64]) {
+            return true
+        }
+        pos += 1u64
+    }
+    false
+}
+
+/// Gates every bundled `std-store/**/*.so` and `std-store/**/*.so.[0-9]*` regular file in a Linux
+/// compiler tarball against the same leak, architecture, `DT_RELR`, numeric `--max-glibc`,
+/// `DT_NEEDED`, and (for `-baseline`) ISA rules as the shipped executables, without requiring the
+/// executable-only `x86-64-v3` note.
 priv fn check_store_shared_libs(mut report: AssetReport, entries: [ArchiveEntry], target: ReleaseTarget, ceiling: str) {
     match target {
         ReleaseTarget.LinuxX86_64 | ReleaseTarget.LinuxX86_64Baseline | ReleaseTarget.LinuxArm64 => (),
@@ -1807,7 +1784,7 @@ priv fn check_store_shared_libs(mut report: AssetReport, entries: [ArchiveEntry]
     for entry in entries {
         if !(entry.kind is EntryKind.Regular) { continue }
         let key: str = release_member_key(entry.path)
-        if key.starts_with("std-store/") && key.ends_with(".so") {
+        if key.starts_with("std-store/") && is_shared_lib_key(key) {
             let data: [u8] = entry.data.view_of()
             check_binary_leak(mut report, key, data)
             check_elf(mut report, target, ElfRole.SharedLib, data, ceiling)

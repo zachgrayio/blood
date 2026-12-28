@@ -22,14 +22,8 @@ priv fn contains_ci(text: [u8], needle: str) -> bool {
     if needle.len == 0 { return true }
     if text.len < needle.len { return false }
     let start: u64 = 0
-    while start + needle.len <= text.len {
-        let hit: bool = true
-        let i: u64 = 0
-        while i < needle.len {
-            if std.text.ascii_upper(text[start + i]) != std.text.ascii_upper(needle.byte(i)) { hit = false; break }
-            i += 1
-        }
-        if hit { return true }
+    while start <= text.len - needle.len {
+        if std.bytes.eq_ignore_ascii_case(text, start, start + needle.len, needle) { return true }
         start += 1
     }
     false
@@ -334,12 +328,34 @@ priv fn parse_f64_bytes_opt(b: [u8]) -> Option<f64> {
     try { .Some(std.num.parse_f64_bytes(b)?) } catch { std.Malformed { .. } => .None }
 }
 
-/// SQLite arithmetic interprets a numeric prefix; comparison affinity, unlike
-/// arithmetic, needs a complete decimal (up to the first NUL).
+/// Matches SQLite 3.55.0 `sqlite3AtoF` on `[+-]?Inf` (ASCII case-insensitive)
+/// after leading whitespace, ending at EOF or NUL with no trailing bytes.
+/// Numeric affinity ignores this special value (`rc & 0x10`).
+priv fn parse_inf_text(b: [u8], start: u64) -> Option<f64> {
+    let at = start
+    let neg = false
+    if at < b.len() && (b[at] == '-' || b[at] == '+') {
+        neg = b[at] == '-'
+        at += 1
+    }
+    if b.len() - at < 3 { return .None }
+    let end = at + 3
+    if end < b.len() && b[end] != 0 { return .None }
+    if !std.bytes.eq_ignore_ascii_case(b, at, end, "inf") { return .None }
+    .Some(if neg { -std.f64.INFINITY } else { std.f64.INFINITY })
+}
+
+/// SQLite arithmetic interprets a numeric prefix (plus `[+-]?Inf` up to EOF
+/// or NUL in SQLite 3.55.0); comparison and storage affinity need a complete
+/// decimal (up to the first NUL) and leave `Inf` as text.
 priv fn parse_numeric(b: [u8], whole: bool) -> Option<Val> {
     let (start, end, tail) = numeric_bounds(b)
-    let at_nul = tail < b.len && b[tail] == 0
-    if end == start || (whole && tail < b.len && !at_nul) { return .None }
+    if end == start {
+        if !whole && parse_inf_text(b, start) is .Some(f) { return .Some(Val.Real(f)) }
+        return .None
+    }
+    let at_nul = tail < b.len() && b[tail] == 0
+    if whole && tail < b.len() && !at_nul { return .None }
     let sign: u64 = if b[start] == '+' { start + 1 } else { start }
     let slice: [u8] = b[sign..end]
     // A NUL stops the decimal scan but not the exact integer scan. Only
@@ -650,13 +666,8 @@ priv fn push_val(v: Val, buf: Buf, mut out: std.bytes.Bytes) {
         .Null => ()
         .Int(i) => out.push_i64(i)
         .Real(f) => fmt_real(f, mut out)
-        .Text { .. } => out.push_bytes(val_bytes(v, buf))
-        .LitText { .. } => out.push_bytes(val_bytes(v, buf))
-        .AggText { .. } => out.push_bytes(val_bytes(v, buf))
-        .JsonText { .. } => out.push_bytes(val_bytes(v, buf))
-        .Blob { .. } => out.push_bytes(val_bytes(v, buf))
-        .LitBlob { .. } => out.push_bytes(val_bytes(v, buf))
-        .AggBlob { .. } => out.push_bytes(val_bytes(v, buf))
+        .Text { .. } | .LitText { .. } | .AggText { .. } | .JsonText { .. } |
+        .Blob { .. } | .LitBlob { .. } | .AggBlob { .. } => out.push_bytes(val_bytes(v, buf))
     }
 }
 
@@ -757,8 +768,7 @@ priv fn owned_ref(v: OwnedVal, off: u64, arena: BytesIn) -> Val {
 priv fn lend_owned(v: OwnedVal, arena: BytesIn, mut data: std.bytes.Bytes) -> Val fails { Error } {
     let at: u64 = data.len()
     let bytes: [u8] = match v { .Text(s) => s.view_of(), .Blob(s) => s.view_of(), _ => b"" }
-    if at + bytes.len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
-    data.push_bytes(bytes)
+    push_bounded(mut data, bytes)?
     owned_ref(v, at, arena)
 }
 

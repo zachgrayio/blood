@@ -5,6 +5,10 @@ namespace bsqlite;
 // against the same query written to force the boxed path (`(expr+0)+0`), so a wrong
 // group, a lost sample, or a bail that should not have fired shows up as bytes.
 
+priv fn fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, mut rel: Relation, mut out: Output) -> FastAggRun needs { std.sys.Fs } fails { Error } {
+    fast_agg_with_key(mut p, q, t, mode, default_hash_key(), mut rel, mut out)?
+}
+
 priv fn gsx_fixture(b: [u8]) -> Vec<u8> {
     let v: Vec<u8> = []
     v.push_bytes(b)
@@ -359,8 +363,7 @@ test "radix text group order handles long shared prefixes past depth cap with em
         let db = Database.open_memory([], .Exclusive)?
         defer Database.close(move db)
         let _ = db.exec("CREATE TABLE gpn(k TEXT, v INTEGER);")?
-        let st = db.prepare("INSERT INTO gpn VALUES(?1, ?2)")?
-        let ins = try {
+        with_prepared(mut db, "INSERT INTO gpn VALUES(?1, ?2)") { mut st, mut db =>
             st.bind(1, .Null)?
             st.bind(2, .Int(1))?
             assert st.step(mut db)? == .Done
@@ -372,9 +375,7 @@ test "radix text group order handles long shared prefixes past depth cap with em
                 assert st.step(mut db)? == .Done
                 st.reset(mut db)?
             }
-        }
-        checked_finish(move st, mut db)?
-        if ins is .Err(e) { fail e }
+        }?
         let asc = db.query("SELECT k, v FROM gpn GROUP BY k ORDER BY k")?
         assert asc.rows.len() == 73 && asc.rows[0].vals[0] is .Null
         for i in 0..72u64 {
@@ -411,7 +412,7 @@ test "radix text group order handles long shared prefixes past depth cap with em
 }
 
 test "sample arena compaction bounds dead space and enforces MAX_RETAINED" {
-    let buckets: Buckets = new_buckets()
+    let buckets: Buckets = new_buckets_with_key(default_hash_key())
     buckets.groups.push(Group { aggs: [], rowid: 1, missing: false })
     buckets.groups.push(Group { aggs: [], rowid: 2, missing: false })
     let t: TableRef = TableRef { cols: [], rowid_alias: .None, root: 0 }
@@ -480,7 +481,7 @@ priv fn t5_bound_query(sql: str, t: TableRef) -> Query fails { Error } {
 
 priv fn t5_emit_mem(sql: str, t: TableRef, rows_data: [(Val, Val, Val)]) -> (Buckets, Results) fails { Error } {
     let q: Query = t5_bound_query(sql, t)?
-    let buckets: Buckets = new_buckets()
+    let buckets: Buckets = new_buckets_with_key(default_hash_key())
     let results: Results = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()), cap: topk_cap(q), win: WinBuf { hash_key: default_hash_key() } }
     let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
     let wide: Vec<u8> = Vec.filled(512, 'p')
@@ -630,7 +631,7 @@ test "group-by direct sample skip, ORDER BY LIMIT ties, overflow error, and MAX_
         bex.retained = MAX_RETAINED - 10
         let (h_ok, g_ok) = group_index_probe(
             bex.index.slots.view_of(), bex.index.key_arena.view_of(), bex.index.key_offs.view_of(),
-            bex.key.view_of(), group_key_hash(bex.key.view_of()),
+            bex.key.view_of(), group_key_hash_with(default_hash_key(), bex.key.view_of()),
         )
         assert h_ok && g_ok == 0
         assert group_for_key(qcnt, mut bex)? == 0
@@ -695,7 +696,7 @@ test "GroupIndex handles forced hash collisions, wrap-around, zero tag, empty ke
         b.push_str("user_")
         b.push_u64(i)
         let kv: Vec<u8> = b.into_vec()
-        let h: u64 = group_key_hash(kv.view_of())
+        let h: u64 = group_key_hash_with(default_hash_key(), kv.view_of())
         let (f, s) = group_index_probe(gidx.slots.view_of(), gidx.key_arena.view_of(), gidx.key_offs.view_of(), kv.view_of(), h)
         assert !f
         assert group_index_insert_hashed(mut gidx, kv.view_of(), h, s) == i
@@ -711,11 +712,11 @@ test "GroupIndex handles forced hash collisions, wrap-around, zero tag, empty ke
     assert gidx.slots.len() == 2048 && grows == 8 && group_index_len(gidx) == 1200
     for i in 0..1200u64 {
         let kv: [u8] = gkeys[i].view_of()
-        let h: u64 = group_key_hash(kv)
+        let h: u64 = group_key_hash_with(default_hash_key(), kv)
         let (f, g) = group_index_probe(gidx.slots.view_of(), gidx.key_arena.view_of(), gidx.key_offs.view_of(), kv, h)
         assert f && g == i
     }
-    let mh: u64 = group_key_hash(b"user_999999")
+    let mh: u64 = group_key_hash_with(default_hash_key(), b"user_999999")
     let (fmiss, _) = group_index_probe(gidx.slots.view_of(), gidx.key_arena.view_of(), gidx.key_offs.view_of(), b"user_999999", mh)
     assert !fmiss
 }
@@ -732,8 +733,7 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
 
         // 1200 distinct groups (3600 rows) crossing 8 slot-table doublings + duplicate hits.
         let _ = db.exec("CREATE TABLE big(k TEXT, k2 INT, v INT); BEGIN;")?
-        let st = db.prepare("INSERT INTO big VALUES(?1, ?2, ?3)")?
-        let ins = try {
+        with_prepared(mut db, "INSERT INTO big VALUES(?1, ?2, ?3)") { mut st, mut db =>
             for r in 0..3600u64 {
                 let g: u64 = (r * 37) % 1200
                 let kb: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -745,9 +745,7 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
                 assert st.step(mut db)? == .Done
                 st.reset(mut db)?
             }
-        }
-        checked_finish(move st, mut db)?
-        if ins is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT;")?
         let rb = db.query("SELECT count(*), sum(c), sum(dc), sum(ds) FROM (SELECT k, count(*) AS c, count(DISTINCT v) AS dc, sum(DISTINCT v) AS ds FROM big GROUP BY k)")?
         assert rb.rows.len() == 1
@@ -764,8 +762,7 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
 
         // Heavy duplicate low-cardinality hits (2000 rows, 8 groups).
         let _ = db.exec("CREATE TABLE low(k TEXT, v INT); BEGIN;")?
-        let stl = db.prepare("INSERT INTO low VALUES(?1, ?2)")?
-        let insl = try {
+        with_prepared(mut db, "INSERT INTO low VALUES(?1, ?2)") { mut stl, mut db =>
             for r in 0..2000u64 {
                 let kb: std.bytes.Bytes = std.bytes.Bytes.new()
                 kb.push_str("bucket_")
@@ -775,9 +772,7 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
                 assert stl.step(mut db)? == .Done
                 stl.reset(mut db)?
             }
-        }
-        checked_finish(move stl, mut db)?
-        if insl is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT;")?
         let rlow = db.query("SELECT count(*), min(c), max(c) FROM (SELECT k, count(*) AS c FROM low GROUP BY k)")?
         assert rlow.rows.len() == 1 && rlow.rows[0].vals[0] is .Int(nl) && nl == 8
@@ -790,15 +785,12 @@ test "flat GroupIndex SQL covers 1200 rehashed groups, single/empty/long keys, m
         lk2[4999] = 'b'
         let lk3: Vec<u8> = Vec.filled(5000, 'a')
         lk3[2500] = 0u8
-        let stn = db.prepare("INSERT INTO lng VALUES(?1, ?2)")?
-        let insn = try {
+        with_prepared(mut db, "INSERT INTO lng VALUES(?1, ?2)") { mut stn, mut db =>
             stn.bind(1, .Text(lk1.clone()))?; stn.bind(2, .Int(10))?; assert stn.step(mut db)? == .Done; stn.reset(mut db)?
             stn.bind(1, .Text(lk2.clone()))?; stn.bind(2, .Int(20))?; assert stn.step(mut db)? == .Done; stn.reset(mut db)?
             stn.bind(1, .Text(lk1.clone()))?; stn.bind(2, .Int(5))?;  assert stn.step(mut db)? == .Done; stn.reset(mut db)?
             stn.bind(1, .Text(lk3.clone()))?; stn.bind(2, .Int(30))?; assert stn.step(mut db)? == .Done; stn.reset(mut db)?
-        }
-        checked_finish(move stn, mut db)?
-        if insn is .Err(e) { fail e }
+        }?
         let rlng = db.query("SELECT length(k), sum(v) FROM lng GROUP BY k ORDER BY k")?
         assert rlng.rows.len() == 3
         assert rlng.rows[0].vals[1] is .Int(lv0) && lv0 == 30
@@ -935,17 +927,14 @@ test "multi-col and text group_scan match fast_paths=0 across types, numeric edg
         let m300: Vec<u8> = Vec.filled(300, 'l')
         let m300b: Vec<u8> = Vec.filled(300, 'l')
         m300b[299] = 'z'
-        let stm: Statement = db.prepare("INSERT INTO medrow VALUES(?1, ?2, ?3)")?
-        let insm = try {
+        with_prepared(mut db, "INSERT INTO medrow VALUES(?1, ?2, ?3)") { mut stm, mut db =>
             stm.bind(1, .Text(m100.clone()))?; stm.bind(2, .Int(1))?; stm.bind(3, .Int(10))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m100.clone()))?; stm.bind(2, .Int(1))?; stm.bind(3, .Int(20))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m100b.clone()))?; stm.bind(2, .Int(1))?; stm.bind(3, .Int(30))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m300.clone()))?; stm.bind(2, .Int(2))?; stm.bind(3, .Int(40))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m300.clone()))?; stm.bind(2, .Int(2))?; stm.bind(3, .Int(50))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
             stm.bind(1, .Text(m300b.clone()))?; stm.bind(2, .Int(2))?; stm.bind(3, .Int(60))?; assert stm.step(mut db)? == .Done; stm.reset(mut db)?
-        }
-        checked_finish(move stm, mut db)?
-        if insm is .Err(e) { fail e }
+        }?
         let _ = gsx_check_parity(mut db, "SELECT k1, count(*), sum(v) FROM medrow GROUP BY k1 ORDER BY k1")?
         let _ = gsx_check_parity(mut db, "SELECT k1, k2, count(*), sum(v) FROM medrow GROUP BY k1, k2 ORDER BY k1, k2")?
         let _ = gsx_check_parity(mut db, "SELECT k1, count(*), sum(v) FROM medrow GROUP BY k1 HAVING count(*) >= 1 ORDER BY k1")?
@@ -953,14 +942,11 @@ test "multi-col and text group_scan match fast_paths=0 across types, numeric edg
         // Overflowed rows (bails cleanly to generic).
         let _ = db.exec("CREATE TABLE bigrow(k1 TEXT, k2 INT, v INT);")?
         let big_s: Vec<u8> = Vec.filled(6000, 'q')
-        let stb: Statement = db.prepare("INSERT INTO bigrow VALUES(?1, ?2, ?3)")?
-        let insb = try {
+        with_prepared(mut db, "INSERT INTO bigrow VALUES(?1, ?2, ?3)") { mut stb, mut db =>
             stb.bind(1, .Text(big_s.clone()))?; stb.bind(2, .Int(1))?; stb.bind(3, .Int(10))?; assert stb.step(mut db)? == .Done; stb.reset(mut db)?
             stb.bind(1, .Text(big_s.clone()))?; stb.bind(2, .Int(1))?; stb.bind(3, .Int(20))?; assert stb.step(mut db)? == .Done; stb.reset(mut db)?
             stb.bind(1, .Text(big_s.clone()))?; stb.bind(2, .Int(2))?; stb.bind(3, .Int(5))?; assert stb.step(mut db)? == .Done; stb.reset(mut db)?
-        }
-        checked_finish(move stb, mut db)?
-        if insb is .Err(e) { fail e }
+        }?
         let _ = gsx_check_parity(mut db, "SELECT length(k1), k2, count(*), sum(v) FROM bigrow GROUP BY k1, k2 ORDER BY k2")?
 
         // WITHOUT ROWID & generated stored/virtual columns.
@@ -972,7 +958,7 @@ test "multi-col and text group_scan match fast_paths=0 across types, numeric edg
     }
 }
 
-test "multi-col KEY_ONLY_MULTI executes via group_collect and emit_group, skips samples, and validates corruption" {
+test "multi-col KEY_ONLY_MULTI executes via group_collect_with_key and emit_group, skips samples, and validates corruption" {
     provide { std.sys.MemFs } {
         let _ = write_test_script("CREATE TABLE t(k1 TEXT, k2 INT, v INT); INSERT INTO t VALUES('alpha',1,10),('alpha',1,20),('beta',2,30),(NULL,-5,40);")?
         let _ = write_test_script("CREATE TABLE tm(k1 TEXT, k2, v INT); INSERT INTO tm VALUES('alpha',1,10),('beta',1.0,20),('beta',1,30);")?
@@ -987,11 +973,11 @@ test "multi-col KEY_ONLY_MULTI executes via group_collect and emit_group, skips 
         let ttm: TableRef = TableRef { cols: s.tables[tmi].cols.view_of(), rowid_alias: .None, root: s.tables[tmi].root }
         let ttnc: TableRef = TableRef { cols: s.tables[tnci].cols.view_of(), rowid_alias: .None, root: s.tables[tnci].root }
 
-        // Direct group_collect executes KEY_ONLY_MULTI with zero samples retained.
+        // Direct group_collect_with_key executes KEY_ONLY_MULTI with zero samples retained.
         let q: Query = t5_bound_query("SELECT k1, k2, count(*), sum(v) FROM t GROUP BY k1, k2", tt)?
         let .Some(plan) = gs_plan(q, tt) else { fail Error.Corrupt }
         assert plan.n_groups == 2 && !plan.use_hits
-        let .Some(bc) = group_collect(mut p, q, tt, plan)? else { fail Error.Corrupt }
+        let .Some(bc) = group_collect_with_key(mut p, q, tt, plan, default_hash_key())? else { fail Error.Corrupt }
         assert bc.key_only == KEY_ONLY_MULTI
         assert bc.groups.len() == 3
         assert bc.sample_bytes.len() == 0 && bc.sample_types.len() == 0 && bc.sample_offs.len() == 0
@@ -1000,7 +986,7 @@ test "multi-col KEY_ONLY_MULTI executes via group_collect and emit_group, skips 
         // Mixed group: exact group skips sample; Val.Real(1.0) group saves sample.
         let qm: Query = t5_bound_query("SELECT k1, k2, count(*), sum(v) FROM tm GROUP BY k1, k2", ttm)?
         let .Some(pm) = gs_plan(qm, ttm) else { fail Error.Corrupt }
-        let .Some(bm) = group_collect(mut p, qm, ttm, pm)? else { fail Error.Corrupt }
+        let .Some(bm) = group_collect_with_key(mut p, qm, ttm, pm, default_hash_key())? else { fail Error.Corrupt }
         assert bm.key_only == KEY_ONLY_MULTI && bm.groups.len() == 2
         assert !bm.groups[0].sampled && bm.groups[1].sampled && bm.sample_bytes.len() > 0
         let rm: Results = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()), cap: topk_cap(qm), win: WinBuf { hash_key: default_hash_key() } }
@@ -1012,25 +998,25 @@ test "multi-col KEY_ONLY_MULTI executes via group_collect and emit_group, skips 
         // NOCASE composite rejects KEY_ONLY_MULTI and saves samples for first-seen case.
         let qnc: Query = t5_bound_query("SELECT k1, k2, sum(v) FROM tnc GROUP BY k1, k2", ttnc)?
         let .Some(pnc) = gs_plan(qnc, ttnc) else { fail Error.Corrupt }
-        let .Some(bnc) = group_collect(mut p, qnc, ttnc, pnc)? else { fail Error.Corrupt }
+        let .Some(bnc) = group_collect_with_key(mut p, qnc, ttnc, pnc, default_hash_key())? else { fail Error.Corrupt }
         assert bnc.key_only == KEY_ONLY_NO && bnc.groups.len() == 1 && bnc.groups[0].sampled && bnc.sample_bytes.len() > 0
 
         // Single-col TEXT via group_scan keeps KEY_ONLY_YES with zero samples.
         let qs: Query = t5_bound_query("SELECT k1, count(*) FROM t GROUP BY k1 HAVING count(*) > 0", tt)?
         let .Some(ps) = gs_plan(qs, tt) else { fail Error.Corrupt }
-        let .Some(bs) = group_collect(mut p, qs, tt, ps)? else { fail Error.Corrupt }
+        let .Some(bs) = group_collect_with_key(mut p, qs, tt, ps, default_hash_key())? else { fail Error.Corrupt }
         assert bs.key_only == KEY_ONLY_YES && bs.sample_bytes.len() == 0
         for g in bs.groups { assert !g.sampled }
 
         // Single-col INT via emit_group keeps KEY_ONLY_NO (unchanged retained semantics).
         let qi: Query = t5_bound_query("SELECT k2, count(*) FROM t GROUP BY k2", tt)?
-        let bi: Buckets = new_buckets()
+        let bi: Buckets = new_buckets_with_key(default_hash_key())
         init_key_only(qi, tt, mut bi)
         assert bi.key_only == KEY_ONLY_NO
 
         // MIN/MAX excludes KEY_ONLY_MULTI.
         let qmm: Query = t5_bound_query("SELECT k1, k2, max(v) FROM t GROUP BY k1, k2", tt)?
-        let bmm: Buckets = new_buckets()
+        let bmm: Buckets = new_buckets_with_key(default_hash_key())
         init_key_only(qmm, tt, mut bmm)
         assert bmm.key_only == KEY_ONLY_NO
         assert gs_plan(qmm, tt) is .None
@@ -1044,7 +1030,7 @@ test "multi-col KEY_ONLY_MULTI executes via group_collect and emit_group, skips 
         assert gs_plan(qu3, tt) is .None
 
         // Corrupt multi-key entry fails closed in finish_groups.
-        let bbad: Buckets = new_buckets()
+        let bbad: Buckets = new_buckets_with_key(default_hash_key())
         let rbad: Results = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()), cap: topk_cap(q), win: WinBuf { hash_key: default_hash_key() } }
         bbad.key_only = KEY_ONLY_MULTI
         bbad.key_cols = [0u32, 1u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
@@ -1063,7 +1049,7 @@ test "multi-col KEY_ONLY_MULTI executes via group_collect and emit_group, skips 
         assert valid_multi_key(b"\x00\x00", 0, 2, 2)
 
         // MAX_RETAINED exhaustion on buckets.key fails closed in group_index_exact.
-        let bret: Buckets = new_buckets()
+        let bret: Buckets = new_buckets_with_key(default_hash_key())
         // Direct emit_group exercises KEY_ONLY_MULTI with zero samples on exact rows
         // and falls back to save_sample only on the group containing Val.Real.
         let rret_rows: [(Val, Val, Val)] = [
@@ -1110,7 +1096,7 @@ test "KEY_ONLY_MULTI charges key_arena backing capacity and enforces MAX_RETAINE
         // Corrupt state (retained < key_arena.cap()) fails closed without mutation.
         let k10a: [u8; 10] = [KEY_NULL, KEY_INT, 0, 0, 0, 0, 0, 0, 0, 1]
         let k10b: [u8; 10] = [KEY_NULL, KEY_INT, 0, 0, 0, 0, 0, 0, 0, 2]
-        let bc: Buckets = new_buckets()
+        let bc: Buckets = new_buckets_with_key(default_hash_key())
         init_key_only(q, tt, mut bc)
         assert bc.key_only == KEY_ONLY_MULTI
         assert group_for_key_slice(q, k10a, mut bc)? == 0
@@ -1120,7 +1106,7 @@ test "KEY_ONLY_MULTI charges key_arena backing capacity and enforces MAX_RETAINE
         assert bc.groups.len() == 1 && bc.retained == 63 && bc.index.key_arena.cap() == 64
 
         // Exact smallest slab boundary (23 fails, 24 succeeds with retained == MAX_RETAINED).
-        let bs: Buckets = new_buckets()
+        let bs: Buckets = new_buckets_with_key(default_hash_key())
         init_key_only(q, tt, mut bs)
         bs.retained = MAX_RETAINED - (fixed + 23)
         assert (try group_for_key_slice(q, k10a, mut bs)) is .Err(.ResourceLimit)
@@ -1134,7 +1120,7 @@ test "KEY_ONLY_MULTI charges key_arena backing capacity and enforces MAX_RETAINE
         assert bs.groups.len() == 1 && bs.retained == MAX_RETAINED
 
         // Exact cached-to-uncached boundary (4096 -> 4097).
-        let bu: Buckets = new_buckets()
+        let bu: Buckets = new_buckets_with_key(default_hash_key())
         init_key_only(q, tt, mut bu)
         bu.retained = MAX_RETAINED - (fixed * 2 + 4097)
         let k4096: Vec<u8> = Vec.filled(4096, 0x5au8)
@@ -1149,7 +1135,7 @@ test "KEY_ONLY_MULTI charges key_arena backing capacity and enforces MAX_RETAINE
 
         // Non-multi paths preserve exact logical-length charging.
         let q1: Query = t5_bound_query("SELECT b, count(*) FROM t GROUP BY b", tt)?
-        let bn: Buckets = new_buckets()
+        let bn: Buckets = new_buckets_with_key(default_hash_key())
         init_key_only(q1, tt, mut bn)
         assert bn.key_only == KEY_ONLY_NO
         let k9: [u8; 9] = [KEY_INT, 0, 0, 0, 0, 0, 0, 0, 1]
@@ -1157,7 +1143,7 @@ test "KEY_ONLY_MULTI charges key_arena backing capacity and enforces MAX_RETAINE
         assert bn.retained == fixed + 9
 
         // Direct 5,120-byte keys up to MAX_RETAINED stay bounded across 64 MiB and 80 MiB.
-        let bm: Buckets = new_buckets()
+        let bm: Buckets = new_buckets_with_key(default_hash_key())
         init_key_only(q, tt, mut bm)
         let z5102: Vec<u8> = Vec.filled(5102, 0u8)
         let saw_over_64m: bool = false
@@ -1225,16 +1211,13 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
             let db: Database = Database.open_rw("/r2_8k.db")?
             defer Database.close(move db)
             let _ = db.exec("PRAGMA page_size = 8192; CREATE TABLE t(a BLOB, b INTEGER); BEGIN;")?
-            let st: Statement = db.prepare("INSERT INTO t VALUES(zeroblob(5102), ?1)")?
-            let ins = try {
+            with_prepared(mut db, "INSERT INTO t VALUES(zeroblob(5102), ?1)") { mut st, mut db =>
                 for r in 0..16385u64 {
                     st.bind(1, .Int(r.to_i64()))?
                     assert st.step(mut db)? == .Done
                     st.reset(mut db)?
                 }
-            }
-            checked_finish(move st, mut db)?
-            if ins is .Err(e) { fail e }
+            }?
             let _ = db.exec("COMMIT;")?
         }
         {
@@ -1245,7 +1228,7 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
             let tt: TableRef = TableRef { cols: s.tables[ti].cols.view_of(), rowid_alias: .None, root: s.tables[ti].root }
             let q: Query = t5_bound_query("SELECT b, count(*) FROM t GROUP BY a, b ORDER BY b", tt)?
             let .Some(plan) = gs_plan(q, tt) else { fail Error.Corrupt }
-            let .Some(bc) = group_collect(mut p, q, tt, plan)? else { fail Error.Corrupt }
+            let .Some(bc) = group_collect_with_key(mut p, q, tt, plan, default_hash_key())? else { fail Error.Corrupt }
             assert bc.key_only == KEY_ONLY_MULTI && bc.groups.len() == 16385 && bc.sample_bytes.len() == 0
             assert bc.index.key_arena.len() == 16385 * 5120
             assert bc.index.key_arena.cap() == 105_381_664 && bc.index.key_arena.cap() <= MAX_RETAINED
@@ -1268,8 +1251,8 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
             let db: Database = Database.open_rw("/r2_64k.db")?
             defer Database.close(move db)
             let _ = db.exec("PRAGMA page_size = 65536; CREATE TABLE ta(id INT, a BLOB, b INTEGER, s TEXT); BEGIN;")?
-            let st1: Statement = db.prepare("INSERT INTO ta VALUES(?1, zeroblob(61422), ?2, NULL)")?
-            let ins1 = try {
+            with_prepared(mut db,
+                "INSERT INTO ta VALUES(?1, zeroblob(61422), ?2, NULL)") { mut st1, mut db =>
                 for r in 0..1025u64 {
                     let bv: i64 = if r == 0 { -9223372036854775808 } else { r.to_i64() }
                     st1.bind(1, .Int((r + 1).to_i64()))?
@@ -1277,11 +1260,8 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
                     assert st1.step(mut db)? == .Done
                     st1.reset(mut db)?
                 }
-            }
-            checked_finish(move st1, mut db)?
-            if ins1 is .Err(e) { fail e }
-            let st2: Statement = db.prepare("INSERT INTO ta VALUES(?1, X'', 1025, ?2)")?
-            let ins2 = try {
+            }?
+            with_prepared(mut db, "INSERT INTO ta VALUES(?1, X'', 1025, ?2)") { mut st2, mut db =>
                 for r in 0..200u64 {
                     let sv: Vec<u8> = Vec.filled(60000, 'x')
                     sv[0] = (65u64 + (r / 26)).to_u8()
@@ -1291,9 +1271,7 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
                     assert st2.step(mut db)? == .Done
                     st2.reset(mut db)?
                 }
-            }
-            checked_finish(move st2, mut db)?
-            if ins2 is .Err(e) { fail e }
+            }?
             let _ = db.exec("COMMIT;")?
         }
         {
@@ -1304,7 +1282,7 @@ test "KEY_ONLY_MULTI 8 KiB counterexample and add_agg near MAX_RETAINED match fa
             let tt: TableRef = TableRef { cols: s.tables[ti].cols.view_of(), rowid_alias: .None, root: s.tables[ti].root }
             let q: Query = t5_bound_query("SELECT b, count(DISTINCT s) FROM ta WHERE id <= 1125 GROUP BY a, b ORDER BY b", tt)?
             let .Some(plan) = gs_plan(q, tt) else { fail Error.Corrupt }
-            let .Some(bc) = group_collect(mut p, q, tt, plan)? else { fail Error.Corrupt }
+            let .Some(bc) = group_collect_with_key(mut p, q, tt, plan, default_hash_key())? else { fail Error.Corrupt }
             assert bc.key_only == KEY_ONLY_MULTI && bc.index.key_arena.cap() == 125_829_120
             assert bc.index.key_arena.cap() <= bc.retained && bc.retained <= MAX_RETAINED
         }
@@ -1411,7 +1389,8 @@ test "GroupIndex keys hashes with SipKey across distinct keys and rehashes" {
         let ha: u64 = group_key_hash_with(key_a, kv)
         let hb: u64 = group_key_hash_with(key_b, kv)
         let hz: u64 = group_key_hash_with(zero, kv)
-        assert ha == group_key_hash_with(key_a, kv) && hz == group_key_hash(kv)
+        assert ha == group_key_hash_with(key_a, kv)
+        assert hz == group_key_hash_with(default_hash_key(), kv)
         seen_a |= 1u64 << (ha & 63u64)
         seen_b |= 1u64 << (hb & 63u64)
         if ha != hb { differ_ab += 1u64 }
@@ -1589,8 +1568,7 @@ test "fast_agg: inline integer leaf scan matches fast_paths 1/0" {
         let _ = db.exec("PRAGMA page_size=512;")?
         let _ = db.exec("CREATE TABLE t_main(id INTEGER PRIMARY KEY, kind INT, score INT, val INT, pad TEXT);")?
         let _ = db.exec("BEGIN;")?
-        let st: Statement = db.prepare("INSERT INTO t_main VALUES(?1, ?2, ?3, ?4, ?5)")?
-        let ins = try {
+        with_prepared(mut db, "INSERT INTO t_main VALUES(?1, ?2, ?3, ?4, ?5)") { mut st, mut db =>
             for i in 1u64..=300u64 {
                 st.bind(1, .Int(i.to_i64()))?
                 if i == 50u64 {
@@ -1628,9 +1606,7 @@ test "fast_agg: inline integer leaf scan matches fast_paths 1/0" {
             st.bind(1, .Int(5_000_000))?; st.bind(2, .Int(3))?; st.bind(3, .Int(80))?; st.bind(4, .Int(250))?; st.bind(5, .Text(own_bytes(b"w4")))?
             assert st.step(mut db)? == .Done
             st.reset(mut db)?
-        }
-        checked_finish(move st, mut db)?
-        if ins is .Err(e) { fail e }
+        }?
         let _ = db.exec("COMMIT;")?
         let rc: RowSet = db.query("SELECT COUNT(*) FROM t_main")?
         assert rc.rows.len() == 1 && rc.rows[0].vals[0] is .Int(nt) && nt == 303
@@ -1691,8 +1667,7 @@ test "fast_agg: inline integer leaf scan matches fast_paths 1/0" {
 
         // An overflowing row bails the whole scan to the general executor.
         let _ = db.exec("CREATE TABLE t_spill(id INTEGER PRIMARY KEY, kind INT, val INT, pad TEXT);")?
-        let tsp: Statement = db.prepare("INSERT INTO t_spill VALUES(?1, ?2, ?3, ?4)")?
-        let sp_ins = try {
+        with_prepared(mut db, "INSERT INTO t_spill VALUES(?1, ?2, ?3, ?4)") { mut tsp, mut db =>
             tsp.bind(1, .Int(1))?; tsp.bind(2, .Int(1))?; tsp.bind(3, .Int(10))?; tsp.bind(4, .Text(own_bytes(b"a")))?
             assert tsp.step(mut db)? == .Done
             tsp.reset(mut db)?
@@ -1702,9 +1677,7 @@ test "fast_agg: inline integer leaf scan matches fast_paths 1/0" {
             tsp.bind(1, .Int(3))?; tsp.bind(2, .Int(1))?; tsp.bind(3, .Int(30))?; tsp.bind(4, .Text(own_bytes(b"b")))?
             assert tsp.step(mut db)? == .Done
             tsp.reset(mut db)?
-        }
-        checked_finish(move tsp, mut db)?
-        if sp_ins is .Err(e) { fail e }
+        }?
         let sp: RowSet = gsx_check_parity_bail(mut db, "SELECT COUNT(*), SUM(val) FROM t_spill WHERE kind = 1")?
         assert sp.rows.len() == 1 && sp.rows[0].vals[0] is .Int(spc) && spc == 3 && sp.rows[0].vals[1] is .Int(sps) && sps == 60
 
@@ -1813,76 +1786,30 @@ test "fast_agg_leaf_int: consumed rows, bounded skips, and corrupt bailout prese
 
     // Corrupt-cell bailout stops before row 1 and leaves row 0's state untouched.
 
-    // Non-monotonic rowid (row 1 rowid 5 <= last_id 10).
-    let cp1: Vec<u8> = Vec.filled<u8>(512, 0)
-    gsx_put_int2_cell(mut cp1, 0, 128, 10, 7u8, 1u8)
-    gsx_put_int2_cell(mut cp1, 1, 144, 5, 9u8, 2u8)
-    let p1: [u8] = cp1.view_of()
-    let has_last_1 = false
-    let last_id_1 = 0i64
-    let regs_1 = [IntAcc {}; 8]
-    let hc_1 = FastAggHdrCache {}
-    let ni_1 = fast_agg_leaf_int(p1, 8, 128, 0, 2, false,
-        std.i64.MIN, std.i64.MAX, true, fp, ft, mut hc_1, mut has_last_1, mut last_id_1, mut regs_1)
-    assert ni_1 == 1 && has_last_1 && last_id_1 == 10
-    assert gsx_int_acc(regs_1[0], 1, 0, 0, false)
-    assert gsx_int_acc(regs_1[1], 1, 7, 0, false)
-    assert gsx_int_acc(regs_1[2], 1, 0, 7, true)
-    assert gsx_int_acc(regs_1[3], 1, 0, 7, true)
-
-    // Header length exceeds total payload (hdr_len 9 > total 5).
-    let cp2: Vec<u8> = Vec.filled<u8>(512, 0)
-    gsx_put_int2_cell(mut cp2, 0, 128, 10, 7u8, 1u8)
-    gsx_put_int2_cell(mut cp2, 1, 144, 20, 9u8, 2u8)
-    cp2[146] = 9u8
-    let p2: [u8] = cp2.view_of()
-    let has_last_2 = false
-    let last_id_2 = 0i64
-    let regs_2 = [IntAcc {}; 8]
-    let hc_2 = FastAggHdrCache {}
-    let ni_2 = fast_agg_leaf_int(p2, 8, 128, 0, 2, false,
-        std.i64.MIN, std.i64.MAX, true, fp, ft, mut hc_2, mut has_last_2, mut last_id_2, mut regs_2)
-    assert ni_2 == 1 && has_last_2 && last_id_2 == 10
-    assert gsx_int_acc(regs_2[0], 1, 0, 0, false)
-    assert gsx_int_acc(regs_2[1], 1, 7, 0, false)
-    assert gsx_int_acc(regs_2[2], 1, 0, 7, true)
-    assert gsx_int_acc(regs_2[3], 1, 0, 7, true)
-
-    // Reserved serial type 10 in row 1's first field.
-    let cp3: Vec<u8> = Vec.filled<u8>(512, 0)
-    gsx_put_int2_cell(mut cp3, 0, 128, 10, 7u8, 1u8)
-    gsx_put_int2_cell(mut cp3, 1, 144, 20, 9u8, 2u8)
-    cp3[147] = 10u8
-    let p3: [u8] = cp3.view_of()
-    let has_last_3 = false
-    let last_id_3 = 0i64
-    let regs_3 = [IntAcc {}; 8]
-    let hc_3 = FastAggHdrCache {}
-    let ni_3 = fast_agg_leaf_int(p3, 8, 128, 0, 2, false,
-        std.i64.MIN, std.i64.MAX, true, fp, ft, mut hc_3, mut has_last_3, mut last_id_3, mut regs_3)
-    assert ni_3 == 1 && has_last_3 && last_id_3 == 10
-    assert gsx_int_acc(regs_3[0], 1, 0, 0, false)
-    assert gsx_int_acc(regs_3[1], 1, 7, 0, false)
-    assert gsx_int_acc(regs_3[2], 1, 0, 7, true)
-    assert gsx_int_acc(regs_3[3], 1, 0, 7, true)
-
-    // Exact-field length mismatch (lim == need == 2, boff 5 != total 6).
-    let cp4: Vec<u8> = Vec.filled<u8>(512, 0)
-    gsx_put_int2_cell(mut cp4, 0, 128, 10, 7u8, 1u8)
-    gsx_put_int2_cell(mut cp4, 1, 144, 20, 9u8, 2u8)
-    cp4[144] = 6u8
-    let p4: [u8] = cp4.view_of()
-    let has_last_4 = false
-    let last_id_4 = 0i64
-    let regs_4 = [IntAcc {}; 8]
-    let hc_4 = FastAggHdrCache {}
-    let ni_4 = fast_agg_leaf_int(p4, 8, 128, 0, 2, false,
-        std.i64.MIN, std.i64.MAX, true, fp, ft, mut hc_4, mut has_last_4, mut last_id_4, mut regs_4)
-    assert ni_4 == 1 && has_last_4 && last_id_4 == 10
-    assert gsx_int_acc(regs_4[0], 1, 0, 0, false)
-    assert gsx_int_acc(regs_4[1], 1, 7, 0, false)
-    assert gsx_int_acc(regs_4[2], 1, 0, 7, true)
-    assert gsx_int_acc(regs_4[3], 1, 0, 7, true)
+    let corrupt: [(u64, Option<(u64, u8)>); 4] = [
+        (5, .None), // Non-monotonic rowid (row 1 rowid 5 <= last_id 10).
+        (20, .Some((146, 9))), // Header length exceeds total payload (hdr_len 9 > total 5).
+        (20, .Some((147, 10))), // Reserved serial type 10 in row 1's first field.
+        (20, .Some((144, 6))), // Exact-field length mismatch (lim == need == 2, boff 5 != total 6).
+    ]
+    for (rowid, patch) in corrupt {
+        let cp: Vec<u8> = Vec.filled<u8>(512, 0)
+        gsx_put_int2_cell(mut cp, 0, 128, 10, 7u8, 1u8)
+        gsx_put_int2_cell(mut cp, 1, 144, rowid, 9u8, 2u8)
+        if patch is .Some((off, byte)) { cp[off] = byte }
+        let pv: [u8] = cp.view_of()
+        let has_last = false
+        let last_id = 0i64
+        let regs = [IntAcc {}; 8]
+        let hc = FastAggHdrCache {}
+        let ni = fast_agg_leaf_int(pv, 8, 128, 0, 2, false, std.i64.MIN, std.i64.MAX, true,
+            fp, ft, mut hc, mut has_last, mut last_id, mut regs)
+        assert ni == 1 && has_last && last_id == 10
+        assert gsx_int_acc(regs[0], 1, 0, 0, false)
+        assert gsx_int_acc(regs[1], 1, 7, 0, false)
+        assert gsx_int_acc(regs[2], 1, 0, 7, true)
+        assert gsx_int_acc(regs[3], 1, 0, 7, true)
+    }
 }
 
 test "fast_agg_leaf_int: cross-leaf header cache hit, page-end tail load, NULL COUNT(col), and overflow bailout" {

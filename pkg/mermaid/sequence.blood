@@ -239,29 +239,106 @@ priv fn seq_find_byte(s: str, target: u8) -> Option<u64> {
     .None
 }
 
-/// Splits `ID as Label` on the first whitespace-delimited ASCII `as` (case-insensitive)
-/// and interns the participant/actor, checking key and raw-label limits before cloning.
-priv fn SeqParser.intern_decl(mut p: SeqParser, s: str, is_actor: bool, line: u32, col: u32) fails { Error } {
+/// First non-space byte after `[create] (participant|actor)` at `at`, matching `kw_tail` trimming.
+priv fn SeqParser.decl_body_start(src: str, at: u64) -> Option<u64> {
+    let n = src.len()
+    let pos = at
+    if ent_starts_keyword(src, pos, "create") {
+        pos += "create".len()
+        while pos < n && (ent_is_hspace(src.byte(pos)) || src.byte(pos) == 0x0c) { pos += 1 }
+    }
+    let kw = if ent_starts_keyword(src, pos, "participant") { "participant" }
+        else if ent_starts_keyword(src, pos, "actor") { "actor" }
+        else { return .None }
+    pos += kw.len()
+    while pos < n && (ent_is_hspace(src.byte(pos)) || src.byte(pos) == 0x0c) { pos += 1 }
+    .Some(pos)
+}
+
+/// True when `s` at `i` is a whitespace-delimited ASCII `as` (case-insensitive).
+priv fn SeqParser.is_as_sep(s: str, i: u64) -> bool {
+    i + 3 < s.len()
+        && ent_is_hspace(s.byte(i))
+        && ent_lower_ascii(s.byte(i + 1)) == 'a'
+        && ent_lower_ascii(s.byte(i + 2)) == 's'
+        && ent_is_hspace(s.byte(i + 3))
+}
+
+/// Scans a single-line `@{ ... }` metadata block starting at `at` (the `@` byte), returning the
+/// byte offset right after the matching `}` or `.None` if unclosed before end-of-statement.
+priv fn SeqParser.scan_meta_end(s: str, at: u64) -> Option<u64> {
     let n = s.len()
-    let i: u64 = 0
-    while i + 3 < n {
-        if ent_is_hspace(s.byte(i))
-            && ent_lower_ascii(s.byte(i + 1)) == 'a'
-            && ent_lower_ascii(s.byte(i + 2)) == 's'
-            && ent_is_hspace(s.byte(i + 3))
-        {
-            let id: view str = std.text.trim_view(s[0..i])
-            let raw_lbl: view str = std.text.trim_view(s[i + 4..n])
-            if id.len() > MAX_LABEL_BYTES {
-                fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
-            }
-            let lbl = flw_decode_checked(raw_lbl, line, col)?
-            let _ = seq_intern(mut p, id, is_actor, .Some(move lbl), line, col)?
-            return
+    if at + 1 >= n || s.byte(at) != '@' || s.byte(at + 1) != '{' { return .None }
+    let i = at + 2
+    let depth: u64 = 1
+    while i < n {
+        if flw_is_stmt_end(s, i) { return .None }
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            let .Closed(next) = scan_quoted_span(s, i) else { return .None }
+            i = next
+            continue
+        }
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
         }
         i += 1
     }
-    let _ = seq_intern(mut p, s, is_actor, .None, line, col)?
+    .None
+}
+
+/// Splits `ID [as Label]` (stripping one optional `@{ ... }` metadata block between `ID` and `as`)
+/// on the first whitespace-delimited ASCII `as` (case-insensitive) and interns the
+/// participant/actor, checking key and raw-label limits before cloning.
+priv fn SeqParser.intern_decl(
+    mut p: SeqParser, s: str, is_actor: bool, line: u32, col: u32,
+) fails { Error } {
+    let n = s.len()
+    let id_end = n
+    let label_start: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && s.byte(i) == '@' && s.byte(i + 1) == '{' {
+            let .Some(meta_end) = SeqParser.scan_meta_end(s, i) else {
+                fail .Syntax { line, col, message: "unclosed participant metadata block" }
+            }
+            id_end = i
+            let tail = meta_end
+            while tail < n && ent_is_hspace(s.byte(tail)) { tail += 1 }
+            if tail < n {
+                if tail > meta_end && ent_starts_keyword(s, tail, "as") && tail + 2 < n {
+                    label_start = .Some(tail + 2)
+                } else {
+                    fail .Syntax {
+                        line, col, message: "unexpected text after participant metadata",
+                    }
+                }
+            }
+            break
+        }
+        if SeqParser.is_as_sep(s, i) {
+            id_end = i
+            label_start = .Some(i + 4)
+            break
+        }
+        i += 1
+    }
+    let id: view str = std.text.trim_view(s[0..id_end])
+    if label_start is .Some(ls) {
+        if id.is_empty() { fail .Syntax { line, col, message: "expected participant identifier" } }
+        if id.len() > MAX_LABEL_BYTES {
+            fail .LimitExceeded { kind: .Labels, limit: MAX_LABEL_BYTES, line, col }
+        }
+        let raw_lbl: view str = std.text.trim_view(s[ls..n])
+        if raw_lbl.is_empty() { fail .Syntax { line, col, message: "expected participant alias" } }
+        let lbl = flw_decode_checked(raw_lbl, line, col)?
+        let _ = seq_intern(mut p, id, is_actor, .Some(move lbl), line, col)?
+        return
+    }
+    let _ = seq_intern(mut p, id, is_actor, .None, line, col)?
 }
 
 /// Finds the earliest Mermaid sequence arrow in `lhs` (before `:`), matching longest first.
@@ -580,10 +657,28 @@ priv fn seq_parse_sequence(src: str, limits: Limits, header: HeaderInfo) -> Sequ
             i = scan_stmt_end(src, stmt_start, .Stop, .Ignore)
             continue
         }
+        let meta_from = SeqParser.decl_body_start(src, stmt_start)
         let allow_entity_semi = !ent_starts_keyword(src, stmt_start, "rect")
         while i < n {
             let cb = src.byte(i)
             if ent_is_nl(cb) { break }
+            if meta_from is .Some(body) && i >= body {
+                if SeqParser.is_as_sep(src, i) {
+                    meta_from = .None
+                } else if cb == '@' && i + 1 < n && src.byte(i + 1) == '{' {
+                    let .Some(meta_end) = SeqParser.scan_meta_end(src, i) else {
+                        fail .Syntax {
+                            line, col: stmt_col, message: "unclosed participant metadata block",
+                        }
+                    }
+                    let has_id = i > body
+                    i = meta_end
+                    while i < n && ent_is_hspace(src.byte(i)) { i += 1 }
+                    allow_entity_semi = has_id && i > meta_end && ent_starts_keyword(src, i, "as")
+                    meta_from = .None
+                    continue
+                }
+            }
             if cb == ';' && !(allow_entity_semi && ent_is_entity_semi(src, i, stmt_start)) { break }
             if cb == '%' && i + 1 < n && src.byte(i + 1) == '%' { break }
             i += 1
@@ -623,6 +718,7 @@ priv fn seq_emit_arrow(
     mut fills: Vec<Fill>,
     mut tris: Vec<SceneTri>,
     mut strokes: Vec<Stroke>,
+    mut markers: Vec<Scene.Marker>,
     tx: f32,
     ty: f32,
     dir: f32,
@@ -631,6 +727,7 @@ priv fn seq_emit_arrow(
     sw: f32,
 ) {
     let bx = tx - dir * SEQ_ARROW_LEN
+    let dir_pt = Pt.new(dir, 0.0)
     match head {
         .None => {},
         .Filled => {
@@ -642,15 +739,20 @@ priv fn seq_emit_arrow(
                 sharp_bits: 0,
             })
             fills.push(Fill.Tris { from, len: 1, color: c, layer: 1 })
+            markers.push(Scene.Marker { kind: .FilledArrow, at: Pt.new(tx, ty), dir: dir_pt, color: c })
         },
         .Open => {
+            let stroke_from = strokes.len().to_u32()
             seq_line(mut strokes, bx, ty - SEQ_ARROW_HALF, tx, ty, c, sw, false, 1)
             seq_line(mut strokes, bx, ty + SEQ_ARROW_HALF, tx, ty, c, sw, false, 1)
+            markers.push(Scene.Marker { kind: .OpenArrow, at: Pt.new(tx, ty), dir: dir_pt, color: c, from: stroke_from, len: 2 })
         },
         .Cross => {
             let cx = tx - dir * SEQ_ARROW_HALF
+            let stroke_from = strokes.len().to_u32()
             seq_line(mut strokes, cx - SEQ_ARROW_HALF, ty - SEQ_ARROW_HALF, cx + SEQ_ARROW_HALF, ty + SEQ_ARROW_HALF, c, sw, false, 1)
             seq_line(mut strokes, cx - SEQ_ARROW_HALF, ty + SEQ_ARROW_HALF, cx + SEQ_ARROW_HALF, ty - SEQ_ARROW_HALF, c, sw, false, 1)
+            markers.push(Scene.Marker { kind: .Cross, at: Pt.new(cx, ty), dir: dir_pt, color: c, from: stroke_from, len: 2 })
         },
     }
 }
@@ -1086,6 +1188,7 @@ priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -
     let tris: Vec<SceneTri> = []
     let strokes: Vec<Stroke> = []
     let labels: Vec<Label> = []
+    let markers: Vec<Scene.Marker> = []
 
     let title_h = if title_ml.h > 0.0 { title_ml.h + 12.0 } else { 0.0 }
     let top_hdr_y = padding + title_h
@@ -1136,9 +1239,9 @@ priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -
                     seq_line(mut strokes, start_x, y0, x1, y0, style.line, 1.4, dotted, 1)
                     seq_line(mut strokes, x1, y0, x1, y1, style.line, 1.4, dotted, 1)
                     seq_line(mut strokes, x1, y1, end_x, y1, style.line, 1.4, dotted, 1)
-                    seq_emit_arrow(mut fills, mut tris, mut strokes, x0, y1, -1.0, head_to, style.line, 1.4)
+                    seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, x0, y1, -1.0, head_to, style.line, 1.4)
                     if head_from != .None {
-                        seq_emit_arrow(mut fills, mut tris, mut strokes, x0, y0, -1.0, head_from, style.line, 1.4)
+                        seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, x0, y0, -1.0, head_from, style.line, 1.4)
                     }
                     if ml.h > 0.0 {
                         let ty = y0 + (SEQ_SELF_H - ml.h) * 0.5
@@ -1164,9 +1267,9 @@ priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -
                     let sx = x0 + dir * head_from.pullback()
                     let ex = x1 - dir * head_to.pullback()
                     seq_line(mut strokes, sx, line_y, ex, line_y, style.line, 1.4, dotted, 1)
-                    seq_emit_arrow(mut fills, mut tris, mut strokes, x1, line_y, dir, head_to, style.line, 1.4)
+                    seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, x1, line_y, dir, head_to, style.line, 1.4)
                     if head_from != .None {
-                        seq_emit_arrow(mut fills, mut tris, mut strokes, x0, line_y, -dir, head_from, style.line, 1.4)
+                        seq_emit_arrow(mut fills, mut tris, mut strokes, mut markers, x0, line_y, -dir, head_from, style.line, 1.4)
                     }
                     seq_expand_blocks(mut open_blocks, lo, hi)
                     if step.open is .Some(participant) {
@@ -1349,5 +1452,6 @@ priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -
         tris: move tris,
         strokes: move strokes,
         labels: move labels,
+        markers: move markers,
     }
 }

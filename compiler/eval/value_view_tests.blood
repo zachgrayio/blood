@@ -2451,9 +2451,10 @@ test "heap_buf_set_prefix_span_in_place keeps cap zero native spans exact and sk
     assert chunk_s[1] is .Unit
     assert chunk_s[2] is .Str { s, .. } && s == "zyxwvutsrqponmlkjihgfedcba9876"
     assert eval_bits(heap_buf_at(hs, us, 0u64)?)? == 10u64
-    let .Str { s: first_s, .. } = heap_buf_at(hs, us, 1u64)? else { fail Gap { what: "expected string element" } }
-    assert first_s == "0123456789abcdefghij0123456789"
-    assert heap_buf_at(hs, us, 2u64)? is .Str { s, .. } && s == "abcdefghijklmnopqrstuvwxyzABCD"
+    let first_v = heap_buf_at(hs, us, 1)?
+    assert first_v is .StrRef && heap_str_to_owned(hs, first_v)? == "0123456789abcdefghij0123456789"
+    let second_v = heap_buf_at(hs, us, 2)?
+    assert second_v is .StrRef && heap_str_to_owned(hs, second_v)? == "abcdefghijklmnopqrstuvwxyzABCD"
     assert eval_bits(heap_buf_at(hs, own_s, 1u64)?)? == 11u64
     assert eval_bits(heap_buf_at(hs, own_s, 2u64)?)? == 12u64
 
@@ -3255,7 +3256,7 @@ test "heap read and slice helpers reject missing banks and out of range bounds" 
 test "projected byte plans and typed fill reject missing banks and roll back" {
     let hm = heap_new()
     let mp = heap_entry(mut hm, .Prefix { bank: BufBank { raw: 2u32 }, kind: .Fixed(1u64) })
-    assert match (try seq_reserve_items_plan(hm, mp, 4u64)) { .Err(Gap { what }) => what == "missing buffer bank", .Ok(_) => false }
+    assert try { let _ = seq_reserve_items_plan(hm, mp, 4u64, t_frame())?; false } catch { Gap { what } => what == "missing buffer bank", Trap { .. } => false }
     let hs = heap_new()
     hs.bytes.push([1u8, 2u8])
     let sb = heap_entry(mut hs, .Bytes { bank: 0u32, len: 2u64 })
@@ -3272,7 +3273,7 @@ test "projected byte plans and typed fill reject missing banks and roll back" {
     let hr = heap_new()
     let long_s = "0123456789012345678901234567890123456789"
     let rb = heap_put(mut hr, Cell.Buf { items: [Val.Str { s: long_s }] })
-    let .Some((r_spend, r_extra, _)) = seq_reserve_items_plan(hr, rb, 16u64)? else { fail Gap { what: "expected reserve plan" } }
+    let .Some((r_spend, r_extra, _)) = seq_reserve_items_plan(hr, rb, 16u64, t_frame())? else { fail Gap { what: "expected reserve plan" } }
     assert str_host_bytes(40u64) > 0u64
     assert r_spend.host_bytes == std.rt.buf_cap(16u64)
     assert r_extra == str_host_bytes(40u64)
@@ -3340,7 +3341,7 @@ test "heap_reserve_items charges no buffer copy on empty buffers and validates e
     let h = heap_new()
     let empty = heap_alloc_empty_buf(mut h)
     heap_copies_bound(mut h, Budget { max_steps: 16u64, max_copies: 0u64 })
-    let .Some((sp, extra, copies)) = seq_reserve_items_plan(h, empty, 4u64)? else { fail Gap { what: "expected reserve plan" } }
+    let .Some((sp, extra, copies)) = seq_reserve_items_plan(h, empty, 4u64, t_frame())? else { fail Gap { what: "expected reserve plan" } }
     assert sp.native_allocs == 1u64
     assert extra == 0u64
     assert copies == 0u64
@@ -3363,7 +3364,7 @@ test "heap_reserve_items charges no buffer copy on empty buffers and validates e
     let hn = heap_new()
     let nonempty = heap_put(mut hn, .Buf([.Bits(1u64)]))
     heap_copies_bound(mut hn, Budget { max_steps: 16u64, max_copies: 0u64 })
-    let .Some((_, _, ncopies)) = seq_reserve_items_plan(hn, nonempty, 4u64)? else { fail Gap { what: "expected reserve plan" } }
+    let .Some((_, _, ncopies)) = seq_reserve_items_plan(hn, nonempty, 4u64, t_frame())? else { fail Gap { what: "expected reserve plan" } }
     assert ncopies == 1u64
     let mkn = heap_mark(hn)
     let cn = t_clk()
@@ -3429,6 +3430,42 @@ test "heap_set_cap rejects locked and non-prefix cells" {
         } catch { Gap { what } => what }
         assert why == "expected item buffer"
     }
+    let ht = heap_new()
+    let p0 = heap_put(mut ht, .Buf([.Bits(1)]))
+    heap_set_cap(mut ht, p0, 4)?
+    let p1_mark = heap_cell_count(ht)
+    let p1 = heap_buf_push(mut ht, p0, .Bits(2), mut t_clk(), t_frame())?
+    let over = heap_entry(mut ht, .Prefix { bank: BufBank { raw: 0 }, kind: .Fixed(99) })
+    for v in [p0.clone(), over] {
+        let why = try {
+            heap_set_cap(mut ht, v, 100)?
+            ""
+        } catch { Gap { what } => what }
+        assert why == "cannot set capacity on a non-tip buffer"
+    }
+    assert heap_cap(ht, p1)? is .Some(4)
+    assert heap_cap(ht, p0)? is .None
+    heap_set_cap(mut ht, p1, 0)?
+    assert heap_cap(ht, p1)? is .Some(0)
+    heap_set_cap(mut ht, p1, 4)?
+    for kind in [BankKind.Arena, BankKind.Writable] {
+        let v = heap_entry(mut ht, .Prefix { bank: BufBank { raw: 0 }, kind })
+        let why = try {
+            heap_set_cap(mut ht, v, 99)?
+            ""
+        } catch { Gap { what } => what }
+        assert why == "expected item buffer"
+        assert heap_cap(ht, v)? is .None
+    }
+    assert ht.caps[0] is .Some(4)
+    heap_seal_from(mut ht, p1_mark)
+    assert !heap_locked(ht, heap_id(p0)?.raw.to_u64())
+    let why_sealed_tip = try {
+        heap_set_cap(mut ht, p0, 0)?
+        ""
+    } catch { Gap { what } => what }
+    assert why_sealed_tip == "cannot set capacity on a non-tip buffer"
+    assert ht.caps[0] is .Some(4)
 }
 
 test "heap_retire_cap sets byte_newest to u32.MAX and rolls back" {

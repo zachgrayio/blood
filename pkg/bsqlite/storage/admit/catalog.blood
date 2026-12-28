@@ -11,10 +11,15 @@ priv fn catalog_root(p: Pager, n: u32) -> PageId fails { Error } {
 /// table-grouped proof.
 priv fn writer_catalog_with_bytes(
     p: Pager, rows: [Vec<OwnedVal>], hash_key: std.crypto.SipKey,
-) -> (Catalog, u64) fails { Error } {
+) -> (Catalog, u64, Vec<(TableId, Vec<ReferenceSite>)>) fails { Error } {
     let defs: Vec<WriteDef> = []
     let fts: Vec<FtsTable> = []
-    let indexes = bind_catalog_with_key(rows, header(p).schema_format, mut defs, mut fts, hash_key)?
+    let ref_sites: Vec<(TableId, Vec<ReferenceSite>)> = []
+    let ref_retained: u64 = 0
+    let indexes = bind_catalog_with_key(
+        rows, header(p).schema_format, mut defs, mut fts, mut ref_sites, mut ref_retained,
+        hash_key,
+    )?
     let trees: Vec<TreeSpec> = [schema_tree()]
     let rules: Vec<Rules> = []
     let group_idx: bool = defs.len() >= ADMIT_INDEX_MIN && indexes.len() >= ADMIT_INDEX_MIN
@@ -65,12 +70,12 @@ priv fn writer_catalog_with_bytes(
         if !name_eq(name, view.name) { fail Error.Corrupt }
         schema.views.push(move view)
     }
-    (Catalog { epoch: p.schema_epoch, schema, trees, tables: rules }, retained)
+    (Catalog { epoch: p.schema_epoch, schema, trees, tables: rules }, retained, ref_sites)
 }
 
 /// Build in schema order. Delegates to `writer_catalog_with_bytes` with the all-zero `SipKey`.
 priv fn writer_catalog(p: Pager, rows: [Vec<OwnedVal>]) -> Catalog fails { Error } {
-    let (cat, _) = writer_catalog_with_bytes(p, rows, default_hash_key())?
+    let (cat, _, _) = writer_catalog_with_bytes(p, rows, default_hash_key())?
     cat
 }
 
@@ -100,7 +105,7 @@ priv fn physical_catalog_with_key(
     p: Pager, rows: [Vec<OwnedVal>], ids: [i64], hash_key: std.crypto.SipKey,
 ) -> Catalog fails { Error } {
     if rows.len != ids.len { fail Error.Corrupt }
-    let (cat, expr_bytes) = writer_catalog_with_bytes(p, rows, hash_key)?
+    let (cat, expr_bytes, ref_sites) = writer_catalog_with_bytes(p, rows, hash_key)?
     let objects = SqlObjects { order: [] }
     let counts: [u64; 5] = [0, 0, 0, 0, 0]
     for i in 0..ids.len {
@@ -112,7 +117,7 @@ priv fn physical_catalog_with_key(
         objects.order.push(CatalogEntry { id: ObjectRef { rowid: ids[i] }, slot })
     }
     validate_objects(cat, counts)?
-    let (refs, ref_bytes) = catalog_references_with_bytes(cat)?
+    let (refs, ref_bytes) = catalog_references_with_bytes(cat, move ref_sites)?
     objects.references = move refs
     let exprs = catalog_budget_u32(expr_bytes, MAX_RETAINED, .ResourceLimit)?
     let refs_bytes = catalog_budget_u32(ref_bytes, MAX_RETAINED, .ResourceLimit)?
@@ -190,7 +195,6 @@ priv fn catalog_charge_row(mut objects: SqlObjects, row: SchemaRowPos) fails { E
 
 priv fn catalog_reset_bindings(mut objects: SqlObjects) {
     objects.names.clear()
-    objects.joins.clear()
     objects.state = .Deferred
 }
 
@@ -238,8 +242,9 @@ priv fn catalog_append_table(
     }
     // Reparse only the stored canonical SQL so anything a full reload rejects
     // (such as stripped `main.` before `if` or `MAX_SQL_BYTES` growth) fails now.
+    let sites = DefinitionSites {}
     let def = try {
-        write_table_with_key_mode(sql, cat.schema.hash_key, .DeferUnsupported)?
+        table_definition_with_key_mode(sql, mut sites, cat.schema.hash_key, .DeferUnsupported)?
     } catch { e => fail catalog_error(e) }
     if !name_eq(stored.table.name, def.table.name) || def.autos.len() != auto_rows.len() {
         fail Error.Corrupt
@@ -295,7 +300,7 @@ priv fn catalog_append_table(
     catalog_reset_bindings(mut objects)
     catalog_reresolve_parent(cat, mut objects, cat.schema.tables[ti].name)
     if has_references {
-        let added = reference_rules(cat, tid, cat.schema.tables[ti].sql)?
+        let added = reference_rules(cat, tid, cat.schema.tables[ti].sql, move sites.references)
         let ref_bytes = objects.bytes.refs.to_u64()
         for r in added { charge_reference_rule(mut ref_bytes, r)? }
         objects.bytes.refs = catalog_budget_u32(ref_bytes, MAX_RETAINED, .ResourceLimit)?
@@ -1299,7 +1304,7 @@ priv fn reader_unique(t: Table, ix: DbIndex, count: u64, ti: u64, mut defs: Vec<
     if ix.sql.len == 0 {
         ensure_table_def(t.sql, count, ti, mut defs, hash_key)
         if defs[ti] is .Ready(d) {
-            for auto in d.autos {
+            for auto in d.view().autos {
                 if name_eq(auto.name, ix.name) { return .Terms(auto.layout.keys.len().to_u32()) }
             }
         }

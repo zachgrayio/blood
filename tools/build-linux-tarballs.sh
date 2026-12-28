@@ -12,7 +12,7 @@
 # Reads the app's entry def from apps/<tool>/package.blood (the same single source the Windows
 # release workflow reads), builds the three Linux release binaries with <blood-bin> at -O3, strips
 # each, packs a flat 0/0 tarball named <tool>-<version>-<target>.tar.gz, gates all three with
-# tools/check-release-tarball.sh --strict, and writes <out-dir>/SHA256SUMS-linux.txt. Each tarball's
+# blood-dev release-check --strict, and writes <out-dir>/SHA256SUMS-linux.txt. Each tarball's
 # README.md comes from tools/release-readme.sh: the public `about` column of
 # tools/win-release-targets.tsv, and where the release's checksums are published. Targets, named
 # as Anomaly Releases names them:

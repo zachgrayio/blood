@@ -4224,3 +4224,109 @@ namespace tpcr
         assert hdr_clangxx_check_target("tpcr32.h", rh32, rcxx, "wasm32-unknown-unknown")?
     }
 }
+
+test "cdylib header keeps acyclic transparent wrappers over Ptr<[Record; N]> and CFn typed and defers wrapped-handle back-edges" {
+    provide { std.os.Libc } {
+        let rt_src = """
+namespace std.rt
+fn buf_copy_val_aligned(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> (u64, u64, u64) {
+    (a, c, b + d + e + f)
+}
+fn buf_flush() {}
+fn buf_free_sized(a: u64, b: u64) { let _ = a; let _ = b }
+"""
+        let ffi_src = """
+namespace std.ffi
+@repr(transparent) @derive(Copy) struct Ptr<T> { priv addr: u64 }
+@repr(transparent) @derive(Copy) struct CFn<F> { priv addr: u64 }
+"""
+        let decls = """
+namespace tpa
+@repr(C) @derive(Copy) struct Item { pub x: i32 }
+@repr(C) @derive(Copy) struct Cell { pub x: i32 }
+@repr(C) @derive(Copy) struct Msg { pub x: i32 }
+@repr(C) @derive(Copy) struct Pair { pub y: i32 }
+@repr(transparent) @derive(Copy) struct ItemArrPtr { pub raw: std.ffi.Ptr<[Item; 4]> }
+@repr(transparent) @derive(Copy) struct Cell2dPtr { pub raw: std.ffi.Ptr<[[Cell; 2]; 3]> }
+@repr(transparent) @derive(Copy) struct CbWrap { pub raw: std.ffi.CFn<fn(std.ffi.Ptr<[Msg; 4]>) -> ()> }
+@repr(transparent) @derive(Copy) struct BothCb { pub raw: std.ffi.CFn<fn(std.ffi.Ptr<Pair>, std.ffi.Ptr<[Pair; 2]>) -> ()> }
+@repr(transparent) @derive(Copy) struct NodeArrCb { pub raw: std.ffi.CFn<fn(std.ffi.Ptr<[Node; 2]>) -> ()> }
+@repr(C) @derive(Copy) struct Node { pub next: NodeArrCb }
+@repr(transparent) @derive(Copy) struct OpsPtrArr { pub raw: std.ffi.Ptr<[std.ffi.Ptr<Ops>; 2]> }
+@repr(C) @derive(Copy) struct Ops { pub cb: std.ffi.CFn<fn(OpsPtrArr) -> ()> }
+@repr(transparent) @derive(Copy) struct OpsArrPtr { pub raw: std.ffi.Ptr<[OpsCyc; 2]> }
+@repr(C) @derive(Copy) struct OpsCyc { pub cb: std.ffi.CFn<fn(OpsArrPtr) -> ()> }
+@repr(transparent) @derive(Copy) struct BackArrPtr { pub raw: std.ffi.Ptr<[Back; 2]> }
+@repr(C) @derive(Copy) struct Back { pub back: std.ffi.Ptr<BackArrPtr> }
+@repr(transparent) @derive(Copy) struct BothOps { pub raw: std.ffi.CFn<fn(std.ffi.Ptr<BothRec>, std.ffi.Ptr<[BothRec; 2]>) -> ()> }
+@repr(C) @derive(Copy) struct BothRec { pub cb: std.ffi.CFn<fn(BothOps) -> ()> }
+@repr(transparent) @derive(Copy) struct EnumCb { pub raw: std.ffi.CFn<fn(std.ffi.Ptr<[EnumRec; 2]>) -> ()> }
+@repr(C) @derive(Copy) struct EnumRec { pub p: std.ffi.Ptr<EnumBack> }
+@repr(C, u32) @derive(Copy) enum EnumBack { Data { w: EnumCb }, Empty }
+@repr(transparent) @derive(Copy) struct InnerWrap { pub raw: std.ffi.Ptr<InnerRec> }
+@repr(C) @derive(Copy) struct InnerRec { pub cb: std.ffi.CFn<fn(InnerWrap) -> ()> }
+@repr(transparent) @derive(Copy) struct OuterCb { pub raw: std.ffi.CFn<fn(InnerWrap, std.ffi.Ptr<[InnerRec; 2]>) -> ()> }
+"""
+        // Wrapper-first (a_wrap < z_item) vs record-first (a_item < z_wrap) alphabetical export order.
+        let wrap_fn = "fn w(p: ItemArrPtr, p2: Cell2dPtr, c: CbWrap, b: BothCb, n: NodeArrCb, o: OpsPtrArr, oa: OpsArrPtr, ba: BackArrPtr, bo: BothOps, ec: EnumCb, outc: OuterCb) { let _ = p; let _ = p2; let _ = c; let _ = b; let _ = n; let _ = o; let _ = oa; let _ = ba; let _ = bo; let _ = ec; let _ = outc }\n"
+        let item_fn = "fn r(i: Item, cl: Cell, m: Msg, pr: Pair, n: Node, o: Ops, oc: OpsCyc, bk: Back, br: BothRec, er: EnumRec, eb: EnumBack, ir: InnerRec, cb: std.ffi.CFn<fn(std.ffi.Ptr<[Msg; 4]>) -> ()>) { let _ = i; let _ = cl; let _ = m; let _ = pr; let _ = n; let _ = o; let _ = oc; let _ = bk; let _ = br; let _ = er; let _ = eb; let _ = ir; let _ = cb }\n"
+        let mid_fns = "@export(\"m_sink\") fn ms(p: std.ffi.Ptr<[Msg; 4]>) { let _ = p }\n@export(\"m_esink\") fn mes(p: std.ffi.Ptr<[EnumRec; 2]>) { let _ = p }\n@export(\"z_get\") fn zg(o: OpsCyc) -> std.ffi.CFn<fn(OpsArrPtr) -> ()> { o.cb }\n@export(\"z_set\") fn zs(b: Back, p: std.ffi.Ptr<BackArrPtr>) { let _ = b; let _ = p }\n@export(\"z_bget\") fn zbg(b: BothRec) -> std.ffi.CFn<fn(BothOps) -> ()> { b.cb }\n"
+
+        let wrap_first = "${decls}\n@export(\"a_wrap\") ${wrap_fn}${mid_fns}@export(\"z_item\") ${item_fn}"
+        let rec_first = "${decls}\n@export(\"a_item\") ${item_fn}${mid_fns}@export(\"z_wrap\") ${wrap_fn}"
+
+        let c_check = "void tpa_use(tpa_OpsCyc *o, tpa_Back *b, tpa_BothRec *br);\n"
+        c_check.push("void tpa_use(tpa_OpsCyc *o, tpa_Back *b, tpa_BothRec *br) { tpa_CbWrap w = m_sink; (void)w; o->cb = z_get(o); z_set(b, b->back); br->cb = z_bget(br); }\n")
+        c_check.push("_Static_assert(_Generic((tpa_OuterCb)0, void (*)(tpa_InnerWrap, const tpa_InnerRec (*)[2]): 1, default: 0), \"outer\");\n")
+        c_check.push("_Static_assert(_Generic((tpa_ItemArrPtr)0, const tpa_Item (*)[4]: 1, default: 0), \"arr\");\n")
+        c_check.push("_Static_assert(_Generic((tpa_Cell2dPtr)0, const tpa_Cell (*)[3][2]: 1, default: 0), \"arr2d\");\n")
+        c_check.push("_Static_assert(_Generic((tpa_BothCb)0, void (*)(const tpa_Pair *, const tpa_Pair (*)[2]): 1, default: 0), \"both\");\n")
+        c_check.push("_Static_assert(_Generic((tpa_NodeArrCb)0, void (*)(const void *): 1, default: 0), \"cyc\");\n")
+        c_check.push("_Static_assert(_Generic((tpa_OpsPtrArr)0, const tpa_Ops *const (*)[2]: 1, default: 0), \"ops_arr\");\n")
+        c_check.push("_Static_assert(_Generic((tpa_OpsArrPtr)0, const void *: 1, default: 0), \"ops_cyc\");\n")
+        c_check.push("_Static_assert(_Generic((tpa_BackArrPtr)0, const void *: 1, default: 0), \"back_cyc\");\n")
+        let cxx_check = "template <class A, class B> struct same { static constexpr bool v = false; };\n"
+        cxx_check.push("template <class A> struct same<A, A> { static constexpr bool v = true; };\n")
+        cxx_check.push("void tpa_use(tpa_OpsCyc *o, tpa_Back *b, tpa_BothRec *br) { o->cb = z_get(o); z_set(b, b->back); br->cb = z_bget(br); }\n")
+        cxx_check.push("static_assert(same<tpa_OuterCb, void (*)(tpa_InnerWrap, const tpa_InnerRec (*)[2])>::v);\n")
+        cxx_check.push("static_assert(same<tpa_ItemArrPtr, const tpa_Item (*)[4]>::v);\n")
+        cxx_check.push("static_assert(same<tpa_Cell2dPtr, const tpa_Cell (*)[3][2]>::v);\n")
+        cxx_check.push("static_assert(same<tpa_CbWrap, void (*)(const tpa_Msg (*)[4])>::v);\n")
+        cxx_check.push("static_assert(same<tpa_BothCb, void (*)(const tpa_Pair *, const tpa_Pair (*)[2])>::v);\n")
+        cxx_check.push("static_assert(same<tpa_NodeArrCb, void (*)(const void *)>::v);\n")
+        cxx_check.push("static_assert(same<decltype(tpa_Ops::cb), void (*)(const tpa_Ops *const (*)[2])>::v);\n")
+        cxx_check.push("static_assert(same<tpa_OpsArrPtr, const void *>::v);\n")
+        cxx_check.push("static_assert(same<tpa_BackArrPtr, const void *>::v);\n")
+
+        let c32_check = "void tpa_use32(tpa_OpsCyc *o, tpa_BothRec *br);\n"
+        c32_check.push("void tpa_use32(tpa_OpsCyc *o, tpa_BothRec *br) { tpa_CbWrap w = m_sink; (void)w; o->cb = z_get(o); br->cb = z_bget(br); }\n")
+        c32_check.push("_Static_assert(_Generic((tpa_ItemArrPtr)0, const tpa_Item (*)[4]: 1, default: 0), \"arr32\");\n")
+        c32_check.push("_Static_assert(_Generic((tpa_OpsArrPtr)0, const void *: 1, default: 0), \"ops32\");\n")
+
+        for (is_wrap_first, src) in [(true, wrap_first), (false, rec_first)] {
+            let HdrClosed { bundle, names, lineages, defs: _ } = hdr_k2_close([
+                ("std/rt_stubs.blood", rt_src.clone()),
+                ("std/ffi/stubs.blood", ffi_src.clone()),
+                ("src/tpa.blood", src.clone()),
+            ], "tpa", "x86_64-unknown-linux-gnu", [])?
+            let h = cdylib_emit_header_with(bundle, "include/tpa.h", names, lineages, [], "")?
+            assert h.contains("typedef const tpa_Item (*tpa_ItemArrPtr)[4];")
+            assert h.contains("typedef const tpa_Cell (*tpa_Cell2dPtr)[3][2];")
+            assert !h.contains("typedef blood_cfn_const_void_p_to_void tpa_CbWrap;")
+            assert !h.contains("struct tpa_OpsPtrArr")
+            assert !h.contains("struct tpa_OpsArrPtr")
+            assert !h.contains("struct tpa_BackArrPtr")
+            if is_wrap_first {
+                assert hdr_clang_check("tpa.h", h, "${c_check}void tpa_euse(void);\nvoid tpa_euse(void) { tpa_EnumCb ew = m_esink; (void)ew; }\n")?
+                assert hdr_clangxx_check("tpa.h", h, "${cxx_check}void tpa_euse() { tpa_EnumCb ew = m_esink; (void)ew; }\n")?
+            } else {
+                assert hdr_clang_check("tpa.h", h, c_check)?
+                assert hdr_clangxx_check("tpa.h", h, cxx_check)?
+            }
+            let b32 = bundle
+            b32.target = "wasm32-unknown-unknown"
+            let h32 = cdylib_emit_header_with(b32, "include/tpa32.h", names, lineages, [], "")?
+            assert hdr_clang_check_target("tpa32.h", h32, c32_check, "wasm32-unknown-unknown")?
+        }
+    }
+}
