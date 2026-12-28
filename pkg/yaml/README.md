@@ -3,6 +3,25 @@
 Pure-Blood, zero-`unsafe` YAML 1.2.2 parser and emitter (`namespace yaml`, no capabilities required,
 no FFI).
 
+## Encode a typed value
+
+Use `yaml.encode(value)?` with any `std.Json` type, including `std.json.Value`. For example:
+
+```blood
+@derive(std.Json)
+priv struct Task { priv command: str, priv enabled: bool }
+
+priv fn example() -> str fails { yaml.Error } {
+    let tasks: Vec<Task> = [Task { command: "true", enabled: false }]
+    yaml.encode(tasks, explicit_start: true)?
+}
+```
+
+This preserves JSON field names and omission rules. The encoder serializes once to compact JSON,
+parses that buffer as flow YAML under the default parser limits, then uses the usual emitter and
+`EmitOptions`. A string argument is a scalar, not a pre-serialized document. For existing YAML
+or JSON text use `yaml.parse` and `yaml.emit` instead.
+
 ## Design
 - **Flat 16-byte preorder tape** (`Doc`) with a sparse side table for anchors and tags, so common
   untagged scalars carry no heap allocation or per-node property pointer.
@@ -49,4 +68,4 @@ no FFI).
   `child_count`, `pair_count`, `first_child`, `next_sibling`, `next_child`, `subtree_end`, `at`,
   `get`, `get_with`, `as_bytes*`, `as_str*`, `anchor*`, `tag*`, `alias_name*`, `resolve*`,
   `is_null*`, `as_bool*`, `as_i64*`, `as_u64*`, `as_f64*`
-- **Emit:** `emit`, `emit_with`, `emit_with_src`, `Doc.to_events`, `Doc.to_events_with`
+- **Emit:** `encode`, `emit`, `emit_with`, `emit_with_src`, `Doc.to_events`, `Doc.to_events_with`

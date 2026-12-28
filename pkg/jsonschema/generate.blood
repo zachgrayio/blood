@@ -1,0 +1,166 @@
+namespace jsonschema
+
+pub struct Error { pub message: str }
+
+priv struct Generator {
+    priv code: str = "",
+    priv references: Map<str, Shape>,
+    priv active: Set<str>,
+    priv names: Set<str>,
+    priv string_bool: Option<Shape> = .None,
+}
+
+/// A Blood type and the operation for turning it into an untagged JSON value.
+priv struct Shape {
+    priv name: str,
+    priv tag: str,
+    priv encoder: str = "",
+    priv copies: bool = false,
+    priv fallible: bool = false,
+}
+
+priv fn failures(fallible: bool) -> str {
+    if fallible { " fails { Invalid }" } else { "" }
+}
+
+priv fn expression(s: Shape, arg: str) -> str {
+    let suffix = if s.fallible { "?" } else { "" }
+    if s.encoder != "" { return "${s.encoder}($arg)$suffix" }
+    match s.name {
+        "str" => "std.json.Value.Str { value: $arg.clone() }",
+        "bool" => "std.json.Value.Bool { value: $arg }",
+        "i64" => "std.json.Value.from_i64($arg)",
+        "f64" => "std.json.Value.from_f64($arg)",
+        "std.json.Value" => "$arg.clone()",
+        "()" => "std.json.Value.Null",
+        _ => "$arg.to_value()$suffix",
+    }
+}
+
+priv fn field(node: std.json.Value, key: str) -> std.json.Value {
+    node.get(key) ?? std.json.Value.Null
+}
+
+priv fn type_name(text: str) -> str {
+    let out = ""
+    let upper = true
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_alnum(b) { upper = true; continue }
+        if out.is_empty() && std.text.is_ascii_digit(b) { out.push("N") }
+        out.push_ascii(std.text.Ascii(if upper { std.text.ascii_upper(b) } else { b }))
+        upper = false
+    }
+    if out == "" { "Value" } else { out }
+}
+
+priv fn simple(text: str) -> bool {
+    if text.is_empty() || !std.text.is_ascii_alpha(text.byte(0)) { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn literal(text: str) -> str fails { Error } {
+    for i in 0..text.len() {
+        if text.byte(i) < 32 { fail Error { message: "control character in schema literal" } }
+    }
+    std.json.encode(text).replace(r"$", r"$$")
+}
+
+priv fn unique(mut names: Set<str>, base: str) -> str {
+    let name = base.clone()
+    let n: u64 = 1
+    while names.contains(name) {
+        n += 1
+        name = "$base$n"
+    }
+    let _ = names.insert(name.clone())
+    name
+}
+
+priv fn component(token: str) -> str { token.replace("~1", "/").replace("~0", "~") }
+
+/// Resolve local RFC 6901 references including references through properties and arrays.
+priv fn resolve(root: std.json.Value, pointer: str) -> std.json.Value fails { Error } {
+    if !pointer.starts_with("#/") { fail Error { message: "expected local pointer: $pointer" } }
+    let value = root.clone()
+    let parts = pointer.split("/")
+    for i in 1..parts.len() {
+        let token = parts[i]
+        let key = component(token)
+        let error = Error { message: "unresolved reference: $pointer" }
+        if value.is_array() {
+            let index = std.num.parse_u64(key) ?? std.u64.MAX
+            let .Some(item) = value.at_view(index) else { fail error }
+            value = item.to_owned()
+        } else {
+            let .Some(item) = value.get_view(key) else { fail error }
+            value = item.to_owned()
+        }
+    }
+    value
+}
+
+/// Key inline definitions and references by the same canonical pointer. A reference
+/// to a property's union must take exactly the same Blood type as that property.
+priv fn lower(mut g: Generator, root: std.json.Value, node: std.json.Value, hint: str, path: str) -> Shape fails { Error } {
+    if g.references.lookup(path) is .Some(found) { return found }
+    if !g.active.insert(path.clone()) || g.active.len() > 128 {
+        fail Error { message: "recursive or too deep reference: $path" }
+    }
+    let shape = describe(mut g, root, node, hint, path)?
+    let _ = g.active.remove(path)
+    g.references.insert(path.clone(), shape.clone())
+    shape
+}
+
+priv fn describe(mut g: Generator, root: std.json.Value, node: std.json.Value, hint: str, path: str) -> Shape fails { Error } {
+    if !node.is_object() { fail Error { message: "$hint: expected schema object" } }
+    if field(node, r"$ref").as_str() is .Some(pointer) {
+        if g.references.lookup(pointer) is .Some(found) { return found }
+        let target = resolve(root, pointer)?
+        let parts = pointer.split("/")
+        return lower(mut g, root, target, type_name(component(parts[parts.len() - 1])), pointer)?
+    }
+    if field(node, "enum").is_array() { return choices(mut g, field(node, "enum"), hint)? }
+    for key in ["anyOf", "oneOf", "type"] {
+        let options = field(node, key)
+        if options.is_array() { return union(mut g, root, options, hint, "$path/$key")? }
+    }
+    let kind = field(node, "type").as_str() ?? ""
+    if kind == "object" && field(node, "properties").is_object() {
+        return record(mut g, root, node, hint, path)?
+    }
+    if kind == "array" || kind == "object" { return collection(mut g, root, node, hint, kind, path)? }
+    let shape = match kind {
+        "string" => Shape { name: "str", tag: "Text" },
+        "integer" => Shape { name: "i64", copies: true, tag: "Integer" },
+        "number" => Shape { name: "f64", copies: true, tag: "Number" },
+        "boolean" => Shape { name: "bool", copies: true, tag: "Bool" },
+        "null" => Shape { name: "()", copies: true, tag: "Null" },
+        "" if node.len() == 0 => Shape { name: "std.json.Value", tag: "Value" },
+        _ => fail Error { message: "$hint: missing or unsupported type '$kind'" },
+    }
+    constrained(mut g, node, hint, shape)?
+}
+
+/// Generate builders for the reachable schema graph, with required constructor arguments.
+/// The returned module depends on std and, for pattern assertions, the regex package.
+pub fn generate(schema: std.json.Value, module: str, root: str) -> str fails { Error } {
+    for part in module.split(".") {
+        if !simple(part) { fail Error { message: "invalid namespace" } }
+    }
+    if !simple(root) || type_name(root) != root || root == "Invalid" || root == "Vec" || root == "Map" || root == "Option" { fail Error { message: "invalid root type" } }
+    let g = Generator { references: Map.new(), active: Set.new(), names: Set.new() }
+    g.code = "// Generated by bjsonschema. Do not edit.\nnamespace $module\n\npub struct Invalid { pub field: str }\n"
+    for reserved in ["Invalid", "Vec", "Map", "Option"] { let _ = g.names.insert(reserved.clone()) }
+    let result = lower(mut g, schema, schema, root, "#")?
+    if result.name != root {
+        g.code.push("\npub struct $root { pub value: ${result.name} }\n")
+        g.code.push("\npub fn $root.to_value(x: $root) -> std.json.Value${failures(result.fallible)} {\n    ${expression(result, "x.value")}\n}\n")
+    }
+    g.code
+}

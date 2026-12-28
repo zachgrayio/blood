@@ -1,0 +1,71 @@
+namespace jsonschema
+
+test "local references resolve escaped components and share generated definitions" {
+    let schema = std.json.Value.parse(r##"{
+        "type":"object", "required":["name"],
+        "properties":{
+            "name":{"type":"string"},
+            "if":{"$ref":"#/$defs/a~1b~0"},
+            "alias":{"$ref":"#/properties/if"}
+        },
+        "$defs":{"a/b~":{"type":"object","properties":{"count":{"type":"integer"}}}}
+    }"##)?
+    let out = generate(schema, "example", "Root")?
+    assert out.contains("Root.builder(r#name: str)")
+    assert out.contains("Root.with_if(move x: Root, value: AB)")
+    assert out.contains("Root.with_alias(move x: Root, value: AB)")
+    assert out.split("pub struct AB ").len() == 2
+    assert out == generate(schema, "example", "Root")?
+}
+
+test "mixed boolean and string enums are not coerced" {
+    let node = std.json.Value.parse(r#"{"enum":[true,false,"true","false"]}"#)?
+    let code = generate(node, "feature", "Flag")?
+    assert code.contains("Bool(bool)")
+    assert code.contains(r#".True => .Str { value: "true" }"#)
+    assert code.contains(".Bool(flag) => .Bool { value: flag }")
+}
+
+test "primitive unions, collections and numeric bounds generate typed cases" {
+    let node = std.json.Value.parse(r#"{"oneOf":[{"type":"integer","minimum":0},{"type":"array","items":{"type":"string"}},{"type":"null"}]}"#)?
+    let code = generate(node, "example", "Choice")?
+    assert code.contains("Integer(i64)")
+    assert code.contains("List(Vec<str>)")
+    assert code.contains(".Null => .Null")
+    assert code.contains("if x < 0")
+}
+
+test "malformed, external, cyclic and missing references return errors" {
+    for source in [
+        r##"{"$ref":"#/unknown"}"##,
+        r##"{"$ref":"#/recursive","recursive":{"$ref":"#/recursive"}}"##,
+        r#"{"$ref":"other.json"}"#,
+        r#"{"type":"object","properties":{},"required":["missing"]}"#,
+        r#"{"type":"unsupported"}"#,
+    ] {
+        let schema = std.json.Value.parse(source)?
+        assert (try generate(schema, "example", "Root")).is_err()
+    }
+}
+
+test "untrusted identifiers and dollar signs cannot inject declarations" {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"$x-y":{"type":"string"}}}"#)?
+    assert (try generate(schema, "app\nnamespace other", "Root")).is_err()
+    assert (try generate(schema, "app", "Bad{}" )).is_err()
+    let code = generate(schema, "app", "Root")?
+    assert code.contains(r#"out.push("$$x-y""#)
+    assert code.contains("with_property_0")
+}
+
+test "a pointer to an inline nullable property reuses its exact enum" {
+    let schema = std.json.Value.parse(r##"{
+        "type":"object", "properties":{
+            "name":{"type":["string","null"]},
+            "label":{"$ref":"#/properties/name"}
+        }
+    }"##)?
+    let code = generate(schema, "example", "Item")?
+    assert code.contains("Item.with_name(move x: Item, value: ItemName)")
+    assert code.contains("Item.with_label(move x: Item, value: ItemName)")
+    assert code.split("pub enum ").len() == 2
+}
