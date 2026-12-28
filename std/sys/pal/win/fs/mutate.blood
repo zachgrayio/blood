@@ -509,6 +509,27 @@ priv fn win_rmdir_wide_vec(wide: Vec<u16>) fails { std.os.Errno } {
 /// `.`/`..` leaves, or non-verbatim paths with any non-`.` / non-`..` component ending in ASCII
 /// `'.'` or `' '` or `':'` past the prefix.
 pub fn std.rt.win_unlink(path: str) fails { std.os.Errno } {
+    win_unlink_mode(path, false)?
+}
+
+/// Unlike the ordinary path, never retries, changes attributes, or reopens a
+/// name after checking the share mode. A writer can replace it at any moment.
+priv fn win_unlink_exclusive_ptr(ptr: u64) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        provide { std.rt.WinKernelSys } {
+            let delete_on_close = 0x0400_0000u32
+            let h = std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(ptr), WIN_GENERIC_READ, 0, .None, WIN_OPEN_EXISTING,
+                WIN_FLAG_OPEN_REPARSE_POINT | delete_on_close, 0,
+            )
+            if h == std.os.WIN_INVALID_HANDLE || std.rt.WinKernelSys.close_handle(h) == 0 {
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(std.rt.WinKernelSys.get_last_error()) }
+            }
+        }
+    } else { fail std.os.Errno { code: std.os.ENOSYS } }
+}
+
+priv fn win_unlink_mode(path: str, exclusive: bool) fails { std.os.Errno } {
     win_require_remove_path(path)?
     let stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
     let heap: Vec<u16> = Vec.new()
@@ -518,7 +539,7 @@ pub fn std.rt.win_unlink(path: str) fails { std.os.Errno } {
         std.sys.WinWideStorage.Heap => win_fs_u16_ptr(heap.view_of()),
     }
     let err_code: i32 = try {
-        win_unlink_ptr(path_ptr)?
+        if exclusive { win_unlink_exclusive_ptr(path_ptr)? } else { win_unlink_ptr(path_ptr)? }
         0
     } catch {
         std.os.Errno { code } => code,

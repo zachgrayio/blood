@@ -4664,6 +4664,18 @@ test "AtomicFile.commit_durable_staged distinguishes sync, close, rename, and po
 
 namespace std;
 
+test "shared maps accept Darwin shm_open without treating untyped descriptors as files" {
+    for darwin in [false, true] {
+        assert shared_mappable(0o100600, 0, darwin)
+        assert !shared_mappable(0o100600, -1, darwin)
+        assert !shared_mappable(0o040700, 4096, darwin)
+        assert !shared_mappable(0o010600, 4096, darwin)
+        assert !shared_mappable(0o600, 0, darwin)
+        assert shared_mappable(0o600, 16384, darwin) == darwin
+    }
+    assert mode_kind(0o600) is std.sys.FileKind.Other
+}
+
 priv layer std.sys.Fs.GrowPastPrealloc: std.sys.Fs needs { std.sys.Fs } {
     fn read_prealloc_fd(_fd: std.os.Fd) -> u64 { READ_BACKED_PREALLOC_CAP }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
@@ -8261,6 +8273,33 @@ test "copy_file_with FailIfExists publishes via atomic no-replace rename, preser
             }
             assert verb_exists
         }
+    }
+}
+
+test "exclusive delete never falls back to unlink on a shared writer or unsupported layer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("exclusive")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "锁.lock")?
+        {
+            let writer = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+            defer std.sys.Fs.close_quiet(move writer)
+            assert (try std.sys.Fs.remove_exclusive(path)) is .Err
+            assert std.sys.Fs.exists(path)?
+        }
+        if std.os.target() is .Windows {
+            assert (try std.sys.Fs.remove_exclusive("${path}\0bad")) is .Err
+            std.sys.Fs.remove_exclusive(path)?
+            assert !std.sys.Fs.exists(path)?
+        } else {
+            assert (try std.sys.Fs.remove_exclusive(path)) is .Err
+            assert std.sys.Fs.exists(path)?
+        }
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/locked", [1])?
+        assert (try std.sys.Fs.remove_exclusive("/locked")) is .Err
+        assert std.sys.Fs.exists("/locked")?
     }
 }
 
