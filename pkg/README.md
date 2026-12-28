@@ -12,6 +12,7 @@ Blood's own packages. `blood pkg add csv` fetches the matching release; `blood m
 - `csv`: CSV and TSV reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
 - `html` (early): entities and escaping
+- `jsonschema` (early): JSON Schema to typed builders and encoders
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
