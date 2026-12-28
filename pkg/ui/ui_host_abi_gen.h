@@ -119,6 +119,7 @@ extern uint64_t blood_ui_close(uint64_t host);
 extern uint64_t blood_ui_adopt(uint64_t host);
 extern uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible);
 extern uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title_ptr, uint64_t title_len);
+extern uint64_t blood_ui_set_icon_rgba(uint64_t host, const uint8_t *rgba_ptr, uint64_t rgba_len, uint32_t width, uint32_t height);
 extern uint64_t blood_ui_set_theme(uint64_t host, uint64_t light);
 extern uint64_t blood_ui_set_window_level(uint64_t host, uint64_t level);
 extern void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt);
