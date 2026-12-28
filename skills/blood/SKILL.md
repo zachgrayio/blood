@@ -103,7 +103,7 @@ Do not hand-roll, even small helpers: `blood pkg search <query>`, then `blood pk
 - **Common:** retry/backoff/jitter/cron: `schedule` | LRU/TTL/single-flight: `cache` | dotenv+TOML: `config` | rate limit/GCRA: `ratelimit` | pool: `pool` | HTTP/router/OpenAPI/SSE/WS: `http` | SQL: `sql` (`sql.sqlite`/`sql.pg`), `bsqlite`, `pg` | logs/metrics/traces: `log` (`std.Log` sinks), `metrics`, `otel`
 - **In `std`:** `std.Redacted`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`, `std.sys.MemFs`, `cli`, `std.compress` (gzip/deflate/zstd)
 - Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html | Archives: brotli lz4 xz zip tar snappy
-- Net: tls grpc quic jsonrpc jwt mcp | Text: regex diff fuzzy syntax grammar tree_sitter ansi | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
+- Net: tls rustls grpc quic jsonrpc jwt mcp | Text: regex diff fuzzy syntax grammar tree_sitter ansi | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
 - Math/crypto/time: math blas uint kmeans bls crypto kzg merkle secp256k1 time timeline decimal rational | OS/tools: blood_core abi objc jni walk watch verify lua
 
 ## A project
@@ -146,9 +146,9 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ## Install
 
 **Recommended (installer):**
-- **macOS 15+ arm64 / Linux x86-64-v3 (glibc 2.27+):** check [Releases](https://github.com/anomalyco/blood/releases) for a matching latest-release archive, then download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). It installs `blood` and its precompiled `std-store` into `~/.blood` (SHA-256 verified, atomic staging). Then run `export PATH="$HOME/.blood/bin:$PATH"` and `blood --version`. Update with `blood update` (`blood update --check` exits 0 current/no rollout, 1 available, 2 error; manages `~/.blood/toolchains`).
+- **macOS 15+ arm64 / Linux x86-64-v3 (glibc 2.27+):** check [Releases](https://github.com/anomalyco/blood/releases) for a matching archive, then download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). Installs `blood` and `std-store` into `~/.blood` (SHA-256 verified, atomic). Then run `export PATH="$HOME/.blood/bin:$PATH"` and `blood --version`. Update with `blood update` (`blood update --check` exits 0 current/no rollout, 1 available, 2 error; manages `~/.blood/toolchains`).
 - **Linux arm64 (glibc 2.27+):** `install.sh`, `blood update`, and downloads of missing pinned versions use the `linux-arm64` archive when a release has one.
-- **Windows 10/11 x86-64-v3 (experimental in `0.x`):** native builds need Clang 16+, `lld-link`, MSVC C++ Build Tools, Windows SDK. If [Releases](https://github.com/anomalyco/blood/releases) has a Windows ZIP, download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` in PowerShell 5.1 or 7 (`powershell -File install.ps1` or `pwsh -File install.ps1`); it adds `$env:LOCALAPPDATA\Programs\Blood\bin` to user `PATH`. Open a new terminal and run `blood --version`. Otherwise see `docs/windows-bootstrap.md` in the Blood repo.
+- **Windows 10/11 x86-64-v3 (experimental in `0.x`):** native builds need Clang 16+, `lld-link`, MSVC C++ Build Tools, Windows SDK. If [Releases](https://github.com/anomalyco/blood/releases) has a ZIP, download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` in PowerShell (`powershell` or `pwsh -File install.ps1`); adds `$env:LOCALAPPDATA\Programs\Blood\bin` to user `PATH`. Reopen terminal, run `blood --version`, or see `docs/windows-bootstrap.md`.
 
 **Manual verified archive install (into `~/.local/blood`):** one archive per host plus `SHA256SUMS.txt`; each archive holds `blood` and its precompiled `std-store`, which must stay together in `~/.local/blood`. No GitHub account or `gh` is needed:
 
