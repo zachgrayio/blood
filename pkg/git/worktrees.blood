@@ -1,0 +1,51 @@
+/// Read-only enumeration of local worktrees, with no process or environment access.
+namespace git
+
+/// A linked checkout is registered only if both Git pointers agree. A stale
+/// `gitdir` can point into a checkout that was since moved or reinitialized.
+priv fn registered_tree(admin: str, common: str) -> Option<Repo> needs { std.sys.Fs } {
+    let file = std.path.join(admin, "gitdir")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 65_536) ?? return .None
+    let path = bytes.into_str() ?? return .None
+    let value = path.trim_end()
+    let flavor = std.path.host_flavor()
+    if (std.path.file_name_in(flavor, value) ?? "") != ".git" { return .None }
+    let marker = std.path.join_in(flavor, admin, value)
+    let stat = std.sys.Fs.lstat(marker) ?? return .None
+    if stat.kind != .File { return .None }
+    let dir = std.path.parent_in(flavor, marker) ?? return .None
+    let root = std.sys.Fs.resolve(dir) ?? return .None
+    let found = discover(root) ?? return .None
+    if found.git_dir != admin || found.common_dir != common || !found.prefix.is_empty() { return .None }
+    .Some(found)
+}
+
+/// List verified non-bare checkouts of this repository. The main worktree,
+/// when identifiable, comes first. Linked checkouts follow in registry-name
+/// order. Skip stale, malformed, or inaccessible individual registrations.
+/// For a separate git directory no standard pointer to the main root exists;
+/// include it only when `repo` itself identifies that root.
+pub fn Repo.worktrees(repo: Repo) -> Vec<Repo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result: Vec<Repo> = []
+    let common = std.sys.Fs.resolve(repo.common_dir)?
+    let flavor = std.path.host_flavor()
+    let main = if !repo.bare && repo.git_dir == repo.common_dir {
+        repo.root.clone()
+    } else if (std.path.file_name_in(flavor, common) ?? "") == ".git" {
+        std.path.parent_in(flavor, common) ?? ""
+    } else { "" }
+    if main != "" {
+        if (try discover(main)).ok() is .Some(checkout) && checkout.prefix == "" && checkout.git_dir == checkout.common_dir &&
+            (std.sys.Fs.resolve(checkout.common_dir) ?? "") == common { result.push(checkout) }
+    }
+    let registry = std.path.join(common, "worktrees")
+    if !std.sys.Fs.exists(registry)? || std.sys.Fs.stat(registry)?.kind != .Dir { return result }
+    let dirs = std.sys.Fs.list(registry)?
+    dirs.sort_by(|a, b| std.Ord.cmp(a.name, b.name))
+    for dir in dirs {
+        if dir.kind != .Dir { continue }
+        let admin = std.sys.Fs.resolve(std.path.join_in(flavor, registry, dir.name)) ?? continue
+        if registered_tree(admin, common) is .Some(linked) { result.push(linked) }
+    }
+    result
+}
