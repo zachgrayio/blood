@@ -1,6 +1,6 @@
 # Blood packages
 
-Blood's own packages. With a released compiler, `blood pkg add csv` fetches the matching version, and `blood map 'csv.*' --docs` then lists what it offers. Most have a README. Packages marked *early* have had the least testing and use, so expect more bugs and changes there.
+`blood pkg add csv` fetches the matching release. `blood map 'csv.*' --docs` lists its API. Packages marked *early* have had less testing.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
 
@@ -12,6 +12,7 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 - `csv`: CSV and TSV reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
 - `html` (early): entities and escaping
+- `jsonschema` (early): JSON Schema to typed builders and encoders
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
@@ -52,6 +53,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.stdio` (early): MCP server and stdio
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
+- `rustls`: optional native TLS client via rustls-ffi
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets
 
 ## Text and search
@@ -96,7 +98,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `ui.desktop`: file dialogs, links, dock badges and notifications on macOS; dialogs and links on Windows
 - `ui.terminal`: a terminal pane for `ui`
 - `ui.android`, `ui.web`: the Android and browser hosts
-- `tui`: full-screen and inline terminal apps
+- `tui`, `tui.gpu`: terminal apps and desktop grid rendering
 - `terminal`: terminal screens, input decoding and drawing, under `tui`
 - `vt`: a terminal emulator without a window
 - `pty`: starts programs in a pseudo-terminal

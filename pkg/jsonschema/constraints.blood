@@ -1,0 +1,71 @@
+namespace jsonschema
+
+priv fn assertion(condition: str, name: str, key: str) -> str {
+    "    if $condition { fail Invalid { field: \"$name.$key\" } }\n"
+}
+
+priv fn pattern(node: std.json.Value, name: str, arg: str) -> str fails { Error } {
+    let body = ""
+    for key in ["pattern", "not"] {
+        let value = if key == "pattern" { field(node, key) } else { field(field(node, key), "pattern") }
+        if value.as_str() is .Some(source) {
+            let prefix = if key == "pattern" { "!" } else { "" }
+            body.push("    let .Some(rule_$key) = (try regex.Matcher.compile(${literal(source)?}, regex.CompileOptions {})).ok() else { fail Invalid { field: \"$name.pattern\" } }\n")
+            body.push(assertion("${prefix}regex.is_match(rule_$key, $arg)", name, key))
+        }
+    }
+    body
+}
+
+priv fn constrained(mut g: Generator, node: std.json.Value, hint: str, shape: Shape) -> Shape fails { Error } {
+    let body = ""
+    if shape.name == "str" {
+        body.push(pattern(node, hint, "x")?)
+        if field(node, "maxLength").as_u64() is .Some(limit) {
+            body.push(assertion("x.char_count() > $limit", hint, "maxLength"))
+        }
+    }
+    if shape.name == "i64" {
+        if field(node, "minimum").as_i64() is .Some(bound) { body.push(assertion("x < $bound", hint, "minimum")) }
+        if field(node, "maximum").as_i64() is .Some(bound) { body.push(assertion("x > $bound", hint, "maximum")) }
+    }
+    if shape.name == "f64" { body.push(assertion("!std.f64.is_finite(x)", hint, "number")) }
+    if body.is_empty() { return shape.clone() }
+    let encoder = unique(mut g.names, "encode_$hint")
+    g.code.push("\npriv fn $encoder(x: ${shape.name}) -> std.json.Value fails { Invalid } {\n${body}    ${expression(shape, "x")}\n}\n")
+    Shape { encoder, fallible: true, ..shape.clone() }
+}
+
+priv fn collection(mut g: Generator, root: std.json.Value, node: std.json.Value, hint: str, kind: str, path: str) -> Shape fails { Error } {
+    let list = kind == "array"
+    let key = if list { "items" } else { "additionalProperties" }
+    let item = field(node, key)
+    let child = if item.is_null() || item.as_bool() == .Some(true) {
+        Shape { name: "std.json.Value", tag: "Value" }
+    } else { lower(mut g, root, item, "${hint}Item", "$path/$key")? }
+    let ty = if list { "Vec<${child.name}>" } else { "Map<str, ${child.name}>" }
+    let encoder = unique(mut g.names, "encode_$hint")
+    let body = ""
+    let fallible = child.fallible
+    if list {
+        if field(node, "minItems").as_u64() is .Some(limit) { body.push(assertion("x.len() < $limit", hint, "minItems")) }
+        fallible = fallible || !body.is_empty()
+        body.push("    let items = std.buf.new<std.json.Value>()\n    for item in x { items.push(${expression(child, "item")}) }\n    .List { items }\n")
+    } else {
+        if field(node, "maxProperties").as_u64() is .Some(limit) { body.push(assertion("x.len() > $limit", hint, "maxProperties")) }
+        let check = pattern(field(node, "propertyNames"), hint, "key")?
+        fallible = fallible || !body.is_empty() || !check.is_empty()
+        body.push("    let out = std.json.object()\n    for key in x.keys_view() {\n")
+        if !check.is_empty() {
+            body.push("        ")
+            body.push(check.trim().replace("\n", "\n    "))
+            body.push("\n")
+        }
+        let value = if child.name == "std.json.Value" { "item" }
+            else if child.name == "str" && child.encoder == "" { "std.json.Value.Str { value: item.to_owned() }" }
+            else { expression(child, "item") }
+        body.push("        if x.get_view(key) is .Some(item) { out.push(key, $value) }\n    }\n    out.finish()\n")
+    }
+    g.code.push("\npriv fn $encoder(x: $ty) -> std.json.Value${failures(fallible)} {\n$body}\n")
+    Shape { name: ty, tag: if list { "List" } else { "Object" }, encoder, fallible }
+}

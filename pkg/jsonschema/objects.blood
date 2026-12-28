@@ -1,0 +1,49 @@
+namespace jsonschema
+
+priv fn record(mut g: Generator, root: std.json.Value, node: std.json.Value, hint: str, path: str) -> Shape fails { Error } {
+    let name = unique(mut g.names, hint)
+    let required = field(node, "required")
+    let .Object { keys, values } = field(node, "properties") else { fail Error { message: name } }
+    let fields = ""
+    let fallible = false
+    let copies = keys.len() == 1
+    let arguments: Vec<str> = []
+    let initializers: Vec<str> = []
+    let methods = ""
+    let body = ""
+    let names: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let wire = literal(key)?
+        let base = if simple(key) { key.clone() } else { "property_$i" }
+        let id = unique(mut names, base)
+        let token = key.replace("~", "~0").replace("/", "~1")
+        let shape = lower(mut g, root, values.get(i), "$name${type_name(key)}", "$path/properties/$token")?
+        let ty = shape.name.clone()
+        fallible = fallible || shape.fallible
+        copies = copies && shape.copies
+        let copy = if shape.copies { "" } else { ".clone()" }
+        let needed = false
+        for j in 0..required.len() {
+            if (required.at(j) ?? std.json.Value.Null).as_str() == .Some(key.clone()) { needed = true }
+        }
+        if needed {
+            arguments.push("r#$id: $ty")
+            initializers.push("r#$id: r#$id$copy")
+            fields.push("    pub r#$id: $ty,\n")
+            body.push("    out.push($wire, ${expression(shape, "x.r#$id")})\n")
+        } else {
+            fields.push("    pub r#$id: Option<$ty> = .None,\n")
+            body.push("    if x.r#$id is .Some(item) { out.push($wire, ${expression(shape, "item")}) }\n")
+        }
+        let assign = if needed { "value$copy" } else { ".Some(value$copy)" }
+        methods.push("\npub fn $name.with_$id(move x: $name, value: $ty) -> $name {\n    x.r#$id = $assign\n    x\n}\n")
+    }
+    if required.len() != arguments.len() { fail Error { message: "$name: unknown or duplicate required field" } }
+    let derive = if copies { "@derive(Copy)\n" } else { "" }
+    g.code.push("\n${derive}pub struct $name {\n$fields}\n")
+    g.code.push("\npub fn $name.builder(${std.text.join(arguments, ", ")}) -> $name {\n    $name { ${std.text.join(initializers, ", ")} }\n}\n")
+    g.code.push(methods)
+    g.code.push("\npub fn $name.to_value(x: $name) -> std.json.Value${failures(fallible)} {\n    let out = std.json.object()\n${body}    out.finish()\n}\n")
+    Shape { name, tag: "Object", fallible, copies }
+}
