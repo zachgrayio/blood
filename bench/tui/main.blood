@@ -1,0 +1,121 @@
+/// Headless 10..10,000-page `tui.Viewport` + `View.cached_rich_slice` latency benchmark.
+/// Mirrors Freehands's Rust `viewport_speed` (200,000 styled Unicode lines, 120x40 & 92x40).
+namespace bench.tui
+
+priv struct BenchRow {
+    priv prefix: str,
+    priv full: str,
+}
+
+priv fn fmt_u64_8(n: u64) -> str {
+    let s = "$n"
+    if s.len() >= 8 { return "$s " }
+    let pad = "0".repeat(8 - s.len())
+    "$pad$s "
+}
+
+priv const S1: str = "render "
+priv const S2: str = "cached viewport "
+priv const S3: str = "with unicode 日本語 and normal punctuation. "
+priv const S4: str = "Example of a long styled line that wraps to the next row without truncating any text or repeating its prefix."
+priv const TAIL: str = "render cached viewport with unicode 日本語 and normal punctuation. Example of a long styled line that wraps to the next row without truncating any text or repeating its prefix."
+
+priv fn build_rows(count: u64) -> Vec<BenchRow> {
+    let rows: Vec<BenchRow> = Vec.with_capacity<BenchRow>(count)
+    for i in 0..count {
+        let p = fmt_u64_8(i)
+        let full = "$p$TAIL"
+        rows.push(BenchRow { prefix: move p, full: move full })
+    }
+    rows
+}
+
+priv fn draw_frame(
+    mut vp: tui.Viewport,
+    rows: Vec<BenchRow>,
+    cols: u16,
+    height: u16,
+    theme: tui.Theme,
+    mut v: tui.View<u8>,
+    mut l: tui.engine.Laid,
+    mut g: terminal.Grid,
+    mut sc: tui.engine.PaintScratch,
+) -> u64 needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let body_w = if cols > 2 { cols - 2 } else { 1u16 }
+    let bw = body_w.to_u64()
+    let jumped = vp.update(rows.len(), cols, height, |i| {
+        let h = tui.wrapped_lines(rows[i].full, bw, g.width_method)
+        if h == 0 { 1u64 } else { h }
+    })
+    v.reset(cols, height, 0u64, tui.Id.none(), tui.Id.none(), theme)
+    v.width_method = g.width_method
+    v.col(width: .fixed(cols), height: .fixed(height), background: theme.base) { mut v =>
+        for seg in vp.visible {
+            let row = rows[seg.index]
+            let sh = seg.height
+            v.row(width: .fixed(cols), height: .fixed(sh)) { mut v =>
+                v.text(if seg.cut == 0 { "│ " } else { "  " }, width: .fixed(2), height: .fixed(sh), foreground: theme.border)
+                v.cached_rich_slice(seg.index, seg.cut, !jumped, width: .fixed(body_w), height: .fixed(sh), wrap: true) { mut v =>
+                    v.span(row.prefix, foreground: theme.faint.foreground)
+                    v.span(S1, bold: true)
+                    v.span(S2, foreground: theme.accent.foreground)
+                    v.span(S3)
+                    v.span(S4)
+                }
+            }
+        }
+    }
+    v.finish_build()
+    l.width_method = g.width_method
+    tui.engine.layout(v.decl, cols, height, mut l)
+    tui.engine.paint_with_scratch(v.decl, l, theme, mut g, mut sc)
+    std.sys.Clock.now().saturating_sub(start)
+}
+
+priv fn fmt_us(ns: u64) -> str {
+    let whole = ns / 1000
+    let tenths = (ns % 1000) / 100
+    "$whole.$tenths us"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let theme = tui.Theme.from(ui.tokens.Theme.Dark, terminal.ColorDepth.Truecolor)
+        for pages in [10u64, 100, 1000, 10_000] {
+            let rows = build_rows(pages * 20)
+            let vp = tui.Viewport.new()
+            let v = tui.View.new<u8>(256, 120, 40, theme)
+            let l = tui.engine.Laid.new(256)
+            let wide = terminal.new_grid(120, 40)
+            let narrow = terminal.new_grid(92, 40)
+            let sc = tui.engine.PaintScratch.new()
+            let first = draw_frame(mut vp, rows, 120, 40, theme, mut v, mut l, mut wide, mut sc)
+            if (try std.sys.Stdio.write_out("$pages pages (measured=${vp.measured}); first layout + paint: ${fmt_us(first)}\n")) is .Err(_) { return 1u8 }
+            for op in ["static", "scroll", "page", "resize", "first_jump"] {
+                vp.scroll(.Latest)
+                let _ = draw_frame(mut vp, rows, 120, 40, theme, mut v, mut l, mut wide, mut sc)
+                let _ = draw_frame(mut vp, rows, 120, 40, theme, mut v, mut l, mut wide, mut sc)
+                let times: Vec<u64> = Vec.with_capacity<u64>(160)
+                for i in 0..160u64 {
+                    if op == "scroll" {
+                        vp.scroll(.Lines { delta: -1 })
+                    } else if op == "page" {
+                        vp.scroll(if i % 16 < 8 { tui.ViewportScroll.PageUp } else { tui.ViewportScroll.PageDown })
+                    } else if op == "first_jump" {
+                        vp.scroll(if i % 2 == 0 { tui.ViewportScroll.First } else { tui.ViewportScroll.Latest })
+                    }
+                    let dt = if op == "resize" && i % 2 == 0 {
+                        draw_frame(mut vp, rows, 92, 40, theme, mut v, mut l, mut narrow, mut sc)
+                    } else {
+                        draw_frame(mut vp, rows, 120, 40, theme, mut v, mut l, mut wide, mut sc)
+                    }
+                    times.push(dt)
+                }
+                times.sort_by(|a, b| std.Ord.cmp(a, b))
+                if (try std.sys.Stdio.write_out("  $op median ${fmt_us(times[80])}, p95 ${fmt_us(times[151])}\n")) is .Err(_) { return 1u8 }
+            }
+        }
+        0u8
+    }
+}

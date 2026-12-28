@@ -94,6 +94,7 @@ test "the button adds one" {
 - `commands.blood` — `KeyChord` matching and command-palette fuzzy filtering
 - `input.blood` — `ui.doc`-backed `TextInputState`, `TextInputOptions`, `text_input`, and `text_input_themed`
 - `vlist.blood` — Fenwick-tree virtualized variable-height list (`VList`, `Seek`, `VisibleRange`)
+- `viewport.blood` — O(viewport) lazy anchor virtualizer with bounded direct-mapped height cache (`Viewport`, `ViewportWindow`, `ViewportAnchor`, `ViewportScroll`, `ViewportSegment`, `wrapped_lines`), paired with `View.rich_slice` and `View.cached_rich_slice` multi-row/Unicode/jump-bypass raster caching
 - `harness.blood` — headless test driver (`TestApp<Msg>`) and layout/frame/focus audits
 - `kit/` (`namespace tui.kit`) — reusable themed widgets:
   - `chrome.blood` — `KeyHint`, `TabItem`, `panel`, `card`, `status_bar`, `key_hints`, `tabs`
