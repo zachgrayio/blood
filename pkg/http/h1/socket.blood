@@ -745,6 +745,24 @@ pub fn Socket.read(mut s: Socket, mut dst: std.bytes.Bytes, max_bytes: u64, dead
     socket_drain_rx(mut s, mut dst, max_bytes)
 }
 
+/// Nonblocking read for a plain socket, including callers layering their own
+/// TLS or framing. Drain any read-ahead first. None means no bytes available
+/// now, Some(0) means EOF. Never expose a TLS socket's underlying descriptor.
+pub fn Socket.try_read_plain(mut s: Socket, mut dst: std.bytes.Bytes, limit: u64) -> Option<u64>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if s.is_tls() || limit == 0 { fail std.sys.io(.Invalid, "try_read_plain") }
+    if s.buffered() != 0 { return .Some(socket_drain_rx(mut s, mut dst, limit)) }
+    if s.eof { return .Some(0) }
+    let n = match s.io.transport {
+        .Clear(fd) => try { std.sys.Net.recv_upto(fd, mut dst, std.num.min(limit, std.sys.READ_SPARE))? } catch {
+            err => { if socket_is_retryable(err) { return .None }; fail err }
+        },
+        .Tls(_) => fail std.sys.io(.Invalid, "try_read_plain"),
+    }
+    if n == 0 { s.eof = true }
+    .Some(n)
+}
+
 priv fn socket_take_line(mut s: Socket, max_bytes: u64, deadline: u64) -> Option<(u64, u64)>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { std.sys.IoError, tls.Error, std.io.TooLong } {
