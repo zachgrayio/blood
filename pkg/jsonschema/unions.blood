@@ -1,0 +1,85 @@
+namespace jsonschema
+
+priv fn emit_enum(mut g: Generator, name: str, cases: str, arms: str, copies: bool, fallible: bool) -> Shape fails { Error } {
+    if cases.is_empty() { fail Error { message: "$name: empty union" } }
+    let derive = if copies { "@derive(Copy)\n" } else { "" }
+    g.code.push("\n${derive}pub enum $name {\n$cases}\n")
+    g.code.push("\npub fn $name.to_value(x: $name) -> std.json.Value${failures(fallible)} {\n    match x {\n${arms}    }\n}\n")
+    Shape { name: name.clone(), tag: name.clone(), copies, fallible }
+}
+
+priv fn choices(mut g: Generator, options: std.json.Value, hint: str) -> Shape fails { Error } {
+    let cases = ""
+    let arms = ""
+    let tags: Set<str> = Set.new()
+    let .List { items } = options else { fail Error { message: hint.clone() } }
+    let text_yes = false
+    let text_no = false
+    let yes = false
+    let no = false
+    for i in 0..items.len() {
+        if items.get(i).as_str() is .Some(text) {
+            if text == "true" { text_yes = true }
+            if text == "false" { text_no = true }
+        }
+        if items.get(i).as_bool() is .Some(flag) {
+            if flag { yes = true } else { no = true }
+        }
+    }
+    let both = yes && no
+    let string_bool = both && text_yes && text_no && items.len() == 4
+    if string_bool && g.string_bool is .Some(found) { return found.clone() }
+    let name = unique(mut g.names, if string_bool { "StringBool" } else { hint.clone() })
+    if both {
+        let _ = tags.insert("Bool")
+        cases.push("    Bool(bool),\n")
+        arms.push("        .Bool(flag) => .Bool { value: flag },\n")
+    }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if both && item.is_bool() { continue }
+        let text = item.as_str() ?? item.encode()
+        let tag = unique(mut tags, if text == "*" { "Any" } else { type_name(text) })
+        cases.push("    $tag,\n")
+        let result = if item.is_str() { ".Str { value: ${literal(text)?} }" }
+            else if item.is_bool() { ".Bool { value: $text }" }
+            else if item.is_null() { ".Null" }
+            else if item.as_i64().is_some() { "std.json.Value.from_i64($text)" }
+            else { fail Error { message: "$name: unsupported enum value" } }
+        arms.push("        .$tag => $result,\n")
+    }
+    let result = emit_enum(mut g, name, cases, arms, true, false)?
+    if string_bool { g.string_bool = .Some(result.clone()) }
+    result
+}
+
+priv fn union(mut g: Generator, root: std.json.Value, options: std.json.Value, hint: str, path: str) -> Shape fails { Error } {
+    let name = unique(mut g.names, hint)
+    let cases = ""
+    let arms = ""
+    let tags: Set<str> = Set.new()
+    let copies = true
+    let fallible = false
+    let .List { items } = options else { fail Error { message: name } }
+    for i in 0..items.len() {
+        let item = items.get(i).clone()
+        if item.is_str() {
+            let o = std.json.object()
+            o.push("type", item)
+            item = o.finish()
+        }
+        let shape = lower(mut g, root, item, "${name}Case${i + 1}", "$path/$i")?
+        copies = copies && shape.copies
+        fallible = fallible || shape.fallible
+        let base = if field(item, r"$ref").is_str() && shape.tag == "Object" && !shape.name.starts_with("Map<") { shape.name.clone() } else { shape.tag.clone() }
+        let tag = unique(mut tags, base)
+        if shape.name == "()" {
+            cases.push("    $tag,\n")
+            arms.push("        .$tag => .Null,\n")
+        } else {
+            cases.push("    $tag(${shape.name}),\n")
+            arms.push("        .$tag(item) => ${expression(shape, "item")},\n")
+        }
+    }
+    emit_enum(mut g, name, cases, arms, copies, fallible)?
+}
