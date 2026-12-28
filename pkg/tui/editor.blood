@@ -1,0 +1,170 @@
+/// Opt-in textarea editing. The ordinary text input keeps its command-line
+/// shortcuts; applications choose which fields have select-all vs line head.
+namespace tui
+
+/// Active, ordered half-open grapheme selection in document bytes.
+pub fn TextInputState.selection(s: TextInputState) -> Option<ui.doc.ByteSpan> {
+    let a = s.anchor ?? return .None
+    let b = s.caret_pos
+    .Some(ui.doc.ByteSpan { start: std.num.min(a,b), end: std.num.max(a,b) })
+}
+
+pub fn TextInputState.select_all(mut s: TextInputState) {
+    s.anchor = .Some(0)
+    s.caret_pos = s.doc.len()
+    s.goal_col = .None
+}
+
+pub fn TextInputState.cancel_selection(mut s: TextInputState) -> bool {
+    s.anchor.take() is .Some(_)
+}
+
+/// Copy before cutting when an external clipboard can refuse the write.
+pub fn TextInputState.selected_text(s: TextInputState) -> Option<str> {
+    let span = s.selection() ?? return .None
+    if span.len() == 0 { return .None }
+    .Some(s.doc.text()[span.start..span.end].clone())
+}
+
+priv fn remove_selection(mut s: TextInputState, yank: bool) -> bool {
+    let span = s.selection() ?? return false
+    s.anchor = .None
+    if span.len() == 0 { return false }
+    if yank { s.yank = s.doc.text()[span.start..span.end].clone() }
+    input_replace(mut s,span.start,span.end,"")
+}
+
+/// Cut into this editor's yank buffer. No selection means no deletion.
+pub fn TextInputState.cut(mut s: TextInputState) -> bool { remove_selection(mut s,true) }
+
+priv fn editor_delete(mut s: TextInputState, target: u64) -> InputAction {
+    if target == s.caret_pos { return .None }
+    s.anchor = .Some(target)
+    input_action(s.cut())
+}
+
+/// Stop at a hard line boundary rather than consuming the next paragraph.
+priv fn editor_word(mut s: TextInputState, right: bool) {
+    sync_cache(mut s)
+    let at = s.caret_pos
+    let start = input_line_start(s.cache,at)
+    if right {
+        let (end,nl) = tui.engine.line_bounds(s.cache,start,s.cache.len())
+        if char_class_at(s.cache,at) != 1 { at = next_word(s.cache,at) }
+        while at < end && char_class_at(s.cache,at) == 1 { at = std.text.next_grapheme(s.cache,at) }
+        if at >= end && nl < s.cache.len() { at = nl+1 }
+    } else {
+        let target = prev_word(s.cache,at)
+        at = if target < start { std.text.prev_grapheme(s.cache,start) } else { target }
+    }
+    s.caret_pos = at
+    s.goal_col = .None
+}
+
+priv fn editor_block(mut s: TextInputState, up: bool, entire: bool) {
+    sync_cache(mut s)
+    let start = input_line_start(s.cache,s.caret_pos)
+    let x = ui.tokens.str_width_range_with(s.cache,start,s.caret_pos,s.width_method,0)
+    let n = s.cache.len()
+    let (end,nl) = tui.engine.line_bounds(s.cache,start,n)
+    if up {
+        while start > 0 {
+            start = input_line_start(s.cache,start-1)
+            end = tui.engine.line_bounds(s.cache,start,n).0
+            if !entire && start != end && start > 0 && input_line_start(s.cache,start-1) == start-1 { break }
+        }
+    } else {
+        while nl < n {
+            let blank = start == end
+            start = nl+1
+            let next = tui.engine.line_bounds(s.cache,start,n)
+            end = next.0
+            nl = next.1
+            if !entire && blank && start != end { break }
+        }
+    }
+    s.caret_pos = col_to_offset(s.cache,start,end,x,s.width_method)
+    s.goal_col = .None
+}
+
+priv fn editor_move(mut s: TextInputState, code: u32, word: bool, extend: bool, entire: bool) {
+    let old = s.caret_pos
+    if word && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT) { editor_word(mut s,code == terminal.KEY_RIGHT) }
+    else if code == terminal.KEY_LEFT { move_left(mut s,false) }
+    else if code == terminal.KEY_RIGHT { move_right(mut s,false) }
+    else if code == terminal.KEY_HOME { move_home(mut s) }
+    else if code == terminal.KEY_END { move_end(mut s) }
+    else if s.multiline {
+        if word || entire { editor_block(mut s,code == terminal.KEY_UP,entire) }
+        else { editor_vertical(mut s,code == terminal.KEY_UP) }
+    }
+    if !extend { s.anchor = .None }
+    else if old != s.caret_pos && s.anchor is .None { s.anchor = .Some(old) }
+}
+
+/// Arrow and shift selection, Emacs motion and kills, Ctrl+U/R undo/redo,
+/// Ctrl+X/Y cut/yank. The caller owns submit, cancel and system clipboard.
+pub fn TextInputState.handle_editor_key(mut s: TextInputState, key: KeyEvent, select_all: bool = false) -> InputAction {
+    if key.kind == terminal.KEY_RELEASE { return .None }
+    let mods = key.mods & tui.engine.KEY_MOD_MASK
+    let shift = mods & terminal.MOD_SHIFT != 0
+    let chord = mods & ~terminal.MOD_SHIFT
+    let ctrl = chord == terminal.MOD_CTRL
+    let alt = chord == terminal.MOD_ALT
+    let code = key.code
+    if ctrl && code >= 1 && code <= 26 { code += 96 }
+    let both = chord == (terminal.MOD_CTRL | terminal.MOD_ALT)
+    if ctrl || alt || both { code = tui.engine.lower_ascii(code) }
+    if chord == 0 && code == terminal.KEY_ESCAPE && s.cancel_selection() { return .None }
+    if ctrl && code == 'a' && select_all && !shift { s.select_all(); return .None }
+    if ctrl && (code == 'u' || code == 'r') { return input_action(step_history(mut s,code == 'r')) }
+    if ctrl && code == 'x' { return input_action(s.cut()) }
+    if ctrl && code == 'c' {
+        if s.selected_text() is .Some(t) { s.yank = move t; s.anchor = .None }
+        return .None
+    }
+    if ctrl && code == 'y' { let text = s.yank.clone(); return input_action(s.insert(text)) }
+    if ctrl && code == 'm' && s.multiline { return input_action(s.insert("\n")) }
+    if ctrl && (code == 'w' || code == 'k' || code == 'j') || alt && (code == 'd' || code == 'h' || code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE) {
+        if remove_selection(mut s,false) { return .Changed }
+        sync_cache(mut s)
+        let p = s.caret_pos
+        let (end,_) = input_line_bounds(s.cache,p)
+        let start = input_line_start(s.cache,p)
+        let forward = code == 'k' || code == 'd' || code == terminal.KEY_DELETE
+        let target = if forward {
+            if p >= end { std.text.next_grapheme(s.cache,p) }
+            else if code == 'k' { end } else { std.num.min(end,next_word(s.cache,p)) }
+        } else if p == start { std.text.prev_grapheme(s.cache,p) }
+        else if code == 'j' { start } else { std.num.max(start,prev_word(s.cache,p)) }
+        return editor_delete(mut s,target)
+    }
+    if ctrl && (code == 'd' || code == 'h') || chord == 0 && (code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE) {
+        if remove_selection(mut s,false) { return .Changed }
+        return input_action(if code == 'd' || code == terminal.KEY_DELETE { delete_forward(mut s) } else { backspace(mut s) })
+    }
+    if chord == 0 && code == terminal.KEY_TAB && s.multiline {
+        let _ = remove_selection(mut s,false)
+        let count = 4 - s.cursor_coords().0 % 4
+        return input_action(s.insert(" ".repeat(count)))
+    }
+    let motion = code
+    if ctrl || alt || both {
+        if code == 'b' { motion = terminal.KEY_LEFT }
+        if code == 'f' { motion = terminal.KEY_RIGHT }
+        if ctrl && code == 'a' { motion = terminal.KEY_HOME }
+        if ctrl && code == 'e' { motion = terminal.KEY_END }
+        if code == 'p' || alt && (code == '[' || code == '<') { motion = terminal.KEY_UP }
+        if code == 'n' || alt && (code == ']' || code == '>') { motion = terminal.KEY_DOWN }
+    }
+    if both && motion == terminal.KEY_LEFT { motion = terminal.KEY_HOME }
+    if both && motion == terminal.KEY_RIGHT { motion = terminal.KEY_END }
+    if chord == 0 || ctrl || alt || both {
+        if motion == terminal.KEY_LEFT || motion == terminal.KEY_RIGHT || motion == terminal.KEY_HOME || motion == terminal.KEY_END ||
+            motion == terminal.KEY_UP || motion == terminal.KEY_DOWN {
+            editor_move(mut s,motion,alt || ctrl && code == motion,shift,both || alt && (code == '<' || code == '>'))
+            return .None
+        }
+    }
+    s.handle_key(key)
+}

@@ -1,0 +1,129 @@
+/// Soft breaks belong to the view, not to the document or its undo history.
+namespace tui
+
+priv struct InputRows {
+    priv width: u64 = 0
+    priv revision: u64 = 0
+    priv valid: bool = false
+    priv rows: Vec<ui.doc.ByteSpan> = []
+}
+
+priv fn prepare_rows(mut s: TextInputState) {
+    sync_cache(mut s)
+    let width = s.wrap.width
+    if width == 0 || s.wrap.valid && s.wrap.revision == s.rev() { return }
+    s.wrap.rows.clear()
+    let at = 0u64
+    while at <= s.cache.len() {
+        let (end,nl) = tui.engine.line_bounds(s.cache,at,s.cache.len())
+        loop {
+            let br = ui.tokens.wrap_break_with(s.cache,at,end,width,s.width_method)
+            // Keep whitespace editable, even at a soft break.
+            let stop = br.end + std.num.min(br.next-br.end,width.saturating_sub(br.cols))
+            s.wrap.rows.push(ui.doc.ByteSpan { start: at,end: stop })
+            if stop == end { break }
+            at = stop
+        }
+        at = nl + 1
+    }
+    s.wrap.revision = s.rev()
+    s.wrap.valid = true
+}
+
+/// Set soft wrapping in terminal cells (0 disables it) and measure the editor.
+/// This must use the same content width as the input box, excluding its padding.
+pub fn TextInputState.wrap_rows(mut s: TextInputState, width: u64) -> u64 {
+    let w = if s.multiline { width } else { 0u64 }
+    if s.wrap.width != w { s.wrap.width = w; s.wrap.valid = false; s.goal_col = .None }
+    if w == 0 { return s.line_count() }
+    prepare_rows(mut s)
+    s.wrap.rows.len()
+}
+
+/// Visual (column, row) for the selection caret, including soft line breaks.
+pub fn TextInputState.screen_cursor(mut s: TextInputState) -> (u64,u64) {
+    if s.wrap.width == 0 { return s.cursor_coords() }
+    prepare_rows(mut s)
+    let lo = 0u64
+    let hi = s.wrap.rows.len()
+    while lo + 1 < hi {
+        let mid = lo+(hi-lo)/2
+        if s.wrap.rows[mid].start <= s.caret_pos { lo = mid } else { hi = mid }
+    }
+    let row = s.wrap.rows[lo]
+    (ui.tokens.str_width_range_with(s.cache,row.start,std.num.min(row.end,s.caret_pos),s.width_method,0),lo)
+}
+
+priv fn editor_vertical(mut s: TextInputState, up: bool) {
+    if s.wrap.width == 0 { let _ = move_vertical(mut s,up); return }
+    let (x,y) = s.screen_cursor()
+    if up && y == 0 || !up && y+1 >= s.wrap.rows.len() { return }
+    let i = if up { y-1 } else { y+1 }
+    let goal = s.goal_col ?? x
+    s.caret_pos = editor_offset(s,i,goal)
+    s.goal_col = .Some(goal)
+}
+
+priv fn editor_offset(s: TextInputState, i: u64, col: u64) -> u64 {
+    let row = s.wrap.rows[i]
+    let target = col_to_offset(s.cache,row.start,row.end,col,s.width_method)
+    // The boundary shared by soft rows is the start of the next row.
+    if i+1 < s.wrap.rows.len() && target == s.wrap.rows[i+1].start { std.text.prev_grapheme(s.cache,target) }
+    else { target }
+}
+
+/// Place the caret using viewport-relative cells, excluding padding. The
+/// same scroll and soft-break geometry is used by text_input and Up/Down.
+pub fn TextInputState.place_caret(mut s: TextInputState, col: u64, row: u64) {
+    prepare_rows(mut s)
+    let y = s.scroll_y.to_u64().saturating_add(row)
+    let x = s.scroll_x.to_u64().saturating_add(col)
+    if s.wrap.width == 0 {
+        let start = 0u64
+        for _ in 0..y {
+            let nl = tui.engine.line_bounds(s.cache,start,s.cache.len()).1
+            if nl >= s.cache.len() { break }
+            start = nl+1
+        }
+        let end = tui.engine.line_bounds(s.cache,start,s.cache.len()).0
+        s.caret_pos = col_to_offset(s.cache,start,end,x,s.width_method)
+    } else {
+        s.caret_pos = editor_offset(s,std.num.min(y,s.wrap.rows.len()-1),x)
+    }
+    s.anchor = .None
+    s.goal_col = .None
+}
+
+priv fn emit_editor<Msg>(mut v: View<Msg>, key: str, mut s: TextInputState, opts: InputOptions) {
+    let selection = Style { foreground: v.theme.base,background: v.theme.accent.foreground }
+    if s.wrap.width == 0 || s.wrap.rows.len() <= 1 {
+        v.input_box(key,s.cache,opts)
+        if s.selection() is .Some(span) { v.input_span(saturate_u32(span.start),saturate_u32(span.len()),selection) }
+        return
+    }
+    let options = opts
+    let height = std.num.max(1u64,s.last_view_h.to_u64())
+    let y = opts.cursor_row.to_u64()
+    let first = std.num.min(s.scroll_y.to_u64(),y)
+    first = std.num.max(first,(y+1).saturating_sub(height))
+    first = std.num.min(first,s.wrap.rows.len().saturating_sub(height))
+    s.scroll_y = saturate_u32(first)
+    s.scroll_x = 0
+    options.scroll_x = 0
+    options.scroll_y = 0
+    options.cursor_row -= s.scroll_y
+    let block = ""
+    let start = 0u64
+    let end = 0u64
+    for i in first..std.num.min(first+height,s.wrap.rows.len()) {
+        let row = s.wrap.rows[i]
+        if i > first { block.push("\n") }
+        if s.selection() is .Some(span) && span.start < row.end && span.end > row.start {
+            if end == 0 { start = block.len()+span.start.saturating_sub(row.start) }
+            end = block.len()+(std.num.min(span.end,row.end)-row.start)
+        }
+        block.push(s.cache[row.start..row.end])
+    }
+    v.input_box(key,block,options)
+    if end > start { v.input_span(saturate_u32(start),saturate_u32(end-start),selection) }
+}

@@ -229,14 +229,14 @@ priv fn finish_render_overlays<Msg>(mut rt: Runtime<Msg>) {
 
 priv fn end_pass_needs_redraw<Msg>(mut rt: Runtime<Msg>) -> bool {
     rt.view.finish_build()
+    if rt.view.frame_title.take() is .Some(title) && title != rt.title { rt.set_title(title) }
     sync_layout_focus(mut rt)
 }
 
-priv fn paint_and_encode<Msg>(mut rt: Runtime<Msg>, settled: bool) -> u64 {
-    tui.engine.paint(rt.view.decl, rt.laid, rt.theme, mut rt.grid)
+priv fn paint_frame<Msg>(mut rt: Runtime<Msg>, settled: bool) {
+    tui.engine.paint_with_scratch(rt.view.decl, rt.laid, rt.theme, mut rt.grid, mut rt.raster)
     rt.canvas.link_retry = false
     rt.dirty = !settled; rt.layout_dirty = !settled
-    encode_frame(mut rt)
 }
 
 /// Updates dirty flags after a canvas paint pass. `paint_base` already retried a base-only
@@ -262,7 +262,8 @@ pub fn Runtime.render<Msg>(mut rt: Runtime<Msg>, now_ns: u64, draw: |mut View<Ms
     } else {
         false
     }
-    paint_and_encode(mut rt, settled)
+    paint_frame(mut rt, settled)
+    encode_frame(mut rt)
 }
 
 priv fn has_overlay_canvas(d: tui.engine.Decl) -> bool {
@@ -389,7 +390,7 @@ priv struct CanvasIter {
 }
 
 priv fn canvas_iter_begin<Msg>(mut rt: Runtime<Msg>) -> CanvasIter {
-    tui.engine.paint_base(rt.view.decl, rt.laid, rt.theme, mut rt.grid)
+    tui.engine.paint_base_with_scratch(rt.view.decl, rt.laid, rt.theme, mut rt.grid, mut rt.raster)
     let layered = has_overlay_canvas(rt.view.decl)
     let steps = if layered { 1u64 + rt.laid.overlays.len() } else { 1u64 }
     if layered {
@@ -706,7 +707,7 @@ priv fn is_ctrl_c(ev: terminal.Event) -> bool {
 
 /// Runs up to `RENDER_PASSES` render passes directly into `rt.view` until focus/hover
 /// settles, returning `true` when no further pass is needed.
-priv fn settle_view<S: std.Storable, Msg: std.Storable>(
+priv fn settle_view<S: std.Storable + ?Discard, Msg: std.Storable>(
     mut rt: Runtime<Msg>,
     mut state: S,
     now_ns: u64,
@@ -733,7 +734,7 @@ priv fn apply_event_action<Msg>(mut rt: Runtime<Msg>, routed: Option<u32>, ev: t
 /// Dispatches decoded `events` against `state` without compacting `rt.rx`, rebuilding the
 /// declaration and layout before the next event whenever `rt` becomes dirty. Returns `true`
 /// when a callback requested quit or left Ctrl-C unhandled.
-priv fn dispatch_events<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+priv fn dispatch_events<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
     mut rt: Runtime<Msg>,
     mut state: S,
     events: [terminal.Event],
@@ -764,7 +765,7 @@ priv fn dispatch_events<S: std.Storable, Msg: std.Portable + std.Clone + std.Sto
 /// Drains at most `max_batch` queued messages from `rx_ch`, returning `(quit, dirty, more_rx)`.
 /// `more_rx` is true when the batch filled so the loop can render pending frames and poll
 /// non-blockingly before draining again.
-priv fn drain_rx_batch<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+priv fn drain_rx_batch<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
     rx_ch: std.sync.Channel<Msg>,
     mut state: S,
     on: |mut S, move Msg| -> Action,
@@ -791,14 +792,14 @@ priv fn drain_rx_batch<S: std.Storable, Msg: std.Portable + std.Clone + std.Stor
 
 /// Runs the terminal event loop on `rt` until quit or terminal loss, draining messages from
 /// `rx_ch` and input from the terminal. `state` is borrowed mutably so the caller keeps the final
-/// state after exit. `draw` declares the frame directly into `mut View<Msg>` (and may be invoked
+/// state after exit. The loop never drops or copies the state: it may own linear resources. `draw` declares the frame directly into `mut View<Msg>` (and may be invoked
 /// multiple times per frame and between batched events while settling focus/hover), `on` updates
 /// `state` from routed widget messages or `rx_ch`, and `on_event` receives decoded events that
 /// produced no widget message (with `rx` borrowed uncompacted so `Event.Paste` spans stay valid).
 /// Returning `Action.None` for Ctrl-C exits cleanly through `terminal.Host.close`. Clears pending
 /// frame-flush state before closing its host; create a fresh `Runtime` for any subsequent `run`
 /// call or replacement `Host`.
-pub fn run<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+pub fn run<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
     mut rt: Runtime<Msg>,
     mut state: S,
     config: RunConfig,
@@ -812,7 +813,47 @@ pub fn run<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
     run_with_host(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event)
 }
 
-priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Storable>(
+/// Like [[run]], with one additional pass over the final grid per rendered frame,
+/// after overlays and before encoding. Return true to request another draw
+/// (for example, to show a notice after copying a selection).
+pub fn run_decorated<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    config: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: |mut S, mut View<Msg>| -> (),
+    on: |mut S, move Msg| -> Action,
+    on_event: |mut S, terminal.Event, [u8]| -> Action,
+    decorate: |mut S, mut terminal.Grid| -> bool,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let h = open_host(config)
+    run_loop(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event, decorate, |mut _, mut _, _, _, mut _, _| false)
+}
+
+/// Like [[run_decorated]], with a trusted terminal graphics pass. The layer
+/// sees the settled grid and negotiated capabilities. Its bytes are written
+/// *after* the text delta, even when that delta is empty. Preserve the cursor
+/// and pen; never include untrusted control strings. Call terminal.invalidate
+/// on the grid to repaint a removed raster. Return true to schedule a redraw.
+/// The last call (closing = true) can free uploads before leaving the screen.
+pub fn run_layered<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    config: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: |mut S, mut View<Msg>| -> (),
+    on: |mut S, move Msg| -> Action,
+    on_event: |mut S, terminal.Event, [u8]| -> Action,
+    decorate: |mut S, mut terminal.Grid| -> bool,
+    layer: |mut S, mut terminal.Grid, terminal.Caps, terminal.InputForm, mut std.bytes.Bytes, bool| -> bool,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let h = open_host(config)
+    run_loop(mut rt, mut state, move h, config, wch, rx_ch, draw, on, on_event, decorate, layer)
+}
+
+priv fn run_with_host<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
     mut rt: Runtime<Msg>,
     mut state: S,
     move h: terminal.Host,
@@ -822,6 +863,22 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
     draw: |mut S, mut View<Msg>| -> (),
     on: |mut S, move Msg| -> Action,
     on_event: |mut S, terminal.Event, [u8]| -> Action,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    run_loop(mut rt, mut state, move h, cfg, wch, rx_ch, draw, on, on_event, |mut _, mut _| false, |mut _, mut _, _, _, mut _, _| false)
+}
+
+priv fn run_loop<S: std.Storable + ?Discard, Msg: std.Portable + std.Clone + std.Storable>(
+    mut rt: Runtime<Msg>,
+    mut state: S,
+    move h: terminal.Host,
+    cfg: RunConfig,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<Msg>,
+    draw: |mut S, mut View<Msg>| -> (),
+    on: |mut S, move Msg| -> Action,
+    on_event: |mut S, terminal.Event, [u8]| -> Action,
+    decorate: |mut S, mut terminal.Grid| -> bool,
+    layer: |mut S, mut terminal.Grid, terminal.Caps, terminal.InputForm, mut std.bytes.Bytes, bool| -> bool,
 ) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     if !h.is_tty() {
         clear_flush_state(mut rt)
@@ -834,6 +891,7 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
     }
     let scratch: [u8; 4096] = [0; 4096]
     let events = Vec.with_capacity<terminal.Event>(64u64)
+    let graphics = std.bytes.Bytes.new()
     let quit = false
     let status = 0i32
     let next_tick = if cfg.tick_ms > 0 { add_ns(h.now(), cfg.tick_ms) } else { 0u64 }
@@ -852,8 +910,12 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
         if rt.is_dirty() {
             let now = h.now()
             let settled = settle_view(mut rt, mut state, now, draw)
-            let _ = paint_and_encode(mut rt, settled)
-            if !rt.flush(mut h) {
+            paint_frame(mut rt, settled)
+            if decorate(mut state, mut rt.grid) { rt.mark_dirty() }
+            graphics.clear()
+            if layer(mut state, mut rt.grid, rt.caps, rt.keys.cursor.form, mut graphics, false) { rt.mark_dirty() }
+            let _ = encode_frame(mut rt)
+            if !rt.flush(mut h) || graphics.len() > 0 && !h.write(graphics.view_of()) {
                 status = 1
                 break
             }
@@ -861,7 +923,8 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
                 retry_dl = add_ns(h.now(), SETTLE_RETRY_MS)
             }
         }
-        let wait_base = min_deadline(next_tick, retry_dl)
+        let scheduled = rt.view.redraw_at
+        let wait_base = min_deadline(scheduled, min_deadline(next_tick, retry_dl))
         let deadline = rt.keys.wait_deadline(wait_base)
         compact_rx_impl(mut rt)
         let poll_dl = if more_rx { 1u64 } else { deadline }
@@ -894,6 +957,7 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
                 quit = true
             }
         }
+        if scheduled != 0 && h.now() >= scheduled { rt.mark_dirty() }
         if cfg.tick_ms > 0 {
             let now2 = h.now()
             if now2 >= next_tick {
@@ -902,6 +966,9 @@ priv fn run_with_host<S: std.Storable, Msg: std.Portable + std.Clone + std.Stora
             }
         }
     }
+    graphics.clear()
+    let _ = layer(mut state, mut rt.grid, rt.caps, rt.keys.cursor.form, mut graphics, true)
+    if graphics.len() > 0 && !h.write(graphics.view_of()) { status = 1 }
     clear_host_progress(mut rt, mut h)
     clear_flush_state(mut rt)
     let hc = terminal.Host.close(move h)
