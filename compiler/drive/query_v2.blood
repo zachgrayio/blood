@@ -36,7 +36,7 @@ pub fn query_v2_validate(inv: CliInvocation) -> QueryAdmission {
         // `test` is routed to `dispatch_test_plan_k2`; `NoStore` verbs are handled before
         // `query_v2_validate` is called.
         .Test | .New | .BuildStdStore | .Run | .Pkg | .Guide
-            | .Cache | .Toolchain | .Update | .Lsp | .Rewrite => .Unsupported
+            | .Cache | .Toolchain | .Update | .Lsp | .Repl | .Rewrite => .Unsupported
     }
 }
 
@@ -541,7 +541,7 @@ priv fn root_allows_std_discover_fallback(mut disk: blood.drive_core.Disk, root:
 /// The checkout half shared by `show` and `map`: discover, capture, import, prepare and
 /// choose the close target, without a check, a seal hit or a publication. The owner cursor moves to
 /// the prepared candidate; `pin` refuses every later read once that cursor or its backing moves.
-pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity) -> Result<Qv2Prepared, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, writer: u64 = blood.query.K2_WRITER) -> Result<Qv2Prepared, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if inv.read_only_store { lib.frozen = true }
     let fmt = inv.format
     let disk = blood.drive_core.system_disk()
@@ -592,7 +592,7 @@ pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
         else { query_v2_capture(mut disk, root, program, mut stats, false) }
     let stale = admit_stale_policy(mut disk, db, branch, root, request.upstream)
     let opened = admit_open_store(
-        mut disk, policy, .Some(db), store_dir, blood.query.K2_WRITER, branch,
+        mut disk, policy, .Some(db), store_dir, writer, branch,
         .CreateIfMissing, inv.verb, query_std_backing(lib), stale,
     )
     let owner = match opened {
@@ -968,4 +968,32 @@ priv fn qv2_library(mut disk: blood.drive_core.Disk, inv: CliInvocation, image: 
     let root = qv2_checkout_root(mut disk, inv)?
     let lib = qv2_load_std(mut disk, inv, root, image)?
     (lib, root)
+}
+
+/// Resolve the normal checkout and sealed library but never stage notebook
+/// code in the developer's branch. Only the import queries use this store.
+priv fn project_repl(mut disk: blood.drive_core.Disk, inv: CliInvocation, identity: blood.emit.BinaryIdentity, host: blood.repl.Permissions) -> blood.diag.Rendered needs { std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        try {
+            let check = CliInvocation { cmd: .Check { names: [] }, verb: "check", ..inv.clone() }
+            let root = qv2_checkout_root(mut disk, check)?
+            let lib = qv2_load_std(mut disk, check, root, identity.image)?
+            let scratch = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-repl")?
+            defer { let _ = (try std.os.remove_all(scratch)).ok() }
+            check.db = scratch.clone()
+            check.branch = blood.query.IMAGE_BRANCH
+            let prep = match qv2_prepare(check, root, mut lib, identity, blood.query.IMAGE_WRITER) {
+                .Ok(value) => value
+                .Err(error) => return error
+            }
+            let project = blood.repl.Project.open(move prep.pin, move prep.request)?
+            blood.diag.Rendered { text: "", code: blood.repl.run(host, move project) }
+        } catch {
+            CheckoutRootMismatch { text, .. } => cli_usage_refusal(text, inv.format)
+            blood.drive_core.BackingRefused { dir, .. } => cli_usage_refusal("could not mount the standard library: $dir", inv.format)
+            blood.drive_core.IoFailed { path, code } => cli_usage_refusal(blood.drive_core.io_code_text(path, code), inv.format)
+            std.os.Errno { code } => cli_usage_refusal("could not create REPL scratch directory (error $code)", inv.format)
+            fault => cli_usage_refusal(qv2_query_fault_text(fault), inv.format)
+        }
+    }
 }
