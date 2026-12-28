@@ -113,6 +113,14 @@ when `--cache` is given. Without these, bgrep reads and writes no cache. The ind
 You can delete it at any time. bgrep checks each file's identity, size and timestamps before
 skipping it, and falls back to a normal scan when the index is missing, damaged or can't help.
 
+## Embedding
+
+On Linux x64 and macOS arm64, `blood build --emit staticlib bgrep.bgrep_run -o libbgrep.a`
+exports `uint8_t bgrep_run(const uint8_t *args, size_t len)`. Pass every argument
+**after** the executable name, each followed by NUL (even the last). Use as a
+one-shot CLI entry: it owns process stdio, environment and SIGPIPE handling.
+Check `blood_last_trap_code()` on the same thread before accepting exit code 0.
+
 ## Limits
 
 - Some `rg` flags are not implemented and exit 2 as unrecognized. They include `--pre`,
