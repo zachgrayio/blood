@@ -149,6 +149,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `ui.android` | the Android and browser hosts | `ffi` (via dep) |
 | `ui.web` | the Android and browser hosts | pure |
 | `tui` | full-screen and inline terminal apps | `Env`, `ffi` |
+| `tui.gpu` | draws a `terminal.Grid` on a desktop `ui.View` without a PTY | `Env` |
 | `terminal` | terminal screens, input decoding and drawing, under `tui` | `Env`, `ffi` |
 | `vt` | a terminal emulator without a window | pure |
 | `pty` | starts programs in a pseudo-terminal | `ffi` |
