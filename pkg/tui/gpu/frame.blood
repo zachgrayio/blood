@@ -104,12 +104,26 @@ priv fn paint_run<Msg>(mut v: ui.View<Msg>, rect: ui.Rect, o: Options, style: te
 /// Paint the grid's next frame without committing damage or modifying its grapheme pool.
 /// The frame owns one clipped node, not a retained widget per glyph.
 pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, grid: terminal.Grid, options: Options) {
+    draw_with_icons(mut v,key,grid,options,[])
+}
+
+/// Host-owned square texture for one exact, non-ASCII grapheme. An absent
+/// image falls through to normal font shaping; the grid and copy text stay
+/// unchanged. Useful for symbols missing from a platform's monospace face.
+pub struct CellIcon { pub cluster: str, pub image: ui.ImageId }
+
+/// As draw, with optional, already uploaded icons. Match whole clusters
+/// rather than their leading scalar so that modifiers aren't discarded.
+pub fn draw_with_icons<Msg>(mut v: ui.View<Msg>, key: str, grid: terminal.Grid, options: Options, icons: [CellIcon]) {
     if grid.cols == 0 || grid.rows == 0 || options.width <= 0.0 || options.height <= 0.0 { return }
     let style = v.style(ui.Style { bg: .Some(color(.Default, options.background)), clip_children: true })
     v.stack(key, ui.Box {
         style, w: .Fixed { pt: grid.cols.to_f32() * options.width },
         h: .Fixed { pt: grid.rows.to_f32() * options.height },
     }) { mut v =>
+        // View paint primitives must precede children of this stack. Queue
+        // image nodes until the last text, rule and cursor have been painted.
+        let sprites: Vec<(ui.Rect,ui.ImageId)> = []
         let scratch = std.bytes.Bytes.new()
         for row in 0..grid.rows {
             let col: u64 = 0
@@ -127,7 +141,14 @@ pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, grid: terminal.Grid, options: Op
                 }
                 let rect = ui.Rect.new(col.to_f32() * options.width, row.to_f32() * options.height,
                     (end - col).to_f32() * options.width, options.height)
-                paint_run(mut v, rect, options, terminal.unpack_style(c.a, c.b), scratch.to_str() ?? "�",arms,if glyph == 0x2501 { 2.0 } else { 1.0 })
+                let style = terminal.unpack_style(c.a, c.b)
+                let text = scratch.to_str() ?? "�"
+                let icon = ui.ImageId.none()
+                if arms == 0 && !ascii(c) && !terminal.attr_has(style.attr,terminal.ATTR_HIDDEN) {
+                    for item in icons { if item.cluster == text { icon = item.image; break } }
+                }
+                paint_run(mut v, rect, options, style, if icon.is_none() { text } else { "" },arms,if glyph == 0x2501 { 2.0 } else { 1.0 })
+                if !icon.is_none() { sprites.push((rect,icon)) }
                 col = end
             }
         }
@@ -136,6 +157,14 @@ pub fn draw<Msg>(mut v: ui.View<Msg>, key: str, grid: terminal.Grid, options: Op
                 at: ui.Rect.new(grid.cursor_col.to_f32() * options.width, grid.cursor_row.to_f32() * options.height, 1.0, options.height),
                 fill: color(.Default, options.foreground),
             })
+        }
+        for i in 0..sprites.len() {
+            let (rect,icon) = sprites[i]
+            let side = std.num.min(rect.w,rect.h)
+            let pad = ui.Insets { left: rect.x+(rect.w-side)*0.5, top: rect.y+(rect.h-side)*0.5, right: 0.0, bottom: 0.0 }
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                v.image("image", ui.Size { w: side, h: side }, icon)
+            }
         }
     }
 }
