@@ -367,3 +367,44 @@ test "SseHub preserves FIFO order across tombstone compaction and lazy pending c
     }
     assert ok_compact && sse_hub_test_verify_compaction_and_tombstones()
 }
+
+test "ReplyDecoder leaves coalesced tails and bounds fragmented chunks" {
+    let d = ReplyDecoder {}
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n")
+    assert d.take_head(mut rx)? is .None
+    rx.push_str("\r\n3\r\na")
+    assert d.take_head(mut rx)? is .Some(h) && h.status == 200
+    assert !d.read_body(mut rx, mut out, 3)?
+    assert (try d.finish()) is .Err
+    rx.push_str("bc\r\n0\r\n\r\nnext")
+    assert d.read_body(mut rx, mut out, 2)?
+    d.finish()?
+    assert rx.view_of() == b"next" && out.view_of() == b"abc"
+}
+
+test "ReplyDecoder checks sized limits and EOF before completion" {
+    for cap in [1u64, 2u64] {
+        let d = ReplyDecoder {}
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxy")
+        assert d.take_head(mut rx)? is .Some(_)
+        if cap < 2 {
+            let too_large = try { let _ = d.read_body(mut rx, mut out, cap)?; false } catch { BodyTooLarge { .. } => true, BadReply { .. } => false }
+            assert too_large
+        }
+        else { assert !d.read_body(mut rx, mut out, cap)?; assert (try d.finish()) is .Err }
+    }
+}
+
+test "SSE configurable per-line and multiline data bounds" {
+    let p = SseParser { max_line: 7, max_data: 3 }
+    let out: Vec<SseEvent> = []
+    sse_test_drain(mut p, b"data:x\ndata:y\n\n", mut out)?
+    assert out.len() == 1 && out[0].data == "x\ny"
+    assert (try sse_test_drain(mut p, b"data:x\ndata:yz\n", mut out)) is .Err
+    sse_test_drain(mut p, b"data:aa", mut out)?
+    assert (try sse_test_drain(mut p, b"b\n", mut out)) is .Err
+}
