@@ -52,6 +52,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.stdio` (early): MCP server and stdio
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
+- `rustls` (early): optional TLS client over `rustls-ffi`
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
 - `tls.openssl` (early): Linux OpenSSL 3 `tls.Tls`
 

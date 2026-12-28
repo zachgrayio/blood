@@ -1,0 +1,159 @@
+/// Transport-independent TLS client. The caller owns the socket, scheduling,
+/// and deadlines. Even with a private root the server name is always checked.
+namespace rustls
+
+@derive(Copy)
+pub enum Error {
+    InvalidName,
+    InvalidProtocol,
+    NativeError { code: u32 },
+    NoProgress,
+    Closed,
+}
+
+priv fn check(code: u32) fails { Error } {
+    if code != 7000 { fail .NativeError { code } }
+}
+
+priv fn checked(ptr: u64) -> u64 fails { Error } {
+    if ptr == 0 { fail .NoProgress }
+    ptr
+}
+
+priv fn verify_with(provider: u64, pem: Option<[u8]>) -> u64 needs { Native } fails { Error } {
+    let verifier = 0u64
+    if pem is .Some(data) {
+        let roots = checked(Native.roots())?
+        defer Native.free_roots(roots)
+        check(Native.add_roots(roots, data, true))?
+        let store = 0u64
+        check(Native.store(roots, mut store))?
+        defer Native.free_store(store)
+        let web = checked(Native.web(provider, store))?
+        defer Native.free_web(web)
+        check(Native.verifier(web, mut verifier))?
+    } else { check(Native.platform(provider, mut verifier))? }
+    checked(verifier)?
+}
+
+/// Reuse a configuration across connections with the same trust policy.
+pub linear struct Config { priv raw: u64 }
+
+/// TLS 1.3 and 1.2 with platform trust, or exclusively the specified PEM roots.
+/// ALPN IDs are sent in order and must each be 1..255 bytes long.
+pub fn Config.open(protocols: Vec<str>, pem: Option<[u8]> = .None) -> Config needs { Native } fails { Error } {
+    let provider = checked(Native.provider())?
+    defer Native.free_provider(provider)
+    let verifier = verify_with(provider, pem)?
+    defer Native.free_verifier(verifier)
+    let builder = 0u64
+    let versions: [u16; 2] = [0x304, 0x303]
+    check(Native.builder(provider, versions, mut builder))?
+    Native.verify(builder, verifier)
+    if !protocols.is_empty() {
+        errdefer Native.free_builder(builder)
+        provide { std.mem.Arena } {
+            let alpn: Vec<Protocol> = []
+            let size = 0u64
+            for id in protocols {
+                size += id.len() + 1
+                if id.is_empty() || id.len() > 255 || size > 65535 { fail Error.InvalidProtocol }
+                let text = std.ffi.CStr.from_str(id) ?? fail Error.InvalidProtocol
+                alpn.push(Protocol { data: text.as_ptr(), len: id.len() })
+            }
+            check(Native.alpn(builder, alpn.view_of()))?
+        }
+    }
+    // Unlike the verifier builders, build consumes this one even on error.
+    let config = 0u64
+    check(Native.build(builder, mut config))?
+    Config { raw: checked(config)? }
+}
+
+pub fn Config.close(move config: Config) needs { Native } {
+    let Config { raw } = move config
+    Native.free_config(raw)
+}
+
+/// Nonblocking TLS engine. Release on every exit, including handshake errors.
+pub linear struct Client { priv raw: u64, priv closing: bool = false, priv failed: bool = false }
+
+pub fn Client.open(config: Config, host: str) -> Client needs { Native } fails { Error } {
+    let conn = 0u64
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(host) ?? fail Error.InvalidName
+        check(Native.client(config.raw, name, mut conn))?
+    }
+    Client { raw: checked(conn)? }
+}
+
+pub fn Client.close(move c: Client) needs { Native } {
+    let Client { raw, .. } = move c
+    Native.free(raw)
+}
+
+pub fn Client.handshaking(c: Client) -> bool needs { Native } { Native.negotiating(c.raw) }
+pub fn Client.wants_write(c: Client) -> bool needs { Native } { Native.wants_write(c.raw) }
+
+/// Queue close_notify. Drain outgoing bytes before closing the transport.
+pub fn Client.shutdown(mut c: Client) needs { Native } {
+    if !c.closing { Native.notify(c.raw); c.closing = true }
+}
+
+pub fn Client.alpn(c: Client) -> Option<str> needs { Native } fails { Error } {
+    let data = 0u64
+    let len = 0u64
+    Native.protocol(c.raw, mut data, mut len)
+    if len == 0 { return .None }
+    if len > 255 || data == 0 { fail .InvalidProtocol }
+    let buf = [0u8; 255]
+    let _ = Native.copy(mut buf, data, len)
+    .Some(std.text.from_utf8_lossy(buf[0..len]))
+}
+
+/// Process a prefix of received ciphertext. Zero means drain plaintext and
+/// any outstanding writes before feeding more input. Retain the unconsumed
+/// suffix for the next call. On failure discard the connection, never retry.
+pub fn Client.receive(mut c: Client, wire: [u8]) -> u64 needs { Native } fails { Error } {
+    if wire.is_empty() { return 0 }
+    if c.failed { fail .Closed }
+    errdefer { c.failed = true }
+    let chunk = Chunk {}
+    chunk.len = std.slice.copy_bytes(mut chunk.data, wire)
+    let n = 0u64
+    if Native.ingest(c.raw, Native.source(), chunk, mut n) != 0 || n > chunk.len { fail .NoProgress }
+    check(Native.process(c.raw))?
+    n
+}
+
+/// Append one outgoing ciphertext fragment. Returns zero if fully drained.
+pub fn Client.drain(mut c: Client, mut dst: std.bytes.Bytes) -> u64 needs { Native } fails { Error } {
+    if !c.wants_write() { return 0 }
+    let chunk = Chunk {}
+    let n = 0u64
+    if Native.emit(c.raw, Native.sink(), mut chunk, mut n) != 0 || n == 0 || n > chunk.data.len() { fail .NoProgress }
+    dst.push_bytes(chunk.data[0..n])
+    n
+}
+
+/// Queue plaintext only after server authentication. Drain after every write.
+pub fn Client.write(mut c: Client, data: [u8]) -> u64 needs { Native } fails { Error } {
+    if c.failed || c.closing || c.handshaking() { fail .Closed }
+    if data.is_empty() { return 0 }
+    let n = 0u64
+    check(Native.write(c.raw, data, mut n))?
+    if n == 0 || n > data.len() { fail .NoProgress }
+    n
+}
+
+/// None means more TLS input is needed. Some(0) means clean TLS EOF.
+pub fn Client.read(mut c: Client, mut dst: [u8]) -> Option<u64> needs { Native } fails { Error } {
+    if c.failed { fail .Closed }
+    if dst.is_empty() { fail .NoProgress }
+    let n = 0u64
+    let result = Native.read(c.raw, mut dst, mut n)
+    if result == 7011 { return .None }
+    errdefer { c.failed = true }
+    check(result)?
+    .Some(n)
+}
