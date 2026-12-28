@@ -26,7 +26,8 @@ defer client.close()
 - While `wants_write()`, `drain(mut bytes)` appends ciphertext. Send all of
   it, preserving partial writes. Start by sending the ClientHello.
 - Feed incoming ciphertext with `receive(bytes)`, consuming only the returned
-  count. Check for queued output after every step. Only send application data
+  count. A zero count requires draining pending plaintext or TLS output,
+  not discarding the ciphertext. Check for queued output after every step. Only send application data
   after `handshaking()` becomes false and checking `alpn()` as appropriate.
 - `write(bytes)` accepts a plaintext prefix. `read(mut buffer)` returns a byte
   count, `None` for more input, or `Some(0)` on authenticated end of stream.

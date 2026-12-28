@@ -10,6 +10,12 @@ priv fn fanout(path: str, flavor: std.path.PathFlavor) -> str fails { std.sys.Io
 priv fn Store.publish(store: Store, kind: git.ObjectKind, data: [u8]) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     if data.len > store.max_object_bytes { fail git.Error.ObjectTooLarge { size: data.len } }
     let id = git.Oid.hash_object(store.format, kind, data)
+    store.publish_verified(id, kind, data)?
+    id
+}
+
+priv fn Store.publish_verified(store: Store, id: git.Oid, kind: git.ObjectKind, data: [u8]) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if data.len > store.max_object_bytes { fail git.Error.ObjectTooLarge { size: data.len } }
     let path = loose_path(store.objects_dir, id)
     let parent = fanout(path, std.path.host_flavor())?
     if std.sys.Fs.lstat(store.objects_dir)?.kind != .Dir { fail std.sys.io(.NotDir, store.objects_dir) }
@@ -24,14 +30,13 @@ priv fn Store.publish(store: Store, kind: git.ObjectKind, data: [u8]) -> git.Oid
     if existing is .Some(bytes) {
         let old = parse_loose(bytes.view_of(), store.max_object_bytes)?
         if old.kind != kind || !std.bytes.eq(old.data.view_of(), data) { fail git.Error.ChecksumMismatch }
-        return id
+        return
     }
     let raw = git.internal.object_header(kind, data.len)
     raw.push_bytes(data)
     let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
     if compressed.len() > MAX_LOOSE_COMPRESSED { fail git.Error.ObjectTooLarge { size: compressed.len() } }
     std.sys.Fs.write_atomic(path, compressed.view_of())?
-    id
 }
 
 /// Stores bytes verbatim, without checkout filters or line ending conversion.
@@ -111,6 +116,9 @@ pub fn Store.write_commit(store: Store, tree: git.Oid, parents: Vec<git.Oid>, au
 pub fn Store.import_graph(mut dest: Store, mut source: Store, roots: Vec<git.Oid>) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     if source.format != dest.format { fail git.Error.InvalidOid }
     let pending: Vec<(git.Oid, bool)> = []
+    // Retain verified parents until publication, bounded even for deep histories.
+    let retained: Vec<(git.Oid, Object)> = []
+    let bytes = 0u64
     let visited = std.Set.new<git.Oid>()
     for id in roots {
         check_id(dest.format, id)?
@@ -119,6 +127,12 @@ pub fn Store.import_graph(mut dest: Store, mut source: Store, roots: Vec<git.Oid
     loop {
         let (id, ready) = pending.pop() ?? break
         if !ready && (!visited.insert(id) || dest.exists(id)) { continue }
+        if ready && !retained.is_empty() && retained[retained.len()-1].0 == id {
+            let (_, cached) = retained.pop() ?? fail git.Error.InvalidOid
+            bytes -= cached.data.len()
+            dest.publish_verified(id, cached.kind, cached.data.view_of())?
+            continue
+        }
         let obj = source.read(id)?
         if git.Oid.hash_object(source.format, obj.kind, obj.data.view_of()) != id { fail git.Error.ChecksumMismatch }
         if !ready && obj.kind != .Blob {
@@ -138,8 +152,12 @@ pub fn Store.import_graph(mut dest: Store, mut source: Store, roots: Vec<git.Oid
                 .Tag => pending.push((parse_tag(source.format, obj.data.view_of())?.target, false))
                 .Blob => ()
             }
+            if obj.data.len() <= (8u64 << 20) - bytes {
+                bytes += obj.data.len()
+                retained.push((id, move obj))
+            }
             continue
         }
-        if dest.publish(obj.kind, obj.data.view_of())? != id { fail git.Error.ChecksumMismatch }
+        dest.publish_verified(id, obj.kind, obj.data.view_of())?
     }
 }
