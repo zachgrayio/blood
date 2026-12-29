@@ -1,0 +1,53 @@
+namespace rkyv
+
+/// Every referenced allocation must precede the root and follow its siblings.
+/// Consume each once, so a corrupt vector cannot amplify one string N times.
+priv fn pointee(b: [u8], base: u64, field: u64) -> u64 fails { Error } {
+    if std.bytes.load_u32_le(b, field) == 0 { return base }
+    let distance = 0x100000000u64 - std.bytes.load_u32_le(b, field).to_u64()
+    if distance > 0x80000000 || distance > base { fail Error.Invalid }
+    base - distance
+}
+
+pub fn read_text(b: [u8], at: u64, mut cursor: u64, limit: u64) -> str fails { Error } {
+    check_field(b.len, at, 8)?
+    if cursor > limit || limit > at || b.len > 0x7fffffff { fail Error.Invalid }
+    if (b[at] & 192) != 128 {
+        let end = std.bytes.find_byte(b, at, at + 8, 255)
+        for i in end..at + 8 { if b[i] != 255 { fail Error.Invalid } }
+        return std.text.from_utf8_slice(b[at..end]) ?? fail Error.Invalid
+    }
+    let word = std.bytes.load_u32_le(b, at).to_u64()
+    let n = (word & 63) | ((word >> 8) << 6)
+    let start = pointee(b, at, at + 4)?
+    if start != cursor || n <= 8 || start + n > limit { fail Error.Invalid }
+    cursor += n
+    std.text.from_utf8_slice(b[start..cursor]) ?? fail Error.Invalid
+}
+
+pub fn read_optional(b: [u8], at: u64, mut cursor: u64, limit: u64) -> Option<str> fails { Error } {
+    check_field(b.len, at, 12)?
+    if cursor > limit || limit > at || b.len > 0x7fffffff { fail Error.Invalid }
+    if b[at] > 1 { fail Error.Invalid }
+    if b[at] == 0 { return .None }
+    .Some(read_text(b, at + 4, mut cursor, limit)?)
+}
+
+pub fn read_list(b: [u8], at: u64, mut cursor: u64, limit: u64) -> Vec<str> fails { Error } {
+    check_field(b.len, at, 8)?
+    if cursor > limit || limit > at || b.len > 0x7fffffff { fail Error.Invalid }
+    let table = pointee(b, at, at)?
+    let count = std.bytes.load_u32_le(b, at + 4).to_u64()
+    let end = table + count * 8
+    if table < cursor || table % 4 != 0 || end > limit { fail Error.Invalid }
+    let items: Vec<str> = []
+    for i in 0..count { items.push(read_text(b, table + 8 * i, mut cursor, table)?) }
+    if aligned(cursor, 4) != table { fail Error.Invalid }
+    cursor = end
+    items
+}
+
+/// Reject unconsumed data between the last allocation and the root.
+pub fn complete(cursor: u64, root: u64, alignment: u64) -> bool {
+    (alignment == 4 || alignment == 8 || alignment == 16) && cursor <= root && root <= 0x7fffffff && aligned(cursor, alignment) == root
+}
