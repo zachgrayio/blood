@@ -48,6 +48,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `pdf` | reads, splits and merges PDFs, and extracts raw text | pure |
 | `proto` | Protobuf encoding, decoding and code generation | pure |
 | `proto.gen` | Protobuf encoding, decoding and code generation | pure |
+| `rkyv` (early) | checked rkyv 0.8 string and vector archive subset | pure |
 | `semver` (early) | semantic versions and version requirements | pure |
 | `toml` | parses, edits and formats TOML, keeping comments | pure |
 | `xml` | scans XML 1.0 a chunk at a time | pure |

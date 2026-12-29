@@ -1,6 +1,6 @@
 # Blood packages
 
-Blood's own packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. Packages marked *early* have had the least testing and use, so expect more bugs and changes there.
+Blood's packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. *Early* ones are less tested; expect more bugs and changes.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
 
@@ -18,6 +18,7 @@ Blood's own packages. `blood pkg add csv` fetches the matching release; `blood m
 - `parquet` (early): reads Apache Parquet files
 - `pdf`: reads, splits and merges PDFs, and extracts raw text
 - `proto`, `proto.gen`: Protobuf encoding, decoding and code generation
+- `rkyv` (early): checked rkyv 0.8 string and vector archive subset
 - `semver` (early): semantic versions and version requirements
 - `toml`: parses, edits and formats TOML, keeping comments
 - `xml`: scans XML 1.0 a chunk at a time
