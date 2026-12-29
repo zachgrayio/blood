@@ -905,20 +905,36 @@ priv fn env_has_malloc_override(env: u64) -> bool {
 priv fn tune_glibc_mmap(total: u64) {
     if std.os.target_os() != 0u8 { return () }
     if !std.os.linux() || (total < GLIBC_MMAP_TRIGGER && rt_state_get(STATE_HEAP_BYTES) < GLIBC_MMAP_TRIGGER) { return () }
-    if (tls_get(TLS_FLAGS) & (CACHE_SAN_ACTIVE | POOL_WORKER_BIT)) != 0u64 { return () }
-    if std.rt.atomic_load_at<u32>(root_at(ROOT_GLIBC_ONCE), std.sync.Ordering.Acquire) != 0u32 { return () }
+    let _ = set_glibc_thresholds(GLIBC_MMAP_CAP_I32, GLIBC_TRIM_CAP_I32)
+}
+
+/// Select the low-retention policy before the automatic throughput policy fires.
+@overflow(trap)
+pub fn std.rt.prefer_low_retention() -> bool {
+    if std.os.target_os() != 0u8 || !std.os.linux() { return false }
+    set_glibc_thresholds(524288i32, 1048576i32)
+}
+
+/// Both policies use the same one-shot gate. Never reconfigure an allocator
+/// after the automatic policy, from a worker or over an operator's settings.
+@cold
+@overflow(trap)
+priv fn set_glibc_thresholds(mmap_bytes: i32, trim_bytes: i32) -> bool {
+    if (tls_get(TLS_FLAGS) & (CACHE_SAN_ACTIVE | POOL_WORKER_BIT)) != 0u64 { return false }
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_GLIBC_ONCE), std.sync.Ordering.Acquire) != 0u32 { return false }
     let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(root_at(ROOT_GLIBC_ONCE), 0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire);
-    if !won { return () }
-    if pool_state() != POOL_IDLE { return () }
-    if host_multi_threaded() { return () }
-    if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return () }
-    if env_has_malloc_override(rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure())) { return () }
+    if !won { return false }
+    if pool_state() != POOL_IDLE { return false }
+    if host_multi_threaded() { return false }
+    if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return false }
+    if env_has_malloc_override(rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure())) { return false }
     let fp = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "mallopt")
-    if fp != 0u64 {
-        provide { RtMallocOpt } {
-            let _ = RtMallocOpt.call_mallopt(fp, GLIBC_M_MMAP_THRESHOLD, GLIBC_MMAP_CAP_I32);
-            let _ = RtMallocOpt.call_mallopt(fp, GLIBC_M_TRIM_THRESHOLD, GLIBC_TRIM_CAP_I32);
-        }
+    if fp == 0u64 { return false }
+    provide { RtMallocOpt } {
+        let mapped = RtMallocOpt.call_mallopt(fp, GLIBC_M_MMAP_THRESHOLD, mmap_bytes)
+        if mapped == 0i32 { return false }
+        // mallopt has no getter: do not guess a previous threshold on failure.
+        RtMallocOpt.call_mallopt(fp, GLIBC_M_TRIM_THRESHOLD, trim_bytes) != 0i32
     }
 }
 
