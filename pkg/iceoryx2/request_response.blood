@@ -1,0 +1,117 @@
+/// Private request-response ports. A Pending owns the request loan and keeps
+/// the client alive. The response sample never escapes its receive call.
+namespace iceoryx2
+
+priv const DYNAMIC: i32 = 1
+pub linear struct Pending { priv handle: Handle, priv limit: u64 }
+
+priv fn rpc_builder(node: Node, name: str) -> Handle needs { Native } fails { Error } {
+    let b = Handle { raw: Native.rpc(service(node, name)?) }
+    if Native.request_header(b, 0, b"()", 0, 1) != 0 || Native.response_header(b, 0, b"()", 0, 1) != 0 ||
+        Native.request_type(b, DYNAMIC, b"u8", 1, 16) != 0 || Native.response_type(b, DYNAMIC, b"u8", 1, 16) != 0 {
+        Native.drop_rpc_builder(b.raw)
+        fail Error.Layout
+    }
+    b
+}
+
+pub fn submit(node: Node, name: str, bytes: std.bytes.Bytes, max_request: u64, max_response: u64) -> Pending needs { Native } fails { Error } {
+    if bytes.len() > max_request || max_request == 0 || max_response == 0 || max_request > 0x7fffffff || max_response > 0x7fffffff { fail Error.Layout }
+    let b = rpc_builder(node, name)?
+    let factory = Handle {}
+    let opened = Native.open_rpc(b.raw, 0, mut factory)
+    if opened != 0 { fail Error.Open(opened) }
+    defer Native.drop_rpc(factory.raw)
+    let builder = Handle { raw: Native.client_builder(factory, 0) }
+    Native.request_len(builder, max_request)
+    let client = Handle {}
+    let rc = Native.client(builder.raw, 0, mut client)
+    if rc != 0 { fail Error.Create(rc) }
+    defer Native.drop_client(client.raw)
+    let handle = Handle {}
+    let code = Native.submit(client, bytes.view_of(), 1, bytes.len(), 0, mut handle)
+    if code != 0 { fail Error.Send(code) }
+    Pending { handle, limit: max_response }
+}
+
+pub fn drop_pending(move p: Pending) needs { Native } {
+    let Pending { handle, .. } = move p
+    Native.drop_pending(handle.raw)
+}
+
+priv fn payload(ptr: u64, len: u64, limit: u64) -> std.bytes.Bytes needs { Native } fails { Error } {
+    if ptr == 0 || ptr % 16 != 0 || len > limit { fail Error.Layout }
+    let data = std.bytes.Bytes.zeroed(len)
+    let out = data.slice_mut(0, len)
+    let _ = Native.copy(mut out, ptr, len)
+    data
+}
+
+pub fn response(p: Pending) -> Option<std.bytes.Bytes> needs { Native } fails { Error } {
+    let sample = Handle {}
+    let rc = Native.poll_reply(p.handle, 0, mut sample)
+    if rc != 0 { fail Error.Receive(rc) }
+    if sample.raw == 0 { return .None }
+    defer Native.drop_reply(sample.raw)
+    let ptr = 0u64
+    let len = 0u64
+    Native.reply_data(sample, mut ptr, mut len)
+    .Some(payload(ptr, len, p.limit)?)
+}
+
+pub linear struct Server { priv handle: Handle, priv request: u64, priv response: u64 }
+pub linear struct Request { priv handle: Handle, priv request: u64, priv response: u64 }
+
+pub fn server(node: Node, name: str, max_request: u64, max_response: u64, nodes: u64 = 24, clients: u64 = 20) -> Server needs { Native } fails { Error } {
+    if max_request == 0 || max_response == 0 || max_request > 0x7fffffff || max_response > 0x7fffffff || nodes == 0 || clients == 0 { fail Error.Config }
+    let b = rpc_builder(node, name)?
+    Native.rpc_nodes(b, nodes)
+    Native.rpc_clients(b, clients)
+    Native.rpc_servers(b, 1)
+    Native.rpc_buffer(b, 1)
+    Native.rpc_active(b, 1)
+    Native.rpc_borrowed(b, 1)
+    Native.rpc_overflow(b, true)
+    let factory = Handle {}
+    let rc = Native.create_rpc(b.raw, 0, mut factory)
+    if rc != 0 { fail Error.Create(rc) }
+    defer Native.drop_rpc(factory.raw)
+    let sb = Handle { raw: Native.server(factory, 0) }
+    Native.response_len(sb, max_response)
+    Native.response_loans(sb, 1)
+    let server = Handle {}
+    let code = Native.new_server(sb.raw, 0, mut server)
+    if code != 0 { fail Error.Create(code) }
+    Server { handle: server, request: max_request, response: max_response }
+}
+
+pub fn close_server(move server: Server) needs { Native } {
+    let Server { handle, .. } = move server
+    Native.drop_server(handle.raw)
+}
+
+pub fn accept(server: Server) -> Option<Request> needs { Native } fails { Error } {
+    let handle = Handle {}
+    let rc = Native.receive_request(server.handle, 0, mut handle)
+    if rc != 0 { fail Error.Receive(rc) }
+    if handle.raw == 0 { return .None }
+    .Some(Request { handle, request: server.request, response: server.response })
+}
+
+pub fn request_data(req: Request) -> std.bytes.Bytes needs { Native } fails { Error } {
+    let ptr = 0u64
+    let len = 0u64
+    Native.request_data(req.handle, mut ptr, mut len)
+    payload(ptr, len, req.request)?
+}
+
+pub fn reply(req: Request, data: std.bytes.Bytes) needs { Native } fails { Error } {
+    if data.len() > req.response { fail Error.Layout }
+    let rc = Native.reply(req.handle, data.view_of(), 1, data.len())
+    if rc != 0 { fail Error.Send(rc) }
+}
+
+pub fn drop_request(move req: Request) needs { Native } {
+    let Request { handle, .. } = move req
+    Native.drop_request(handle.raw)
+}

@@ -50,6 +50,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`
 - `http.tls`: HTTPS for `http` clients (unaudited; not for production)
+- `iceoryx2` (early): optional shared memory IPC over the iceoryx2 C ABI
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.stdio` (early): MCP server and stdio

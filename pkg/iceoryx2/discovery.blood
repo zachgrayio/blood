@@ -1,0 +1,112 @@
+/// Enumeration copies names and physical IDs while the native callback is
+/// active. No pointer, node-list lock or borrowed detail escapes to callers.
+namespace iceoryx2
+
+@derive(Copy, Eq)
+pub enum State { Alive, Dead, Inaccessible, Undefined }
+pub struct NodeInfo { pub state: State, pub id: std.Uuid, pub name: Option<str> }
+
+@repr(C)
+@derive(Copy)
+priv struct Scan {
+    priv list: u64 = 0
+    priv failed: bool = false
+    priv target: bool = false
+    priv high: u64 = 0
+    priv low: u64 = 0
+    priv captured: u64 = 0
+}
+
+priv fn node_name(name: u64) -> Option<str> needs { Native } {
+    if name == 0 { return .None }
+    let len = 0u64
+    let ptr = Native.node_text(name, mut len)
+    if len > 128 || ptr == 0 { return .None }
+    let bytes = [0u8; 128]
+    let _ = Native.copy(mut bytes, ptr, len)
+    try std.text.from_utf8_slice(bytes[0..len])
+}
+
+@c_fn("blood_iox_visit")
+priv fn visit(state: i32, ptr: u64, _exe: u64, name: u64, _config: u64, mut scan: Scan) -> i32 {
+    provide { Native } {
+        if ptr == 0 { scan.failed = true; return 0 }
+        let id = instance(ptr)
+        if scan.target && (scan.high != id.hi || scan.low != id.lo) { return 1 }
+        let status: State = match state { 0 => .Alive, 1 => .Dead, 2 => .Inaccessible, _ => .Undefined }
+        let entry = NodeInfo { state: status, id, name: node_name(name) }
+        let stored = std.hot.try_with_box_mut<Vec<NodeInfo>, ()>(scan.list, |mut rows| rows.push(entry.clone()))
+        if stored is .None { scan.failed = true; return 0 }
+        if scan.target && status == .Dead && scan.captured == 0 {
+            let copy = Handle {}
+            Native.copy_id(0, ptr, mut copy)
+            scan.captured = copy.raw
+        }
+    }
+    1
+}
+
+priv fn collect(node: Node, mut scan: Scan) -> Vec<NodeInfo> needs { Native } fails { Error } {
+    scan.list = match std.hot.try_box_new<Vec<NodeInfo>>([]) { .Ok(handle) => handle, .Err(_) => fail Error.Unavailable }
+    let code = Native.list(IPC, Native.node_config(node.handle), Native.visitor(), mut scan)
+    let rows = std.hot.try_box_into_inner<Vec<NodeInfo>>(scan.list) ?? fail Error.Unavailable
+    if code != 0 { fail Error.Scan(code) }
+    if scan.failed { fail Error.Unavailable }
+    rows
+}
+
+pub fn nodes(node: Node) -> Vec<NodeInfo> needs { Native } fails { Error } {
+    let scan = Scan {}
+    collect(node, mut scan)?
+}
+
+/// Recheck identity under the middleware scan. Only a single matching dead
+/// instance is eligible. Cleanup runs outside the callback and remains opt-in.
+pub fn confirm_dead(node: Node, id: std.Uuid, name: str, cleanup: bool = false) -> bool needs { Native } fails { Error } {
+    let scan = Scan { target: true, high: id.hi, low: id.lo }
+    defer { if scan.captured != 0 { Native.drop_id(scan.captured) } }
+    let rows = collect(node, mut scan)?
+    if rows.len() != 1 || scan.captured == 0 || rows[0].state != .Dead { return false }
+    if !(rows[0].name is .Some(s) && s == name) { return false }
+    if !cleanup { return true }
+    let cfg = Handle {}
+    Native.config_from_ptr(Native.node_config(node.handle), 0, mut cfg)
+    defer Native.drop_config(cfg.raw)
+    match Native.clean(IPC, Handle { raw: scan.captured }, cfg) {
+        0 => true
+        6 => false // AnotherInstanceIsCleaningUpTheNode
+        code => fail Error.Cleanup(code)
+    }
+}
+
+@derive(Eq, Copy)
+pub enum Pattern { PublishSubscribe, Event, RequestResponse, Blackboard }
+@derive(Eq, Copy)
+pub enum Backing { Absent, StaticOnly, Live }
+
+priv fn tag(pattern: Pattern) -> i32 {
+    match pattern { .PublishSubscribe => 0, .Event => 1, .RequestResponse => 2, .Blackboard => 3 }
+}
+
+/// Observe static and dynamic details together. Not a lease or a lock.
+pub fn backing(node: Node, name: str, pattern: Pattern) -> Backing needs { Native } fails { Error } {
+    let label = Handle {}
+    if Native.name(0, name, mut label) != 0 { fail .Name }
+    defer Native.drop_service_name(label.raw)
+    let exists = false
+    let dynamic = false
+    let rc = Native.availability(IPC, Native.name_ptr(label.raw), Native.node_config(node.handle), tag(pattern), mut exists, mut dynamic)
+    if rc != 0 { fail Error.Details(rc) }
+    if !exists { .Absent } else if dynamic { .Live } else { .StaticOnly }
+}
+
+/// Destructive. Caller must exclude concurrent openers and live users.
+pub fn force_remove(node: Node, name: str, pattern: Pattern) -> bool needs { Native } fails { Error } {
+    let label = Handle {}
+    if Native.name(0, name, mut label) != 0 { fail .Name }
+    defer Native.drop_service_name(label.raw)
+    let removed = false
+    let rc = Native.remove_service(node.handle, Native.name_ptr(label.raw), tag(pattern), mut removed)
+    if rc != 0 { fail Error.Cleanup(rc) }
+    removed
+}
