@@ -1,0 +1,110 @@
+/// Byte-sized notification IDs. A batch coalesces duplicates; events are
+/// hints, not a lossless message queue. Port ownership survives node close.
+namespace iceoryx2
+/// 104-byte sockaddr_un minus slash, prefix, decimal ID, suffix and NUL.
+pub const MAX_EVENT_ROOT: u64 = 46
+
+@derive(Copy)
+pub struct EventConfig {
+    pub nodes: u64 = 24
+    pub listeners: u64 = 16
+    pub notifiers: u64 = 24
+    pub joined: Option<u8> = .None
+    pub left: Option<u8> = .None
+    pub dead: Option<u8> = .None
+}
+
+pub linear struct Listener { priv handle: Handle }
+pub linear struct Notifier { priv handle: Handle }
+
+pub fn close_listener(move rx: Listener) needs { Native } {
+    let Listener { handle } = move rx
+    Native.drop_listener(handle.raw)
+}
+
+pub fn close_notifier(move tx: Notifier) needs { Native } {
+    let Notifier { handle } = move tx
+    Native.drop_notifier(handle.raw)
+}
+
+priv fn notifier(factory: Handle) -> Notifier needs { Native } fails { Error } {
+    let handle = Handle {}
+    let rc = Native.notifier(Native.notifier_builder(factory, 0), 0, mut handle)
+    if rc != 0 { fail Error.Writer(rc) }
+    Notifier { handle }
+}
+
+pub fn open_notifier(node: Node, name: str) -> Notifier needs { Native } fails { Error } {
+    if node.root_len > MAX_EVENT_ROOT { fail Error.Config }
+    let factory = Handle {}
+    let rc = Native.open_event(Native.event(service(node, name)?), 0, mut factory)
+    if rc != 0 { fail Error.Open(rc) }
+    defer Native.drop_event(factory.raw)
+    notifier(factory)?
+}
+
+pub fn open_events(node: Node, name: str, config: EventConfig) -> (Listener, Notifier) needs { Native } fails { Error } {
+    if node.root_len > MAX_EVENT_ROOT { fail Error.Config }
+    if config.nodes == 0 || config.listeners == 0 || config.notifiers == 0 { fail Error.Config }
+    let b = Handle { raw: Native.event(service(node, name)?) }
+    Native.event_nodes(b, config.nodes)
+    Native.event_listeners(b, config.listeners)
+    Native.event_notifiers(b, config.notifiers)
+    Native.event_max(b, 255)
+    if config.joined is .Some(id) { Native.event_join(b, id.to_u64()) }
+    if config.left is .Some(id) { Native.event_left(b, id.to_u64()) }
+    if config.dead is .Some(id) { Native.event_dead(b, id.to_u64()) }
+    let factory = Handle {}
+    let rc = Native.events(b.raw, 0, mut factory)
+    if rc != 0 { fail Error.Wake(rc) }
+    defer Native.drop_event(factory.raw)
+    let handle = Handle {}
+    let read = Native.new_listener(Native.listener(factory, 0), 0, mut handle)
+    if read != 0 { fail Error.Reader(read) }
+    errdefer Native.drop_listener(handle.raw)
+    let tx = notifier(factory)?
+    (Listener { handle }, move tx)
+}
+
+pub fn notify(tx: Notifier, id: u8) needs { Native } fails { Error } {
+    let rc = Native.notify(tx.handle, Handle { raw: id.to_u64() }, 0)
+    if rc != 0 { fail Error.Send(rc) }
+}
+
+/// Borrowed until listener close. Windows PAL handles are not OS sockets.
+pub fn descriptor(rx: Listener) -> Option<i32> needs { Native } {
+    if std.os.target() is .Windows { return .None }
+    let fd = Native.listener_fd(rx.handle)
+    if fd == 0 { return .None }
+    .Some(Native.native_fd(fd))
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Events { priv flags: [u64; 4] = [0u64; 4] }
+
+@c_fn("blood_iox_event")
+priv fn observe(event: Handle, _count: u64, mut events: Events) {
+    let id = event.raw
+    if id < 256 { events.flags[id / 64] |= 1u64 << (id % 64) }
+}
+
+pub fn Events.contains(events: Events, id: u8) -> bool {
+    let n = id.to_u64()
+    (events.flags[n / 64] & (1u64 << (n % 64))) != 0
+}
+
+pub fn Events.is_empty(events: Events) -> bool {
+    for word in events.flags { if word != 0 { return false } }
+    true
+}
+
+/// Wait up to the supplied nanoseconds. Zero is a non-blocking drain.
+pub fn wait(rx: Listener, ns: u64 = 0) -> Events needs { Native } fails { Error } {
+    let events = Events {}
+    let count = 0u64
+    let rc = if ns == 0 { Native.poll_events(rx.handle, mut count, Native.observer(), mut events) }
+        else { Native.wait_events(rx.handle, mut count, Native.observer(), mut events, ns / 1_000_000_000, (ns % 1_000_000_000).to_u32()) }
+    if rc != 0 { fail Error.Receive(rc) }
+    events
+}

@@ -1,0 +1,95 @@
+/// A paired publisher and subscriber for dynamically-sized u8 slices with
+/// 16-byte payload alignment. Join using the existing service's actual capacity.
+namespace iceoryx2
+
+@repr(C)
+priv struct TypeDetail {
+    priv variant: i32 = 0
+    priv name: [u8; 256] = [0u8; 256]
+    priv size: u64 = 0
+    priv alignment: u64 = 0
+}
+
+@repr(C)
+priv struct BusInfo {
+    priv subscribers: u64 = 0
+    priv publishers: u64 = 0
+    priv nodes: u64 = 0
+    priv history: u64 = 0
+    priv capacity: u64 = 0
+    priv borrowed: u64 = 0
+    priv overflow: bool = false
+    priv types: [TypeDetail; 3] = [TypeDetail {}, TypeDetail {}, TypeDetail {}]
+}
+
+@derive(Copy)
+pub struct BusConfig {
+    pub nodes: u64 = 24
+    pub subscribers: u64 = 16
+    pub publishers: u64 = 24
+    pub min_capacity: u64 = 1
+    pub max_bytes: u64
+    pub overflow: bool = true
+}
+
+pub linear struct Bus { priv tx: Handle, priv rx: Handle, priv limit: u64 }
+
+pub fn close_bus(move bus: Bus) needs { Native } {
+    let Bus { tx, rx, .. } = move bus
+    Native.drop_publisher(tx.raw)
+    Native.drop_subscriber(rx.raw)
+}
+
+pub fn open_bus(node: Node, name: str, config: BusConfig) -> Bus needs { Native } fails { Error } {
+    if config.max_bytes == 0 || config.max_bytes > 0x7fffffff || config.nodes == 0 || config.subscribers == 0 || config.publishers == 0 { fail Error.Config }
+    let b = Handle { raw: Native.pub_sub(service(node, name)?) }
+    if Native.bus_header(b, 0, b"()", 0, 1) != 0 || Native.bus_type(b, DYNAMIC, b"u8", 1, 16) != 0 {
+        Native.drop_bus_builder(b.raw)
+        fail Error.Layout
+    }
+    Native.bus_nodes(b, config.nodes)
+    Native.bus_subscribers(b, config.subscribers)
+    Native.bus_publishers(b, config.publishers)
+    Native.bus_loans(b, 1)
+    Native.bus_overflow(b, config.overflow)
+    let factory = Handle {}
+    let rc = Native.open_bus(b.raw, 0, mut factory)
+    if rc != 0 { fail Error.Bus(rc) }
+    defer Native.drop_bus(factory.raw)
+    let info = BusInfo {}
+    Native.bus_info(factory, mut info)
+    if info.capacity < config.min_capacity { fail Error.Layout }
+    let rb = Handle { raw: Native.subscriber(factory, 0) }
+    Native.buffer_size(rb, info.capacity)
+    let rx = Handle {}
+    let read = Native.new_subscriber(rb.raw, 0, mut rx)
+    if read != 0 { fail Error.Reader(read) }
+    errdefer Native.drop_subscriber(rx.raw)
+    let wb = Handle { raw: Native.publisher(factory, 0) }
+    Native.sample_len(wb, config.max_bytes)
+    Native.sample_loans(wb, 1)
+    let tx = Handle {}
+    let write = Native.new_publisher(wb.raw, 0, mut tx)
+    if write != 0 { fail Error.Writer(write) }
+    Bus { tx, rx, limit: config.max_bytes }
+}
+
+pub fn publish(bus: Bus, data: std.bytes.Bytes) needs { Native } fails { Error } {
+    if data.len() > bus.limit { fail Error.Layout }
+    let count = 0u64
+    let rc = Native.send_sample(bus.tx, data.view_of(), 1, data.len(), mut count)
+    if rc != 0 { fail Error.Send(rc) }
+}
+
+/// Copy once, then immediately return the loan, including on invalid sizes.
+pub fn receive(bus: Bus) -> Option<std.bytes.Bytes> needs { Native } fails { Error } {
+    let sample = Handle {}
+    let rc = Native.receive_sample(bus.rx, 0, mut sample)
+    if rc != 0 { fail Error.Receive(rc) }
+    if sample.raw == 0 { return .None }
+    defer Native.drop_sample(sample.raw)
+    let ptr = 0u64
+    let len = 0u64
+    Native.sample_data(sample, mut ptr, mut len)
+    .Some(payload(ptr, len, bus.limit)?)
+}

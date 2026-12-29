@@ -1,0 +1,149 @@
+namespace iceoryx2
+
+test "64-bit ABI: borrowed handles, payload descriptors and static configuration" {
+    assert std.mem.size_of<BusInfo>() == 896
+    assert std.mem.size_of<TypeDetail>() == 280
+    assert std.mem.size_of<Handle>() == 8
+    assert std.mem.size_of<Key>() == 1
+}
+
+/// The Windows PAL rebuilds absolute paths from C:\, even if a sandbox
+/// places USERPROFILE and TEMP on another drive. Use its short temp root
+/// and allocate a distinct directory for each test, including event ports.
+priv fn test_root() -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let base = if std.os.target() is .Windows { "C:\\Temp" } else { "/tmp" }
+    if std.os.target() is .Windows { std.sys.Fs.make_dir_all(base)? }
+    let nonce = std.Uuid.v4()?.text().replace("-", "")
+    let path = std.path.join(base, "iox-${nonce[0..24]}")
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    path
+}
+
+priv fn config(root: str) -> Config {
+    let hash = std.enc.hex_32(std.crypto.sha256(root))
+    Config { root: root.clone(), prefix: "b${hash[0..12]}_" }
+}
+
+test "enumeration owns names and never cleans a live instance" {
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
+        let root = test_root()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let node = open_node(config(root), "observer")?
+        defer close_node(move node)
+        let list = nodes(node)?
+        assert list.len() == 1 && list[0].id == node.id && list[0].name == .Some("observer")
+        assert list[0].state == .Alive
+        assert !confirm_dead(node, node.id, "observer", true)?
+        assert nodes(node)?.len() == 1
+    }
+}
+
+test "blackboard checks layout, preserves writer exclusivity and reports backing" {
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
+        let root = test_root()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let a = open_node(config(root), "writer")?
+        defer close_node(move a)
+        let b = open_node(config(root), "reader")?
+        defer close_node(move b)
+        let ty = Layout { name: "u64", size: 8 }
+        assert backing(a, "counter", .Blackboard)? == .Absent
+        let x = create_board(a, "counter", ty, std.bytes.Bytes.zeroed(8))?
+        defer close_board(move x)
+        assert backing(b, "counter", .Blackboard)? == .Live
+        let y = open_board(b, "counter", ty)?
+        defer close_board(move y)
+        let reader = board_view(y)?
+        defer close_view(move reader)
+        let writer = board_writer(x)?
+        defer close_writer(move writer)
+        if move (try board_writer(y)) is .Ok(bad) { close_writer(move bad); assert false }
+        assert (try publish_board(writer, std.bytes.Bytes.zeroed(7))) is .Err(Error.Layout)
+        let bytes = std.bytes.Bytes.zeroed(8)
+        bytes.put_u64_le(0, 42)
+        publish_board(writer, bytes)?
+        assert std.bytes.load_u64_le(read_board(reader).view_of(), 0) == 42
+    }
+}
+
+test "bounded publisher releases loans and carries embedded zeroes" {
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
+        let root = test_root()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let node = open_node(config(root), "bus")?
+        defer close_node(move node)
+        let bus = open_bus(node, "updates", BusConfig { max_bytes: 32 })?
+        defer close_bus(move bus)
+        assert receive(bus)? is .None
+        assert (try publish(bus, std.bytes.Bytes.zeroed(33))) is .Err(Error.Layout)
+        for n in 1..4 {
+            let bytes = std.bytes.Bytes.zeroed(32)
+            bytes.put_u64_le(0, n)
+            publish(bus, bytes)?
+            let got = receive(bus)? ?? fail Error.Unavailable
+            assert std.bytes.eq(bytes.view_of(), got.view_of())
+        }
+    }
+}
+
+test "request and response payloads survive their sample lifetimes" {
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
+        let root = test_root()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let node = open_node(config(root), "echo")?
+        defer close_node(move node)
+        let port = server(node, "call", 16, 32)?
+        defer close_server(move port)
+        let bytes = std.bytes.Bytes.zeroed(16)
+        bytes.put_u64_le(0, 9)
+        let pending = submit(node, "call", bytes, 16, 32)?
+        defer drop_pending(move pending)
+        let .Some(req) = move accept(port)? else { fail Error.Unavailable }
+        defer drop_request(move req)
+        let payload = request_data(req)?
+        assert std.bytes.eq(payload.view_of(), bytes.view_of())
+        assert (try reply(req, std.bytes.Bytes.zeroed(33))) is .Err(Error.Layout)
+        reply(req, payload)?
+        let got = response(pending)? ?? fail Error.Unavailable
+        assert std.bytes.eq(bytes.view_of(), got.view_of())
+    }
+}
+
+test "event bitset retains both ends of the ID range and ignores overflow" {
+    let flags = Events {}
+    assert flags.is_empty()
+    observe(Handle { raw: 0 }, 1, mut flags)
+    observe(Handle { raw: 255 }, 1, mut flags)
+    observe(Handle { raw: 256 }, 1, mut flags)
+    assert flags.contains(0) && flags.contains(255) && !flags.contains(1)
+}
+
+test "event notification and nonblocking drain share the same listener" {
+    if std.os.target() is .MacOs { return } // Darwin uses a different event transport.
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
+        let root = test_root()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert root.len() <= MAX_EVENT_ROOT
+        let node = open_node(config(root), "signals")?
+        defer close_node(move node)
+        let (listener, notifier) = open_events(node, "change", EventConfig {})?
+        defer close_listener(move listener)
+        defer close_notifier(move notifier)
+        let other = open_notifier(node, "change")?
+        defer close_notifier(move other)
+        notify(other, 255)?
+        assert wait(listener)?.contains(255)
+        assert wait(listener)?.is_empty()
+    }
+}
+
+test "reject bad blackboard and namespace layouts before entering the C API" {
+    assert (try validate(Layout { name: "u64", size: 7 })) is .Err(Error.Layout)
+    assert (try validate(Layout { name: "", size: 8 })) is .Err(Error.Layout)
+    provide { Native } {
+        match move (try open_node(Config { root: "x".repeat(256), prefix: "demo_" }, "example")) {
+            .Err(e) => assert e == .Config
+            .Ok(node) => { close_node(move node); assert false }
+        }
+    }
+}
