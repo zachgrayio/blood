@@ -532,6 +532,26 @@ priv fn winp_validate_env_wtf8(entries: Vec<str>, label: str) fails { std.sys.Io
     }
 }
 
+priv fn winp_open_job(job: std.sys.WindowsJob) -> u64 fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { fail std.sys.io_of(std.os.ENOSYS, job.name) }
+    let wide = std.sys.utf8_to_utf16_nul(job.name)
+    let ptr = std.rt.win_opt_ptr(winp_slice_u16_ptr(wide.view_of()))
+    let (handle, err) = provide { WinProcSys, std.rt.WinKernelSys } {
+        std.rt.WinKernelSys.set_last_error(0)
+        let h = WinProcSys.create_job_object_w(.None, ptr)
+        (h, std.rt.WinKernelSys.get_last_error())
+    }
+    let _keep = wide.len()
+    if handle == 0 { fail std.sys.win_error_to_io(err, job.name) }
+    errdefer winp_close_handle(handle)
+    if job.exclusive && err == 183 { fail std.sys.win_error_to_io(err, job.name) } // ERROR_ALREADY_EXISTS
+    handle
+}
+
+priv fn winp_release_jobs(handles: Vec<u64>) {
+    for h in handles { winp_close_handle(h) }
+}
+
 /// Probes non-empty `cwd` on Windows, returning the errno explaining why it cannot serve as a
 /// working directory or `.None` when it opens as a disk directory. Normalizes non-verbatim `.`/`..`
 /// and separators first (matching Win32 lexical resolution) and probes prefixes on
@@ -591,6 +611,7 @@ priv fn winp_spawn_child(
     stdin_mode: WinStdinMode,
     group: WinGroupMode,
     console: WinConsoleMode,
+    jobs: Vec<u64> = [],
 ) -> WinChild fails { std.sys.IoError } {
     validate_command(cmd)?
     if cmd.env is .Some(env_entries) {
@@ -911,6 +932,12 @@ priv fn winp_spawn_child(
                 winp_rt_store_u64(assoc, WINP_JOB_ASSOC_OFF_PORT, iocp)
                 assoc_ok = winp_set_job_info(h_job, WINP_JOB_ASSOC_COMPLETION_PORT, assoc, WINP_JOB_ASSOC_SIZE.to_u32()) != 0
                 std.rt.cell_free(assoc)
+            }
+            for job in jobs {
+                if winp_assign_job(job, pi.h_process) == 0 { fail std.sys.win_error_to_io(winp_get_last_error(), cmd.program) }
+                let member = 0i32
+                let ok = provide { WinProcSys } { WinProcSys.member(pi.h_process, job, mut member) }
+                if ok == 0 || member == 0 { fail std.sys.io(.Denied, cmd.program) }
             }
             if winp_assign_job(h_job, pi.h_process) == 0 {
                 let e_code: u32 = winp_get_last_error()

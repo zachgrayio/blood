@@ -161,6 +161,11 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     /// `..` forwarding); [[std.sys.SystemFs]] answers the block-backed `fstat` hint.
     priv fn read_prealloc_fd(_fd: std.os.Fd) -> u64 { READ_PREALLOC_CAP }
     fn remove(path: str) fails { std.sys.IoError };
+    /// Deletes an existing file via one exclusive delete-on-close open on Windows.
+    /// Refuses a conflicting writer even when that writer allows shared deletion.
+    /// Does not follow the final reparse point. Other hosts and virtual layers
+    /// fail with ENOSYS rather than approximating exclusivity with an unlink.
+    fn remove_exclusive(path: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, path) }
     fn rename(from: str, to: str) fails { std.sys.IoError };
     /// Creates `path` atomically with permission bits `mode` (masked by umask; e.g. `0o700` = `448`
     /// for private scratch directories). In-memory/simulated layers ignore POSIX mode bits.
@@ -275,7 +280,7 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     /// re-resolving any path (no TOCTOU): `SystemFs` maps it directly with one `fstat`, while
     /// `MemFs`/`SimFs` answer an owned point-in-time snapshot of the open descriptor's bytes.
     fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap from {} fails { std.sys.IoError };
-    /// Maps the shared-memory regular file already open as `fd` read-only as an aliasing-safe
+    /// Maps the regular file or Darwin POSIX shared memory object open as `fd` as an aliasing-safe
     /// `std.SharedReadMap`: another process may write the pages concurrently, so reads go only
     /// through bounds-checked atomic loads (`load_u32_le`, `load_u64_le`, `copy_out`).
     fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap from {} fails { std.sys.IoError };
@@ -606,6 +611,13 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         if code != 0 {
             fail io_of(code, path)
         };
+    }
+    fn remove_exclusive(path: str) fails { std.sys.IoError } {
+        if std.os.target() is .Windows {
+            win_unlink_mode(path, true) catch {
+                std.os.Errno { code } => fail io_of(code, path),
+            }
+        } else { fail io_of(std.os.ENOSYS, path) }
     }
     fn rename(from: str, to: str) fails { std.sys.IoError } {
         try {

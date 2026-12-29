@@ -246,6 +246,11 @@ priv shareable extern service WinProcSys {
     fn set_information_job_object_ext(h_job: u64, info_class: u32, mut info: WinJobExtLimitInfo, info_len: u32) -> i32 = "SetInformationJobObject";
     fn assign_process_to_job_object(h_job: u64, h_process: u64) -> i32 = "AssignProcessToJobObject";
     fn terminate_job_object(h_job: u64, exit_code: u32) -> i32 = "TerminateJobObject";
+    fn image_path(process: u64, flags: u32, path: Option<std.rt.WinPtr>, mut length: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn system_directory(path: Option<std.rt.WinPtr>, capacity: u32) -> u32 = "GetSystemDirectoryW";
+    fn member(process: u64, job: u64, mut member: i32) -> i32 = "IsProcessInJob";
+    fn list_job(job: u64, class_id: u32, ids: Option<std.rt.WinPtr>, bytes: u32, mut written: u32) -> i32 = "QueryInformationJobObject";
+    fn query_job(h_job: u64, info_class: u32, mut info: WinJobExtLimitInfo, info_len: u32, mut written: u32) -> i32 = "QueryInformationJobObject";
 
     fn create_named_pipe_w(
         name: Option<std.rt.WinPtr>,
@@ -622,5 +627,52 @@ priv fn winp_get_completions(port: u64, entries_ptr: u64, count: u32, mut remove
         }
     } else {
         0
+    }
+}
+
+/// Whole-job totals after the last process exited. The peak is the job's
+/// committed memory limit charge, not a sum of process working sets.
+@derive(Copy)
+pub struct std.sys.JobUsage {
+    pub cpu_seconds: f64
+    pub peak_commit_bytes: u64
+}
+
+/// Like [[std.sys.IoChild.abort]], but on Windows, keep the Job Object open
+/// until all members exit and read its accounting. This also works after
+/// [[std.sys.IoChild.try_wait]] observed the leader. Returns `None` on other
+/// systems, for detached/ungrouped children, or when accounting is unavailable.
+/// In every case consumes the child and performs the normal abort cleanup.
+pub fn std.sys.IoChild.abort_with_usage(move child: std.sys.IoChild) -> Option<std.sys.JobUsage> needs { std.sys.Process } {
+    defer std.sys.IoChild.abort(move child)
+    if !(std.os.target() is .Windows) || !child.win.child.grouped { return .None }
+    let job = child.win.child.h_job
+    if job == 0 { return .None }
+    // ActiveProcesses can drop to zero before the kernel signals the last
+    // process object. Pin the current members before initiating termination.
+    let handles = winp_job_handles(job, 0, 0, false) ?? return .None
+    defer winp_close_members(handles)
+    if winp_terminate_job(job, WINP_KILL_EXIT_CODE) == 0 { return .None }
+    // TerminateJobObject initiates termination. Waiting on the leader alone
+    // misses descendants. The active count remains queryable after leader exit.
+    let budget = winp_stuck_reap_budget()
+    for h in handles {
+        if winp_wait_single(h, winp_budget_wait_ms(budget) ?? 0) != WINP_WAIT_OBJECT_0 { return .None }
+    }
+    let info = WinJobExtLimitInfo { words: [0u64; 18] }
+    let written = 0u32
+    provide { WinProcSys, std.os.Libc } {
+        loop {
+            // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (48 bytes): user and
+            // kernel time in 100ns units, ActiveProcesses at byte 40.
+            if WinProcSys.query_job(job, 1, mut info, 48, mut written) == 0 || written < 48 { return .None }
+            if info.words[5].to_u32() == 0 { break }
+            if winp_budget_wait_ms(budget) is .Some(0) { return .None }
+            std.sys.win_sleep_ns(1_000_000)
+        }
+        let seconds = (info.words[0].to_f64() + info.words[1].to_f64()) / 1e7
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION.PeakJobMemoryUsed, Win64.
+        if WinProcSys.query_job(job, WINP_JOB_EXTENDED_LIMIT_INFO, mut info, WINP_JOB_EXT_SIZE.to_u32(), mut written) == 0 || written < WINP_JOB_EXT_SIZE.to_u32() { return .None }
+        .Some(std.sys.JobUsage { cpu_seconds: seconds, peak_commit_bytes: info.words[17] })
     }
 }
