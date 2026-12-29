@@ -86,7 +86,7 @@ Blood's own packages lock to `refs/tags/vX.Y.Z`, so run `blood pkg update` after
 - `BLOOD_PKG_ALLOW_LOCAL=1`: for testing, lets fetched packages depend on local `file://` repos. Your own `deps` never need it.
 - `BLOOD_STD_STORE`: precompiled `std` (default: `std-store` beside `blood`). `0`, lowercase `off`/`none`, or blank disables it until unset or set to a path: with local `std/package.blood`, matching POSIX `build`/`run` stages `std/` instead; elsewhere (and for single-file `blood run`), there is no `std` fallback. Paths are ignored on version switch; off values stay set.
 
-Keep these set for `blood check`, `test` and `build`, not just `blood pkg`. For a private GitHub repo, run `gh auth login` for compilers and set up Git credentials for packages (e.g. `gh auth setup-git`).
+Keep these set for `check`/`test`/`build` too. Private GitHub repos: `gh auth login` and `gh auth setup-git`.
 
 See also: `blood guide std`, `blood guide language`, `blood guide ui`. This list is [`pkg/README.md`](../../pkg/README.md):
 
