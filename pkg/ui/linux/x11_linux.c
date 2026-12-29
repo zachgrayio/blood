@@ -1715,7 +1715,9 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         x11_finish_withdraw(s);
     }
     // Coalesce a reparenting unmap/map pair in a single drain.
-    if (!was_unmapped && s->x11_unmapped && !s->dead) ui_gpu_retire_swapchain(s->gpu);
+    if (!was_unmapped && s->x11_unmapped && !atomic_load_explicit(&s->dead, memory_order_acquire)) {
+        ui_gpu_retire_swapchain(s->gpu);
+    }
     if (exposed && !s->x11_unmapped) ui_linux_request_repaint(s);
 }
 
@@ -1949,6 +1951,7 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_above_mode = X11_ABOVE_DEFAULT;
     s->x11_withdraw_state = X11_WITHDRAW_IDLE;
     s->x11_mapped = false;
+    s->x11_unmapped = false;
     s->x11_acked_full = false;
     if (s->kind == UI_SURFACE_XCB) s->cur_kind = UI_CURSOR_DEFAULT;
 }
