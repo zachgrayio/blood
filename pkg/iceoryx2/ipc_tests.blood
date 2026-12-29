@@ -7,10 +7,16 @@ test "64-bit ABI: borrowed handles, payload descriptors and static configuration
     assert std.mem.size_of<Key>() == 1
 }
 
-/// Use short private paths even when the test sandbox itself is deeply nested.
-priv fn test_root() -> str needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {
-    let base = if std.os.target() is .Windows { std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.temp_dir() } else { "/tmp" }
-    std.os.temp_dir(base, "io")?
+/// The Windows PAL rebuilds absolute paths from C:\, even if a sandbox
+/// places USERPROFILE and TEMP on another drive. Use its short temp root
+/// and allocate a distinct directory for each test, including event ports.
+priv fn test_root() -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let base = if std.os.target() is .Windows { "C:\\Temp" } else { "/tmp" }
+    if std.os.target() is .Windows { std.sys.Fs.make_dir_all(base)? }
+    let nonce = std.Uuid.v4()?.text().replace("-", "")
+    let path = std.path.join(base, "iox-${nonce[0..24]}")
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    path
 }
 
 priv fn config(root: str) -> Config {
@@ -19,7 +25,7 @@ priv fn config(root: str) -> Config {
 }
 
 test "enumeration owns names and never cleans a live instance" {
-    provide { Native, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
         let root = test_root()?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let node = open_node(config(root), "observer")?
@@ -33,7 +39,7 @@ test "enumeration owns names and never cleans a live instance" {
 }
 
 test "blackboard checks layout, preserves writer exclusivity and reports backing" {
-    provide { Native, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
         let root = test_root()?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let a = open_node(config(root), "writer")?
@@ -61,7 +67,7 @@ test "blackboard checks layout, preserves writer exclusivity and reports backing
 }
 
 test "bounded publisher releases loans and carries embedded zeroes" {
-    provide { Native, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
         let root = test_root()?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let node = open_node(config(root), "bus")?
@@ -81,7 +87,7 @@ test "bounded publisher releases loans and carries embedded zeroes" {
 }
 
 test "request and response payloads survive their sample lifetimes" {
-    provide { Native, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
         let root = test_root()?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let node = open_node(config(root), "echo")?
@@ -114,10 +120,10 @@ test "event bitset retains both ends of the ID range and ignores overflow" {
 
 test "event notification and nonblocking drain share the same listener" {
     if std.os.target() is .MacOs { return } // Darwin uses a different event transport.
-    provide { Native, std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { Native, std.os.Libc, std.sys.Random.Live, std.sys.SystemFs } {
         let root = test_root()?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
-        if root.len() > MAX_EVENT_ROOT { return } // Unix-domain socket name limit
+        assert root.len() <= MAX_EVENT_ROOT
         let node = open_node(config(root), "signals")?
         defer close_node(move node)
         let (listener, notifier) = open_events(node, "change", EventConfig {})?
