@@ -18,6 +18,7 @@ Blood's own packages. `blood pkg add csv` fetches the matching release; `blood m
 - `parquet` (early): reads Apache Parquet files
 - `pdf`: reads, splits and merges PDFs, and extracts raw text
 - `proto`, `proto.gen`: Protobuf encoding, decoding and code generation
+- `rkyv` (early): checked rkyv 0.8 string and vector archive subset
 - `semver` (early): semantic versions and version requirements
 - `toml`: parses, edits and formats TOML, keeping comments
 - `xml`: scans XML 1.0 a chunk at a time

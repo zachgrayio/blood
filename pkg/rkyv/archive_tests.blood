@@ -1,0 +1,63 @@
+namespace rkyv
+
+test "Rust rkyv 0.8.18 Vec<String> golden bytes in both directions" {
+    let items: Vec<str> = ["a", "abcdefgh", "éabcdefgh"]
+    let golden = std.bytes.Bytes.new()
+    let _ = golden.push_hex_decoded("c3a96162636465666768000061ffffffffffffff61626364656667688a000000e4ffffffe8ffffff03000000")?
+    let w = writer(8, 4, golden.len())?
+    list_field(mut w, 0, items)?
+    let data = finish(move w)?
+    assert std.bytes.eq(data.view_of(), golden.view_of())
+    let cursor = 0u64
+    assert read_list(golden.view_of(), 36, mut cursor, 36)? == items
+    assert complete(cursor, 36, 4)
+}
+
+test "empty root vector has a zero offset, not a reference before the buffer" {
+    let w = writer(8, 4, 8)?
+    list_field(mut w, 0, [])?
+    let data = finish(move w)?
+    assert std.bytes.eq(data.view_of(), [0u8; 8])
+    let cursor = 0u64
+    assert read_list(data.view_of(), 0, mut cursor, 0)?.is_empty()
+    data.put_u32_le(4, 1)
+    assert (try read_list(data.view_of(), 0, mut cursor, 0)) is .Err(Error.Invalid)
+}
+
+test "prefix, option tags and multi-byte length" {
+    let w = writer(24, 8, 128, 8)?
+    let text = "abc".repeat(30)
+    optional_text_field(mut w, 0, .Some(text.clone()))?
+    optional_text_field(mut w, 12, .None)?
+    let data = finish(move w)?
+    let cursor = 8u64
+    assert read_optional(data.view_of(), 104, mut cursor, 104)? == .Some(text)
+    assert read_optional(data.view_of(), 116, mut cursor, 104)? is .None
+    assert complete(cursor, 104, 8)
+    data.set(116, 2)
+    assert (try read_optional(data.view_of(), 116, mut cursor, 104)) is .Err(Error.Invalid)
+}
+
+test "truncated fields, forward and repeated references and malformed UTF-8 are rejected" {
+    let data = std.bytes.Bytes.new()
+    let _ = data.push_hex_decoded("31323334353637383900000089000000f4ffffff")?
+    let cursor = 0u64
+    for n in 0..20 { assert (try read_text(data.view_of()[0..n], 12, mut cursor, 12)) is .Err(Error.Invalid) }
+    assert read_text(data.view_of(), 12, mut cursor, 12)? == "123456789"
+    assert (try read_text(data.view_of(), 12, mut cursor, 12)) is .Err(Error.Invalid)
+    cursor = 0
+    data.put_u32_le(16, 1)
+    assert (try read_text(data.view_of(), 12, mut cursor, 12)) is .Err(Error.Invalid)
+    data.put_u32_le(16, 0xfffffff4)
+    data.set(0, 0xff)
+    assert (try read_text(data.view_of(), 12, mut cursor, 12)) is .Err(Error.Invalid)
+}
+
+test "root alignment, field span and final padding count against the limit" {
+    assert (try writer(8, 0, 8)) is .Err(Error.Invalid)
+    assert (try writer(8, 4, 8, 4)) is .Err(Error.Size)
+    let w = writer(8, 8, 17)?
+    assert (try text_field(mut w, 4, "a")) is .Err(Error.Invalid)
+    text_field(mut w, 0, "123456789")?
+    assert (try finish(move w)) is .Err(Error.Size)
+}

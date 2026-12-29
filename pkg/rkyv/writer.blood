@@ -1,0 +1,93 @@
+/// Little-endian rkyv 0.8, 32-bit relative offsets. Serialize the allocations
+/// first, then append the fixed-size root and resolve its backwards pointers.
+namespace rkyv
+
+@derive(Eq, Show, Copy)
+pub enum Error { Invalid, Size }
+
+priv fn check_field(len: u64, at: u64, width: u64) fails { Error } {
+    if at % 4 != 0 || at > len || len - at < width { fail Error.Invalid }
+}
+
+priv fn aligned(n: u64, width: u64) -> u64 { (n + width - 1) / width * width }
+
+/// Write scalar fields in body at schema offsets. Do not resize it. Use each
+/// dynamic field once, in serialization order. Discard the writer on error.
+pub struct Writer {
+    priv data: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+    priv references: Vec<(u64, u64)> = []
+    priv width: u64
+    priv size: u64
+    priv limit: u64
+}
+
+/// Limit includes optional reserved transport prefix and final padding.
+pub fn writer(size: u64, alignment: u64, limit: u64, prefix: u64 = 0) -> Writer fails { Error } {
+    if alignment != 4 && alignment != 8 && alignment != 16 || prefix % alignment != 0 ||
+        size == 0 || size % alignment != 0 { fail Error.Invalid }
+    if limit > 0x7fffffff || size > limit || prefix > limit - size { fail Error.Size }
+    Writer { data: std.bytes.Bytes.zeroed(prefix), body: std.bytes.Bytes.zeroed(size), width: alignment, size, limit: limit - size }
+}
+
+priv fn relative(at: u64, target: u64) -> u32 { if at == target { 0 } else { (0x100000000u64 - (at - target)).to_u32() } }
+
+priv fn save_text(mut w: Writer, text: str) -> u64 fails { Error } {
+    let start = w.data.len()
+    if text.len() > 8 {
+        if text.len() > 0x3fffffff || text.len() > w.limit - start { fail Error.Size }
+        w.data.push_str(text)
+    }
+    start
+}
+
+priv fn text_cell(mut out: std.bytes.Bytes, at: u64, text: str) {
+    let n = text.len()
+    if n <= 8 {
+        out.copy_from_str(at, text, 0, n)
+        for i in n..8 { out.set(at + i, 255) }
+    } else {
+        // 10xxxxxx cannot begin a UTF-8 string. Bits 6 and 7 carry the tag.
+        out.put_u32_le(at, (128 | (n & 63) | ((n >> 6) << 8)).to_u32())
+    }
+}
+
+pub fn text_field(mut w: Writer, at: u64, text: str) fails { Error } {
+    check_field(w.body.len(), at, 8)?
+    let pos = save_text(mut w, text)?
+    text_cell(mut w.body, at, text)
+    if text.len() > 8 { w.references.push((at + 4, pos + 4)) }
+}
+
+pub fn optional_text_field(mut w: Writer, at: u64, text: Option<str>) fails { Error } {
+    check_field(w.body.len(), at, 12)?
+    if text is .Some(s) { text_field(mut w, at + 4, s)?; w.body.set(at, 1) }
+}
+
+pub fn list_field(mut w: Writer, at: u64, items: Vec<str>) fails { Error } {
+    check_field(w.body.len(), at, 8)?
+    if items.len() > (w.limit - w.data.len()) / 8 { fail Error.Size }
+    let positions: Vec<u64> = []
+    for text in items { positions.push(save_text(mut w, text)?) }
+    let table = aligned(w.data.len(), 4)
+    let end = table + 8 * items.len()
+    if end > w.limit { fail Error.Size }
+    w.data.resize(end, 0)
+    for i in 0..items.len() {
+        let slot = table + i * 8
+        text_cell(mut w.data, slot, items[i])
+        if items[i].len() > 8 { w.data.put_u32_le(slot + 4, relative(slot, positions[i])) }
+    }
+    w.references.push((at, table))
+    w.body.put_u32_le(at + 4, items.len().to_u32())
+}
+
+pub fn finish(move w: Writer) -> std.bytes.Bytes fails { Error } {
+    let root = aligned(w.data.len(), w.width)
+    if root > w.limit { fail Error.Size }
+    if w.body.len() != w.size { fail Error.Invalid }
+    for (at, target) in w.references { w.body.put_u32_le(at, relative(root + at, target)) }
+    w.data.resize(root, 0)
+    w.data.push_bytes(w.body.view_of())
+    w.data
+}
