@@ -92,6 +92,7 @@ struct UiGpu {
     void               *post_ctx;
     WGPUInstance        instance;
     WGPUSurface         surface;
+    UiSurface           native; // borrowed window handles; shell outlives the renderer
     WGPUAdapter         adapter;
     WGPUDevice          device;
     WGPUQueue           queue;
@@ -440,6 +441,26 @@ static bool probe_device_lost(UiGpu *g) {
     return is_device_lost(g);
 }
 
+static WGPUSurface create_surface(UiGpu *g) {
+    const UiSurface *surf = &g->native;
+    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+    WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+    WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;
+    if (surf->kind == UI_SURFACE_WAYLAND && surf->display && surf->wl_surface) {
+        wl.display = surf->display;
+        wl.surface = surf->wl_surface;
+        sd.nextInChain = &wl.chain;
+    } else if (surf->kind == UI_SURFACE_XCB && surf->display && surf->xcb_window != 0u) {
+        xcb.connection = surf->display;
+        xcb.window = surf->xcb_window;
+        sd.nextInChain = &xcb.chain;
+    } else {
+        fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
+        return NULL;
+    }
+    return wgpuInstanceCreateSurface(g->instance, &sd);
+}
+
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     if (is_device_lost(g)) return false;
@@ -469,6 +490,10 @@ static bool configure_targets(UiGpu *g) {
     }
     if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
     if (probe_device_lost(g)) return false;
+    if (!g->surface) {
+        g->surface = create_surface(g);
+        if (!g->surface) return false;
+    }
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
     cfg.device = g->device;
     cfg.format = g->surface_fmt;
@@ -741,6 +766,13 @@ static WGPUInstance acquire_instance(void) {
     pthread_mutex_lock(&g_instance_mu);
     if (!g_instance) {
         WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        // RequestAdapter below always selects Vulkan. Don't also initialize
+        // the unused GLES backend and its display/driver state.
+        WGPUInstanceExtras extras = {
+            .chain.sType = (WGPUSType)WGPUSType_InstanceExtras,
+            .backends = WGPUInstanceBackend_Vulkan,
+        };
+        idesc.nextInChain = &extras.chain;
         g_instance = wgpuCreateInstance(&idesc);
     }
     WGPUInstance instance = g_instance;
@@ -771,22 +803,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->instance = acquire_instance();
     if (!g->instance) { free(g); return NULL; }
     if (!g->headless) {
-        WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
-        WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
-        WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;
-        if (surf->kind == UI_SURFACE_WAYLAND && surf->display && surf->wl_surface) {
-            wl.display = surf->display;
-            wl.surface = surf->wl_surface;
-            sd.nextInChain = &wl.chain;
-        } else if (surf->kind == UI_SURFACE_XCB && surf->display && surf->xcb_window != 0u) {
-            xcb.connection = surf->display;
-            xcb.window = surf->xcb_window;
-            sd.nextInChain = &xcb.chain;
-        } else {
-            fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
-            ui_gpu_destroy(g);
-            return NULL;
-        }
+        g->native = *surf;
         // wgpu-native v29 panics and aborts in wgpuInstanceCreateSurface instead of returning
         // NULL when no backend can create a surface; check for a Vulkan adapter first (the only
         // backend requested below). Passing NULL for adapters drops them after counting.
@@ -800,7 +817,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
             ui_gpu_destroy(g);
             return NULL;
         }
-        g->surface = wgpuInstanceCreateSurface(g->instance, &sd);
+        g->surface = create_surface(g);
         if (!g->surface) {
             fprintf(stderr, "ui wgpu: no surface for the window\n");
             ui_gpu_destroy(g);
@@ -854,6 +871,15 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     dw->lost = device_lost_retain(g->device_lost);
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.requiredLimits = &want;
+#if defined(WGPU_NATIVE_HAS_MEMORY_HINTS) && WGPU_NATIVE_HAS_MEMORY_HINTS
+    // wgpu-native #619, after v29.0.1.1. A UI doesn't need the default
+    // 128 MiB device and 64 MiB host-visible initial Vulkan memory blocks.
+    WGPUDeviceExtras device_extras = {
+        .chain.sType = (WGPUSType)WGPUSType_DeviceExtras,
+        .memoryHints = WGPUMemoryHints_MemoryUsage,
+    };
+    ddesc.nextInChain = &device_extras.chain;
+#endif
     ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
     ddesc.deviceLostCallbackInfo.callback = on_device_lost;
     ddesc.deviceLostCallbackInfo.userdata1 = g->device_lost;
@@ -928,7 +954,17 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
 }
 
 void ui_gpu_retire_swapchain(UiGpu *g) {
-    if (g) g->surface_ok = false;
+    if (!g) return;
+    g->surface_ok = false;
+    // On X11 this runs between frames on UnmapNotify. Unconfigure alone
+    // keeps the Vulkan swapchain alive in wgpu-native. Drop the surface,
+    // not the device, atlas or user images. MapNotify forces a repaint.
+    // Wayland can retire mid-callback: defer that case to reconfiguration.
+    if (g->native.kind != UI_SURFACE_XCB || !g->surface || is_device_lost(g)) return;
+    if (g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
+    g->surface_configured = false;
+    wgpuSurfaceRelease(g->surface);
+    g->surface = NULL;
 }
 
 bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {

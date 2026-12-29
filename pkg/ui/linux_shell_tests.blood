@@ -1145,7 +1145,7 @@ test "LinuxShell --frames parses live_frame_limit, drives ticks until quit, and 
         assert h.contains("bool          live_quit_sent;")
         assert c.contains("if (linux_cmdline_arg_complete(buf, n, eff_cap, arg))")
         assert c.contains("parse_frames_arg(arg, &s->script_len, &s->live_frame_limit);")
-        assert c.contains("linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead)")
+        assert c.contains("linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, s->x11_unmapped || !ui_shell_core_is_visible(&s->core), is_dead)")
         assert c.contains("bool limited_live = !offscreen_only && s->kind != UI_SURFACE_HEADLESS && s->live_frame_limit > 0;")
         assert c.contains("if (done) return 0;")
         assert c.contains("if (limited_live && us > 0uLL)")
@@ -1344,6 +1344,7 @@ test "Linux fd watches wake Wayland and headless polls once, preserve overflow a
 #include <sys/socket.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
 
 static void *writer(void *arg) {
@@ -1496,6 +1497,7 @@ test "a Linux Wayland poll delivers a nearly full queue of posts before newer co
 #include <sys/socket.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
 
 static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER };
@@ -1576,6 +1578,7 @@ static int probe_poll(struct pollfd *fds, nfds_t n, int timeout) {
 #include <sys/socket.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
 
 static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER, .w_pt = 100, .h_pt = 100 };
@@ -1738,6 +1741,7 @@ test "a pending Linux repaint still arrives when every one-event poll brings fre
 #include <sys/socket.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
 
 static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER, .w_pt = 100, .h_pt = 50 };
@@ -2044,6 +2048,7 @@ static int probe_poll(struct pollfd *fds, nfds_t n, int timeout) {
 #include <sys/socket.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
 
 static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER };
@@ -2167,6 +2172,7 @@ uint64_t ui_gpu_render_scene(
     return next_rc;
 }
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 void ui_gpu_set_icon_run_prefix(UiGpu *, uint32_t) {}
 UiText *ui_gpu_text(UiGpu *) { return NULL; }
 float ui_text_measure(UiText *, float, const uint8_t *, uint64_t, float, uint32_t, const uint8_t *, uint64_t) { return 0.0f; }
@@ -3953,6 +3959,18 @@ int main(void) {
     if (!t) return 1;
     GlyphInst out[16];
 
+    // A new, empty atlas needs no upload. A short label, even after a scale
+    // reset, uploads only the rasterized rows, never the full 4 MiB atlas.
+    uint32_t y0, y1;
+    for (int pass = 0; pass < 2; pass++) {
+        if (ui_text_take_dirty(t, &y0, &y1)) return 16;
+        if (!shape_at(t, "A", 1u, 0.0f, 14.0f, out, 16u)) return 17;
+        if (!ui_text_take_dirty(t, &y0, &y1) || y0 >= y1 || y1 > 128u) return 18;
+        if (!shape_at(t, "A", 1u, 0.0f, 14.0f, out, 16u) || ui_text_take_dirty(t, &y0, &y1)) return 19;
+        ui_text_set_scale(t, pass ? 2.0f : 1.0f);
+        if (!ui_text_begin_frame(t)) return 20;
+    }
+
     // 140 pt and 200 pt "12:34" at 2x both emit all 5 glyphs; 200 pt digits exceed 256 px.
     if (shape_at(t, "12:34", 5u, 0.0f, 140.0f, out, 16u) != 5u) { ui_text_destroy(t); return 2; }
     uint32_t n200 = shape_at(t, "12:34", 5u, 0.0f, 200.0f, out, 16u);
@@ -4616,6 +4634,7 @@ test "X11 and Wayland snapshot modifiers on pointer down, move, up and scroll" {
 
 // Drive the real event pump without a display. pump_x11 frees each event.
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 uint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }
 static xcb_generic_event_t *pending;
 xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
@@ -4727,6 +4746,7 @@ test "Wayland pointer enter and X11 wheel report logical position before scrolli
 #include <sys/socket.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 
 static xcb_generic_event_t *pending;
 xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
@@ -6628,6 +6648,7 @@ test "Linux dead keys and Compose sequences type the composed character on Wayla
 #include <assert.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 static xcb_generic_event_t *pending;
 xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
     xcb_generic_event_t *ev = pending;
@@ -6855,6 +6876,7 @@ test "Linux Ctrl+Shift and Super+Shift chords report the active layout's unshift
 #include <assert.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 static xcb_generic_event_t *pending;
 xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
     xcb_generic_event_t *ev = pending;
@@ -8104,7 +8126,7 @@ static uint32_t adapter_dim, real_dim;
 static bool no_limits;
 // What the next object of a kind is asked for wrongly; staging counts down to the buffer it refuses.
 static struct { bool texture, view, group, readback; int staging; } refuse;
-static int scopes, textures, staged, readbacks, submits;
+static int scopes, textures, staged_images, readbacks, submits;
 static WGPUStatus adapter_limits(WGPUAdapter a, WGPULimits *lim) {
     if (no_limits) return WGPUStatus_Error;
     WGPUStatus st = wgpuAdapterGetLimits(a, lim);
@@ -8132,7 +8154,7 @@ static WGPUBindGroup create_group(WGPUDevice d, const WGPUBindGroupDescriptor *d
 static WGPUBuffer create_buffer(WGPUDevice d, const WGPUBufferDescriptor *desc) {
     WGPUBufferDescriptor bd = *desc;
     if (bd.usage & WGPUBufferUsage_MapWrite) {
-        staged++;
+        staged_images++;
         if (refuse.staging && --refuse.staging == 0) bd.size = 1uLL << 60;
     }
     if (bd.usage & WGPUBufferUsage_MapRead) {
@@ -8237,17 +8259,17 @@ int main(void) {
     adapter_dim = 0;
     UiGpu *g = ui_gpu_create(NULL, SIDE, SIDE, 1.0f);
     assert(g);
-    staged = 0;
+    staged_images = 0;
     uint32_t whole = ui_gpu_upload_image(g, 0, noise, sizeof(noise), SIDE, SIDE);
-    assert(whole && staged == 1);
+    assert(whole && staged_images == 1);
     draw_image(g, whole);
     submits = 0;
     assert(ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px) && submits == 1);
     assert(memcmp(px, px + SIDE * 4u, SIDE * 4u) != 0);
     g->max_buffer = 5u * 256u;
-    staged = 0;
+    staged_images = 0;
     uint32_t split = ui_gpu_upload_image(g, 0, noise, sizeof(noise), SIDE, SIDE);
-    assert(split && staged == 7);
+    assert(split && staged_images == 7);
     draw_image(g, split);
     drop_readback_buf(g);
     submits = readbacks = 0;
@@ -8475,6 +8497,23 @@ static void post_hook(void *ctx, void *dev, void *enc, void *tex, uint32_t w, ui
 
 int main(void) {
     UiSurface surf = { .kind = UI_SURFACE_WAYLAND, .display = (void *)(uintptr_t)1u, .wl_surface = (void *)(uintptr_t)1u };
+
+    // Releasing an X11 surface between frames retains the device, and
+    // same-size remap recreates the surface with the normal frame path.
+    UiSurface xcb = { .kind = UI_SURFACE_XCB, .display = (void *)(uintptr_t)1u, .xcb_window = 1u };
+    UiGpu *win = ui_gpu_create(&xcb, 32, 16, 1.0f);
+    assert(win);
+    active_gpu = win;
+    WGPUDevice device = win->device;
+    for (int i = 0; i < 2; i++) {
+        assert(ui_gpu_render_scene(win, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0.0f) > 0);
+        assert(win->surface && win->surface_ok && win->surface_configured && win->device == device);
+        ui_gpu_retire_swapchain(win);
+        assert(!win->surface && !win->surface_ok && !win->surface_configured);
+    }
+    ui_gpu_destroy(win);
+    active_gpu = NULL;
+    surf_configures = surf_acquires = surf_presents = submits = 0;
 
     // 1. Device destroyed before a windowed frame: preflight probe_device_lost catches it before acquire/writes.
     UiGpu *g = ui_gpu_create(&surf, 32, 16, 1.0f);
@@ -9447,7 +9486,7 @@ test "X11 configure size, WM_SIZE_HINTS, WM_CLASS, repaint drain latch, and Wayl
         let px_end = x11.find("UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len) {") ?? 0
         assert px_ix > 0 && px_end > px_ix
         let px_body: str = x11[px_ix..px_end].clone()
-        assert px_body.contains("if (exposed) ui_linux_request_repaint(s);")
+        assert px_body.contains("if (exposed && !s->x11_unmapped) ui_linux_request_repaint(s);")
 
         assert !sh_h.contains("x11_expose_pending") && !sh_c.contains("x11_expose_pending") && !x11.contains("x11_expose_pending")
         assert sh_h.contains("repaint_pending;") && sh_h.contains("ui_linux_request_repaint(LinuxShell *s);")
@@ -9852,6 +9891,7 @@ test "X11 delivers FOCUS and BLUR for WHILE_GRABBED transitions while ignoring t
 #include <assert.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 
 static xcb_generic_event_t *g_ev;
 xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
@@ -9946,6 +9986,8 @@ static int probe_clock_gettime(clockid_t, struct timespec *ts) {
 #include <assert.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+static int retirements;
+void ui_gpu_retire_swapchain(UiGpu *) { retirements++; }
 
 enum {
     OP_UNMAP = 1,
@@ -10056,6 +10098,17 @@ static void queue_map_notify(xcb_window_t win, uint32_t seq, bool synthetic) {
     memcpy(&g_events[g_event_count], &mn, sizeof(mn));
     g_events[g_event_count].full_sequence = seq;
     g_event_count++;
+}
+
+static void queue_unmap_notify(xcb_window_t win, bool synthetic) {
+    assert(g_event_count < 8);
+    xcb_unmap_notify_event_t un = {
+        .response_type = (uint8_t)(XCB_UNMAP_NOTIFY | (synthetic ? 0x80u : 0u)),
+        .event = win,
+        .window = win,
+    };
+    memset(&g_events[g_event_count], 0, sizeof(g_events[0]));
+    memcpy(&g_events[g_event_count++], &un, sizeof(un));
 }
 
 static void pump_events(LinuxShell *shell) {
@@ -10368,6 +10421,24 @@ int main(void) {
     pump_events(&synced);
     assert(synced.x11_mapped && synced.x11_acked_full && synced.fullscreen);
 
+    // Reparenting pairs, ICCCM synthetic withdrawal and other windows
+    // don't tear down presentation. Only the first real unmap retires it.
+    queue_unmap_notify(TEST_WINDOW, false);
+    queue_map_notify(TEST_WINDOW, 100u, false);
+    queue_unmap_notify(TEST_WINDOW, true);
+    queue_unmap_notify(OTHER_WINDOW, false);
+    pump_events(&synced);
+    assert(!synced.x11_unmapped && retirements == 0);
+    queue_unmap_notify(TEST_WINDOW, false);
+    pump_events(&synced);
+    queue_unmap_notify(TEST_WINDOW, false);
+    queue_map_notify(TEST_WINDOW, 100u, true);
+    pump_events(&synced);
+    assert(synced.x11_unmapped && retirements == 1);
+    queue_map_notify(TEST_WINDOW, 100u, false);
+    pump_events(&synced);
+    assert(!synced.x11_unmapped && retirements == 1);
+
     // Ignore synthetic, wrong-window, zero-length, and truncated replies while mapped.
     queue_property_notify(TEST_WINDOW, ATOM_NET_STATE, g_seq, XCB_PROPERTY_DELETE, true);
     queue_property_notify(OTHER_WINDOW, ATOM_NET_STATE, g_seq, XCB_PROPERTY_DELETE, false);
@@ -10528,6 +10599,7 @@ test "X11 clears hover on LeaveNotify except while dragging button 1 or during a
 #include <assert.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 
 static xcb_generic_event_t *g_ev;
 xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
@@ -10641,6 +10713,7 @@ test "X11 emits EV_MODS on modifier-only press, release, and focus transitions" 
 #include <assert.h>
 
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) {}
 bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
 int xcb_connection_has_error(xcb_connection_t *) { return 0; }
 static uint8_t g_ops[4], g_sel[32];
