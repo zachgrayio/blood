@@ -1,5 +1,5 @@
 /// Time travel for one VM run: a 256-event ring of what ran and, past a trap or a host op, live
-/// frame snapshots. With `ring.on` and `keep_frames` both off, nothing is recorded or allocated;
+/// frame snapshots. With `ring.on` and `keep_frames` both off, no frames or events are allocated;
 /// with `keep_frames` alone, a trap accepted by `trace_trap_keeps_frames` allocates bounded frames
 /// with strings redacted to `str(len=...)` summaries (`trace_tests.blood`).
 namespace blood.eval
@@ -50,7 +50,12 @@ pub struct TraceFrame { pub func: u32, pub origin: u32, pub slots: Vec<TraceSlot
 /// `trace_trap_keeps_frames` when `keep_frames` is set.
 /// `tape`: a `bt1_` replay's witness, which serves every `std.Tape.pick` the run makes (`tape_pick`) and
 /// is left as the run read it, past a trap too, for `std.tape.check_exact`.
-pub struct TraceCapture { pub ring: TraceRing = TraceRing {}, pub frames: Vec<TraceFrame> = [], pub frames_omitted: u64 = 0, pub shrink_sites: Vec<(u32, u32)> = [], pub keep_frames: bool = false, pub tape: Option<std.Tape> = .None }
+pub struct TraceCapture {
+    pub ring: TraceRing = TraceRing {}, pub frames: Vec<TraceFrame> = [], pub frames_omitted: u64 = 0,
+    pub shrink_sites: Vec<(u32, u32)> = [], pub keep_frames: bool = false, pub tape: Option<std.Tape> = .None,
+    /// The suspended initializer's call instruction, independent of optional frame snapshots.
+    pub const_call: Option<u32> = .None,
+}
 
 /// Detach the running fiber's origin cursor and install `next`, with no allocation or clone.
 priv fn trace_swap_cursor(mut r: TraceRing, move next: TraceCursor) -> TraceCursor {
@@ -402,6 +407,14 @@ priv fn trace_trap_keeps_frames(kind: compiler.BirTrapKind) -> bool {
 /// previews when `ring.on`, or safe bounded frames (`TraceStrings.Redacted`) when `cap.keep_frames`
 /// is set and `kind` passes `trace_trap_keeps_frames`.
 priv fn trace_keep_trap(m: compiler.BirModule, f: EvalFrame, pc: EvalPc, stack: Vec<EvalResume>, h: Heap, ring: TraceRing, mut cap: TraceCapture, kind: compiler.BirTrapKind) {
+    // Only a call site from the root initializer belongs to its source map. A scalar leaf
+    // may have run inline without pushing a frame; in that case pc is just past its call.
+    if !stack.is_empty() {
+        let root = stack[0].caller.func
+        if root.to_u64() >= m.functions.len() { cap.const_call = eval_site_call_origin(m, root, stack[0].pc) }
+    } else if f.func.to_u64() >= m.functions.len() {
+        cap.const_call = eval_site_call_origin(m, f.func, pc)
+    }
     let keep_shrink = cap.keep_frames && trace_trap_keeps_frames(kind)
     if ring.on {
         trace_keep(m, f, pc, stack, h, ring, mut cap)

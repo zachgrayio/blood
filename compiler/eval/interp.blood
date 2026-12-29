@@ -3667,7 +3667,11 @@ priv fn eval_rt_trap(kind: u32, f: EvalFrame) fails { Trap, Gap } {
 /// The const initializers of one module run one after another on one callee index, one lowered
 /// bytecode, one heap and one const table: a const an earlier run baked is read, never run again.
 /// `rows` is each name's `m.consts` row, keyed through the clock's `const_of`.
-pub struct ConstBatch { index: Vec<Option<u32>>, bc: ByteCode, heap: Heap, clk: EvalClock, rows: Map<str, u64> }
+pub struct ConstBatch {
+    index: Vec<Option<u32>>, bc: ByteCode, heap: Heap, clk: EvalClock, rows: Map<str, u64>,
+    /// Expression in the requested initializer responsible for the last trapped evaluation.
+    pub trap_origin: Option<u32> = .None,
+}
 
 pub fn const_batch(m: compiler.BirModule, target_os: Option<u8>, ptr_width: compiler.PtrWidth) -> ConstBatch {
     let clk = eval_clock(m, Budget { max_steps: 0 }, target_os, Reach {})
@@ -3686,6 +3690,7 @@ pub fn const_batch(m: compiler.BirModule, target_os: Option<u8>, ptr_width: comp
 /// A run that wrote a cell in place is order-dependent, so `settle` forgets every const it memoized;
 /// row `k` is one of them, so it is not baked here either.
 pub fn const_batch_value(m: compiler.BirModule, mut b: ConstBatch, k: u64, budget: Budget) -> Val fails { Trap, Gap } {
+    b.trap_origin = .None
     if !(k < m.consts.len() && const_slot_ok(b.clk, k)) { fail Gap { what: "unknown const row $k" } }
     match b.clk.const_memo[k] { Option.Some(value) => return value.clone(), Option.None => () }
     b.clk.steps = 0; b.clk.max = budget.max_steps; b.clk.left = NO_LIMIT; b.clk.step_synced = NO_LIMIT; b.clk.step_pools = []; b.clk.step_chain = []; b.clk.step_free = []; b.clk.unwind = 0; b.clk.reach = Reach {}; b.clk.const_stack = []; b.clk.const_marks = []; b.clk.const_bank_marks = []
@@ -3694,8 +3699,13 @@ pub fn const_batch_value(m: compiler.BirModule, mut b: ConstBatch, k: u64, budge
     heap_copies_bound(mut b.heap, budget)
     let batch_mark = heap_freeze(mut b.heap); let batch_bank_mark = heap_bank_count(b.heap); b.clk.wrote = false; b.clk.const_fresh = []
     let cap = TraceCapture {}; let deadline = NoDeadline {}
-    let v = try { eval_run_deadline(m, b.index, (m.functions.len() + k).to_u32(), [], mut b.heap, meta_hosts_empty(), mut cap, mut b.bc, mut b.clk, mut deadline)?.value } catch {
-        Trap { kind, func, steps, site, detail } => { const_batch_settle(mut b.clk); fail Trap { kind, func, steps, site, detail } }
+    let entry = (m.functions.len() + k).to_u32()
+    let v = try { eval_run_deadline(m, b.index, entry, [], mut b.heap, meta_hosts_empty(), mut cap, mut b.bc, mut b.clk, mut deadline)?.value } catch {
+        Trap { kind, func, steps, site, detail } => {
+            b.trap_origin = if func == entry { site } else { cap.const_call }
+            const_batch_settle(mut b.clk)
+            fail Trap { kind, func, steps, site, detail }
+        }
         Gap { what } => { const_batch_settle(mut b.clk); fail Gap { what } }
     }
     const_batch_settle(mut b.clk)
