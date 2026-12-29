@@ -144,9 +144,12 @@ static bool fc_find_family(const char *name, int weight, bool exact, FaceFile *o
 
 static void forget_glyphs(UiText *t) {
     memset(t->glyphs, 0, sizeof(t->glyphs));
-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
+    // The atlas is zeroed on demand by calloc. Clear only previously packed
+    // shelves. No old glyph survives a reset, so only new rasters need DMA.
+    size_t rows = t->shelf_y + t->shelf_h;
+    memset(t->atlas, 0, rows * UI_ATLAS_DIM);
     t->shelf_x = 1; t->shelf_y = 1; t->shelf_h = 0;
-    t->dirty_y0 = 0; t->dirty_y1 = UI_ATLAS_DIM;
+    t->dirty_y0 = UI_ATLAS_DIM; t->dirty_y1 = 0;
     t->atlas_full = false;
 }
 
@@ -375,8 +378,10 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     t->shelf_x = ax + gw + 1u;
     t->shelf_y = ay;
     t->shelf_h = gh > sh ? gh : sh;
-    if (ay < t->dirty_y0) t->dirty_y0 = ay;
-    if (ay + gh > t->dirty_y1) t->dirty_y1 = ay + gh;
+    // Upload the empty border too: the GPU may still hold the previous
+    // generation in rows that no new glyph has otherwise touched.
+    if (ay - 1u < t->dirty_y0) t->dirty_y0 = ay - 1u;
+    if (ay + gh + 1u > t->dirty_y1) t->dirty_y1 = ay + gh + 1u;
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)gw, .h = (uint16_t)gh,

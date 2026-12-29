@@ -245,6 +245,7 @@ typedef struct LinuxShell {
     uint32_t          x11_map_seq;
     uint8_t           x11_above_mode;     // 0 = default (panel/override-redirect), 1 = off, 2 = on
     uint8_t           x11_withdraw_state; // 0 = idle, 1 = pending, 2 = show pending
+    bool              x11_unmapped;       // server-unmapped, including WM minimization
     bool              x11_mapped;         // non-synthetic MapNotify seen since open or last hide
     bool              x11_acked_full;     // last WM-observed _NET_WM_STATE_FULLSCREEN while mapped
 

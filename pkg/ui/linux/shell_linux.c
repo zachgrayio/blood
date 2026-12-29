@@ -1484,7 +1484,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
     bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending;
     bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
-    bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
+    bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, s->x11_unmapped || !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
     // One compositor read can carry many events, so read only into an empty inbox. Posts have
@@ -1925,7 +1925,7 @@ static uint64_t present_scene(
         return 0;
     }
     // A hidden window takes no frame: on Wayland the first buffer would map it.
-    if (!ui_shell_core_is_visible(&s->core) && s->kind != UI_SURFACE_HEADLESS) {
+    if (s->x11_unmapped || (!ui_shell_core_is_visible(&s->core) && s->kind != UI_SURFACE_HEADLESS)) {
         if (!offscreen_only && (flags & 1uLL) == 0uLL) s->animating = false;
         return 0;
     }

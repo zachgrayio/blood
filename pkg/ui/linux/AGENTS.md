@@ -13,6 +13,11 @@ paths; the compile check skips without the pkg-config flags or both `webgpu/{web
 the render check skips without those or `libwgpu_native.so`. The smoke also needs a Vulkan driver
 (`mesa-vulkan-drivers` gives lavapipe).
 
+For SDKs with [wgpu-native #619](https://github.com/gfx-rs/wgpu-native/pull/619),
+define `WGPU_NATIVE_HAS_MEMORY_HINTS=1` in the matching `wgpu.h` or C flags to
+use the compact Vulkan allocator. Do not pair that header with a v29.0.1.1
+binary. The published v29 SDK has no such field and keeps its default policy.
+
 ## Wayland panels and HUDs
 
 `Window.open` uses `zwlr_layer_shell_v1` when advertised: `FloatingPanel` defaults to Top with on-demand focus and `OverlayHud` to Overlay without focus. `PanelFocus.NoKey` and HUDs always disable keyboard input. On protocol versions before v4, on-demand becomes None; exclusive focus requires an explicit request. Standard windows keep xdg-shell. Without layer-shell (e.g. GNOME), panels and HUDs also use xdg-shell: the compositor controls placement and stacking, and layer options have no effect. The existing X11 fallback still applies if Wayland opening fails.

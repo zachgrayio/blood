@@ -1487,6 +1487,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
     X11ClipState *cs = x11_clip_find(s);
     xcb_generic_event_t *ev;
     bool exposed = false;
+    bool was_unmapped = s->x11_unmapped;
     while ((ev = xcb_poll_for_event(s->xcb)) != NULL) {
         uint8_t type = ev->response_type & 0x7Fu;
         bool synthetic = (ev->response_type & 0x80u) != 0u;
@@ -1637,9 +1638,13 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_EXPOSE) {
             const xcb_expose_event_t *ex = (const xcb_expose_event_t *)ev;
             if (ex->window == s->xwin && ex->count == 0u) exposed = true;
+        } else if (type == XCB_UNMAP_NOTIFY && !synthetic) {
+            const xcb_unmap_notify_event_t *un = (const xcb_unmap_notify_event_t *)ev;
+            if (un->window == s->xwin) s->x11_unmapped = true;
         } else if (type == XCB_MAP_NOTIFY) {
             const xcb_map_notify_event_t *mn = (const xcb_map_notify_event_t *)ev;
             if (mn->window == s->xwin) {
+                if (!synthetic) s->x11_unmapped = false;
                 exposed = true;
                 if (!synthetic && x11_can_sync_wm_state(s)
                     && (s->x11_mapped || x11_seq_at_least(ev->full_sequence, s->x11_map_seq))) {
@@ -1709,7 +1714,9 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         && mono_ns() >= s->x11_withdraw_deadline_ns) {
         x11_finish_withdraw(s);
     }
-    if (exposed) ui_linux_request_repaint(s);
+    // Coalesce a reparenting unmap/map pair in a single drain.
+    if (!was_unmapped && s->x11_unmapped && !s->dead) ui_gpu_retire_swapchain(s->gpu);
+    if (exposed && !s->x11_unmapped) ui_linux_request_repaint(s);
 }
 
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len) {
