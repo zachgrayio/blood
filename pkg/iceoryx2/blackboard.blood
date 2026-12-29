@@ -1,0 +1,98 @@
+/// One u8 key (zero), with an opaque fixed-size payload aligned to eight bytes.
+namespace iceoryx2
+
+pub struct Layout {
+    pub name: str
+    pub size: u64
+    pub readers: u64 = 16
+    pub nodes: u64 = 24
+    pub require_capacity: bool = true
+}
+
+priv fn validate(layout: Layout) fails { Error } {
+    if layout.size == 0 || layout.size % 8 != 0 || layout.size > 0x7fffffff || layout.name.is_empty() ||
+        layout.name.len() > 255 || layout.readers == 0 || layout.nodes == 0 { fail Error.Layout }
+}
+
+pub linear struct Board { priv handle: Handle, priv kind: Layout }
+pub linear struct View { priv handle: Handle, priv kind: Layout }
+pub linear struct Producer { priv handle: Handle, priv kind: Layout }
+
+
+pub fn close_board(move board: Board) needs { Native } {
+    let Board { handle, .. } = move board
+    Native.drop_board(handle.raw)
+}
+pub fn close_view(move reader: View) needs { Native } {
+    let View { handle, .. } = move reader
+    Native.drop_view(handle.raw)
+}
+pub fn close_writer(move writer: Producer) needs { Native } {
+    let Producer { handle, .. } = move writer
+    Native.drop_producer(handle.raw)
+}
+
+pub fn create_board(node: Node, name: str, kind: Layout, initial: std.bytes.Bytes) -> Board needs { Native } fails { Error } {
+    validate(kind)?
+    if initial.len() != kind.size { fail .Layout }
+    let builder = Handle { raw: Native.creator(service(node, name)?) }
+    if Native.key_create(builder, b"u8", 1, 1) != 0 { Native.drop_creator(builder.raw); fail .Layout }
+    Native.eq_create(builder, Native.compare())
+    Native.readers(builder, kind.readers)
+    Native.nodes(builder, kind.nodes)
+    let handle = Handle {}
+    // Creator borrows the initial value through create, which consumes the
+    // builder on both success and error. It never owns the Blood allocation.
+    Native.add(builder, Key {}, initial.view_of(), 0, kind.name, initial.len(), 8)
+    let rc = Native.create_board(builder.raw, 0, mut handle)
+    if rc != 0 { fail .Create(rc) }
+    Board { handle, kind: kind.clone() }
+}
+
+pub fn open_board(node: Node, name: str, kind: Layout) -> Board needs { Native } fails { Error } {
+    validate(kind)?
+    let builder = Handle { raw: Native.opener(service(node, name)?) }
+    if Native.key_open(builder, b"u8", 1, 1) != 0 { Native.drop_opener(builder.raw); fail .Layout }
+    Native.eq_open(builder, Native.compare())
+    if kind.require_capacity { Native.min_readers(builder, kind.readers); Native.min_nodes(builder, kind.nodes) }
+    let handle = Handle {}
+    let rc = Native.open_board(builder.raw, 0, mut handle)
+    if rc != 0 { fail .Open(rc) }
+    Board { handle, kind: kind.clone() }
+}
+
+pub fn board_view(board: Board) -> View needs { Native } fails { Error } {
+    let reader = Handle {}
+    let code = Native.create_reader(Native.reader(board.handle, 0), 0, mut reader)
+    if code != 0 { fail .Reader(code) }
+    defer Native.drop_reader(reader.raw)
+    let handle = Handle {}
+    let rc = Native.view(reader, 0, mut handle, Key {}, board.kind.name, board.kind.size, 8)
+    if rc != 0 { fail .Entry(rc) }
+    View { handle, kind: board.kind.clone() }
+}
+
+pub fn board_writer(board: Board) -> Producer needs { Native } fails { Error } {
+    let writer = Handle {}
+    let code = Native.create_writer(Native.writer(board.handle, 0), 0, mut writer)
+    if code == 1 { fail .Busy }
+    if code != 0 { fail .Writer(code) }
+    defer Native.drop_writer(writer.raw)
+    let handle = Handle {}
+    let rc = Native.producer(writer, 0, mut handle, Key {}, board.kind.name, board.kind.size, 8)
+    if rc != 0 { fail .Entry(rc) }
+    Producer { handle, kind: board.kind.clone() }
+}
+
+pub fn read_board(reader: View) -> std.bytes.Bytes needs { Native } {
+    let n = reader.kind.size
+    let data = std.bytes.Bytes.zeroed(n)
+    let buf = data.slice_mut(0, n)
+    Native.get(reader.handle, mut buf, 8, 0)
+    data
+}
+
+pub fn publish_board(writer: Producer, data: std.bytes.Bytes) needs { Native } fails { Error } {
+    if data.len() != writer.kind.size { fail .Layout }
+    Native.publish(writer.handle, data.view_of(), 8)
+}

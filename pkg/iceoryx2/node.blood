@@ -1,0 +1,68 @@
+namespace iceoryx2
+
+@derive(Show, Eq, Copy)
+pub enum Error { Config, Name, Node(i32), Create(i32), Open(i32), Wake(i32), Bus(i32), Reader(i32), Writer(i32), Scan(i32), Cleanup(i32), Details(i32), Interrupted, Unavailable, Busy, Entry(i32), Send(i32), Receive(i32), Layout }
+
+priv const IPC: i32 = 1
+priv const SIGNALS_DISABLED: i32 = 2
+pub linear struct Node { priv handle: Handle, pub id: std.Uuid, priv root_len: u64 }
+pub fn close_node(move node: Node) needs { Native } {
+    let Node { handle, .. } = move node
+    Native.drop_node(handle.raw)
+}
+priv fn instance(ptr: u64) -> std.Uuid needs { Native } {
+    let id = Handle {}
+    Native.copy_id(0, ptr, mut id)
+    defer Native.drop_id(id.raw)
+    std.Uuid { hi: Native.id_high(id), lo: Native.id_low(id) }
+}
+
+/// Defaults preserve dead nodes for explicit inspection and cleanup.
+pub struct Config {
+    pub root: str
+    pub prefix: str
+    pub event_suffix: str = ".e"
+    pub cleanup: bool = false
+    pub history: u64 = 0
+    pub capacity: u64 = 16
+}
+
+/// Longest generated connection filename for the pinned ABI, with a 15-byte prefix.
+pub const CONNECTION_BYTES: u64 = 1 + 15 + 40 + 2 * 39 + 2 + 11
+
+pub fn open_node(config: Config, name: str) -> Node needs { Native } fails { Error } {
+    if config.root.len() + CONNECTION_BYTES > 255 || config.prefix.is_empty() || config.prefix.len() > 15 || config.capacity == 0 ||
+        config.history > config.capacity || config.event_suffix.is_empty() || config.event_suffix.len() > 2 { fail Error.Config }
+    let cfg = Handle {}
+    if Native.config(0, mut cfg) != 0 { fail .Config }
+    defer Native.drop_config(cfg.raw)
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(config.root) ?? fail Error.Config
+        let ns = std.ffi.CStr.from_str(config.prefix) ?? fail Error.Config
+        let suffix = std.ffi.CStr.from_str(config.event_suffix) ?? fail Error.Config
+        if Native.root(cfg, path) != 0 || Native.prefix(cfg, ns) != 0 || Native.suffix(cfg, suffix) != 0 { fail .Config }
+    }
+    Native.on_create(cfg, config.cleanup)
+    Native.on_destroy(cfg, config.cleanup)
+    Native.on_open(cfg, config.cleanup)
+    Native.history(cfg, config.history)
+    Native.capacity(cfg, config.capacity)
+    let label = Handle {}
+    if Native.node_name(0, name, mut label) != 0 { fail .Name }
+    defer Native.drop_name(label.raw)
+    let builder = Handle { raw: Native.builder(0) }
+    Native.set_name(builder, Native.node_ptr(label.raw))
+    Native.set_config(builder, cfg)
+    Native.signals(builder, SIGNALS_DISABLED)
+    let handle = Handle {}
+    let rc = Native.create(builder.raw, 0, IPC, mut handle)
+    if rc != 0 { fail .Node(rc) }
+    Node { handle, root_len: config.root.len(), id: instance(Native.node_id(handle, IPC)) }
+}
+
+priv fn service(node: Node, name: str) -> u64 needs { Native } fails { Error } {
+    let label = Handle {}
+    if Native.name(0, name, mut label) != 0 { fail .Name }
+    defer Native.drop_service_name(label.raw)
+    Native.service(node.handle, 0, Native.name_ptr(label.raw))
+}
