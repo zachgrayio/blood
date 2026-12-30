@@ -1,0 +1,239 @@
+/// Direct-mapped cache of opaque, independently painted rich blocks (single-row and
+/// multi-row wrapped slices, up to 32K cells plus an 8K clipped slot for giant paragraphs).
+/// Never retains live pool indices, hyperlinks, decorations, or references into `Decl`;
+/// pooled multi-codepoint clusters are stored as owned strings and re-interned on hit.
+namespace tui.engine
+
+priv const CACHE_CELL_BUDGET: u64 = 32768u64
+priv const CACHE_CLIPPED_BUDGET: u64 = 8192u64
+priv const SLOT_NO_ADMIT: u32 = 0x8000_0000u32
+
+priv struct PooledCell {
+    priv offset: u64,
+    priv cluster: str,
+}
+
+priv struct RasterLine {
+    priv w: u64 = 0,
+    priv h: u64 = 0,
+    priv cut: u32 = 0,
+    priv depth: std.sys.ColorDepth = .Truecolor,
+    priv text: str = "",
+    priv spans: Vec<RichSpan> = [],
+    priv attrs: Vec<u16> = [],
+    priv style: TuiStyle = TuiStyle {},
+    priv base: u32 = 0,
+    priv bg: u32 = 0,
+    priv method: ui.tokens.WidthMethod = .Unicode,
+    priv a: buf<u64> = std.buf.new<u64>(),
+    priv b: buf<u64> = std.buf.new<u64>(),
+    priv pooled: Vec<PooledCell> = [],
+}
+
+priv struct LineCache {
+    priv cols: u64 = 0,
+    priv view_h: u64 = 0,
+    priv slots: u64 = 0,
+    priv max_rows: u64 = 1,
+    priv rows: Vec<RasterLine> = [],
+    priv clipped: RasterLine = RasterLine {},
+    priv scratch_a: buf<u64> = std.buf.new<u64>(),
+    priv hits: u64 = 0,
+}
+
+/// Number of opt-in rich blocks replayed by this scratch since construction.
+pub fn PaintScratch.line_hits(s: PaintScratch) -> u64 { s.lines.hits }
+
+priv fn same_spans(line: RasterLine, d: Decl, first: u64, count: u64, base: u64) -> bool {
+    if line.spans.len() != count { return false }
+    for j in 0..count {
+        let span = d.spans[first + j]
+        span.off -= base.to_u32()
+        if span != line.spans[j] || line.attrs[j] != d.span_attr[first + j] { return false }
+    }
+    true
+}
+
+priv fn configure_cache(mut cache: LineCache, cols: u64, view_h: u64) {
+    if cache.cols == cols && cache.view_h == view_h { return }
+    cache.rows.clear()
+    cache.clipped = RasterLine {}
+    cache.cols = cols
+    cache.view_h = view_h
+    let rows_budget = CACHE_CELL_BUDGET / cols
+    let vh = std.num.max(1u64, view_h)
+    let slots = std.num.min(512u64, std.num.min(rows_budget, std.num.min(2u64 * vh, std.num.max(rows_budget / 4u64, vh))))
+    cache.slots = slots
+    cache.max_rows = if slots == 0 { 0u64 } else { std.num.max(1u64, std.num.min(8u64, rows_budget / slots)) }
+}
+
+priv fn replay_raster(line: RasterLine, mut g: terminal.Grid, mut scratch_a: buf<u64>, x: u64, y: u64) {
+    let w = line.w
+    let h = line.h
+    let total = w * h
+    if line.pooled.is_empty() {
+        for row in 0..h {
+            let off = row * w
+            let _ = terminal.put_lanes(mut g, y + row, x, std.buf.slice(line.a, off, off + w), std.buf.slice(line.b, off, off + w))
+        }
+        return
+    }
+    if scratch_a.len() < total { scratch_a = std.buf.filled<u64>(total, 0u64) }
+    std.buf.copy_from_slice(mut scratch_a, 0u64, std.buf.slice(line.a, 0u64, total), 0u64, total)
+    for item in line.pooled {
+        let k = item.offset
+        let old_a = line.a.get(k)
+        let glyph = terminal.pool_intern(mut g.pool, item.cluster)
+        scratch_a.set(k, terminal.pack_cell_a(glyph, terminal.unpack_attr(old_a), terminal.unpack_width(old_a)))
+    }
+    for row in 0..h {
+        let off = row * w
+        let _ = terminal.put_lanes(mut g, y + row, x, std.buf.slice(scratch_a, off, off + w), std.buf.slice(line.b, off, off + w))
+    }
+}
+
+priv fn line_matches(
+    line: RasterLine,
+    d: Decl,
+    w: u64,
+    h: u64,
+    cut: u32,
+    depth: std.sys.ColorDepth,
+    bg: u32,
+    style: TuiStyle,
+    base: u32,
+    method: ui.tokens.WidthMethod,
+    lo: u64,
+    end: u64,
+    first: u64,
+    n: u64,
+) -> bool {
+    line.w == w && line.h == h && line.cut == cut && line.depth == depth
+        && line.bg == bg && line.style == style && line.base == base
+        && line.method == method && line.text == d.text[lo..end] && same_spans(line, d, first, n, lo)
+}
+
+priv fn capture_raster(
+    mut next: RasterLine,
+    d: Decl,
+    g: terminal.Grid,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    cut: u32,
+    depth: std.sys.ColorDepth,
+    bg: u32,
+    style: TuiStyle,
+    base: u32,
+    lo: u64,
+    end: u64,
+    first: u64,
+    n: u64,
+) -> bool {
+    next.pooled.clear()
+    for row in 0..h {
+        let start = (y + row) * g.cols + x
+        for col in 0..w {
+            let a = g.next_a.get(start + col)
+            if terminal.cell_link(a) != 0 { return false }
+            let glyph = terminal.unpack_glyph(a)
+            if terminal.is_pooled_glyph(glyph) {
+                let cluster = terminal.pool_str(g.pool, terminal.pooled_glyph_index(glyph)).clone()
+                next.pooled.push(PooledCell { offset: row * w + col, cluster })
+            }
+        }
+    }
+    let total = w * h
+    next.w = w
+    next.h = h
+    next.cut = cut
+    next.depth = depth
+    next.style = style
+    next.bg = bg
+    next.base = base
+    next.method = g.width_method
+    next.text.clear()
+    next.text.push(d.text[lo..end])
+    next.attrs.clear()
+    next.spans.clear()
+    for i in first..first + n {
+        let span = d.spans[i]
+        span.off -= lo.to_u32()
+        next.spans.push(span)
+        next.attrs.push(d.span_attr[i])
+    }
+    if next.a.len() != total {
+        next.a = std.buf.filled<u64>(total, 0u64)
+        next.b = std.buf.filled<u64>(total, 0u64)
+    }
+    for row in 0..h {
+        let start = (y + row) * g.cols + x
+        let dst_off = row * w
+        std.buf.copy_from_slice(mut next.a, dst_off, std.buf.slice(g.next_a, start, start + w), 0u64, w)
+        std.buf.copy_from_slice(mut next.b, dst_off, std.buf.slice(g.next_b, start, start + w), 0u64, w)
+    }
+    true
+}
+
+priv fn cached_line(d: Decl, theme: tui.Theme, mut g: terminal.Grid, mut cache: LineCache, spec: LeafSpec) -> bool {
+    let r = spec.rect
+    let clip = spec.cur_clip
+    if r.h == 0 || r.w == 0 || g.cols == 0 || g.cols > CACHE_CELL_BUDGET
+        || r.x < clip.x.to_i64() || r.y < clip.y.to_i64()
+        || r.y + r.h.to_i64() > clip.bottom().to_i64()
+        || r.x + r.w.to_i64() > clip.right().to_i64() {
+        return false
+    }
+    let idx = spec.ixu
+    let raw_slot = d.slot[idx]
+    let admit = (raw_slot & SLOT_NO_ADMIT) == 0
+    let slot_raw = raw_slot & 0x7fff_ffffu32
+    if slot_raw == 0 { return false }
+    let first = d.span_off[idx].to_u64()
+    let n = d.span_len[idx].to_u64()
+    if n == 0 || n > 4096 || first + n > d.spans.len() || first + n > d.span_attr.len() { return false }
+    let (contig, lo, end) = tui_rich_text_span(d, idx)
+    let cells = r.w * r.h
+    let max_bytes = std.num.max(4u64 * cells, 16384u64)
+    if !contig || lo >= end || end - lo > max_bytes { return false }
+    configure_cache(mut cache, g.cols, g.rows)
+    let cut = if idx < d.aux_color.len() { d.aux_color[idx] } else { 0u32 }
+    let use_clipped = cut >= 128 && cells <= CACHE_CLIPPED_BUDGET
+    if !use_clipped && (r.h > cache.max_rows || cache.slots == 0) { return false }
+    let x = r.x.to_u64()
+    let y = r.y.to_u64()
+    let base = theme.text.foreground.raw()
+    let depth = theme.depth
+    if use_clipped {
+        if line_matches(cache.clipped, d, r.w, r.h, cut, depth, spec.eff_bg, spec.st_leaf, base, g.width_method, lo, end, first, n) {
+            replay_raster(cache.clipped, mut g, mut cache.scratch_a, x, y)
+            cache.hits += 1
+            return true
+        }
+        paint_rich(d, theme, mut g, idx, spec.st_leaf, spec.eff_bg, r.x, r.y, r.w, r.h)
+        if !admit { return true }
+        let next = std.mem.replace(mut cache.clipped, RasterLine {})
+        if capture_raster(mut next, d, g, x, y, r.w, r.h, cut, depth, spec.eff_bg, spec.st_leaf, base, lo, end, first, n) {
+            cache.clipped = move next
+        }
+        return true
+    }
+    let pos = (slot_raw.to_u64() - 1) % cache.slots
+    if cache.rows.len() <= pos {
+        cache.rows.reserve(pos + 1 - cache.rows.len())
+        while cache.rows.len() <= pos { cache.rows.push(RasterLine {}) }
+    }
+    if line_matches(cache.rows[pos], d, r.w, r.h, cut, depth, spec.eff_bg, spec.st_leaf, base, g.width_method, lo, end, first, n) {
+        replay_raster(cache.rows[pos], mut g, mut cache.scratch_a, x, y)
+        cache.hits += 1
+        return true
+    }
+    paint_rich(d, theme, mut g, idx, spec.st_leaf, spec.eff_bg, r.x, r.y, r.w, r.h)
+    if !admit { return true }
+    let next = std.mem.replace(mut cache.rows[pos], RasterLine {})
+    if capture_raster(mut next, d, g, x, y, r.w, r.h, cut, depth, spec.eff_bg, spec.st_leaf, base, lo, end, first, n) {
+        cache.rows[pos] = move next
+    }
+    true
+}

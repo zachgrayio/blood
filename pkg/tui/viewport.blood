@@ -1,0 +1,372 @@
+/// Anchor-based O(viewport) virtualizer with a bounded direct-mapped height cache.
+/// Neither following the tail, jumping to the first row, nor changing terminal width
+/// ever measures off-screen history. Warm frames perform zero heap allocations.
+namespace tui
+
+/// Logical row index plus wrapped sub-line offset inside that row.
+@derive(std.Eq, std.Show, Copy)
+pub struct ViewportAnchor {
+    pub row: u64 = 0,
+    pub cut: u64 = 0,
+}
+
+/// Relative or absolute scroll movement applied to a `ViewportWindow`.
+@derive(std.Eq, std.Show, Copy)
+pub enum ViewportScroll {
+    Lines { delta: i64 },
+    PageUp,
+    PageDown,
+    First,
+    Latest,
+}
+
+/// One visible vertical slice of a logical item, mapped to screen rows `[offset..offset + height)`.
+@derive(std.Eq, std.Show, Copy)
+pub struct ViewportSegment {
+    pub index: u64,
+    pub cut: u64,
+    pub offset: u16,
+    pub height: u16,
+}
+
+/// Independent scroll position for a main stream or a filtered search result.
+@derive(std.Eq, std.Show, Copy)
+pub struct ViewportWindow {
+    /// `None` follows the tail; `Some` pins the viewport top to that anchor.
+    pub top: Option<ViewportAnchor> = .None,
+    priv pending: i64 = 0,
+    priv jump: bool = false,
+}
+
+/// Creates a tail-following viewport window.
+pub fn ViewportWindow.new() -> ViewportWindow { ViewportWindow {} }
+
+/// Resets `w` back to tail-following with no pending scroll.
+pub fn ViewportWindow.reset(mut w: ViewportWindow) {
+    w.top = .None
+    w.pending = 0
+    w.jump = false
+}
+
+/// Whether `w` is pinned away from the tail.
+pub fn ViewportWindow.scrolled(w: ViewportWindow) -> bool { w.top is .Some(_) }
+
+/// Queues a scroll movement against a viewport of `height` screen rows.
+pub fn ViewportWindow.scroll(mut w: ViewportWindow, movement: ViewportScroll, height: u16) {
+    let page = if height > 1 { (height - 1).to_i64() } else { 1i64 }
+    let by = match movement {
+        .Lines { delta } => delta
+        .PageUp => -page
+        .PageDown => page
+        .First => {
+            w.top = .Some(ViewportAnchor { row: 0, cut: 0 })
+            w.pending = 0
+            w.jump = height != 0
+            return
+        }
+        .Latest => {
+            w.top = .None
+            w.pending = 0
+            w.jump = height != 0
+            return
+        }
+    }
+    w.pending = w.pending.saturating_add(by)
+    let half = (height.to_u64() + 1) / 2
+    let mag = if w.pending < 0 {
+        if w.pending == std.i64.MIN { 0x8000_0000_0000_0000u64 } else { (-w.pending).to_u64() }
+    } else {
+        w.pending.to_u64()
+    }
+    if mag >= half { w.jump = true }
+}
+
+/// O(viewport) anchor virtualizer with a bounded direct-mapped height cache (`64..=2048` slots).
+/// Reuses all internal buffers across frames so warm updates perform zero heap allocations.
+pub struct Viewport {
+    pub window: ViewportWindow = ViewportWindow {},
+    pub visible: Vec<ViewportSegment> = [],
+    pub width: u16 = 0,
+    pub height: u16 = 0,
+    /// Cumulative logical-row measure calls performed on cache misses (for diagnostics and tests).
+    pub measured: u64 = 0,
+    priv reveal_start: u64 = 0,
+    priv reveal_end: u64 = 0,
+    priv reveal_cut: u64 = 0,
+    priv has_reveal: bool = false,
+    priv cache_id: Vec<u64> = [],
+    priv cache_h: Vec<u64> = [],
+    priv cache_gen: Vec<u32> = [],
+    priv gen: u32 = 1,
+}
+
+/// Creates an empty, tail-following `Viewport`.
+pub fn Viewport.new() -> Viewport { Viewport {} }
+
+/// Whether the primary window is scrolled away from the tail.
+pub fn Viewport.scrolled(vp: Viewport) -> bool { vp.window.scrolled() }
+
+/// Queues a scroll movement on the primary window using the last viewport height.
+pub fn Viewport.scroll(mut vp: Viewport, movement: ViewportScroll) {
+    vp.window.scroll(movement, vp.height)
+}
+
+/// Invalidates one cached logical row height in O(1) (e.g. after toggling a fold or appending to a tail message).
+pub fn Viewport.invalidate(mut vp: Viewport, id: u64) {
+    let cap = vp.cache_gen.len()
+    if cap > 0 { vp.cache_gen[id % cap] = 0 }
+}
+
+/// Discards all cached heights and visible segments in O(1) without releasing buffer capacity.
+pub fn Viewport.reflow(mut vp: Viewport) {
+    vp.visible.clear()
+    vp.bump_gen()
+}
+
+/// Pins the primary window to its currently visible top anchor.
+pub fn Viewport.pin(mut vp: Viewport) {
+    if vp.visible.is_empty() {
+        vp.window.top = .None
+    } else {
+        let first = vp.visible[0]
+        vp.window.top = .Some(ViewportAnchor { row: first.index, cut: first.cut })
+    }
+}
+
+/// Schedules bringing logical rows `[start..end)` into view on the next update, keeping `cut`
+/// of `start` visible when the range fits or aligning the top to `(start, cut)` otherwise.
+pub fn Viewport.reveal(mut vp: Viewport, start: u64, end: u64, cut: u64 = 0) {
+    vp.reveal_start = start
+    vp.reveal_end = end
+    vp.reveal_cut = cut
+    vp.has_reveal = start < end
+}
+
+priv fn Viewport.bump_gen(mut vp: Viewport) {
+    if vp.gen == 0xffff_ffffu32 {
+        for elem in mut vp.cache_gen { elem = 0 }
+        vp.gen = 1
+    } else {
+        vp.gen += 1
+    }
+}
+
+priv fn Viewport.ensure_cache(mut vp: Viewport, width: u16, height: u16) {
+    let changed = vp.width != width || vp.height != height
+    vp.width = width
+    vp.height = height
+    let want = std.num.clamp<u64>(4u64 * height.to_u64(), 64u64, 2048u64)
+    if vp.cache_gen.len() != want {
+        vp.cache_id.clear()
+        vp.cache_h.clear()
+        vp.cache_gen.clear()
+        vp.cache_id.reserve(want)
+        vp.cache_h.reserve(want)
+        vp.cache_gen.reserve(want)
+        for _ in 0..want {
+            vp.cache_id.push(0)
+            vp.cache_h.push(0)
+            vp.cache_gen.push(0)
+        }
+        vp.gen = 1
+    } else if changed {
+        vp.bump_gen()
+    }
+}
+
+priv fn anchor_lt(a: ViewportAnchor, b: ViewportAnchor) -> bool {
+    a.row < b.row || (a.row == b.row && a.cut < b.cut)
+}
+
+priv fn anchor_min(a: ViewportAnchor, b: ViewportAnchor) -> ViewportAnchor {
+    if anchor_lt(a, b) { a } else { b }
+}
+
+priv fn anchor_max(a: ViewportAnchor, b: ViewportAnchor) -> ViewportAnchor {
+    if anchor_lt(a, b) { b } else { a }
+}
+
+priv fn vp_measure(mut vp: Viewport, id: u64, measure: |u64| -> u64) -> u64 {
+    let cap = vp.cache_gen.len()
+    let slot = id % cap
+    if vp.cache_gen[slot] == vp.gen && vp.cache_id[slot] == id {
+        return vp.cache_h[slot]
+    }
+    vp.measured += 1
+    let h = measure(id)
+    vp.cache_id[slot] = id
+    vp.cache_h[slot] = h
+    vp.cache_gen[slot] = vp.gen
+    h
+}
+
+priv fn vp_back(mut vp: Viewport, start: ViewportAnchor, n0: u64, id_of: |u64| -> u64, measure: |u64| -> u64) -> ViewportAnchor {
+    let a = start
+    let n = n0
+    while n > a.cut && a.row > 0 {
+        n -= a.cut
+        a.row -= 1
+        a.cut = vp_measure(mut vp, id_of(a.row), measure)
+    }
+    a.cut = a.cut.saturating_sub(n)
+    a
+}
+
+priv fn vp_forward(mut vp: Viewport, start: ViewportAnchor, n0: u64, len: u64, id_of: |u64| -> u64, measure: |u64| -> u64) -> ViewportAnchor {
+    let a = start
+    let n = n0
+    while a.row < len {
+        let h = vp_measure(mut vp, id_of(a.row), measure)
+        let left = h.saturating_sub(a.cut)
+        if n < left {
+            a.cut += n
+            break
+        }
+        n -= left
+        a.row += 1
+        a.cut = 0
+    }
+    a
+}
+
+/// Resolves the visible slice of `len` logical rows for `(width, height)` using `vp.window`.
+/// `measure(row)` returns the wrapped line height of `row` at `width` (0 hides the row).
+/// Returns `true` when this frame performed a large jump (so callers may pass `admit: false`
+/// to `View.cached_rich_slice` to keep the previous viewport hot in the raster cache).
+pub fn Viewport.update(mut vp: Viewport, len: u64, width: u16, height: u16, measure: |u64| -> u64) -> bool {
+    let win = vp.window
+    let jumped = vp.update_core(mut win, len, width, height, true, |i| i, measure)
+    vp.window = win
+    jumped
+}
+
+/// Like `Viewport.update`, driving an independent `ViewportWindow` over a filtered index
+/// mapping `0..len` -> logical row ID (`id_of(pos)`). Height caching is keyed by logical row ID.
+pub fn Viewport.update_filtered(
+    mut vp: Viewport,
+    mut win: ViewportWindow,
+    len: u64,
+    width: u16,
+    height: u16,
+    id_of: |u64| -> u64,
+    measure: |u64| -> u64,
+) -> bool {
+    vp.update_core(mut win, len, width, height, false, id_of, measure)
+}
+
+priv fn Viewport.update_core(
+    mut vp: Viewport,
+    mut win: ViewportWindow,
+    len: u64,
+    width: u16,
+    height: u16,
+    allow_reveal: bool,
+    id_of: |u64| -> u64,
+    measure: |u64| -> u64,
+) -> bool {
+    vp.ensure_cache(width, height)
+    vp.visible.clear()
+    let vh = height.to_u64()
+    if len == 0 || vh == 0 {
+        win.pending = 0
+        let jumped = win.jump
+        win.jump = false
+        if allow_reveal { vp.has_reveal = false }
+        return jumped
+    }
+    let end = ViewportAnchor { row: len, cut: 0 }
+    let tail: Option<ViewportAnchor> = .None
+    let top = match win.top {
+        .Some(a) if a.row < len => {
+            let h = vp_measure(mut vp, id_of(a.row), measure)
+            ViewportAnchor { row: a.row, cut: std.num.min(a.cut, h.saturating_sub(1)) }
+        }
+        _ => {
+            let b = vp_back(mut vp, end, vh, id_of, measure)
+            tail = .Some(b)
+            b
+        }
+    }
+    let by = win.pending
+    win.pending = 0
+    if by < 0 {
+        let mag = if by == std.i64.MIN { 0x8000_0000_0000_0000u64 } else { (-by).to_u64() }
+        top = vp_back(mut vp, top, mag, id_of, measure)
+    } else if by > 0 {
+        top = vp_forward(mut vp, top, by.to_u64(), len, id_of, measure)
+    }
+    if allow_reveal && vp.has_reveal {
+        vp.has_reveal = false
+        if vp.reveal_start < vp.reveal_end && vp.reveal_end <= len {
+            let first_h = vp_measure(mut vp, id_of(vp.reveal_start), measure)
+            let first = ViewportAnchor { row: vp.reveal_start, cut: std.num.min(vp.reveal_cut, first_h.saturating_sub(1)) }
+            let last = vp_back(mut vp, ViewportAnchor { row: vp.reveal_end, cut: 0 }, vh, id_of, measure)
+            top = anchor_min(anchor_max(top, last), first)
+        }
+    }
+    // Check the tail only when already tail-following or within one screen of the end,
+    // so off-screen appends while reading older history measure zero rows.
+    if tail is .Some(_) || len - top.row <= vh {
+        let bottom = tail ?? vp_back(mut vp, end, vh, id_of, measure)
+        top = anchor_min(top, bottom)
+        win.top = if anchor_lt(top, bottom) { .Some(top) } else { .None }
+    } else {
+        win.top = .Some(top)
+    }
+    let offset = 0u64
+    let cut = top.cut
+    let at_end = false
+    for i in top.row..len {
+        let id = id_of(i)
+        let row_h = vp_measure(mut vp, id, measure)
+        let h = std.num.min(row_h.saturating_sub(cut), vh - offset)
+        if h == 0 {
+            cut = 0
+            continue
+        }
+        vp.visible.push(ViewportSegment { index: id, cut, offset: offset.to_u16(), height: h.to_u16() })
+        offset += h
+        if offset == vh {
+            at_end = i + 1 == len && cut + h == row_h
+            break
+        }
+        cut = 0
+    }
+    if offset < vh {
+        // Reached the end without filling the viewport (e.g. scrolling across trailing
+        // 0-height collapsed rows): anchor to the visual tail so the screen never underfills.
+        if top.row > 0 || top.cut > 0 {
+            let bottom = tail ?? vp_back(mut vp, end, vh, id_of, measure)
+            if anchor_lt(bottom, top) {
+                vp.visible.clear()
+                offset = 0
+                cut = bottom.cut
+                for i in bottom.row..len {
+                    let id = id_of(i)
+                    let row_h = vp_measure(mut vp, id, measure)
+                    let h = std.num.min(row_h.saturating_sub(cut), vh - offset)
+                    if h == 0 {
+                        cut = 0
+                        continue
+                    }
+                    vp.visible.push(ViewportSegment { index: id, cut, offset: offset.to_u16(), height: h.to_u16() })
+                    offset += h
+                    if offset == vh { break }
+                    cut = 0
+                }
+            }
+        }
+        win.top = .None
+    } else if at_end {
+        win.top = .None
+    }
+    let jumped = win.jump
+    win.jump = false
+    jumped
+}
+
+/// Exact wrapped line count of `text` at `width` terminal cells (zero heap allocations),
+/// matching `View.text(..., wrap: true)` and `View.rich(..., wrap: true)`.
+pub fn wrapped_lines(text: str, width: u64, method: ui.tokens.WidthMethod = .Unicode) -> u64 {
+    tui.engine.range_wrapped_height(text, 0, text.len(), width, method)
+}

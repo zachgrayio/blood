@@ -99,6 +99,23 @@ test "tui_runtime_resize_updates_size_and_emits_diff" {
     assert rt.grid.cols == 32u64 && rt.grid.rows == 8u64
 }
 
+test "tui_runtime_frame_title_and_one_shot_animation" {
+    let caps = test_caps(.Truecolor, .Octant, false)
+    let rt = Runtime.new<u32>(20, 4, .Dark, caps, RunConfig {})
+    let _ = rt.render(100, |mut v| {
+        v.set_title("replaced")
+        v.set_title("A\nB")
+        v.request_redraw_at(210)
+        v.request_redraw_at(175)
+        v.request_redraw_at(190)
+        draw_basic(mut v)
+    })
+    assert out_has(rt, "\u{1b}]2;A B\u{1b}\\") && !out_has(rt, "replaced")
+    assert rt.view.redraw_at == 175 && !rt.is_dirty()
+    let _ = rt.render(175, |mut v| { v.set_title("A\nB"); draw_basic(mut v) })
+    assert !out_has(rt, "\u{1b}]2;") && rt.view.redraw_at == 0
+}
+
 test "tui_runtime_set_title_emits_sanitized_osc2_once" {
     let caps: terminal.Caps = test_caps(std.sys.ColorDepth.Truecolor, terminal.Glyphs.Octant, false)
     let rt: Runtime<u32> = Runtime.new<u32>(20u16, 4u16, ui.tokens.Theme.Dark, caps, RunConfig {})
@@ -935,7 +952,19 @@ test "r2 TermVersion BCE & custom palette, hover/focus sync redraw, inline cap, 
                 rth.out_inline_rows = 2u16
                 rth.out_written_from = 1u64
                 rth.out_flushed = false
-                let rc: i32 = run_with_host(mut rth, mut app, move h, RunConfig { tick_ms: 5u64 }, wch, rx_ch, loop_draw, loop_on, loop_on_event)
+                let rc: i32 = run_loop(mut rth, mut app, move h, RunConfig { tick_ms: 5u64 }, wch, rx_ch,
+                    loop_draw, loop_on, loop_on_event, |mut s, mut grid| {
+                        assert terminal.cell_text(grid, 0, 0) == "R"
+                        s.draws += 1
+                        let _ = terminal.put_str(mut grid, 0, 0, "MARK", terminal.default_style())
+                        false
+                    }, |mut _, mut grid, caps, _, mut bytes, closing| {
+                        if !closing {
+                            assert terminal.cell_text(grid, 0, 0) == "M" && caps.color == .Truecolor
+                            bytes.push_str("LAYER")
+                        } else { bytes.push_str("RELEASE") }
+                        false
+                    })
                 assert rth.out_flushed && rth.pending_inline_rows == 0u16 && rth.out_inline_rows == 0u16 && rth.out_written_from == 0u64
                 // Non-TTY early exit takes `if !h.is_tty()` before render/flush and clears all flush state.
                 let h_nt: terminal.Host = terminal.host_open_fds(-1i32, -1i32, terminal.HostOptions {})
@@ -981,6 +1010,9 @@ test "r2 TermVersion BCE & custom palette, hover/focus sync redraw, inline cap, 
                 assert rc == 0i32
                 assert app.msgs == 3u64
                 assert app.saw_x
+                assert app.draws > 0 && count_substr(wrote2.view_of(), "MARK") == 1
+                assert count_substr(wrote2.view_of(), "LAYER") == 1
+                assert count_substr(wrote2.view_of(), "RELEASE") == 1
                 assert has_reset
                 true
             } else { false }
@@ -2758,7 +2790,7 @@ test "inline shrink failure records written frame and retries set_inline_rows wi
                     let ws: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
                     ws.bytes[0u64] = 24u8; ws.bytes[2u64] = 80u8
                     let _ = try { std.os.Libc.ioctl(slave, 0x5414, mut ws)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
-                    let h: terminal.Host = terminal.host_open_fds(slave, slave, terminal.HostOptions { inline: 8u16, kitty: false, probes: false })
+                    let h: terminal.Host = open_host(RunConfig { input_fd: slave, output_fd: slave, alt_screen: false, inline_rows: 8u16, kitty: false, probes: false })
                     let entry_ok: bool = h.is_tty() && h.inline_rows() == 8u16
                         && pty_expect(master, b"\x1b[?25l\x1b[?1004h\x1b[?2004h\x1b[?2048h\r\x1b[J\n\n\n\n\n\n\n\x1b[7A\x1b7")
                     // 1. Retry already-written shrink: 0 wire bytes emitted, h.inline_rows drops 8 -> 4.
@@ -3358,4 +3390,49 @@ test "Runtime.route_event settles DeviceAttrs, keeps VS Code Kitty suppression, 
     rt_hl.caps.force_hyperlink = .Some(true)
     let _ = rt_hl.route_event(.DeviceAttrs)
     assert rt_hl.caps.osc8 && rt_hl.caps.reply_settled && rt_hl.dirty && rt_hl.enc.osc8
+}
+
+/// Both callbacks must be able to borrow the same non-discardable application
+/// resource without duplicating the handle or capturing it in two closures.
+priv linear struct LinearApp {
+    priv log: std.sync.Channel<u8>
+}
+
+test "tui borrows linear state across message and terminal callbacks" {
+    let rx = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move rx)
+    let app = LinearApp { log: std.sync.Channel.new<u8>(2) }
+    defer {
+        let LinearApp { log } = move app
+        std.sync.Channel.release(move log)
+    }
+    let rt = Runtime.new<u8>(12, 2, .Dark, test_caps(.Truecolor, .Octant, false), RunConfig {})
+    let _ = rx.try_send(42u8)
+    let (quit, dirty, _) = drain_rx_batch(rx, mut app, |mut s, move n| {
+        let _ = s.log.try_send(n)
+        Action.Redraw
+    }, 4)
+    assert !quit && dirty
+    let keys: Vec<terminal.Event> = [.Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS }]
+    let stopped = dispatch_events(mut rt, mut app, keys.view_of(), 0,
+        |mut _s, mut v| { v.text("app") }, |mut _s, move _m| Action.None,
+        |mut s, ev, _rx| {
+            if ev is .Key { code, .. } { let _ = s.log.try_send(code.to_u8()) }
+            Action.Quit
+        })
+    assert stopped
+    assert app.log.try_recv().ok() == .Some(42u8)
+    assert app.log.try_recv().ok() == .Some(120u8)
+}
+
+
+test "graphics: only complete replies, never paste, change frame capabilities" {
+    let rt = Runtime.new<u8>(12, 2, ui.tokens.Theme.Dark, test_caps(.Truecolor, .Octant, false), RunConfig {})
+    let events: Vec<terminal.Event> = []
+    rt.step_bytes(b"\x1b[200~\x1b_Gi=31337;OK\x1b\\\x1b[201~", 1, mut events)
+    assert !rt.caps.kitty_graphics
+    rt.step_bytes(b"\x1b[?62;4c\x1b_Gi=313", 2, mut events)
+    assert rt.caps.sixel && !rt.caps.kitty_graphics
+    rt.step_bytes(b"37;OK\x1b\\", 3, mut events)
+    assert rt.caps.kitty_graphics
 }

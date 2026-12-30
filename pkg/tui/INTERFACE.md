@@ -28,12 +28,13 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
 - `package.blood` — deps, caps, `ffi`, batches.
 - `color.blood`, `id.blood` — `to_term_style` over `ui.tokens.PackedColor`; hierarchical `Id` (`NO_ID`, `ROOT_ID`).
 - `style.blood`, `theme.blood` — typed sizing (`Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`), `Style`/`Box`/`Scroll`/`Overlay`, leaf `*Options`, `InkPen`, and pre-resolved non-`Copy` `Theme`.
-- `view.blood` — `View<Msg>` builder; linear `Group`/`RichGroup`/`IdScope`; transparent unkeyed `box`/`row`/`col` and explicit `box_keyed`/`row_keyed`/`col_keyed`, `scroll`, `overlay`, `rich`, `push_key`/`push_index`/`pop_scope`, `keyed`, `indexed`, `with_theme`, plus matching `open_*`/`open_*_keyed` and `end`/`end_rich` closers.
+- `view.blood` — `View<Msg>` builder; linear `Group`/`RichGroup`/`IdScope`; transparent unkeyed `box`/`row`/`col` and explicit `box_keyed`/`row_keyed`/`col_keyed`, `scroll`, `overlay`, `rich`, `rich_slice`, `cached_rich`, `cached_rich_slice`, `push_key`/`push_index`/`pop_scope`, `keyed`, `indexed`, `with_theme`, plus matching `open_*`/`open_*_keyed` and `end`/`end_rich` closers.
 - `leaves.blood` — `()`-returning leaves with trailing defaulted options: `text`, `text_with_suffix`, `text_untrusted`, `span`, `link_span`, `spacer`, `divider`, `button`, `badge`, `progress`, `canvas`, `input_box`, `input_span`; handlers `on_click`, `on_hover`, `on_backdrop_click`.
 - `canvas.blood` - visible-rect and canvas helpers (`node_visible_rect`, `canvas_area*`,
   `canvas_origin`, `paint_canvas`, `paint_each_canvas`).
 - `commands.blood` — `KeyChord`, `CommandSpec`, chord matching and fuzzy command filtering.
 - `vlist.blood` — `VList` (exact `i64`-row Fenwick tree), `Seek`, `VisibleRange`.
+- `viewport.blood` — `Viewport`, `ViewportWindow`, `ViewportAnchor`, `ViewportScroll`, `ViewportSegment`, `wrapped_lines` (O(viewport) lazy anchor virtualization with bounded height cache and filtered windows).
 - `runtime.blood`, `engine/{host,settle}.blood` (both declare `namespace tui`) — `Action`, `RunConfig`, `Runtime<Msg>`, `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
 - `input.blood` — `KeyEvent`, `InputAction`, `EditKind`, `InputEdit`, `TextInputState` over `ui.doc.Document`, `TextInputOptions`, `text_input`, `text_input_themed`.
 - `harness.blood` — `TestApp<Msg>`, `LayoutIssue`, `AuditIssue`, `golden_diff`, `lint_layout`, `audit_frame`, `audit_focus`.

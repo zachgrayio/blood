@@ -94,6 +94,8 @@ pub struct View<Msg> {
     pub cols: u16,
     pub rows: u16,
     pub now_ns: u64,
+    priv frame_title: Option<str> = .None,
+    priv redraw_at: u64 = 0,
     pub focused: Id,
     pub hovered: Id,
     priv hover_chain: Vec<Id>,
@@ -161,6 +163,8 @@ pub fn View.reset<Msg>(mut v: View<Msg>, cols: u16, rows: u16, now_ns: u64, focu
     v.cols = cols
     v.rows = rows
     v.now_ns = now_ns
+    v.frame_title = .None
+    v.redraw_at = 0
     v.focused = focused
     v.hovered = hovered
     v.hover_chain.clear()
@@ -200,6 +204,17 @@ pub fn View.height<Msg>(mut v: View<Msg>) -> u16 {
 /// Current frame timestamp in nanoseconds.
 @inline
 pub fn View.now<Msg>(v: View<Msg>) -> u64 { v.now_ns }
+
+/// Request one future frame on the host clock (the same clock as now()).
+/// Redrawing replaces all requests; the earliest request in a frame wins.
+/// Unlike RunConfig.tick_ms this does not wake the application when idle.
+pub fn View.request_redraw_at<Msg>(mut v: View<Msg>, deadline_ns: u64) {
+    v.redraw_at = min_deadline(v.redraw_at, std.num.max(1u64, deadline_ns))
+}
+
+/// Override the window title from a declarative draw callback. The last
+/// request wins; unchanged titles and absent requests do not emit OSC 2.
+pub fn View.set_title<Msg>(mut v: View<Msg>, title: str) { v.frame_title = .Some(title.clone()) }
 
 /// Active semantic theme for this frame (zero heap allocations; all `Theme` fields are `Copy`).
 @inline
@@ -767,6 +782,53 @@ pub fn View.rich<Msg>(mut v: View<Msg>, options: TextOptions = TextOptions {}, b
     body(mut v)
 }
 
+/// Declares an inline `RichText` leaf starting at wrapped/hard line `cut`.
+@inline
+pub fn View.rich_slice<Msg>(mut v: View<Msg>, cut: u64, options: TextOptions = TextOptions {}, body: (mut View<Msg>) -> ()) {
+    let g = v.open_rich(options)
+    defer v.end_rich(move g)
+    v.decl.aux_color[v.active_rich.to_u64()] = if cut > 0xffff_ffffu64 { 0xffff_ffffu32 } else { cut.to_u32() }
+    body(mut v)
+}
+
+priv fn view_mark_cached_rich<Msg>(mut v: View<Msg>, slot: u64, cut: u64, admit: bool) {
+    let idx = v.active_rich.to_u64()
+    let packed = 1u32 + (slot % 0x7fff_ffffu64).to_u32()
+    v.decl.slot[idx] = if admit { packed } else { packed | 0x8000_0000u32 }
+    v.decl.aux_color[idx] = if cut > 0xffff_ffffu64 { 0xffff_ffffu32 } else { cut.to_u32() }
+}
+
+/// Like `rich`, with an opt-in raster cache for single- or multi-row rich blocks.
+/// Give a logical row the same `slot` as it scrolls. Slots are only placement hints:
+/// content, span boundaries, cut, color depth, theme, and geometry are checked on every draw.
+/// The runtime retains at most 32K cells (plus an 8K clipped slot for deep paragraphs);
+/// overlapping, hyperlink, or oversized blocks fall back. Do not opt in for sensitive text
+/// that must be discarded immediately.
+@inline
+pub fn View.cached_rich<Msg>(mut v: View<Msg>, slot: u64, options: TextOptions = TextOptions {}, body: (mut View<Msg>) -> ()) {
+    let group = v.open_rich(options)
+    defer v.end_rich(move group)
+    view_mark_cached_rich(mut v, slot, 0u64, true)
+    body(mut v)
+}
+
+/// Like `cached_rich`, starting at wrapped/hard line `cut` and optionally skipping cache
+/// admission on misses (`admit: false` during page jumps keeps the prior viewport hot).
+@inline
+pub fn View.cached_rich_slice<Msg>(
+    mut v: View<Msg>,
+    slot: u64,
+    cut: u64,
+    admit: bool,
+    options: TextOptions = TextOptions {},
+    body: (mut View<Msg>) -> (),
+) {
+    let group = v.open_rich(options)
+    defer v.end_rich(move group)
+    view_mark_cached_rich(mut v, slot, cut, admit)
+    body(mut v)
+}
+
 /// Declares a named key scope to isolate descendant keys (`@inline`, closed via `defer`).
 @inline
 pub fn View.keyed<Msg>(mut v: View<Msg>, key: str, body: (mut View<Msg>) -> ()) {
@@ -790,3 +852,7 @@ pub fn View.finish_build<Msg>(mut v: View<Msg>) {
     view_flush_input_spans(mut v)
     v.last_input_slot = -1
 }
+
+/// Absolute next-frame deadline requested during drawing, or zero if idle.
+/// For event loops which present the painted grid without running a TTY host.
+pub fn View.redraw_deadline<Msg>(v: View<Msg>) -> u64 { v.redraw_at }
