@@ -17,7 +17,9 @@ needed for application artwork, not for standard emoji.
   such as Noto Color Emoji (`fc-match emoji`). The WebGPU renderer allocates its
   RGBA atlas on the first color glyph (512², growing to at most 2048²), separately
   from the text mask. Only newly populated rows are uploaded between resizes.
-- Windows uses DirectWrite's COLR palette layers, including Segoe UI Emoji.
+- Windows uses DirectWrite's solid COLRv0 palette layers (including Segoe UI
+  Emoji). COLRv1-only gradients, SVG and embedded bitmap artwork aren't rendered
+  in color; an outline is used when the font supplies one.
 - macOS uses the existing CoreText color path and Apple Color Emoji.
 
 Coverage depends on installed fonts and their supported sequences. No fonts are

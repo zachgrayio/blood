@@ -2673,7 +2673,7 @@ float ui_text_measure(
         uint32_t cl = info[i].cluster;
         if (cl < consumed) continue;
         UiSubstitute sub = ui_substitute(&g_measure.cascade, g_measure.ft, px_q4,
-            text, (uint32_t)text_len, cl, !info[i].codepoint, fb ? fb->ft : NULL);
+            text, (uint32_t)text_len, cl, !info[i].codepoint, f->ft, fb ? fb->ft : NULL);
         if (sub.slot) {
             w_px += sub.advance;
             consumed = sub.end;
