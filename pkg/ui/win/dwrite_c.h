@@ -233,6 +233,23 @@ static const GUID UI_IID_IDWriteTextAnalysisSink = {
     ULONG   (STDMETHODCALLTYPE *AddRef)(T *This); \
     ULONG   (STDMETHODCALLTYPE *Release)(T *This)
 
+// IDWriteFactory2's original COLR API is inherited by IDWriteFactory3.
+typedef struct DWRITE_COLOR_GLYPH_RUN {
+    DWRITE_GLYPH_RUN glyphRun;
+    const void *glyphRunDescription;
+    FLOAT baselineOriginX, baselineOriginY;
+    struct { FLOAT r, g, b, a; } runColor;
+    UINT16 paletteIndex;
+} DWRITE_COLOR_GLYPH_RUN;
+_Static_assert(offsetof(DWRITE_COLOR_GLYPH_RUN, paletteIndex) == 80, "COLR palette index");
+typedef struct IDWriteColorGlyphRunEnumerator IDWriteColorGlyphRunEnumerator;
+typedef struct IDWriteColorGlyphRunEnumeratorVtbl {
+    DW_IUNKNOWN_VTBL(IDWriteColorGlyphRunEnumerator);
+    HRESULT (STDMETHODCALLTYPE *MoveNext)(IDWriteColorGlyphRunEnumerator *This, BOOL *more);
+    HRESULT (STDMETHODCALLTYPE *GetCurrentRun)(IDWriteColorGlyphRunEnumerator *This, const DWRITE_COLOR_GLYPH_RUN **out);
+} IDWriteColorGlyphRunEnumeratorVtbl;
+struct IDWriteColorGlyphRunEnumerator { const IDWriteColorGlyphRunEnumeratorVtbl *lpVtbl; };
+
 // Opaque COM interfaces (only IUnknown methods invoked directly).
 typedef struct IDWriteFontFileVtbl { DW_IUNKNOWN_VTBL(IDWriteFontFile); } IDWriteFontFileVtbl;
 struct IDWriteFontFile { const IDWriteFontFileVtbl *lpVtbl; };
@@ -252,6 +269,9 @@ typedef struct IDWriteFontFaceVtbl {
     UINT16  (STDMETHODCALLTYPE *GetGlyphCount)(IDWriteFontFace *This);                                 // 9
     HRESULT (STDMETHODCALLTYPE *GetDesignGlyphMetrics)(IDWriteFontFace *This, const UINT16 *g, UINT32 n, DWRITE_GLYPH_METRICS *m, BOOL sideways); // 10
     HRESULT (STDMETHODCALLTYPE *GetGlyphIndices)(IDWriteFontFace *This, const UINT32 *cps, UINT32 n, UINT16 *out); // 11
+    HRESULT (STDMETHODCALLTYPE *TryGetFontTable)(IDWriteFontFace *This, UINT32 tag, const void **data,
+        UINT32 *size, void **context, BOOL *exists);                                                   // 12
+    void (STDMETHODCALLTYPE *ReleaseFontTable)(IDWriteFontFace *This, void *context);                 // 13
 } IDWriteFontFaceVtbl;
 struct IDWriteFontFace { const IDWriteFontFaceVtbl *lpVtbl; };
 
@@ -474,7 +494,10 @@ typedef struct IDWriteFactory3Vtbl {
     void   *slot25_CreateCustomRenderingParams_F1;                                                     // 25
     HRESULT (STDMETHODCALLTYPE *GetSystemFontFallback)(IDWriteFactory3 *This, IDWriteFontFallback **out); // 26
     void   *slot27_CreateFontFallbackBuilder;                                                          // 27
-    void   *slot28_TranslateColorGlyphRun;                                                             // 28
+    HRESULT (STDMETHODCALLTYPE *TranslateColorGlyphRun)(
+        IDWriteFactory3 *This, FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN *run, const void *description,
+        DWRITE_MEASURING_MODE mode, const DWRITE_MATRIX *transform, UINT32 palette,
+        IDWriteColorGlyphRunEnumerator **layers);                                                      // 28
     void   *slot29_CreateCustomRenderingParams_F2;                                                     // 29
     void   *slot30_CreateGlyphRunAnalysis_F2;                                                          // 30
     HRESULT (STDMETHODCALLTYPE *CreateGlyphRunAnalysis)(
