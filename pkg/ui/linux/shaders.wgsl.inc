@@ -448,7 +448,7 @@ struct GlyphVOut {
     // How far right of and below the pixel grid the glyph sits, 0..1 pixels: zero for text at rest.
     @location(5) @interpolate(flat) frac: vec2<f32>,
     @location(6) @interpolate(flat) size: vec2<f32>,
-    @location(7) @interpolate(flat) color_scale: vec2<f32>,
+    @location(7) @interpolate(flat) color_rect: vec4<f32>,
 }
 
 // Corner vid of the two triangles (0,0) (1,0) (0,1) and (1,0) (1,1) (0,1) covering a unit square.
@@ -477,7 +477,7 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     out.color = f16x4(g.color);
     out.clip_ix = g.clip_ix;
     // Negative width tags color strikes in texels. R8 UVs stay normalized.
-    out.color_scale = select(vec2<f32>(0.0), uvs / max(sz, vec2<f32>(1.0)), span.x < 0.0);
+    out.color_rect = select(vec4<f32>(0.0), vec4<f32>(unpack2x16float(g.uv_pos), uvs), span.x < 0.0);
     out.frac = frac;
     out.size = sz;
     return out;
@@ -529,8 +529,13 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
     }
-    if (in.color_scale.x > 0.0) {
-        let uv = (in.uv - in.frac * in.color_scale) / vec2<f32>(textureDimensions(color_atlas));
+    if (in.color_rect.z > 0.0) {
+        // One fringe pixel can span several source texels under downscaling.
+        // Clamp at the centers of the transparent gutter, not the ink edges.
+        let span = in.color_rect.zw;
+        let local = (in.cell - in.frac) * span / max(in.size, vec2<f32>(0.0001));
+        let texel = in.color_rect.xy + clamp(local, vec2<f32>(-0.5), span + vec2<f32>(0.5));
+        let uv = texel / vec2<f32>(textureDimensions(color_atlas));
         let rgba = textureSampleLevel(color_atlas, color_samp, uv, 0.0);
         return rgba * (in.color.a * coverage_scale);
     }

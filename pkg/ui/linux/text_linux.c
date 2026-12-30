@@ -506,7 +506,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
         };
         uint8_t ch = g.cluster < len ? s[g.cluster] : 0u;
         UiSubstitute sub = ui_substitute(&t->cascade, t->ft, f->key & 0xffffu,
-            s, len, g.cluster, g.gid == 0, fb ? fb->ft : NULL);
+            s, len, g.cluster, g.gid == 0, f->ft, fb ? fb->ft : NULL);
         if (sub.slot) {
             g = (Shaped){ .gid = sub.gid, .cluster = g.cluster, .adv = sub.advance, .alt = (uint8_t)sub.slot };
             consumed = sub.end;

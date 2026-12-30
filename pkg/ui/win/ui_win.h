@@ -103,9 +103,19 @@ static inline blood_f16x4 ui_f16x4(float a, float b, float c, float d) {
     return out;
 }
 
-static inline float ui_win_srgb_to_lin(uint8_t c) {
-    float s = (float)c / 255.0f;
+// DirectWrite palette channels are floats, not byte-valued run colors.
+// Saturate before conversion and treat NaN as zero, including for opacity.
+static inline float ui_win_unit(float v) {
+    return !(v > 0.0f) ? 0.0f : v < 1.0f ? v : 1.0f;
+}
+
+static inline float ui_win_palette_linear(float channel) {
+    float s = ui_win_unit(channel);
     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+}
+
+static inline float ui_win_srgb_to_lin(uint8_t c) {
+    return ui_win_palette_linear((float)c / 255.0f);
 }
 
 // -----------------------------------------------------------------------------

@@ -1858,10 +1858,10 @@ static const ColorRecipe *palette(UiText *t, const ShapedGlyph *g) {
         l->y = cr->baselineOriginY - off.ascenderOffset;
         l->foreground = cr->paletteIndex == 0xffffu;
         if (!l->foreground) {
-            l->rgba[0] = ui_win_srgb_to_lin((uint8_t)roundf(cr->runColor.r * 255.0f));
-            l->rgba[1] = ui_win_srgb_to_lin((uint8_t)roundf(cr->runColor.g * 255.0f));
-            l->rgba[2] = ui_win_srgb_to_lin((uint8_t)roundf(cr->runColor.b * 255.0f));
-            l->rgba[3] = cr->runColor.a;
+            l->rgba[0] = ui_win_palette_linear(cr->runColor.r);
+            l->rgba[1] = ui_win_palette_linear(cr->runColor.g);
+            l->rgba[2] = ui_win_palette_linear(cr->runColor.b);
+            l->rgba[3] = ui_win_unit(cr->runColor.a);
         }
     }
     DW_RELEASE(it);
