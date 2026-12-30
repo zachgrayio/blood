@@ -1,0 +1,129 @@
+/// A text backend for math.tex. Formula syntax, limits and symbols belong to
+/// the parser; no fonts, macro expansion or host capabilities are required.
+namespace latex
+
+/// Render one TeX math body without delimiters. None means the input is
+/// incomplete, over budget or cannot be expressed safely as linear text.
+/// Keep the source in that case. The result is plain text, not markup.
+pub fn render(source: str) -> Option<str> {
+    if source.is_empty() || source.len() > 4096 { return .None }
+    let limits = math.tex.Limits { max_depth: 32, max_nodes: 2048, max_matrix_cells: 256 }
+    let doc = math.tex.parse(source, limits) catch { math.tex.ParseError { .. } => { return .None } }
+    if doc.tag is .Some { return .None }
+    let value = node(doc, doc.root, 0) ?? return .None
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { return .None }
+    }
+    if value.trim().is_empty() { return .None }
+    .Some(value.trim())
+}
+
+priv fn glyph(codepoint: u32) -> str {
+    // math.tex italicizes variables for typeset fonts. Use ordinary Latin
+    // here for cell width, search and the Unicode script alphabets.
+    let cp = match codepoint {
+        0x210E => 0x68u32
+        n if n >= 0x1D434 && n < 0x1D44E => n - 0x1D434 + 0x41
+        n if n >= 0x1D44E && n < 0x1D468 => n - 0x1D44E + 0x61
+        _ => codepoint
+    }
+    let s = ""
+    if cp != 0 { s.push_char(std.text.Char(cp)) }
+    s
+}
+
+priv fn operand(text: str) -> str {
+    if std.text.char_count(text) == 1 { return text.clone() }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return "($text)" }
+    }
+    text.clone()
+}
+
+// A script is all Unicode or all explicit. Never drop an unsupported letter
+// or make only a prefix look like an exponent.
+priv fn script(source: str, high: bool) -> str {
+    let text = source.replace("−", "-")
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let symbol = match c {
+            '0' => if high { "⁰" } else { "₀" }
+            '1' => if high { "¹" } else { "₁" }
+            '2' => if high { "²" } else { "₂" }
+            '3' => if high { "³" } else { "₃" }
+            _ if c >= '4' && c <= '9' => glyph((if high { 0x2070u32 } else { 0x2080u32 }) + (c - '0').to_u32())
+            'n' => if high { "ⁿ" } else { "ₙ" }
+            'i' => if high { "ⁱ" } else { "ᵢ" }
+            '+' => if high { "⁺" } else { "₊" }
+            '-' => if high { "⁻" } else { "₋" }
+            '=' => if high { "⁼" } else { "₌" }
+            ' ' => ""
+            _ => { return if high { "^($text)" } else { "_($text)" } }
+        }
+        out.push(symbol)
+    }
+    out
+}
+
+priv fn row(doc: math.tex.MathDoc, items: math.tex.NodeRange, depth: u64, columns: u32 = 0) -> Option<str> {
+    let out = ""
+    for i in 0..items.len.to_u64() {
+        let child = doc.children[items.start.to_u64() + i]
+        let text = node(doc, child, depth) ?? return .None
+        if i > 0 && columns > 0 { out.push(if i % columns.to_u64() == 0 { "; " } else { ", " }) }
+        if doc.nodes[child.raw.to_u64()] is .Glyph { kind, .. } && (kind is .Bin || kind is .Rel) && !out.is_empty() {
+            out.push(" $text ")
+        } else { out.push(text) }
+    }
+    .Some(out.trim())
+}
+
+priv fn node(doc: math.tex.MathDoc, id: math.tex.NodeId, depth: u64) -> Option<str> {
+    if depth >= 64 { return .None }
+    let next = depth + 1
+    let value = match doc.nodes[id.raw.to_u64()] {
+        .Empty | .SetStyle { .. } | .SetColor { .. } => ""
+        .Glyph { codepoint, .. } | .Middle { codepoint } | .SizedDelimiter { codepoint, .. } => glyph(codepoint)
+        .Space { .. } | .StyleSpace { .. } => " "
+        .Row { items } | .Group { items, .. } => { return row(doc, items, next) }
+        .TextRun { span } => doc.text[span.start.to_u64()..span.start.to_u64() + span.len.to_u64()].clone()
+        .Color { body, .. } => { return node(doc, body, next) }
+        .Scripts { base, sub, sup, .. } => {
+            let text = node(doc, base, next) ?? return .None
+            if doc.nodes[base.raw.to_u64()] is .Group { .. } | .Frac { .. } { text = operand(text) }
+            if sub is .Some(index) { text.push(script(node(doc, index, next) ?? return .None, false)) }
+            if sup is .Some(index) { text.push(script(node(doc, index, next) ?? return .None, true)) }
+            text
+        }
+        .Frac { num, den } | .ContinuedFrac { num, den, .. } => {
+            let top = node(doc, num, next) ?? return .None
+            let bottom = node(doc, den, next) ?? return .None
+            if top.is_empty() || bottom.is_empty() { return .None }
+            if top == "1" && bottom == "2" { "½" } else { "${operand(top)}/${operand(bottom)}" }
+        }
+        .Sqrt { degree, body } => {
+            let inner = node(doc, body, next) ?? return .None
+            if inner.is_empty() { return .None }
+            let prefix = if degree is .Some(index) { script(node(doc, index, next) ?? return .None, true) } else { "" }
+            "$prefix√${operand(inner)}"
+        }
+        .Delimited { left, right, body } => {
+            let inner = node(doc, body, next) ?? return .None
+            "${glyph(left)}$inner${glyph(right)}"
+        }
+        .Matrix { kind, cols, cells, .. } => {
+            let inner = row(doc, cells, next, cols) ?? return .None
+            match kind {
+                .Paren => "($inner)"
+                .Brace => "{$inner}"
+                .SingleBar => "|$inner|"
+                .DoubleBar => "‖$inner‖"
+                .Plain | .Small | .Bracket => "[$inner]"
+                _ => { return .None }
+            }
+        }
+        _ => { return .None }
+    }
+    .Some(value)
+}
