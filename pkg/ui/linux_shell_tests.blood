@@ -3929,6 +3929,98 @@ test "Linux host wake pipe drains before clearing, drops write-only IME fields, 
     }
 }
 
+test "Linux color atlas grows without moving live glyphs and recycles only between frames" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cf = run(["pkg-config", "--cflags", "freetype2", "harfbuzz", "fontconfig"])?
+        let lf = run(["pkg-config", "--libs", "freetype2", "harfbuzz", "fontconfig"])?
+        if !(cf.status is .Code(0)) || !(lf.status is .Code(0)) { return }
+        let probe = r##"#include "pkg/ui/linux/text_linux.c"
+#include <assert.h>
+int main(void) {
+    UiText *t = ui_text_create(1.0f);
+    assert(t && !t->color.pixels);
+    uint32_t dim, y0, y1;
+    uint8_t bgra[] = { 0,0,128,128, 0,0,0,0, 0,0,128,128, 0,0,0,0 };
+    FT_Bitmap sample = { .width = 2, .rows = 2, .pitch = 8, .buffer = bgra };
+    GlyphEntry first = {0};
+    assert(color_pack(&t->color, &sample, 1, &first));
+    const uint8_t *p = ui_text_take_color(t, &dim, &y0, &y1);
+    assert(p && dim == 512 && y0 == 0 && y1 == 3 && first.color);
+    assert(!ui_text_take_color(t, &dim, &y0, &y1));
+    static uint8_t strike[256*256*4];
+    FT_Bitmap large = { .width = 256, .rows = 256, .pitch = 1024, .buffer = strike };
+    GlyphEntry sub = {0};
+    for (int i = 0; i < 2; i++) assert(color_pack(&t->color, &large, 256, &sub));
+    p = ui_text_take_color(t, &dim, &y0, &y1);
+    assert(p && dim == 1024 && y0 == 0 && y1 < dim);
+    p += (first.y*dim + first.x)*4;
+    assert(p[0] == 64 && p[1] == 0 && p[2] == 0 && p[3] == 64);
+    unsigned n = 0;
+    while (color_pack(&t->color, &large, 256, &sub)) assert(++n < 64);
+    assert(t->color.dim == UI_ATLAS_DIM);
+    t->atlas_full = true;
+    assert(ui_text_begin_frame(t));
+    assert(color_pack(&t->color, &sample, 1, &sub));
+    assert(first.x == sub.x && first.y == sub.y);
+    p = ui_text_take_color(t, &dim, &y0, &y1);
+    assert(p && y0 == 0 && y1 == 3);
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let cflags: Vec<str> = ["-I.", "-Werror", "-Wall", "-Wextra", "-Wshadow"]
+        for f in std.text.split_whitespace(cf.stdout) { cflags.push(f.clone()) }
+        let libs = std.text.split_whitespace(lf.stdout)
+        libs.push("-lm")
+        assert cc_probe(probe, cflags, libs, .Some("color-atlas"))?
+    }
+}
+
+test "Linux Noto Color Emoji shapes clusters, measures and draws through the lazy GPU atlas" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/wgpu_linux.c"
+#include <assert.h>
+static void paint(UiGpu *g, const char *s) {
+    TextRun r = { .rect = {0,0,256,48}, .byte_len = (uint32_t)strlen(s), .size_milli = 32*64,
+                  .rgba = {255,255,255,255} };
+    assert(ui_gpu_render(g, NULL,0, &r,1, (const uint8_t *)s,r.byte_len, NULL,0,NULL,0,NULL,0,0));
+}
+int main(void) {
+    UiGpu *g = ui_gpu_create(NULL, 256, 48, 1.0f);
+    assert(g);
+    paint(g, "plain text");
+    assert(!g->color_tex);
+    char path[1024]; int face_ix;
+    if (ui_fc_find_family("Noto Color Emoji", FC_WEIGHT_REGULAR, true, path, sizeof(path), &face_ix, NULL)) {
+        const char *s = "✅❌👩🏽‍💻🇯🇵1️⃣❤️";
+        paint(g, s);
+        assert(g->color_tex && g->color_dim == 512);
+        assert(ui_text_measure(g->text, 1, (const uint8_t *)s, strlen(s), 32, 0, NULL, 0) == 6*32);
+        for (int i = 0; i < 6; i++) assert((float)g->glyphs[i].uv_size[0] < 0);
+        uint8_t px[48][256][4];
+        assert(ui_gpu_read_pixels(g, (uint8_t *)px, sizeof(px)) == sizeof(px));
+        for (int i = 0; i < 6; i++) {
+            unsigned chroma = 0;
+            for (int y = 0; y < 48; y++) for (int x = i*32; x < (i+1)*32; x++) {
+                if (abs(px[y][x][0]-px[y][x][1]) > 30 || abs(px[y][x][1]-px[y][x][2]) > 30) chroma++;
+            }
+            assert(chroma > 10);
+        }
+        paint(g, s);
+        paint(g, "⚠︎"); // VS15 requests text even when color is available.
+        assert((float)g->glyphs[0].uv_size[0] > 0);
+    }
+    ui_gpu_destroy(g);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
 test "Linux text_linux rasterizes glyphs larger than 256 px up to the atlas bound" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
