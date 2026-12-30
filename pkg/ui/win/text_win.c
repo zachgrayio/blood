@@ -89,7 +89,24 @@ typedef struct FaceCacheEntry {
     IDWriteFontFace    *face;
     DWRITE_FONT_METRICS metrics;
     uint16_t            id;
+    bool                colr;
 } FaceCacheEntry;
+
+// Cache palette recipes, not COM-owned arrays or raster positions. Each layer
+// reuses the ordinary R8 glyph mask and the existing source-over draw order.
+#define COLOR_RECIPES 128u
+#define COLOR_LAYERS  64u
+typedef struct {
+    uint16_t gid;
+    bool foreground;
+    float x, y;
+    float rgba[4];
+} ColorLayer;
+typedef struct {
+    uint16_t face_id, gid;
+    uint32_t em_q4, count;
+    ColorLayer layers[COLOR_LAYERS];
+} ColorRecipe;
 
 typedef struct GlyphEntry {
     uint64_t key;
@@ -149,6 +166,7 @@ struct UiText {
     uint32_t               face_cache_n;
     uint16_t               next_face_id;
     GlyphEntry             glyphs[GLYPH_CAP];
+    ColorRecipe           *colors;
     uint8_t               *atlas;
     uint8_t               *atlas_rgba;  // Lazily allocated UI_ATLAS_DIM^2 * 4 ClearType 3x1 atlas
     uint8_t               *scratch;     // GLYPH_MAX_PX * GLYPH_MAX_PX
@@ -446,6 +464,8 @@ static void clear_face_cache(UiText *t) {
     for (uint32_t i = 0u; i < t->face_cache_n; i++) {
         DW_RELEASE(t->face_cache[i].face);
     }
+    free(t->colors);
+    t->colors = NULL;
     t->face_cache_n = 0u;
     t->next_face_id = 1u;
 }
@@ -468,7 +488,15 @@ static uint16_t intern_face(UiText *t, IDWriteFontFace *face, DWRITE_FONT_METRIC
     face->lpVtbl->GetMetrics(face, &fm);
     uint16_t id = t->next_face_id++;
     if (id == 0u) id = t->next_face_id++;
-    t->face_cache[t->face_cache_n++] = (FaceCacheEntry){ .face = face, .metrics = fm, .id = id };
+    const void *data = NULL;
+    UINT32 size = 0;
+    void *ctx = NULL;
+    BOOL colr = FALSE;
+    // DWRITE_MAKE_OPENTYPE_TAG('C','O','L','R'), once per interned face.
+    if (SUCCEEDED(face->lpVtbl->TryGetFontTable(face, 0x524c4f43u, &data, &size, &ctx, &colr)) && colr) {
+        face->lpVtbl->ReleaseFontTable(face, ctx);
+    } else colr = FALSE;
+    t->face_cache[t->face_cache_n++] = (FaceCacheEntry){ .face = face, .metrics = fm, .id = id, .colr = colr };
     if (out_metrics) *out_metrics = fm;
     return id;
 }
@@ -1754,6 +1782,7 @@ static uint32_t shape_cached(
 
 typedef struct EmitCtx {
     blood_f16x4 color;
+    float opacity;
     uint32_t    clip_ix;
     GlyphInst  *out;
     uint32_t    n;
@@ -1799,12 +1828,64 @@ static void emit_glyph(
     }
 }
 
+// Translate a *shaped* glyph, so joins and modifiers have already been
+// resolved. Keep the monochrome fallback on unsupported or partial recipes.
+static const ColorRecipe *palette(UiText *t, const ShapedGlyph *g) {
+    if (!g->face_id || g->face_id > t->face_cache_n || !t->face_cache[g->face_id-1].colr) return NULL;
+    if (!t->colors) t->colors = calloc(COLOR_RECIPES, sizeof(ColorRecipe));
+    if (!t->colors) return NULL;
+    ColorRecipe *r = &t->colors[(g->face_id * 31u + g->gid + g->em_q4 * 7u) % COLOR_RECIPES];
+    if (r->face_id == g->face_id && r->gid == g->gid && r->em_q4 == g->em_q4) return r;
+    r->face_id = g->face_id; r->gid = g->gid; r->em_q4 = g->em_q4; r->count = 0;
+    DWRITE_GLYPH_RUN run = { .fontFace = g->face, .fontEmSize = g->em_q4 * 0.25f,
+        .glyphCount = 1, .glyphIndices = &g->gid, .glyphAdvances = &g->adv };
+    IDWriteColorGlyphRunEnumerator *it = NULL;
+    HRESULT hr = t->factory->lpVtbl->TranslateColorGlyphRun(t->factory, 0, 0, &run, NULL,
+        DWRITE_MEASURING_MODE_NATURAL, NULL, 0, &it);
+    if (FAILED(hr) || !it) return r;
+    uint32_t n = 0;
+    BOOL more = FALSE;
+    while (SUCCEEDED(it->lpVtbl->MoveNext(it, &more))) {
+        if (!more) { r->count = n; break; }
+        const DWRITE_COLOR_GLYPH_RUN *cr = NULL;
+        if (n == COLOR_LAYERS || FAILED(it->lpVtbl->GetCurrentRun(it, &cr)) || !cr) break;
+        const DWRITE_GLYPH_RUN *layer = &cr->glyphRun;
+        if (layer->glyphCount != 1 || !layer->glyphIndices || layer->fontFace != g->face) break;
+        DWRITE_GLYPH_OFFSET off = layer->glyphOffsets ? layer->glyphOffsets[0] : (DWRITE_GLYPH_OFFSET){0};
+        ColorLayer *l = &r->layers[n++];
+        l->gid = layer->glyphIndices[0];
+        l->x = cr->baselineOriginX + off.advanceOffset;
+        l->y = cr->baselineOriginY - off.ascenderOffset;
+        l->foreground = cr->paletteIndex == 0xffffu;
+        if (!l->foreground) {
+            l->rgba[0] = ui_win_palette_linear(cr->runColor.r);
+            l->rgba[1] = ui_win_palette_linear(cr->runColor.g);
+            l->rgba[2] = ui_win_palette_linear(cr->runColor.b);
+            l->rgba[3] = ui_win_unit(cr->runColor.a);
+        }
+    }
+    DW_RELEASE(it);
+    return r;
+}
+
 static void emit_range(UiText *t, EmitCtx *em, const ShapedGlyph *glyphs, uint32_t i0, uint32_t i1, float x_px, float base_px) {
     float pen = x_px;
     for (uint32_t i = i0; i < i1; i++) {
         const ShapedGlyph *g = &glyphs[i];
         bool is_icon = em->is_icon || ((g->u16_cluster & UI_CLUSTER_ICON) != 0u);
-        emit_glyph(t, em, g->face, g->face_id, g->em_q4, g->gid, pen + g->dx, base_px, g->dy, is_icon);
+        const ColorRecipe *r = palette(t, g);
+        if (r && r->count && r->count <= em->cap - em->n) {
+            blood_f16x4 ink = em->color;
+            for (uint32_t j = 0; j < r->count; j++) {
+                const ColorLayer *l = &r->layers[j];
+                float a = l->rgba[3] * em->opacity;
+                em->color = l->foreground ? ink : ui_f16x4(l->rgba[0]*a, l->rgba[1]*a, l->rgba[2]*a, a);
+                emit_glyph(t, em, g->face, g->face_id, g->em_q4, l->gid, pen + g->dx + l->x, base_px + l->y, g->dy, true);
+            }
+            em->color = ink;
+        } else {
+            emit_glyph(t, em, g->face, g->face_id, g->em_q4, g->gid, pen + g->dx, base_px, g->dy, is_icon);
+        }
         pen += g->adv;
     }
 }
@@ -2119,6 +2200,7 @@ static uint32_t text_shape_impl(
             : ((tr->align & UI_RUN_ON_DARK) ? 2u : 0u);
         em.clip_ix = clip_ix | (pol << 30);
         float a = (float)tr->rgba[3] / 255.0f;
+        em.opacity = a;
         em.color = ui_f16x4(
             ui_win_srgb_to_lin(tr->rgba[0]) * a,
             ui_win_srgb_to_lin(tr->rgba[1]) * a,

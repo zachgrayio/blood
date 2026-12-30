@@ -887,6 +887,67 @@ test "the Windows UIA provider raises structure, coalesced spilled property, and
     }
 }
 
+test "Windows DirectWrite emits COLR masks in palette order and respects opacity and glyph capacity" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_emoji")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("win_emoji.c")?
+        let exe: str = td.join("win_emoji.exe")?
+        let c_src = r##"#include "pkg/ui/win/ui_win.h"
+#include <string.h>
+#include <assert.h>
+int main(void) {
+    assert(ui_win_unit(NAN) == 0 && ui_win_unit(INFINITY) == 1 && ui_win_unit(-INFINITY) == 0);
+    assert(ui_win_unit(-0.1f) == 0 && ui_win_unit(1.01f) == 1 && ui_win_unit(0.3f) == 0.3f);
+    assert(ui_win_palette_linear(-0.1f) == 0 && ui_win_palette_linear(1.01f) == 1);
+    assert(ui_win_palette_linear(NAN) == 0 && ui_win_palette_linear(0.5f) > 0.214f);
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    if (!ui_text_register_face(t, UI_FACE_USER, (const uint8_t *)"Segoe UI Emoji", 14, 0)) {
+        ui_text_destroy(t); // stripped Windows installations may omit the font
+        return 0;
+    }
+    const uint8_t face[] = {0xf0, 0x9f, 0x98, 0x80};
+    TextRun r = { .rect = {0,0,60,48}, .byte_len = 4, .size_milli = 32*64, .face = UI_FACE_USER,
+                  .rgba = {255,255,255,128} };
+    GlyphInst glyphs[64];
+    ClipRect clips[4];
+    for (int pass = 0; pass < 3; pass++) {
+        uint32_t cn = 0, cap = pass == 2 ? 1 : 64;
+        uint32_t n = ui_text_shape(t, &r, 1, face, 4, false, glyphs, 0, cap, clips, &cn, 4, 0);
+        if (cap == 1) { assert(n == 1); continue; }
+        assert(n > 1 && cn == 1);
+        bool colored = false;
+        for (uint32_t i = 0; i < n; i++) {
+            uint16_t bits[4];
+            memcpy(bits, &glyphs[i].color, sizeof(bits));
+            assert(ui_f16_bits_to_f32(bits[3]) <= 0.503f);
+            if (bits[0] != bits[2]) colored = true;
+        }
+        assert(colored);
+    }
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/text_win.c", cpath,
+            "-ldwrite", "-lole32", "-luser32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run_cmd([exe])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
 test "Windows DirectWrite ui_text_shape fails closed when clip table is full or clip is NaN" {
     if std.os.target_os() != 2u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

@@ -92,6 +92,7 @@ struct UiGpu {
     void               *post_ctx;
     WGPUInstance        instance;
     WGPUSurface         surface;
+    UiSurface           native; // borrowed window handles; shell outlives the renderer
     WGPUAdapter         adapter;
     WGPUDevice          device;
     WGPUQueue           queue;
@@ -117,6 +118,9 @@ struct UiGpu {
     WGPUBuffer          image_buf;
     WGPUTexture         atlas_tex;
     WGPUTextureView     atlas_view;
+    WGPUTexture         color_tex;
+    WGPUTextureView     color_view;
+    uint32_t            color_dim;
     WGPUSampler         nearest;
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
@@ -440,6 +444,26 @@ static bool probe_device_lost(UiGpu *g) {
     return is_device_lost(g);
 }
 
+static WGPUSurface create_surface(UiGpu *g) {
+    const UiSurface *surf = &g->native;
+    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+    WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+    WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;
+    if (surf->kind == UI_SURFACE_WAYLAND && surf->display && surf->wl_surface) {
+        wl.display = surf->display;
+        wl.surface = surf->wl_surface;
+        sd.nextInChain = &wl.chain;
+    } else if (surf->kind == UI_SURFACE_XCB && surf->display && surf->xcb_window != 0u) {
+        xcb.connection = surf->display;
+        xcb.window = surf->xcb_window;
+        sd.nextInChain = &xcb.chain;
+    } else {
+        fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
+        return NULL;
+    }
+    return wgpuInstanceCreateSurface(g->instance, &sd);
+}
+
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     if (is_device_lost(g)) return false;
@@ -469,6 +493,10 @@ static bool configure_targets(UiGpu *g) {
     }
     if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
     if (probe_device_lost(g)) return false;
+    if (!g->surface) {
+        g->surface = create_surface(g);
+        if (!g->surface) return false;
+    }
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
     cfg.device = g->device;
     cfg.format = g->surface_fmt;
@@ -495,7 +523,7 @@ static bool make_pipelines(UiGpu *g) {
     if (!g->shader) return false;
 
     // Group 0, every pipeline: uniforms, the six instance/clip buffers, glyph atlas, target size.
-    WGPUBindGroupLayoutEntry fe[10];
+    WGPUBindGroupLayoutEntry fe[12];
     memset(fe, 0, sizeof(fe));
     for (uint32_t b = 0; b < 6; b++) {
         fe[b].binding = b;
@@ -508,7 +536,9 @@ static bool make_pipelines(UiGpu *g) {
     WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     fe[8] = fe[1]; fe[8].binding = 8;
     fe[9] = fe[0]; fe[9].binding = 9; fe[9].visibility = WGPUShaderStage_Fragment;
-    fd.entryCount = 10; fd.entries = fe;
+    fe[10] = fe[6]; fe[10].binding = 10;
+    fe[11] = fe[7]; fe[11].binding = 11;
+    fd.entryCount = 12; fd.entries = fe;
     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
 
     // Group 1, images only: the image's texture and a linear sampler.
@@ -544,7 +574,7 @@ static bool make_pipelines(UiGpu *g) {
 }
 
 static WGPUBindGroup make_frame_group(UiGpu *g) {
-    WGPUBindGroupEntry be[10];
+    WGPUBindGroupEntry be[12];
     memset(be, 0, sizeof(be));
     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
     for (uint32_t b = 0; b < 6; b++) {
@@ -555,11 +585,42 @@ static WGPUBindGroup make_frame_group(UiGpu *g) {
     be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
     be[9].binding = 9; be[9].buffer = g->target_px_buf;
     be[9].size = wgpuBufferGetSize(g->target_px_buf);
+    // A valid placeholder avoids allocating a color atlas for text-only frames.
+    be[10].binding = 10; be[10].textureView = g->color_view ? g->color_view : g->atlas_view;
+    be[11].binding = 11; be[11].sampler = g->linear;
     be[6].binding = 6; be[6].textureView = g->atlas_view;
     be[7].binding = 7; be[7].sampler = g->nearest;
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g->frame_bgl; bgd.entryCount = 10; bgd.entries = be;
+    bgd.layout = g->frame_bgl; bgd.entryCount = 12; bgd.entries = be;
     return wgpuDeviceCreateBindGroup(g->device, &bgd);
+}
+
+// Called after surface acquisition, under the frame upload error scopes. A
+// growth repacks no glyphs: the CPU marks every populated row dirty instead.
+static bool ensure_color_texture(UiGpu *g, uint32_t dim) {
+    if (g->color_dim == dim) return true;
+    WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    desc.size = (WGPUExtent3D){ dim, dim, 1 };
+    desc.format = WGPUTextureFormat_RGBA8Unorm;
+    WGPUTexture tex = wgpuDeviceCreateTexture(g->device, &desc);
+    if (!tex) return false;
+    WGPUTextureView old = g->color_view;
+    g->color_view = wgpuTextureCreateView(tex, NULL);
+    WGPUBindGroup group = g->color_view ? make_frame_group(g) : NULL;
+    if (!group) {
+        if (g->color_view) wgpuTextureViewRelease(g->color_view);
+        g->color_view = old;
+        wgpuTextureRelease(tex);
+        return false;
+    }
+    wgpuBindGroupRelease(g->frame_bg);
+    if (old) wgpuTextureViewRelease(old);
+    if (g->color_tex) wgpuTextureRelease(g->color_tex);
+    g->color_tex = tex;
+    g->color_dim = dim;
+    g->frame_bg = group;
+    return true;
 }
 
 // Doubles the storage buffer in *buf until `need` instances fit, points the frame's bind group at it
@@ -741,6 +802,13 @@ static WGPUInstance acquire_instance(void) {
     pthread_mutex_lock(&g_instance_mu);
     if (!g_instance) {
         WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        // RequestAdapter below always selects Vulkan. Don't also initialize
+        // the unused GLES backend and its display/driver state.
+        WGPUInstanceExtras extras = {
+            .chain.sType = (WGPUSType)WGPUSType_InstanceExtras,
+            .backends = WGPUInstanceBackend_Vulkan,
+        };
+        idesc.nextInChain = &extras.chain;
         g_instance = wgpuCreateInstance(&idesc);
     }
     WGPUInstance instance = g_instance;
@@ -771,22 +839,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->instance = acquire_instance();
     if (!g->instance) { free(g); return NULL; }
     if (!g->headless) {
-        WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
-        WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
-        WGPUSurfaceSourceXCBWindow xcb = WGPU_SURFACE_SOURCE_XCB_WINDOW_INIT;
-        if (surf->kind == UI_SURFACE_WAYLAND && surf->display && surf->wl_surface) {
-            wl.display = surf->display;
-            wl.surface = surf->wl_surface;
-            sd.nextInChain = &wl.chain;
-        } else if (surf->kind == UI_SURFACE_XCB && surf->display && surf->xcb_window != 0u) {
-            xcb.connection = surf->display;
-            xcb.window = surf->xcb_window;
-            sd.nextInChain = &xcb.chain;
-        } else {
-            fprintf(stderr, "ui wgpu: invalid surface descriptor (kind=%d)\n", (int)surf->kind);
-            ui_gpu_destroy(g);
-            return NULL;
-        }
+        g->native = *surf;
         // wgpu-native v29 panics and aborts in wgpuInstanceCreateSurface instead of returning
         // NULL when no backend can create a surface; check for a Vulkan adapter first (the only
         // backend requested below). Passing NULL for adapters drops them after counting.
@@ -800,7 +853,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
             ui_gpu_destroy(g);
             return NULL;
         }
-        g->surface = wgpuInstanceCreateSurface(g->instance, &sd);
+        g->surface = create_surface(g);
         if (!g->surface) {
             fprintf(stderr, "ui wgpu: no surface for the window\n");
             ui_gpu_destroy(g);
@@ -854,6 +907,15 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     dw->lost = device_lost_retain(g->device_lost);
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.requiredLimits = &want;
+#if defined(WGPU_NATIVE_HAS_MEMORY_HINTS) && WGPU_NATIVE_HAS_MEMORY_HINTS
+    // wgpu-native #619, after v29.0.1.1. A UI doesn't need the default
+    // 128 MiB device and 64 MiB host-visible initial Vulkan memory blocks.
+    WGPUDeviceExtras device_extras = {
+        .chain.sType = (WGPUSType)WGPUSType_DeviceExtras,
+        .memoryHints = WGPUMemoryHints_MemoryUsage,
+    };
+    ddesc.nextInChain = &device_extras.chain;
+#endif
     ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
     ddesc.deviceLostCallbackInfo.callback = on_device_lost;
     ddesc.deviceLostCallbackInfo.userdata1 = g->device_lost;
@@ -928,7 +990,17 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
 }
 
 void ui_gpu_retire_swapchain(UiGpu *g) {
-    if (g) g->surface_ok = false;
+    if (!g) return;
+    g->surface_ok = false;
+    // On X11 this runs between frames on UnmapNotify. Unconfigure alone
+    // keeps the Vulkan swapchain alive in wgpu-native. Drop the surface,
+    // not the device, atlas or user images. MapNotify forces a repaint.
+    // Wayland can retire mid-callback: defer that case to reconfiguration.
+    if (g->native.kind != UI_SURFACE_XCB || !g->surface || is_device_lost(g)) return;
+    if (g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
+    g->surface_configured = false;
+    wgpuSurfaceRelease(g->surface);
+    g->surface = NULL;
 }
 
 bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight) {
@@ -1467,15 +1539,26 @@ uint64_t ui_gpu_render_scene(
     };
     wgpuQueueWriteBuffer(g->queue, g->target_px_buf, 0, target_px, sizeof(target_px));
     uint32_t dy0 = 0, dy1 = 0;
-    if (ui_text_take_dirty(g->text, &dy0, &dy1)) {
+    for (unsigned color = 0; color < 2; color++) {
+        uint32_t dim = UI_ATLAS_DIM;
+        const uint8_t *pixels;
+        if (color) {
+            pixels = ui_text_take_color(g->text, &dim, &dy0, &dy1);
+            if (!pixels) continue;
+            if (!ensure_color_texture(g, dim)) { failed = true; break; }
+        } else {
+            if (!ui_text_take_dirty(g->text, &dy0, &dy1)) continue;
+            pixels = ui_text_atlas(g->text);
+        }
         WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-        dst.texture = g->atlas_tex;
+        dst.texture = color ? g->color_tex : g->atlas_tex;
         dst.origin = (WGPUOrigin3D){ 0, dy0, 0 };
         WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-        lay.bytesPerRow = UI_ATLAS_DIM;
+        lay.bytesPerRow = dim * (color ? 4u : 1u);
         lay.rowsPerImage = dy1 - dy0;
-        WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
-        wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
+        WGPUExtent3D ext = { dim, dy1 - dy0, 1 };
+        wgpuQueueWriteTexture(g->queue, &dst, pixels + (size_t)dy0 * lay.bytesPerRow,
+                              (size_t)(dy1 - dy0) * lay.bytesPerRow, &lay, &ext);
     }
     FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
@@ -2008,6 +2091,8 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
     if (g->linear) wgpuSamplerRelease(g->linear);
     if (g->nearest) wgpuSamplerRelease(g->nearest);
+    if (g->color_view) wgpuTextureViewRelease(g->color_view);
+    if (g->color_tex) wgpuTextureRelease(g->color_tex);
     if (g->atlas_view) wgpuTextureViewRelease(g->atlas_view);
     if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
@@ -2244,6 +2329,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include <hb.h>
 #include <hb-ft.h>
 #include "hb_linux.h"
+#include "fallback_linux.h"
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
@@ -2282,6 +2368,7 @@ typedef struct {
     hb_buffer_t      *buf;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
     MeasureFaceFile   fallback;
+    UiFallback        cascade;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -2579,8 +2666,19 @@ float ui_text_measure(
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
-    for (unsigned int i = 0; i < count; i++) {
+    uint32_t consumed = 0;
+    bool reverse = HB_DIRECTION_IS_BACKWARD(hb_buffer_get_direction(g_measure.buf));
+    for (unsigned int j = 0; j < count; j++) {
+        unsigned i = reverse ? count-1-j : j;
         uint32_t cl = info[i].cluster;
+        if (cl < consumed) continue;
+        UiSubstitute sub = ui_substitute(&g_measure.cascade, g_measure.ft, px_q4,
+            text, (uint32_t)text_len, cl, !info[i].codepoint, f->ft, fb ? fb->ft : NULL);
+        if (sub.slot) {
+            w_px += sub.advance;
+            consumed = sub.end;
+            continue;
+        }
         uint8_t ch = cl < text_len ? text[cl] : 0u;
         if (ch == '\t' || ch == '\r' || ch == '\n') {
             if (ch == '\t') {

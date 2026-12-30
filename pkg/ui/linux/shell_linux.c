@@ -1484,7 +1484,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
     bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending;
     bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
-    bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
+    bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, s->x11_unmapped || !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
     // One compositor read can carry many events, so read only into an empty inbox. Posts have
@@ -1925,7 +1925,7 @@ static uint64_t present_scene(
         return 0;
     }
     // A hidden window takes no frame: on Wayland the first buffer would map it.
-    if (!ui_shell_core_is_visible(&s->core) && s->kind != UI_SURFACE_HEADLESS) {
+    if (s->x11_unmapped || (!ui_shell_core_is_visible(&s->core) && s->kind != UI_SURFACE_HEADLESS)) {
         if (!offscreen_only && (flags & 1uLL) == 0uLL) s->animating = false;
         return 0;
     }
@@ -2333,6 +2333,26 @@ uint64_t blood_ui_adopt(uint64_t host) {
     return cursor_ok ? host : 0uLL;
 }
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) { return blood_linux_set_visible(host, visible); }
+
+uint64_t blood_ui_set_icon_rgba(uint64_t host, const uint8_t *rgba, uint64_t len, uint32_t width, uint32_t height) {
+    if (!rgba || !width || !height || width > 1024u || height > 1024u || len != width * height * 4u) return 0;
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || s->kind != UI_SURFACE_XCB || !s->xcb || !s->xwin) return 0;
+    const uint32_t count = width * height + 2u;
+    if (count + 7u > xcb_get_maximum_request_length(s->xcb)) return 0;
+    xcb_atom_t atom = intern(s->xcb, "_NET_WM_ICON");
+    if (!atom) return 0;
+    uint32_t *data = malloc(count * sizeof(*data));
+    if (!data) return 0;
+    data[0] = width;
+    data[1] = height;
+    for (uint32_t i = 2; i < count; ++i, rgba += 4) {
+        data[i] = ((uint32_t)rgba[3] << 24) | ((uint32_t)rgba[0] << 16) | ((uint32_t)rgba[1] << 8) | rgba[2];
+    }
+    xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, atom, XCB_ATOM_CARDINAL, 32, count, data);
+    free(data);
+    return xcb_flush(s->xcb) > 0;
+}
 
 uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_len) {
     BORROW_SHELL(s, host);
@@ -2880,6 +2900,9 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 uint64_t blood_ui_close(uint64_t host) { return blood_linux_close(host); }
 uint64_t blood_ui_adopt(uint64_t host) { (void)host; errno = ENOSYS; return 0uLL; }
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) { return blood_linux_set_visible(host, visible); }
+uint64_t blood_ui_set_icon_rgba(uint64_t host, const uint8_t *rgba, uint64_t len, uint32_t width, uint32_t height) {
+    (void)host; (void)rgba; (void)len; (void)width; (void)height; errno = ENOSYS; return 0u;
+}
 uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_len) {
     (void)host; (void)title; (void)title_len; errno = ENOSYS; return 0u;
 }

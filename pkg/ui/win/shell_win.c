@@ -1,5 +1,5 @@
 // Native Windows desktop shell for Blood UI (pkg/ui/win/shell_win.c):
-// Implements all 59 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
+// Implements all 60 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
 // - pkg/ui/ui_host_table.h (Win32 SRWLOCK + CONDITION_VARIABLE 16-slot ABA-safe handle table)
 // - pkg/ui/ui_ime.h (RFC-3629 UTF-8 clamping + UiImeCommitQueue FIFO)
 // - pkg/ui/win/d3d12_win.c (owned D3D12 renderer + offline signed DXIL)
@@ -4119,6 +4119,13 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
 }
 
 // 4b. blood_ui_set_title
+uint64_t blood_ui_set_icon_rgba(uint64_t host, const uint8_t *rgba, uint64_t len, uint32_t width, uint32_t height) {
+    if (!rgba || !width || !height || width > 1024u || height > 1024u || len != width * height * 4u) return 0;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd) return 0;
+    return blood_win_set_window_icon(s->hwnd, rgba, width, height);
+}
+
 uint64_t blood_ui_set_title(uint64_t host, const uint8_t *title, uint64_t title_len) {
     BORROW_SHELL(s, host);
     if (!s || (title_len > 0uLL && !title)) return 0uLL;

@@ -100,6 +100,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `ui.terminal`: a terminal pane for `ui`
 - `ui.android`, `ui.web`: the Android and browser hosts
 - `tui`: full-screen and inline terminal apps
+- `tui.gpu`: draws a `terminal.Grid` on a desktop `ui.View` without a PTY
 - `terminal`: terminal screens, input decoding and drawing, under `tui`
 - `vt`: a terminal emulator without a window
 - `pty`: starts programs in a pseudo-terminal
